@@ -163,7 +163,7 @@ def test_build_pi_runtime_forwards_pod_model_auth_names(monkeypatch):
     )
     names = tuple(captured["passthrough_env_names"])
     assert "LLM_BRAIN_LLM_API_KEY" in names
-    assert "LLM_BRAIN_LLM_BASE_URL" in names
+    assert "OPENCODE_API_KEY" in names
     assert "NEURON_LEDGER_PG_DSN" not in names
 
 
