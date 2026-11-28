@@ -378,3 +378,11 @@ def test_child_env_accepts_pod_model_auth_names_only(monkeypatch: pytest.MonkeyP
     assert "NEURON_LEDGER_PG_DSN" not in env
     with pytest.raises(PiRpcError, match="not allowed"):
         _child_env(["NEURON_LEDGER_PG_DSN"])
+
+
+def test_child_env_accepts_opencode_key_from_pod(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENCODE_API_KEY", "model-auth-only")
+    monkeypatch.setenv("NEURON_LEDGER_PG_DSN", "infra-secret")
+    env = _child_env(["OPENCODE_API_KEY"])
+    assert "OPENCODE_API_KEY" in env
+    assert "NEURON_LEDGER_PG_DSN" not in env

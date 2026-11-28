@@ -121,6 +121,7 @@ _ALLOWED_AUTH_ENV_NAMES: frozenset[str] = frozenset(
         "OPENROUTER_API_KEY",
         "LLM_BRAIN_LLM_API_KEY",
         "LLM_BRAIN_LLM_BASE_URL",
+        "OPENCODE_API_KEY",
     }
 )
 _ALLOWED_TLS_ENV_NAMES: frozenset[str] = frozenset(
