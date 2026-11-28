@@ -388,6 +388,21 @@ def test_adapter_requires_project_and_does_not_write_authority_episodes() -> Non
     assert driver.writes == 0
 
 
+def test_adapter_normalizes_prefixed_brain_id_for_project_scoped_reads() -> None:
+    driver = _FakeDriver(candidates=(_candidate("pi_fact:good", _SUPPORT),))
+    pg = _VerifyPg({_SUPPORT})
+    adapter = PiNeo4jGraphMemoryAdapter(PiNeo4jStore(driver=driver), pg)
+
+    result = adapter.search_context(
+        brain_id=f"/project/{_PROJECT}", query="decision"
+    )
+
+    assert result.status == "available"
+    assert pg.calls[0][0] == _PROJECT
+    assert any(params.get("project") == _PROJECT for _, params in driver.calls)
+    assert [episode.payload["fact_id"] for episode in result.episodes] == ["pi_fact:good"]
+
+
 class _DisputePg:
     def __init__(self, events: list[str], *, fail: bool = False) -> None:
         self.events = events

@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from .._util import ensure_public_safe, hash_payload, require_non_empty
+from ..context_builder import project_from_brain_id
 from ..graph import UpsertEpisodeResult
 from ..models import GraphMemoryResult, OntologyEpisode
 from .neo4j_store import PiFactCandidate, PiNeo4jStore
@@ -36,7 +37,8 @@ class PiNeo4jGraphMemoryAdapter:
 
     def _project(self, brain_id: str) -> str:
         return require_non_empty(
-            str(brain_id or self._default_project or ""), "brain_id/project"
+            project_from_brain_id(str(brain_id or self._default_project or "")),
+            "brain_id/project",
         )
 
     @staticmethod

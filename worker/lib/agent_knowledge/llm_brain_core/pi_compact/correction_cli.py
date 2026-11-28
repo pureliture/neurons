@@ -296,11 +296,15 @@ class PiPgAuthorityAdapter:
                     SELECT o.window_id, o.operation_id, o.lease_epoch, o.cursor_json,
                            o.receipt_json, l.owner, l.lease_until, l.prefix_digest
                       FROM pi_window_operations o
+                      JOIN pi_extraction_outputs x
+                        ON x.project = o.project
+                       AND x.window_id = o.window_id
+                       AND x.operation_id = o.operation_id
                       JOIN pi_session_leases l
                         ON l.project = o.project
-                       AND l.session_id_hash = o.session_id_hash
+                       AND l.session_id_hash = x.session_id_hash
                      WHERE o.project = %s
-                       AND o.session_id_hash = %s
+                       AND x.session_id_hash = %s
                        AND o.state = 'committed'
                        AND o.promoted_at IS NULL
                      ORDER BY o.committed_at, o.window_id
@@ -476,7 +480,7 @@ def canonical_window(
 def _support_triples(
     project: str, window: ExtractionWindow, result: Any
 ) -> list[tuple[str, str, str]]:
-    """Build sha256 support ids for canonical extracted facts and entities."""
+    """Build sha256 support ids for canonical extracted facts only."""
     triples: list[tuple[str, str, str]] = []
     for fact in getattr(result, "facts", ()):
         supports = tuple(
@@ -507,17 +511,6 @@ def _support_triples(
             (window.window_id, str(_field(result, "operation_id", "")), support)
             for support in supports
         )
-    for entity in getattr(result, "entities", ()):
-        for item in (_field(entity, "evidence", ()) or ()):
-            support = support_id_for(
-                project,
-                window.window_id,
-                str(_field(result, "operation_id", "")),
-                "",
-                item,
-                str(_field(entity, "canonical_key", "")),
-            )
-            triples.append((window.window_id, str(_field(result, "operation_id", "")), support))
     return triples
 
 
@@ -646,21 +639,31 @@ def run_pi_window_pipeline(
             if entry is not None and str(_field(entry, "operation_id", "")) == operation_id:
                 counts["windows_reused"] += 1
                 continue
-            if cursor_policy == "advance":
-                lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
-            result = extract_window(
-                window,
-                client=client,
-                extractor_version=extractor_version,
-                prompt_version=prompt_version,
-                operation_kind=operation_kind,
-                correction_id=correction_id,
+            new_cursor = (
+                window.end_cursor if cursor_policy == "advance" else lease.committed_cursor
             )
-            counts["model_calls"] += 1
-            store.validate_output(lease, window, result)
-            pg.save_durable_pi_extraction(lease, window, result)
+            result: Any = None
+            load_durable = getattr(pg, "load_durable_pi_extraction", None)
+            if callable(load_durable):
+                result = load_durable(lease, window, operation_id, new_cursor)
+            if result is None:
+                if cursor_policy == "advance":
+                    lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
+                result = extract_window(
+                    window,
+                    client=client,
+                    extractor_version=extractor_version,
+                    prompt_version=prompt_version,
+                    operation_kind=operation_kind,
+                    correction_id=correction_id,
+                )
+                counts["model_calls"] += 1
+                store.validate_output(lease, window, result)
+                pg.save_durable_pi_extraction(lease, window, result)
+            else:
+                counts["windows_reused"] += 1
+                store.validate_output(lease, window, result)
             store.stage_operation(lease, window, result)
-            new_cursor = window.end_cursor if cursor_policy == "advance" else lease.committed_cursor
             pg.commit_pi_window_operation(
                 lease,
                 window.window_id,

@@ -5198,6 +5198,80 @@ class PgVectorStore:
                 if stored is None or str(_row_value(stored, "output_hash", 0)) != output_hash:
                     raise RuntimeError("PI durable output identity changed")
 
+    def load_durable_pi_extraction(
+        self,
+        lease: WindowLease,
+        window: ExtractionWindow,
+        operation_id: str,
+        new_cursor: SourceCursor,
+    ) -> dict[str, Any] | None:
+        """Reuse a durable output only while its complete identity is unchanged.
+
+        The stored output is rebuilt through the same allowlist used on write,
+        so the persisted sha256 is checked against canonical bytes rather than
+        jsonb key order.
+        """
+
+        project, session, owner, epoch = _pi_lease_identity(lease)
+        window_id = _pi_require_text(_pi_get(window, "window_id"), "window_id")
+        if _pi_require_text(_pi_get(window, "project"), "window project") != project:
+            raise ValueError("PI window project does not match lease")
+        if _pi_require_text(_pi_get(window, "session_id_hash"), "window session") != session:
+            raise ValueError("PI window session does not match lease")
+        operation_id = _pi_require_text(operation_id, "operation_id")
+        expected_cursor = _pi_cursor_dict(new_cursor)
+
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT x.project, x.session_id_hash, x.window_id, x.operation_id,
+                           x.lease_epoch, x.output_json, x.output_hash, o.cursor_json
+                      FROM pi_extraction_outputs x
+                      LEFT JOIN pi_window_operations o
+                        ON o.project = x.project
+                       AND o.window_id = x.window_id
+                       AND o.operation_id = x.operation_id
+                     WHERE x.operation_id = %s
+                       AND x.window_id = %s
+                    """,
+                    (operation_id, window_id),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return None
+
+        if (
+            str(_row_value(row, "project", 0) or "") != project
+            or str(_row_value(row, "session_id_hash", 1) or "") != session
+            or str(_row_value(row, "window_id", 2) or "") != window_id
+            or str(_row_value(row, "operation_id", 3) or "") != operation_id
+        ):
+            raise RuntimeError("PI durable output identity changed")
+        if _pi_nonnegative_int(_row_value(row, "lease_epoch", 4), "lease_epoch") != epoch:
+            raise RuntimeError("PI durable output lease epoch changed")
+
+        stored_cursor = _row_value(row, "cursor_json", 7)
+        if stored_cursor is not None and _pi_cursor_dict(stored_cursor) != expected_cursor:
+            raise RuntimeError("PI durable output cursor changed")
+
+        raw_output = _json_value(_row_value(row, "output_json", 5))
+        if not isinstance(raw_output, Mapping):
+            raise RuntimeError("PI durable output is malformed")
+        if (
+            _pi_require_text(_pi_get(raw_output, "operation_id"), "output operation_id")
+            != operation_id
+            or _pi_require_text(_pi_get(raw_output, "window_id"), "output window_id")
+            != window_id
+        ):
+            raise RuntimeError("PI durable output identity changed")
+        rebuilt = _pi_safe_output(window, raw_output)
+        if str(_row_value(row, "output_hash", 6) or "") != hashlib.sha256(
+            _json_text(rebuilt).encode("utf-8")
+        ).hexdigest():
+            raise RuntimeError("PI durable output hash mismatch")
+        return rebuilt
+
     def commit_pi_window_operation(
         self,
         lease: WindowLease,
