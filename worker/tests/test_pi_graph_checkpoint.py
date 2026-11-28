@@ -21,6 +21,7 @@ from agent_knowledge.llm_brain_core.pi_compact.models import (
     SourceCursor,
     WindowLease,
 )
+from agent_knowledge.llm_brain_core.pi_compact.slicer import GENESIS_CURSOR_PREFIX_DIGEST
 from agent_knowledge.postgres_store.pgvector_store import (
     PgVectorStore,
     WindowLease as StoreWindowLease,
@@ -278,6 +279,13 @@ def test_acquire_uses_epoch_cas_and_refuses_live_foreign_owner():
         denied_connection.calls[0][0]
     )
 
+def test_acquire_seeds_lease_with_slicer_genesis_prefix_digest():
+    connection = _TraceConnection([([_lease_row()], 1)])
+    _store(connection).acquire_pi_session_lease(PROJECT, SESSION, "worker-1", 60)
+    params = connection.calls[0][1]
+    assert json.loads(params[4])["prefix_digest"] == GENESIS_CURSOR_PREFIX_DIGEST
+    assert params[5] == GENESIS_CURSOR_PREFIX_DIGEST
+
 
 def test_renew_rejects_stale_epoch_and_rolls_back():
     connection = _TraceConnection([([], 0)])
@@ -460,7 +468,8 @@ def test_lease_row_maps_legacy_prefix_and_cursor_to_canonical_types():
     lease = _pi_lease_from_row(row)
     assert isinstance(lease, WindowLease)
     assert isinstance(lease.committed_cursor, SourceCursor)
-    assert lease.prefix_digest.startswith("sha256:")
+    assert lease.prefix_digest == "sha256:" + hashlib.sha256(b"").hexdigest()
+    assert lease.committed_cursor.prefix_digest == lease.prefix_digest
     assert lease.committed_cursor.redacted_utf8_offset == 80
     assert lease.lease_until == LEASE_UNTIL_TEXT
 
