@@ -342,6 +342,41 @@ def test_rpc_client_fails_closed_without_final_message_end() -> None:
         _prompt_with(_FakeProc(records))
 
 
+def test_rpc_client_extracts_text_from_mixed_message_update_blocks() -> None:
+    records = _records()
+    records[2]["message"]["content"] = [
+        {"type": "thinking", "thinking": "ignored-block"},
+    ]
+    records.insert(
+        1,
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "message",
+                "content": [
+                    {"type": "thinking", "thinking": "ignored-block"},
+                    {"type": "text", "text": '{"sessions":[]}'},
+                ],
+            },
+        },
+    )
+    text, _ = _prompt_with(_FakeProc(records))
+    assert text == '{"sessions":[]}'
+    assert "ignored-block" not in text
+
+
+def test_rpc_client_ignores_non_text_blocks_in_message_end() -> None:
+    records = _records()
+    records[2]["message"]["content"] = [
+        {"type": "thinking", "thinking": "ignored-block"},
+        {"type": "tool_use", "id": "t1"},
+        {"type": "text", "text": '{"sessions":[]}'},
+    ]
+    text, _ = _prompt_with(_FakeProc(records))
+    assert text == '{"sessions":[]}'
+    assert "ignored-block" not in text
+
+
 def test_rpc_client_fails_closed_on_tool_call_event() -> None:
     records = _records()
     records.insert(
