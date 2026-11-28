@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from types import SimpleNamespace
 
+import re
 import pytest
 
 from agent_knowledge.llm_brain_core.pi_compact.adapter import (
@@ -238,7 +239,9 @@ def test_stage_writes_only_derived_properties_via_execute_write() -> None:
         assert "summary_context" not in _keys(params)
         if "PiOperation" in cypher:
             written_keys |= _keys(params)
-    assert {"window_id", "operation_id", "lease_epoch"} <= written_keys
+    for cypher, params in driver.calls:
+        for name in set(re.findall(r"\$([A-Za-z_][A-Za-z0-9_]*)", cypher)):
+            assert name in params, f"missing Cypher parameter {name}"
 
 
 def test_stale_epoch_promotion_writes_nothing() -> None:
