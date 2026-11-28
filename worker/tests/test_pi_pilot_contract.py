@@ -148,3 +148,25 @@ def test_correction_dry_run_is_explicit_and_inert():
     assert report["status"] == "dry_run"
     assert report["mutation_performed"] is False
     assert report["support_count"] == 1
+
+
+def test_build_pi_runtime_forwards_pod_model_auth_names(monkeypatch):
+    captured: dict = {}
+
+    class _Client:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(correction_cli, "PiRpcClient", _Client)
+    correction_cli.build_pi_runtime(
+        environ={}, pg=object(), store=object(), provider="anthropic", model="pi-test"
+    )
+    names = tuple(captured["passthrough_env_names"])
+    assert "LLM_BRAIN_LLM_API_KEY" in names
+    assert "LLM_BRAIN_LLM_BASE_URL" in names
+    assert "NEURON_LEDGER_PG_DSN" not in names
+
+
+def test_pi_rpc_error_uses_allowlisted_reason():
+    exc = correction_cli.PiRpcError("pi rpc prompt timed out")
+    assert correction_cli._safe_reason(exc) == "failed"

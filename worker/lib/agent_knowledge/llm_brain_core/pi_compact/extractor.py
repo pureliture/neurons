@@ -119,6 +119,8 @@ _ALLOWED_AUTH_ENV_NAMES: frozenset[str] = frozenset(
         "GOOGLE_API_KEY",
         "GEMINI_API_KEY",
         "OPENROUTER_API_KEY",
+        "LLM_BRAIN_LLM_API_KEY",
+        "LLM_BRAIN_LLM_BASE_URL",
     }
 )
 _ALLOWED_TLS_ENV_NAMES: frozenset[str] = frozenset(

@@ -19,10 +19,11 @@ from types import SimpleNamespace
 from typing import Any
 
 from ...postgres_store.pgvector_store import PgVectorStore
+from ...public_safe_util import SafeReasonCode
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
+from .extractor import PiRpcClient, PiRpcError, extract_window
 from . import slicer
-from .extractor import PiRpcClient, extract_window
 from .models import (
     ExtractionWindow,
     GraphFactCandidate,
@@ -179,6 +180,8 @@ _AUTH_ENV_NAMES = (
     "GOOGLE_API_KEY",
     "GEMINI_API_KEY",
     "OPENROUTER_API_KEY",
+    "LLM_BRAIN_LLM_API_KEY",
+    "LLM_BRAIN_LLM_BASE_URL"
 )
 _TLS_ENV_NAMES = (
     "SSL_CERT_FILE",
@@ -201,6 +204,8 @@ class PiPipelineError(RuntimeError):
 
 
 def _safe_reason(exc: BaseException) -> str:
+    if isinstance(exc, PiRpcError):
+        return SafeReasonCode.FAILED.value
     try:
         return str(extract_safe_error_diagnostics(exc).get("reason_code") or "pi_pipeline_failed")
     except Exception:

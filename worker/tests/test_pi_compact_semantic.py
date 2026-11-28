@@ -366,3 +366,15 @@ def test_child_env_never_inherits_database_credentials(monkeypatch: pytest.Monke
     assert "PG_PASSWORD" not in env
     with pytest.raises(PiRpcError, match="not allowed"):
         _child_env(["PG_PASSWORD"])
+
+
+def test_child_env_accepts_pod_model_auth_names_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_BRAIN_LLM_API_KEY", "pod-model-auth")
+    monkeypatch.setenv("LLM_BRAIN_LLM_BASE_URL", "https://model.internal.invalid")
+    monkeypatch.setenv("NEURON_LEDGER_PG_DSN", "infra-secret-dsn")
+    env = _child_env(["LLM_BRAIN_LLM_API_KEY", "LLM_BRAIN_LLM_BASE_URL"])
+    assert "LLM_BRAIN_LLM_API_KEY" in env
+    assert "LLM_BRAIN_LLM_BASE_URL" in env
+    assert "NEURON_LEDGER_PG_DSN" not in env
+    with pytest.raises(PiRpcError, match="not allowed"):
+        _child_env(["NEURON_LEDGER_PG_DSN"])
