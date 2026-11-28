@@ -22,7 +22,6 @@ from .policy import (
 from .reranker import (
     CandidateReranker,
     FunctionRerankerClient,
-    GraphitiCrossEncoderAdapter,
     OpenAICompatibleRerankerClient,
     RankFn,
     RerankerClient,
@@ -52,7 +51,6 @@ __all__ = [
     "EmbeddingSpec",
     "FunctionRerankerClient",
     "GRAPH_WORKER_SESSION_ID",
-    "GraphitiCrossEncoderAdapter",
     "ModelConnectionConfig",
     "ModelEndpointSpec",
     "ModelConnectorConfigError",

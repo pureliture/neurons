@@ -26,7 +26,7 @@ def resolve_model_connection_config(
     """Resolve non-secret model connector config from canonical and legacy env."""
 
     env = os.environ if environ is None else environ
-    provider = _value(env, "LLM_BRAIN_GRAPH_LLM_PROVIDER", "GRAPHITI_LLM_PROVIDER", default="openai").lower()
+    provider = _value(env, "LLM_BRAIN_GRAPH_LLM_PROVIDER", default="openai").lower()
     llm_model = _value(env, "LLM_BRAIN_LLM_MODEL", "MODEL_NAME")
     llm_base_url = _value(env, "LLM_BRAIN_LLM_BASE_URL", "OPENAI_BASE_URL")
     embedding = resolve_embedding_spec(env)
@@ -102,7 +102,7 @@ def resolve_reranker_spec(
 
     env = os.environ if environ is None else environ
     return RerankerSpec(
-        provider=(provider or _value(env, "LLM_BRAIN_GRAPH_LLM_PROVIDER", "GRAPHITI_LLM_PROVIDER", default="openai")).lower(),
+        provider=(provider or _value(env, "LLM_BRAIN_GRAPH_LLM_PROVIDER", default="openai")).lower(),
         model=model if model is not None else _value(env, "LLM_BRAIN_LLM_MODEL", "MODEL_NAME"),
         base_url=base_url if base_url is not None else _value(env, "LLM_BRAIN_LLM_BASE_URL", "OPENAI_BASE_URL"),
     )

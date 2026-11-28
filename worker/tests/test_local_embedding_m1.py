@@ -1,8 +1,7 @@
-"""M1 tests for the local Model2Vec service, `canonical_embedding_v1`, and OpenAI/Graphiti SDK compatibility."""
+"""M1 tests for the local Model2Vec service, `canonical_embedding_v1`, and OpenAI SDK compatibility."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import os
@@ -31,7 +30,6 @@ from agent_knowledge.local_embedding import (
     LocalEmbeddingModelIntegrityError,
     LocalEmbeddingServiceApplication,
     LocalModel2VecEngine,
-    LocalModel2VecGraphitiEmbedder,
     aggregate_chunk_vectors_v1,
     card_input_v1,
     compute_input_hash,
@@ -321,7 +319,7 @@ def test_server_strict_validation_and_error_envelopes(running_real_server: str) 
     assert body["error"]["code"] == "input_too_large"
 
 
-def test_real_openai_sdk_and_graphiti_embedder_float_and_base64(running_real_server: str) -> None:
+def test_real_openai_sdk_float_and_base64(running_real_server: str) -> None:
     sdk_client = OpenAI(
         api_key="local-test-key",
         base_url=f"{running_real_server}/v1",
@@ -387,23 +385,6 @@ def test_real_openai_sdk_and_graphiti_embedder_float_and_base64(running_real_ser
             assert math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6)
             assert math.isclose(a, c, rel_tol=1e-6, abs_tol=1e-6)
 
-    # Verify Graphiti OpenAIEmbedder (`create` and `create_batch`) + LocalModel2VecGraphitiEmbedder
-    from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
-
-    graphiti_sdk_embedder = OpenAIEmbedder(
-        config=OpenAIEmbedderConfig(
-            api_key="local-test-key",
-            embedding_model=LOCAL_MODEL2VEC_MODEL_ALIAS,
-            embedding_dim=LOCAL_MODEL2VEC_DIMENSIONS,
-            base_url=f"{running_real_server}/v1",
-        )
-    )
-    single_vec = asyncio.run(graphiti_sdk_embedder.create(texts[0]))
-    batch_vecs = asyncio.run(graphiti_sdk_embedder.create_batch(texts))
-    assert len(single_vec) == 256
-    assert len(batch_vecs) == 3
-    for a, b in zip(single_vec, batch_vecs[0]):
-        assert math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-6)
 
 
 def test_korean_over_512_tokens_under_8kib_and_long_multi_chunk_preservation(

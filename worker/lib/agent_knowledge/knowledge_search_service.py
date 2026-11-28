@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from .couchdb_source.couchdb_http_store import CouchDBHttpSourceStore, basic_auth_header
 from .ledger import Ledger, artifact_preference_decision_semantically_equal
 from .llm_brain_core.document_bridge import RetiredIndexBridgeDocumentBridge
 from .llm_brain_core.graph import GraphMemoryAdapter
+from .llm_brain_core.couchdb_projection_cli import _project_ref
 from .llm_brain_core.ledger_adapter import LedgerSessionMemoryArtifactStore, LedgerSourceRefCatalog
 from .llm_brain_core.runtime import build_runtime_brain_service
-from .llm_brain_core.couchdb_projection_cli import _build_source_store, _project_ref
 from .llm_brain_core.graph_projection_status_cli import build_graph_projection_status
 from .llm_brain_core.objects.extraction_pipeline import (
     run_graph_search_projection_join_preview,
@@ -1724,11 +1725,21 @@ class KnowledgeSearchService:
     ) -> dict[str, Any]:
         """Read current projection/artifact aggregates from production authorities."""
 
-        source_store = _build_source_store(
-            couchdb_url=os.environ.get("COUCHDB_URL", ""),
-            couchdb_db=os.environ.get("COUCHDB_DB", "transcript_source"),
-            couchdb_user=os.environ.get("COUCHDB_USER", ""),
-            couchdb_password_env="COUCHDB_PASSWORD",
+        couchdb_url = os.environ.get("COUCHDB_URL", "")
+        if not couchdb_url:
+            raise ValueError("COUCHDB_URL is required")
+        couchdb_user = os.environ.get("COUCHDB_USER", "")
+        source_store = CouchDBHttpSourceStore(
+            base_url=couchdb_url,
+            db=os.environ.get("COUCHDB_DB", "transcript_source"),
+            auth_header=(
+                basic_auth_header(
+                    user=couchdb_user,
+                    password=os.environ.get("COUCHDB_PASSWORD", ""),
+                )
+                if couchdb_user
+                else ""
+            ),
         )
         runtime_dir_text = str(os.environ.get("LLM_BRAIN_GRAPH_RUNTIME_DIR") or "")
         if not runtime_dir_text:
@@ -1851,8 +1862,8 @@ class KnowledgeSearchService:
                     value == 0
                     for value in (
                         source_hash_mismatch,
-                        stale_projected,
                         graph_noncurrent,
+                        stale_projected,
                         session_memory_noncurrent,
                         session_memory_mismatch,
                         session_memory_stale,
@@ -2321,7 +2332,7 @@ class KnowledgeSearchService:
         return resolve_brain_ids(read_model=read_model, query=query)
 
     def brain_memory_resolve(self, **arguments: Any) -> dict:
-        """프로젝트 메모리 공개 read 경로. Graphiti 검색 후 PG 권위를 검증한다."""
+        """프로젝트 메모리 공개 read 경로. PG 권위를 검증한다."""
         from .llm_brain_core.graph_first_resolver import GraphFirstResolver
 
         return GraphFirstResolver(

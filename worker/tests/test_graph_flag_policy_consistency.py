@@ -15,9 +15,20 @@ import io
 import json
 from pathlib import Path
 
+import pytest
+
 from agent_knowledge.cli import main as neuron_main
 from agent_knowledge.ledger import Ledger
-from agent_knowledge.llm_brain_core.graph import FakeGraphMemoryAdapter
+from agent_knowledge.llm_brain_core.graph import (
+    FakeGraphMemoryAdapter,
+    NullGraphMemoryAdapter,
+    UnavailableGraphMemoryAdapter,
+)
+from agent_knowledge.llm_brain_core.runtime_graph import (
+    GRAPH_BACKEND_UNAVAILABLE_MESSAGE,
+    GRAPH_BACKEND_UNAVAILABLE_REASON,
+    build_graph_adapter_from_env,
+)
 
 
 def _capture(monkeypatch, module_path: str) -> list[dict]:
@@ -164,3 +175,20 @@ def test_required_flag_tracks_graph_required_only_not_enable_graph(tmp_path: Pat
             f"{runner.__name__}: --graph-required must set required_flag True "
             "independent of --enable-graph"
         )
+
+
+def test_real_graph_factory_fails_closed_without_backend():
+    best_effort = build_graph_adapter_from_env(
+        environ={}, enable_flag=True, required_flag=False
+    )
+    assert isinstance(best_effort, UnavailableGraphMemoryAdapter)
+    result = best_effort.search_context(brain_id="/project/neurons", query="probe")
+    assert result.status == "error"
+    assert GRAPH_BACKEND_UNAVAILABLE_REASON in result.details
+
+    disabled = build_graph_adapter_from_env(environ={}, enable_flag=False, required_flag=False)
+    assert isinstance(disabled, NullGraphMemoryAdapter)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        build_graph_adapter_from_env(environ={}, enable_flag=True, required_flag=True)
+    assert str(exc_info.value) == GRAPH_BACKEND_UNAVAILABLE_MESSAGE

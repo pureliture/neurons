@@ -13,6 +13,7 @@ from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.llm_brain_core import bulk_semantic_cli as cli
 from agent_knowledge.llm_brain_core import bulk_full_input as bfi
+from agent_knowledge.llm_brain_core import bulk_full_input_neo4j_writer
 from agent_knowledge.llm_brain_core.bulk_full_input_neo4j_writer import Neo4jShadowWriter
 from agent_knowledge.llm_brain_core.bulk_full_input_pg_state import PgChunkState
 from agent_knowledge.llm_brain_core.bulk_semantic import (
@@ -20,7 +21,6 @@ from agent_knowledge.llm_brain_core.bulk_semantic import (
     BulkSemanticExtractionResult,
     BulkSemanticSessionResult,
     BulkSemanticWriteReport,
-    DeterministicGraphitiSemanticWriter,
     OpenAICompatibleBulkSemanticExtractor,
 )
 from agent_knowledge.session_memory.transcript_model import TranscriptChunk, TranscriptSession
@@ -63,6 +63,8 @@ class _FakeWriter:
             relations_written=0,
             projected_natural_ids=tuple(i.episode.natural_id for i in inputs),
         )
+    def close(self) -> None:
+        return None
 
 
 class _PartialWriter:
@@ -80,6 +82,8 @@ class _PartialWriter:
             projected_natural_ids=(first.episode.natural_id,),
             chunk_receipts={first.session_key: "receipt:" + first.session_key},
         )
+    def close(self) -> None:
+        return None
 
 
 def _seed(store, project, bodies, evidence=True):
@@ -121,10 +125,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_build_source_store", lambda **kw: store)
     monkeypatch.setattr(OpenAICompatibleBulkSemanticExtractor, "from_env",
                         classmethod(lambda cls, **kw: extractor))
-    monkeypatch.setattr(DeterministicGraphitiSemanticWriter, "from_env",
-                        classmethod(lambda cls, **kw: _FakeWriter()))
+    monkeypatch.setattr(cli, "Neo4jShadowWriter", lambda uri, user, password: _FakeWriter())
     args = ["--ledger", str(tmp_path / "ledger.db"), "--runtime-dir", str(tmp_path / "runtime"),
-            "--full-input-policy-version", POLICY, "--limit", "1"]
+            "--trial-neo4j-writer", "--full-input-policy-version", POLICY, "--limit", "1"]
     return dict(store=store, extractor=extractor, args=args, tmp=tmp_path)
 
 
@@ -156,15 +159,15 @@ def test_streaming_and_evidence_lane_reach_extractor(env, capsys, monkeypatch):
 def test_partial_success_resume_keeps_completed_chunk(env, capsys, monkeypatch):
     project = PFX + "partial"
     _seed(env["store"], project, ["a", "b", "c"], evidence=False)
-    monkeypatch.setattr(DeterministicGraphitiSemanticWriter, "from_env",
-                        classmethod(lambda cls, **kw: _PartialWriter(armed=True)))
+    monkeypatch.setattr(cli, "Neo4jShadowWriter",
+                        lambda uri, user, password: _PartialWriter(armed=True))
     rc1, report1 = _run(env, capsys)
     assert rc1 == 1, json.dumps(report1, sort_keys=True)
     state = PgChunkState(os.environ["TRIAL_PG_DSN"])
     assert state.completed_chunks(project, POLICY)
 
-    monkeypatch.setattr(DeterministicGraphitiSemanticWriter, "from_env",
-                        classmethod(lambda cls, **kw: _PartialWriter(armed=False)))
+    monkeypatch.setattr(cli, "Neo4jShadowWriter",
+                        lambda uri, user, password: _PartialWriter(armed=False))
     env["extractor"].texts.clear()
     rc2, report2 = _run(env, capsys)
     assert rc2 == 0, json.dumps(report2, sort_keys=True)
@@ -175,7 +178,8 @@ def test_partial_success_resume_keeps_completed_chunk(env, capsys, monkeypatch):
 def test_pg_receipt_failure_then_restart_reconciles_graph_once(env, capsys, monkeypatch):
     project = PFX + "reconcile"
     sid = _seed(env["store"], project, ["x", "y"], evidence=False)
-    env["args"].append("--trial-neo4j-writer")
+    monkeypatch.setattr(cli, "Neo4jShadowWriter",
+                        bulk_full_input_neo4j_writer.Neo4jShadowWriter)
     original = PgChunkState.complete
     failed = []
 
@@ -203,7 +207,8 @@ def test_pg_receipt_failure_then_restart_reconciles_graph_once(env, capsys, monk
 def test_concurrent_workers_lease_fencing_no_duplicate_graph_nodes(env, capsys):
     project = PFX + "race"
     sid = _seed(env["store"], project, ["r1", "r2"], evidence=False)
-    env["args"].append("--trial-neo4j-writer")
+    monkeypatch.setattr(cli, "Neo4jShadowWriter",
+                        bulk_full_input_neo4j_writer.Neo4jShadowWriter)
     results = []
 
     def run():

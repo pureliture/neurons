@@ -1829,7 +1829,9 @@ def test_status_cli_exit_code_is_nonzero_for_partial_report(tmp_path, monkeypatc
 def test_projection_surfaces_http_status_and_safe_provider_error_codes_without_raw_message(tmp_path):
     import httpx
     import openai
-    from graphiti_core.llm_client.errors import RateLimitError as GraphitiRateLimitError
+
+    class RateLimitError(RuntimeError):
+        """Local wrapper: the cause chain carries the safe HTTP/code tokens."""
 
     store = InMemoryCouchDBSourceStore()
     sid_code = _seed_session(store, raw_id="bad-req-code")
@@ -1900,7 +1902,7 @@ def test_projection_surfaces_http_status_and_safe_provider_error_codes_without_r
                     },
                 )
                 cause = openai.RateLimitError("429 secret", response=resp, body=resp.json())
-                raise GraphitiRateLimitError("wrapped rate limit /Users/bob") from cause
+                raise RateLimitError("wrapped rate limit /Users/bob") from cause
             return super().upsert_episode(episode)
 
     report = _project(

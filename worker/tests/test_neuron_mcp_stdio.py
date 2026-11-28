@@ -55,7 +55,10 @@ from agent_knowledge.session_memory.memory_miner import build_memory_card_candid
 from agent_knowledge.llm_brain_core.context import BrainReadService
 from agent_knowledge.llm_brain_core.context_builder import object_native_review_tool_hints
 from agent_knowledge.llm_brain_core.ledger_adapter import LedgerSourceRefCatalog
-from agent_knowledge.llm_brain_core.graph import FakeGraphMemoryAdapter
+from agent_knowledge.llm_brain_core.graph import (
+    FakeGraphMemoryAdapter,
+    UnavailableGraphMemoryAdapter,
+)
 from agent_knowledge.llm_brain_core.knowledge_objects import EvidenceRef, KnowledgeEdge
 from agent_knowledge.llm_brain_core.models import CONTEXT_PACK_SCHEMA_VERSION, OntologyEpisode
 from agent_knowledge.llm_brain_core.runtime import source_ref_from_catalog_event
@@ -3141,17 +3144,27 @@ def _temporal_graph_runtime_status(
     }
 
 
+def _stub_temporal_source_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the temporal read-path tests on the live CouchDBHttpSourceStore seam.
+
+    build_graph_projection_status is stubbed by each caller, so the constructed
+    store is never used for IO; COUCHDB_URL must be non-empty for the guard.
+    """
+    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:5984")
+    monkeypatch.setattr(
+        knowledge_search_service_module,
+        "CouchDBHttpSourceStore",
+        lambda **_kwargs: object(),
+    )
+
+
 def test_temporal_runtime_read_path_rejects_stale_canonical_projection_currentness(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ):
     service = _service(tmp_path)
     monkeypatch.setenv("LLM_BRAIN_GRAPH_RUNTIME_DIR", str(tmp_path / "runtime"))
-    monkeypatch.setattr(
-        knowledge_search_service_module,
-        "_build_source_store",
-        lambda **_kwargs: object(),
-    )
+    _stub_temporal_source_store(monkeypatch)
     stale_status = _temporal_graph_runtime_status(completed=True, status="ok")
     stale_status["projection_state"].update(
         {
@@ -3186,11 +3199,7 @@ def test_temporal_runtime_read_path_rejects_missing_projection_state_digest(
 ):
     service = _service(tmp_path)
     monkeypatch.setenv("LLM_BRAIN_GRAPH_RUNTIME_DIR", str(tmp_path / "runtime"))
-    monkeypatch.setattr(
-        knowledge_search_service_module,
-        "_build_source_store",
-        lambda **_kwargs: object(),
-    )
+    _stub_temporal_source_store(monkeypatch)
     status = _temporal_graph_runtime_status(completed=True, status="ok")
     status["projection_state"].pop("source_projection_state_digest")
     monkeypatch.setattr(
@@ -3209,11 +3218,7 @@ def test_temporal_runtime_read_path_rejects_started_but_incomplete_graph_run(
 ):
     service = _service(tmp_path)
     monkeypatch.setenv("LLM_BRAIN_GRAPH_RUNTIME_DIR", str(tmp_path / "runtime"))
-    monkeypatch.setattr(
-        knowledge_search_service_module,
-        "_build_source_store",
-        lambda **_kwargs: object(),
-    )
+    _stub_temporal_source_store(monkeypatch)
     monkeypatch.setattr(
         knowledge_search_service_module,
         "build_graph_projection_status",
@@ -3230,11 +3235,7 @@ def test_temporal_runtime_read_path_rejects_non_ok_graph_terminal_status(
 ):
     service = _service(tmp_path)
     monkeypatch.setenv("LLM_BRAIN_GRAPH_RUNTIME_DIR", str(tmp_path / "runtime"))
-    monkeypatch.setattr(
-        knowledge_search_service_module,
-        "_build_source_store",
-        lambda **_kwargs: object(),
-    )
+    _stub_temporal_source_store(monkeypatch)
     monkeypatch.setattr(
         knowledge_search_service_module,
         "build_graph_projection_status",
@@ -3254,11 +3255,7 @@ def test_temporal_runtime_read_path_counts_latest_run_dead_letters(
 ):
     service = _service(tmp_path)
     monkeypatch.setenv("LLM_BRAIN_GRAPH_RUNTIME_DIR", str(tmp_path / "runtime"))
-    monkeypatch.setattr(
-        knowledge_search_service_module,
-        "_build_source_store",
-        lambda **_kwargs: object(),
-    )
+    _stub_temporal_source_store(monkeypatch)
     monkeypatch.setattr(
         knowledge_search_service_module,
         "build_graph_projection_status",
@@ -3280,11 +3277,7 @@ def test_temporal_runtime_read_path_rejects_graph_run_for_another_project(
 ):
     service = _service(tmp_path)
     monkeypatch.setenv("LLM_BRAIN_GRAPH_RUNTIME_DIR", str(tmp_path / "runtime"))
-    monkeypatch.setattr(
-        knowledge_search_service_module,
-        "_build_source_store",
-        lambda **_kwargs: object(),
-    )
+    _stub_temporal_source_store(monkeypatch)
     monkeypatch.setattr(
         knowledge_search_service_module,
         "build_graph_projection_status",
@@ -3306,11 +3299,7 @@ def test_temporal_runtime_read_path_rejects_stale_successful_graph_run(
     service = _service(tmp_path)
     monkeypatch.setenv("LLM_BRAIN_GRAPH_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("LLM_BRAIN_GRAPH_RUN_MAX_AGE_SECONDS", "900")
-    monkeypatch.setattr(
-        knowledge_search_service_module,
-        "_build_source_store",
-        lambda **_kwargs: object(),
-    )
+    _stub_temporal_source_store(monkeypatch)
     monkeypatch.setattr(
         knowledge_search_service_module,
         "build_graph_projection_status",
@@ -7404,6 +7393,30 @@ def test_mcp_brain_resolve_works_with_open_read_only_ledger(tmp_path: Path):
     assert "error" not in response
     candidates = response["result"]["structuredContent"]["candidates"]
     assert candidates == [{"brain_id": f"/project/{PROJECT}", "kind": "project", "card_count": 1, "hint": ""}]
+
+
+def test_mcp_projection_join_reports_injected_unavailable_graph_adapter(tmp_path: Path):
+    graph = UnavailableGraphMemoryAdapter("graph_backend_unavailable")
+    service = KnowledgeSearchService(
+        ledger=_ledger(tmp_path),
+        retired_index_bridge=DisabledRetiredIndexBridgeClient(),
+        dataset_ids=[],
+        graph_adapter=graph,
+    )
+
+    evidence = service._projection_join_runtime_read_path_evidence(
+        repository=FIXTURE_REPOSITORY,
+        branch=FIXTURE_BRANCH,
+        project=PROJECT,
+        consumer="codex",
+    )
+
+    runtime = evidence["runtime_read_path"]
+    assert runtime["graph_status"] == "error"
+    assert runtime["graph_detail_count"] == 1
+    assert runtime["graph_hit_count"] == 0
+    assert "graph_projection_read_unavailable" in evidence["gaps"]
+    assert runtime["production_mutation_performed"] is False
 
 
 @pytest.mark.skip(

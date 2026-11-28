@@ -20,7 +20,6 @@ from agent_knowledge.local_embedding.canonical import (
 )
 from agent_knowledge.local_embedding.client import (
     CanonicalLocalEmbeddingClient,
-    LocalModel2VecGraphitiEmbedder,
 )
 
 
@@ -124,16 +123,6 @@ def test_async_single_and_multi_match_sync_results():
         assert async_transport.batches == sync_transport.batches
 
 
-def test_async_graphiti_embedder_batch_uses_streaming_path():
-    client = _client(_SyncTransport())
-    client._send_chunk_batch_async = _AsyncTransport()  # type: ignore[method-assign]
-    embedder = LocalModel2VecGraphitiEmbedder(canonical_client=client)
-    texts = ["a" * 200_000, "가" * 80_000]
-
-    vectors = asyncio.run(embedder.create_batch(texts))
-
-    _, _, expected = _reference(texts)
-    assert vectors == expected
 
 
 def test_multi_document_streaming_peak_is_bounded():

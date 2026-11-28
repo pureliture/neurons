@@ -2,7 +2,7 @@
 
 Polls graph_projection_outbox using FOR UPDATE SKIP LOCKED leases,
 maps each payload to an OntologyEpisode, and projects it through
-the Graphiti adapter seam.
+the graph adapter seam.
 """
 from __future__ import annotations
 
@@ -10,8 +10,7 @@ import argparse
 import os
 import sys
 import time
-from typing import Any
-
+from ..llm_brain_core.runtime_graph import build_graph_adapter_from_env
 from .outbox_worker import GraphProjectionWorker
 from .pgvector_store import PgVectorStore
 
@@ -84,12 +83,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    try:
-        store = PgVectorStore(dsn=args.pg_dsn)
-    except Exception as exc:
-        print(f"error: failed to initialize PG store: {exc}", file=sys.stderr)
-        return 1
-
+    source_ids: list[str] = []
     if args.retry_dead_letters:
         source_ids = [s.strip() for s in args.source_ids.split(",") if s.strip()]
         if not source_ids:
@@ -98,18 +92,10 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        try:
-            reset_count = store.reset_graph_projection_dead_letters(source_ids=source_ids)
-            print(f"reset {reset_count} dead-letter job(s) to failed for retry")
-        except Exception as exc:
-            print(f"error: failed to reset dead letters: {exc}", file=sys.stderr)
-            return 1
 
     try:
-        from ..llm_brain_core.runtime_graph import build_graph_adapter_from_env
-
-        # Outbox consumption must fail closed: an unavailable/disabled graph
-        # must not claim jobs or let a skip count as a successful projection.
+        # Required graph consumption fails here, before PgVectorStore init,
+        # dead-letter reset, or any outbox lease claim/mutation.
         graph_adapter = build_graph_adapter_from_env(
             enable_flag=True,
             required_flag=True,
@@ -117,6 +103,20 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         print(f"error: failed to build graph adapter: {exc}", file=sys.stderr)
         return 1
+
+    try:
+        store = PgVectorStore(dsn=args.pg_dsn)
+    except Exception as exc:
+        print(f"error: failed to initialize PG store: {exc}", file=sys.stderr)
+        return 1
+
+    if args.retry_dead_letters:
+        try:
+            reset_count = store.reset_graph_projection_dead_letters(source_ids=source_ids)
+            print(f"reset {reset_count} dead-letter job(s) to failed for retry")
+        except Exception as exc:
+            print(f"error: failed to reset dead letters: {exc}", file=sys.stderr)
+            return 1
 
     worker = GraphProjectionWorker(
         store=store,

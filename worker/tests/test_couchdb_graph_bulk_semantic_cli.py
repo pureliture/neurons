@@ -14,14 +14,12 @@ from agent_knowledge.llm_brain_core.bulk_semantic import (
     BulkSemanticRelation,
     BulkSemanticSessionResult,
     BulkSemanticWriteReport,
-    DeterministicGraphitiSemanticWriter,
     OpenAICompatibleBulkSemanticExtractor,
-    make_bulk_session_input,
     parse_bulk_semantic_result,
 )
 from agent_knowledge.llm_brain_core.bulk_semantic_cli import run_couchdb_bulk_semantic_projection
+from agent_knowledge.llm_brain_core import bulk_semantic_cli as cli
 from agent_knowledge.llm_brain_core.graph_projection_status_cli import build_graph_projection_status
-from agent_knowledge.llm_brain_core.runtime import session_episode_from_couchdb_source
 from agent_knowledge.session_memory.transcript_model import TranscriptChunk, TranscriptSession
 
 PROVIDER = "codex"
@@ -160,29 +158,6 @@ class _PartialBulkWriter:
             relations_written=sum(len(sessions[item.session_key].relations) for item in written),
             projected_natural_ids=tuple(item.episode.natural_id for item in written),
         )
-
-
-class _FakeEmbedder:
-    def __init__(self) -> None:
-        self.texts: list[str] = []
-
-    def embed_many(self, texts: list[str]) -> list[list[float]]:
-        self.texts = list(texts)
-        return [[float(index), float(index) + 0.5] for index, _text in enumerate(texts)]
-
-
-class _FakeAsyncDriver:
-    graph_operations_interface = None
-
-    def __init__(self) -> None:
-        from graphiti_core.driver.driver import GraphProvider
-
-        self.provider = GraphProvider.NEO4J
-        self.calls: list[dict[str, Any]] = []
-
-    async def execute_query(self, query, **params):  # type: ignore[no-untyped-def]
-        self.calls.append({"query": str(query), "params": dict(params)})
-        return ([], None, None)
 
 
 def _seed_session(
@@ -697,131 +672,23 @@ def test_openai_bulk_extractor_keeps_opencode_session_header():
     assert captured["User-Agent"] == "neurons-bulk-semantic/1.0"
 
 
-def test_deterministic_writer_uses_graphiti_compatible_nodes_and_edges(tmp_path):
-    store = InMemoryCouchDBSourceStore()
-    sid = _seed_session(store, raw_id="writer")
-    episode = session_episode_from_couchdb_source(session_id_hash=sid, source_store=store)
-    item = make_bulk_session_input(session_key="s1", episode=episode, max_chars=800)
-    extraction = BulkSemanticExtractionResult(
-        (
-            BulkSemanticSessionResult(
-                session_key="s1",
-                entities=(
-                    BulkSemanticEntity(name="Graphiti", type="Library", summary="Temporal graph library"),
-                    BulkSemanticEntity(name="Neo4j", type="Database", summary="Graph database"),
-                ),
-                relations=(
-                    BulkSemanticRelation(
-                        source="Graphiti",
-                        target="Neo4j",
-                        type="stores_in",
-                        fact="Graphiti stores extracted facts in Neo4j.",
-                    ),
-                ),
-            ),
-        )
-    )
-    driver = _FakeAsyncDriver()
-    embedder = _FakeEmbedder()
-    writer = DeterministicGraphitiSemanticWriter(driver, embedder=embedder)
-
-    report = writer.write_batch([item], extraction)
-
-    assert report == BulkSemanticWriteReport(
-        projected=1,
-        entities_written=2,
-        relations_written=1,
-        projected_natural_ids=(episode.natural_id,),
-    )
-    assert any(call["params"].get("uuid") == episode.episode_id for call in driver.calls)
-    entity_calls = [call for call in driver.calls if "entity_data" in call["params"]]
-    mention_calls = [call for call in driver.calls if "episode_uuid" in call["params"]]
-    relation_calls = [call for call in driver.calls if "edge_data" in call["params"]]
-    assert len(entity_calls) == 2
-    assert len(mention_calls) == 2
-    assert len(relation_calls) == 1
-    assert embedder.texts == ["Graphiti", "Neo4j", "Graphiti stores extracted facts in Neo4j."]
-    assert entity_calls[0]["params"]["entity_data"]["name_embedding"] == [0.0, 0.5]
-    assert relation_calls[0]["params"]["edge_data"]["fact_embedding"] == [2.0, 2.5]
-    assert relation_calls[0]["params"]["edge_data"]["extraction_mode"] == "bulk_semantic"
-
-
-def test_deterministic_writer_omits_vector_procedure_without_embeddings(tmp_path):
-    store = InMemoryCouchDBSourceStore()
-    sid = _seed_session(store, raw_id="writer-noembed")
-    episode = session_episode_from_couchdb_source(session_id_hash=sid, source_store=store)
-    item = make_bulk_session_input(session_key="s1", episode=episode, max_chars=800)
-    extraction = BulkSemanticExtractionResult(
-        (
-            BulkSemanticSessionResult(
-                session_key="s1",
-                entities=(BulkSemanticEntity(name="Graphiti", type="Library", summary="Temporal graph library"),),
-                relations=(),
-            ),
-        )
-    )
-    driver = _FakeAsyncDriver()
-    writer = DeterministicGraphitiSemanticWriter(driver)
-
-    report = writer.write_batch([item], extraction)
-
-    assert report == BulkSemanticWriteReport(
-        projected=1,
-        entities_written=1,
-        relations_written=0,
-        projected_natural_ids=(episode.natural_id,),
-    )
-    entity_calls = [call for call in driver.calls if "entity_data" in call["params"]]
-    assert len(entity_calls) == 1
-    assert "setNodeVectorProperty" not in entity_calls[0]["query"]
-
-
 @pytest.mark.parametrize(
     "status, expected_rc",
     [("ok", 0), ("already_running", 0), ("failed", 1), ("partial", 1)],
 )
 def test_main_exit_code_reflects_report_status(monkeypatch, status, expected_rc):
-    from agent_knowledge.llm_brain_core import bulk_semantic_cli as cli
 
+    monkeypatch.setenv("NEURON_TRIAL_MODE", "1")
     monkeypatch.setattr(cli, "_build_source_store", lambda **kwargs: object())
     monkeypatch.setattr(
         cli,
         "run_couchdb_bulk_semantic_projection",
         lambda **kwargs: {"schema_version": "x", "status": status, "raw_paths_printed": False},
     )
-    assert cli.main(["--ledger", "/tmp/placeholder.sqlite", "--runtime-dir", "/tmp/rt"]) == expected_rc
-
-
-def test_embedding_batcher_chunks_inputs_by_max_batch_size():
-    from agent_knowledge.llm_brain_core.bulk_semantic import OpenAICompatibleEmbeddingBatcher
-
-    seen_batches: list[list[str]] = []
-
-    def _post(url: str, *, headers: dict[str, str], body: str, timeout: int) -> str:
-        _ = (url, headers, timeout)
-        parsed = json.loads(body)
-        chunk = list(parsed["input"])
-        seen_batches.append(chunk)
-        return json.dumps(
-            {
-                "data": [
-                    {"index": idx, "embedding": [float(len(seen_batches)), float(idx)]}
-                    for idx in range(len(chunk))
-                ]
-            }
-        )
-
-    batcher = OpenAICompatibleEmbeddingBatcher(
-        base_url="http://127.0.0.1:8930/v1",
-        model="gemini-embedding-2",
-        post_fn=_post,
-    )
-    vectors = batcher.embed_many([f"text-{idx}" for idx in range(5)])
-    assert [len(batch) for batch in seen_batches] == [2, 2, 1]
-    assert len(vectors) == 5
-    assert vectors[0] == [1.0, 0.0]
-    assert vectors[2] == [2.0, 0.0]
-    assert vectors[4] == [3.0, 0.0]
+    assert cli.main([
+        "--ledger", "/tmp/placeholder.sqlite", "--runtime-dir", "/tmp/rt",
+        "--trial-neo4j-writer", "--full-input-policy-version", "policy-exit-code",
+    ]) == expected_rc
 
 
 def test_bulk_extractor_retries_empty_content_only_with_approved_free_model():
@@ -854,3 +721,127 @@ def test_bulk_extractor_from_env_ignores_paid_fallback_models():
         }
     )
     assert extractor._fallback_models == ("beam-free",)
+
+
+def test_main_without_writer_fails_structured_before_external_state(monkeypatch, tmp_path, capsys):
+    def _must_not_build(**kwargs):
+        raise AssertionError("source store must not be built without a writer")
+
+    monkeypatch.setattr(cli, "_build_source_store", _must_not_build)
+    monkeypatch.delenv("NEURON_TRIAL_MODE", raising=False)
+    ledger = tmp_path / "ledger.sqlite3"
+    runtime = tmp_path / "runtime"
+    rc = cli.main(["--ledger", str(ledger), "--runtime-dir", str(runtime)])
+    report = json.loads(capsys.readouterr().err)
+    assert rc == 1
+    assert report["status"] == "failed"
+    assert report["error_class"] == "RuntimeError"
+    assert report["error_reason"] == "unknown_failure"
+    assert report["failure_reasons"] == {report["error_reason"]: 1}
+    assert report["raw_paths_printed"] is False
+    assert not ledger.exists()
+    assert not (runtime / "graph-project.lock").exists()
+
+
+@pytest.mark.parametrize(
+    "env, argv",
+    [
+        ({}, ["--trial-neo4j-writer", "--full-input-policy-version", "policy"]),
+        ({"NEURON_TRIAL_MODE": "1"}, ["--trial-neo4j-writer"]),
+    ],
+)
+def test_main_bad_trial_premise_fails_structured_before_external_state(
+    monkeypatch, tmp_path, capsys, env, argv
+):
+    def _must_not_build(**kwargs):
+        raise AssertionError("source store must not be built on an invalid trial premise")
+
+    monkeypatch.setattr(cli, "_build_source_store", _must_not_build)
+    monkeypatch.delenv("NEURON_TRIAL_MODE", raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    ledger = tmp_path / "ledger.sqlite3"
+    runtime = tmp_path / "runtime"
+    rc = cli.main(["--ledger", str(ledger), "--runtime-dir", str(runtime), *argv])
+    report = json.loads(capsys.readouterr().err)
+    assert rc == 1
+    assert report["status"] == "failed"
+    assert report["error_class"] == "RuntimeError"
+    assert report["error_reason"] == "unknown_failure"
+    assert not ledger.exists()
+    assert not (runtime / "graph-project.lock").exists()
+
+
+class _ClosingSpyWriter:
+    def __init__(self):
+        self.closes = 0
+
+    def close(self):
+        self.closes += 1
+
+
+def _lock_is_released(runtime_dir):
+    handle, locked = cli._acquire_runtime_lock(runtime_dir)
+    assert locked is None
+    assert handle is not None
+    cli._release_runtime_lock(handle)
+
+
+def test_internal_writer_closed_and_lock_released_on_init_error(monkeypatch, tmp_path):
+    class _InitError(RuntimeError):
+        pass
+
+    sentinel = _InitError("synthetic init failure")
+    writer = _ClosingSpyWriter()
+
+    def _raise(*args, **kwargs):
+        raise sentinel
+
+    monkeypatch.setenv("NEURON_TRIAL_MODE", "1")
+    monkeypatch.setattr(cli, "resolve_trial_neo4j_config",
+                        lambda: ("bolt://synthetic.invalid:7687", "neo4j", "synthetic-pw"))
+    monkeypatch.setattr(cli, "Neo4jShadowWriter",
+                        lambda uri, user, password: writer)
+    monkeypatch.setattr(cli, "resolve_trial_pg_dsn", _raise)
+    runtime = tmp_path / "runtime"
+    with pytest.raises(_InitError) as exc_info:
+        run_couchdb_bulk_semantic_projection(
+            ledger_path=tmp_path / "ledger.sqlite3",
+            source_store=object(),
+            extractor=object(),
+            limit=1,
+            runtime_dir=runtime,
+            full_input_policy_version="policy-init",
+            use_trial_neo4j_writer=True,
+        )
+    assert exc_info.value is sentinel
+    assert writer.closes == 1
+    _lock_is_released(runtime)
+
+
+def test_external_writer_keeps_ownership_and_lock_released_on_init_error(monkeypatch, tmp_path):
+    class _InitError(RuntimeError):
+        pass
+
+    sentinel = _InitError("synthetic init failure")
+    writer = _ClosingSpyWriter()
+
+    def _raise(*args, **kwargs):
+        raise sentinel
+
+    monkeypatch.setenv("NEURON_TRIAL_MODE", "1")
+    monkeypatch.setattr(cli, "resolve_trial_pg_dsn", _raise)
+    runtime = tmp_path / "runtime"
+    with pytest.raises(_InitError) as exc_info:
+        run_couchdb_bulk_semantic_projection(
+            ledger_path=tmp_path / "ledger.sqlite3",
+            source_store=object(),
+            extractor=object(),
+            writer=writer,
+            limit=1,
+            runtime_dir=runtime,
+            full_input_policy_version="policy-init",
+        )
+    assert exc_info.value is sentinel
+    assert writer.closes == 0
+    _lock_is_released(runtime)

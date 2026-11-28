@@ -17,7 +17,6 @@ from agent_knowledge.llm_brain_core.bulk_semantic import (
     BulkSemanticSessionResult,
     BulkSemanticWriteReport,
 )
-from agent_knowledge.llm_brain_core.bulk_semantic import DeterministicGraphitiSemanticWriter
 from agent_knowledge.session_memory.transcript_model import TranscriptChunk, TranscriptSession
 
 PROJECT = "claim-contract"
@@ -48,6 +47,7 @@ class _FakeExtractor:
 class _Writer:
     def __init__(self) -> None:
         self.tokens = []
+        self.closes = 0
 
     def write_batch(self, inputs, extraction, *, allow_empty_sessions=False):  # type: ignore[no-untyped-def]
         for item in inputs:
@@ -58,6 +58,8 @@ class _Writer:
             chunk_receipts={item.session_key: "receipt:" + str(item.session_key)
                             for item in inputs},
         )
+    def close(self) -> None:
+        self.closes += 1
 
 
 class _State:
@@ -124,8 +126,10 @@ def test_cli_claims_each_chunk_once_and_writer_uses_claimed_token(monkeypatch, t
     monkeypatch.setattr(cli, "_build_source_store", lambda **kwargs: store)
     monkeypatch.setattr(cli.OpenAICompatibleBulkSemanticExtractor, "from_env",
                         classmethod(lambda cls, **kwargs: extractor))
-    monkeypatch.setattr(DeterministicGraphitiSemanticWriter, "from_env",
-                        classmethod(lambda cls, **kwargs: writer))
+    monkeypatch.setenv("TRIAL_NEO4J_URI", "bolt://synthetic.invalid:7687")
+    monkeypatch.setenv("TRIAL_NEO4J_PASSWORD", "synthetic-password")
+    monkeypatch.setattr(cli, "Neo4jShadowWriter",
+                        lambda uri, user, password: writer)
     monkeypatch.setattr(cli, "PgChunkState", lambda dsn: state)
     monkeypatch.setattr(pg_state, "PgChunkState", lambda dsn: state)
     monkeypatch.setattr(cli, "_pg_authority_by_hash", lambda dsn, project, hashes: {})
@@ -134,7 +138,7 @@ def test_cli_claims_each_chunk_once_and_writer_uses_claimed_token(monkeypatch, t
     monkeypatch.setenv("LLM_BRAIN_BULK_FREE_MODEL_ALLOWLIST", "free-model")
     rc = cli.main([
         "--ledger", str(tmp_path / "ledger.db"), "--runtime-dir", str(tmp_path / "runtime"),
-        "--project", PROJECT, "--limit", "1",
+        "--trial-neo4j-writer", "--project", PROJECT, "--limit", "1",
         "--full-input-policy-version", POLICY,
     ])
     captured = capsys.readouterr()
@@ -142,5 +146,6 @@ def test_cli_claims_each_chunk_once_and_writer_uses_claimed_token(monkeypatch, t
     assert len(state.claims) == 3, state.claims
     assert len(set(state.claims)) == 3, state.claims
     assert sorted(writer.tokens) == [1, 2, 3], writer.tokens
+    assert writer.closes == 1
     assert rc == 0, json.dumps(report, sort_keys=True)[:4000]
     assert sid

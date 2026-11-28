@@ -1,29 +1,22 @@
-"""C-full: two-body extraction split.
+"""C-full: two-body extraction split, verified at the non-Graphiti seams.
 
-The graph entity pass must extract from REAL redacted prose (conversation chunks
-/ typed-payload meaning), not the JSON metadata blob that only ever yields generic
-entities. The stored EpisodicNode.content stays canonical JSON so recall
-(_episode_node_to_ontology) is unchanged.
+Memory-card and CouchDB-session episodes must carry real redacted prose in
+`extraction_text`, not the JSON metadata blob. The stored canonical JSON stays
+round-trippable. Structured-response key aliases are checked in the shared
+model-connector normalizer.
 
-All unit/stub: no live Neo4j, no live LLM, no live CouchDB. A Fake graphiti
-captures the add_episode(episode_body=...) so the extraction body can be asserted,
-and an in-memory CouchDB source store supplies real chunk prose.
+All unit/stub: no live Neo4j, no live LLM, no live CouchDB. Assertions target
+the episode builders, the runtime prose extractor, and the shared normalizer.
 """
 
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
-import pytest
 
 from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
-from agent_knowledge.llm_brain_core.graphiti_adapter import (
-    GraphitiNeo4jGraphMemoryAdapter,
-    _episode_node_to_ontology,
-    _normalize_structured_keys,
-)
+from agent_knowledge.model_connectors.structured_response import normalize_structured_keys
 from agent_knowledge.llm_brain_core.models import OntologyEpisode
 from agent_knowledge.llm_brain_core.ontology import (
     episode_from_memory_card,
@@ -45,62 +38,6 @@ PROVIDER = "codex"
 # --------------------------------------------------------------------------- #
 
 
-class _CapturingDriver:
-    provider = None
-    graph_operations_interface = None
-
-    def __init__(self) -> None:
-        self.saved_uuids: list[str] = []
-        self.saved_contents: list[str] = []
-
-    async def execute_query(self, query, **params):
-        if "routing_" not in params:
-            uuid = params.get("uuid") or params.get("episode_uuid")
-            if uuid:
-                self.saved_uuids.append(str(uuid))
-            if "content" in params:
-                self.saved_contents.append(str(params.get("content") or ""))
-        return ([], None, None)
-
-    def has_node(self, uuid: str) -> bool:
-        return str(uuid) in self.saved_uuids
-
-
-class _CapturingGraphiti:
-    """Captures add_episode(episode_body=...) so the extraction body is assertable."""
-
-    def __init__(self) -> None:
-        self.added: list[dict] = []
-        self.driver = _CapturingDriver()
-
-    @property
-    def saved_uuids(self) -> list[str]:
-        return self.driver.saved_uuids
-
-    @property
-    def saved_contents(self) -> list[str]:
-        return self.driver.saved_contents
-
-    async def add_episode(self, **kwargs):
-        self.added.append(dict(kwargs))
-        return SimpleNamespace(nodes=[], edges=[])
-
-
-def _never_extracted(driver, episode_id):
-    async def _probe():
-        _ = (driver, episode_id)
-        return False
-
-    return _probe()
-
-
-def _adapter(graphiti):
-    return GraphitiNeo4jGraphMemoryAdapter(
-        graphiti,
-        default_group_id=f"/project/{PROJECT}",
-        extract_entities=True,
-        entity_extracted=_never_extracted,
-    )
 
 
 def _sid() -> str:
@@ -164,7 +101,7 @@ def _card(memory_id: str, typed_payload: dict, *, summary: str = "Card summary")
 # --------------------------------------------------------------------------- #
 
 
-def test_memory_card_episode_extraction_body_is_meaning_prose_not_json():
+def test_memory_card_episode_extraction_text_is_meaning_prose_not_json():
     card = _card(
         "mem_decision_c",
         {
@@ -175,19 +112,14 @@ def test_memory_card_episode_extraction_body_is_meaning_prose_not_json():
         summary="Choose CouchDB transcript SoT",
     )
     episode = episode_from_memory_card(card, project=PROJECT)
-    graphiti = _CapturingGraphiti()
-
-    result = _adapter(graphiti).upsert_episode(episode)
-
-    assert result == "inserted"
-    extraction_body = graphiti.added[0]["episode_body"]
+    extraction_text = episode.extraction_text
     # Real meaning text from typed_payload is present.
-    assert "Adopt CouchDB as the transcript source of truth." in extraction_body
-    assert "Idempotent deterministic upserts simplify replay." in extraction_body
-    assert "Choose CouchDB transcript SoT" in extraction_body
-    # The extraction body is prose, NOT the JSON metadata blob.
-    assert not extraction_body.lstrip().startswith("{")
-    assert '"episode_id"' not in extraction_body
+    assert "Adopt CouchDB as the transcript source of truth." in extraction_text
+    assert "Idempotent deterministic upserts simplify replay." in extraction_text
+    assert "Choose CouchDB transcript SoT" in extraction_text
+    # The extraction text is prose, NOT the JSON metadata blob.
+    assert not extraction_text.lstrip().startswith("{")
+    assert '"episode_id"' not in extraction_text
 
 
 # --------------------------------------------------------------------------- #
@@ -195,22 +127,15 @@ def test_memory_card_episode_extraction_body_is_meaning_prose_not_json():
 # --------------------------------------------------------------------------- #
 
 
-def test_stored_episode_content_is_json_and_recall_rehydrates():
+def test_stored_episode_content_is_canonical_json():
     card = _card("mem_json_store", {"decision": "Keep stored content as JSON."})
     episode = episode_from_memory_card(card, project=PROJECT)
-    graphiti = _CapturingGraphiti()
-
-    _adapter(graphiti).upsert_episode(episode)
-
-    # The ensure-saved EpisodicNode content is the canonical JSON (the adapter
-    # builds it from episode.to_dict()); rehydrate it the way recall does.
     body = json.dumps(episode.to_dict(), ensure_ascii=True, sort_keys=True)
-    rehydrated = _episode_node_to_ontology(SimpleNamespace(content=body))
-    assert rehydrated is not None
-    assert rehydrated.episode_id == episode.episode_id
-    assert rehydrated.entity_type == "Decision"
-    # to_dict() never carries extraction_text (transient, recall-irrelevant).
-    assert "extraction_text" not in episode.to_dict()
+    stored = json.loads(body)
+    assert stored["episode_id"] == episode.episode_id
+    assert stored["entity_type"] == "Decision"
+    # extraction_text is transient and never part of the canonical stored JSON.
+    assert "extraction_text" not in stored
 
 
 # --------------------------------------------------------------------------- #
@@ -218,7 +143,7 @@ def test_stored_episode_content_is_json_and_recall_rehydrates():
 # --------------------------------------------------------------------------- #
 
 
-def test_session_episode_extraction_body_is_couchdb_chunk_prose():
+def test_session_episode_extraction_text_is_couchdb_chunk_prose():
     store = InMemoryCouchDBSourceStore()
     chunk_text = "User decided to migrate the recall substrate from CouchDB to session-memory."
     session_id_hash = _seed_session_with_chunk(store, text=chunk_text)
@@ -226,31 +151,12 @@ def test_session_episode_extraction_body_is_couchdb_chunk_prose():
     episode = session_episode_from_couchdb_source(
         session_id_hash=session_id_hash, source_store=store
     )
-    graphiti = _CapturingGraphiti()
-    _adapter(graphiti).upsert_episode(episode)
-
-    extraction_body = graphiti.added[0]["episode_body"]
-    assert "migrate the recall substrate" in extraction_body
+    extraction_text = episode.extraction_text
+    assert "migrate the recall substrate" in extraction_text
     # NOT the statistics summary that the artifact carries.
-    assert "conversation_chunks=" not in extraction_body
-    assert '"episode_id"' not in extraction_body
+    assert "conversation_chunks=" not in extraction_text
+    assert '"episode_id"' not in extraction_text
 
-
-def test_entity_path_temporarily_stores_prose_then_restores_json_content():
-    store = InMemoryCouchDBSourceStore()
-    chunk_text = "Graphiti should extract Neo4j and vertex-wrapper entities from prose."
-    session_id_hash = _seed_session_with_chunk(store, text=chunk_text)
-    episode = session_episode_from_couchdb_source(
-        session_id_hash=session_id_hash, source_store=store
-    )
-    graphiti = _CapturingGraphiti()
-
-    _adapter(graphiti).upsert_episode(episode)
-
-    assert chunk_text in graphiti.saved_contents[0]
-    restored = json.loads(graphiti.saved_contents[-1])
-    assert restored["episode_id"] == episode.episode_id
-    assert "Graphiti should extract" not in graphiti.saved_contents[-1]
 
 
 def test_session_extraction_body_is_redacted_and_bounded():
@@ -472,56 +378,21 @@ def test_extraction_text_does_not_change_episode_id_or_content_hash():
     assert variant.episode_id == no_text.episode_id == base.episode_id
 
 
-# --------------------------------------------------------------------------- #
-# TDD 5: empty extraction_text -> safe fallback to JSON body
-# --------------------------------------------------------------------------- #
+# ---------------------------------------------------------------------------
+# TDD 5: missing extraction_text stays empty (transient, storage-independent)
+# ---------------------------------------------------------------------------
 
 
-def test_empty_extraction_text_falls_back_to_json_body():
+def test_session_artifact_without_extraction_text_keeps_empty_transient_text():
     artifact = _fake_artifact()
     episode = episode_from_session_artifact(artifact)  # no extraction_text
     assert episode.extraction_text == ""
-    graphiti = _CapturingGraphiti()
-
-    result = _adapter(graphiti).upsert_episode(episode)
-
-    assert result == "inserted"
-    extraction_body = graphiti.added[0]["episode_body"]
-    # Fallback: the JSON body is used so the entity pass still has input.
-    parsed = json.loads(extraction_body)
-    assert parsed["episode_id"] == episode.episode_id
 
 
-def test_empty_extraction_text_logs_generic_only_regression(caplog):
-    artifact = _fake_artifact()
-    episode = episode_from_session_artifact(artifact)
-    graphiti = _CapturingGraphiti()
-
-    with caplog.at_level("WARNING"):
-        _adapter(graphiti).upsert_episode(episode)
-
-    assert any("generic-only extraction regression" in rec.message for rec in caplog.records)
 
 
-# --------------------------------------------------------------------------- #
-# TDD 6: behavior-preserving -- episodic-only (extract_entities=False) unchanged
-# --------------------------------------------------------------------------- #
 
 
-def test_episodic_only_path_stores_json_and_never_calls_add_episode():
-    card = _card("mem_episodic", {"decision": "Episodic path unchanged."})
-    episode = episode_from_memory_card(card, project=PROJECT)
-    graphiti = _CapturingGraphiti()
-    adapter = GraphitiNeo4jGraphMemoryAdapter(
-        graphiti, default_group_id=f"/project/{PROJECT}"
-    )  # extract_entities defaults to False
-
-    result = adapter.upsert_episode(episode)
-
-    assert result == "inserted"
-    # No entity pass: add_episode never called, only the JSON node was saved.
-    assert graphiti.added == []
-    assert graphiti.saved_uuids == [episode.episode_id]
 
 
 # --------------------------------------------------------------------------- #
@@ -543,13 +414,12 @@ def _fake_artifact():
 
 
 # ---------------------------------------------------------------------------
-# gemini structured-output key normalization (entity_name -> name)
+# structured-response key normalization (entity_name -> name)
 #
-# Root cause of the live 0-entity stall: under graphiti's non-strict json_schema
-# response_format, gemini-3.5-flash-thinking emits each extracted-entity item as
-# {"entity_name": X, "entity_type_id": 0} while graphiti's ExtractedEntities
-# requires the field `name`, so model_validate() drops every entity. The adapter
-# normalizes the parsed dict before validation. These lock that contract.
+# Under non-strict json_schema response_format, gemini emits each extracted
+# entity item as {"entity_name": X, "entity_type_id": 0} while the target model
+# requires `name`. The shared normalizer maps the alias before validation.
+# These lock that contract at its non-Graphiti source.
 # ---------------------------------------------------------------------------
 
 
@@ -560,16 +430,16 @@ def test_normalize_renames_entity_name_to_name_in_list():
             {"entity_name": "Neo4j", "entity_type_id": 0},
         ]
     }
-    out = _normalize_structured_keys(raw)
+    out = normalize_structured_keys(raw)
     assert [e["name"] for e in out["extracted_entities"]] == ["graphify", "Neo4j"]
     assert all("entity_name" not in e for e in out["extracted_entities"])
-    # entity_type_id is graphiti's expected key already and must survive untouched.
+    # entity_type_id is already canonical and must survive untouched.
     assert all(e["entity_type_id"] == 0 for e in out["extracted_entities"])
 
 
 def test_normalize_preserves_extra_keys_like_entity_type_name():
     raw = {"entity_name": "graphify", "entity_type_id": 0, "entity_type_name": "Tool"}
-    out = _normalize_structured_keys(raw)
+    out = normalize_structured_keys(raw)
     assert out["name"] == "graphify"
     # Extra keys gemini adds are left intact; pydantic ignores them.
     assert out["entity_type_name"] == "Tool"
@@ -582,19 +452,19 @@ def test_normalize_does_not_touch_edge_source_target_entity_name():
         "target_entity_name": "Neo4j",
         "fact": "graphify writes to Neo4j",
     }
-    out = _normalize_structured_keys(raw)
+    out = normalize_structured_keys(raw)
     assert out == raw
 
 
 def test_normalize_never_clobbers_existing_name():
     raw = {"name": "canonical", "entity_name": "deviant"}
-    out = _normalize_structured_keys(raw)
+    out = normalize_structured_keys(raw)
     # A correct `name` already present wins; the alias is not applied over it.
     assert out["name"] == "canonical"
 
 
 def test_normalize_passes_scalars_and_is_recursive():
-    assert _normalize_structured_keys("x") == "x"
-    assert _normalize_structured_keys(7) == 7
+    assert normalize_structured_keys("x") == "x"
+    assert normalize_structured_keys(7) == 7
     nested = {"outer": [{"entity_name": "a"}]}
-    assert _normalize_structured_keys(nested) == {"outer": [{"name": "a"}]}
+    assert normalize_structured_keys(nested) == {"outer": [{"name": "a"}]}

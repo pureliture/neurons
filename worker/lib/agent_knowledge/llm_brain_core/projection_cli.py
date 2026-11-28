@@ -11,6 +11,7 @@ import os
 from agent_knowledge.ledger import Ledger
 from agent_knowledge.session_memory.brain_read_model import LegacyLedgerBrainReadModel
 
+from .runtime_graph import build_graph_adapter_from_env
 from .ledger_adapter import (
     EXTRACTION_LEVEL_ENTITY,
     EXTRACTION_LEVEL_EPISODIC,
@@ -21,7 +22,6 @@ from .ledger_adapter import (
 from .models import PROJECTION_SCHEMA_VERSION
 from .projection import GraphProjectionWorker
 from .runtime import source_ref_from_catalog_event
-from .runtime_graph import build_graph_adapter_from_env
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,10 +49,10 @@ def main(argv: list[str] | None = None) -> int:
         "--extract-entities",
         action="store_true",
         help=(
-            "Run the entity pass (Graphiti add_episode -> EntityNode/RELATES_TO). "
+            "Run the entity pass (extract graph entities and relationships). "
             "Resume is narrowed to episodes already projected at the entity level, "
             "so an earlier episodic-only run does not block the entity pass. "
-            "Overrides LLM_BRAIN_GRAPH_EXTRACT_ENTITIES for this run."
+            "Overrides the adapter's entity-pass default for this run."
         ),
     )
     parser.add_argument(
@@ -79,9 +79,9 @@ def main(argv: list[str] | None = None) -> int:
             include_memory_cards=not bool(args.skip_memory_cards),
             include_source_refs=not bool(args.skip_source_refs),
             resume_projected_ids=_load_resume_ids([Path(item) for item in args.resume_projected_ids or []]),
-            # None when neither entity flag is set: keep the env-driven default
-            # (LLM_BRAIN_GRAPH_EXTRACT_ENTITIES) untouched so a plain run is
-            # behavior-preserving. A flag forces the entity pass on for this run.
+            # None when neither entity flag is set: leave the adapter's default
+            # untouched so a plain run is behavior-preserving. A flag forces the
+            # entity pass on for this run.
             extract_entities=(True if (args.extract_entities or args.reextract_entities) else None),
             reextract_entities=bool(args.reextract_entities),
         )
@@ -172,13 +172,13 @@ def run_projection(
     source_refs = imported_records if include_source_refs else []
     artifacts_truncated = include_artifacts and len(artifacts) >= artifact_bound
     cards_truncated = include_memory_cards and len(cards) >= max(1, int(limit))
-    # The entity pass on/off default stays env-driven
-    # (LLM_BRAIN_GRAPH_EXTRACT_ENTITIES); --extract-entities / --reextract-entities
-    # force it on for this run by overlaying the env the adapter reads. None means
-    # "no override": keep the existing env default (behavior-preserving). Reextract
-    # also tells the adapter to bypass its already-MENTIONS guard; otherwise the
-    # durable projection resume would be bypassed but Graphiti would still return
-    # adapter-level duplicates for already-extracted episodes.
+    # The entity-pass default stays adapter-configured; --extract-entities /
+    # --reextract-entities force it on for this run by overlaying the config
+    # passed to the adapter factory. None means "no override": keep the adapter
+    # default (behavior-preserving). Reextract also asks the adapter to bypass
+    # its already-extracted guard; otherwise the durable projection resume
+    # would be bypassed but the adapter would still return duplicates for
+    # already-extracted episodes.
     graph_environ = None
     if extract_entities is not None or reextract_entities:
         graph_environ = dict(os.environ)

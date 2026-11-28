@@ -63,7 +63,7 @@ class OpenAICompatibleEmbeddingProvider:
 def resolve_embedding_config(environ: Mapping[str, str] | None = None) -> dict[str, object]:
     """Env에서 embedding 연결 config를 해석한다.
 
-    ``GraphitiNeo4jConfig.from_env``와 같은 우선순위를 써서 embedding consumer가
+    공통 env 해석 규칙을 써서 embedding consumer가
     같은 endpoint를 보게 한다. api_key는 의도적으로 반환하지 않는다. base_url은
     host를 식별할 수 있으므로 production path에서 redaction 없이 log하지 않는다.
     """

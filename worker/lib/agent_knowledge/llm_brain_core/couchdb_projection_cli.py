@@ -229,6 +229,14 @@ def run_couchdb_projection(
     runtime_dir: Path | None = None,
     runtime_deadline_seconds: float | None = None,
 ) -> dict[str, Any]:
+    # Required graph modes fail here, before runtime lock, ledger, cursor,
+    # dead-letter, or any projection/claim mutation. Disabled keeps Null's
+    # skipped_disabled; best-effort enable is an honest Unavailable failure.
+    graph = graph_adapter or build_graph_adapter_from_env(
+        environ=_graph_environ(extract_entities=extract_entities, reextract_entities=reextract_entities),
+        enable_flag=True if enable_graph else None,
+        required_flag=bool(graph_required),
+    )
     lock_handle, locked_report = _acquire_runtime_lock(runtime_dir)
     if locked_report is not None:
         return locked_report
@@ -245,11 +253,6 @@ def run_couchdb_projection(
         ledger = Ledger(ledger_path)
         artifact_store = LedgerSessionMemoryArtifactStore(ledger)
         projection_state_store = LedgerGraphProjectionStateStore(ledger)
-        graph = graph_adapter or build_graph_adapter_from_env(
-            environ=_graph_environ(extract_entities=extract_entities, reextract_entities=reextract_entities),
-            enable_flag=True if enable_graph else None,
-            required_flag=bool(graph_required),
-        )
         # The adapter's force flag is the second authority for "re-extract" (the
         # adapter reads it from LLM_BRAIN_GRAPH_FORCE_REEXTRACT_ENTITIES). If only
         # that channel is set, the CLI must not still classify already-projected

@@ -13,11 +13,6 @@ from .document_authority import (
 from .document_bridge import DisabledDocumentBridge, DocumentBridgeResult
 from .event_replay import BrainEventReplayStore
 from .graph import FakeGraphMemoryAdapter, NullGraphMemoryAdapter, UnavailableGraphMemoryAdapter
-from .graphiti_adapter import (
-    GraphitiNeo4jConfig,
-    GraphitiNeo4jGraphMemoryAdapter,
-    probe_graphiti_connectivity,
-)
 from .hybrid_graph import (
     HybridTextMirrorHit,
     InMemoryHybridTextMirror,
@@ -75,7 +70,7 @@ from .ontology import (
 from .preference_authority import PreferenceRuleCard, preference_rule_cards_from_memory_cards
 from .projection import GraphProjectionReport, GraphProjectionWorker
 from .repo_style_profile import REPO_STYLE_PROFILE_SCHEMA, repo_style_profile_from_memory_cards
-from .runtime_graph import build_graph_adapter_from_env, graph_env_enabled, metadata_first_hybrid_enabled
+from .runtime_graph import build_graph_adapter_from_env, graph_env_enabled
 from .source_ref import SourceRefResolver
 from .sync_shadow import CentralBrainShadowRebuilder, CentralShadowRebuildReport
 from .workflow_authority import (
@@ -105,8 +100,6 @@ __all__ = [
     "GraphMemoryResult",
     "GraphProjectionReport",
     "GraphProjectionWorker",
-    "GraphitiNeo4jConfig",
-    "GraphitiNeo4jGraphMemoryAdapter",
     "HybridTextMirrorHit",
     "InMemorySessionMemoryArtifactStore",
     "LedgerGraphProjectionStateStore",
@@ -158,9 +151,7 @@ __all__ = [
     "build_neurons_local_sync_artifact",
     "local_evidence_edges_from_capture",
     "local_evidence_episodes_from_capture",
-    "metadata_first_hybrid_enabled",
     "metadata_first_episode",
-    "probe_graphiti_connectivity",
     "resolve_neurons_local_context",
     "repo_style_profile_from_memory_cards",
 ]

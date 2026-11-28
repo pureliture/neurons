@@ -26,8 +26,10 @@ def test_backslash_n_literal_and_tabs_pass():
 
 
 def test_real_private_path_still_caught_in_value():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as exc:
         ensure_public_safe({"text": "see /Users/alice/secret.md"}, "p")
+    assert str(exc.value) == "p contains private or raw content"
+    assert "/Users/alice/secret.md" not in str(exc.value)
 
 
 def test_real_windows_path_still_caught():
@@ -41,10 +43,14 @@ def test_real_unc_path_still_caught():
 
 
 def test_bearer_and_secret_assignment_still_caught():
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as bearer_exc:
         ensure_public_safe({"a": "Authorization: Bearer abc.def"}, "p")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as assignment_exc:
         ensure_public_safe({"a": "RETIRED_INDEX_BRIDGE_API_KEY=xyz"}, "p")
+    for message in (str(bearer_exc.value), str(assignment_exc.value)):
+        assert message == "p contains private or raw content"
+        assert "abc.def" not in message
+        assert "xyz" not in message
 
 
 def test_private_pattern_in_dict_key_is_caught():

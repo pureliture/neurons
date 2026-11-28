@@ -162,10 +162,7 @@ jobs:
         run: test -n "$LBRAIN_TEST_PG_DSN" && test -n "$LBRAIN_TEST_NEO4J_URI"
       - name: Actual PG authority and Neo4j graph card round trip
         working-directory: worker
-        run: uv run --group dev --extra mcp-http pytest -q -rs tests/test_pg_neo4j_card_e2e.py
-      - name: Local Model2Vec Neo4j + Graphiti 격리 검증 (M2 Graphiti)
-        working-directory: worker
-        run: uv run --group dev --extra mcp-http --extra local-embedding pytest -q -rs tests/test_local_embedding_m2_graphiti.py
+        run: uv run --group dev --extra mcp-http pytest -q -rs tests/test_pg_authority_e2e.py
 
   worker-postgres-parity:
     name: worker PostgreSQL parity (uv)

@@ -320,7 +320,7 @@ services:
         done
     environment:
       <<: *llm-brain-worker-env
-      # Deterministic semantic writer bypasses Graphiti add_episode; keep this off.
+      # The deterministic semantic writer does not run per-session entity extraction; keep this off.
       LLM_BRAIN_GRAPH_EXTRACT_ENTITIES: "false"
       LLM_BRAIN_BULK_SEMANTIC_MAX_SESSIONS_PER_CALL: ${LLM_BRAIN_BULK_SEMANTIC_MAX_SESSIONS_PER_CALL:-5}
       LLM_BRAIN_BULK_SEMANTIC_MAX_SESSION_CHARS: ${LLM_BRAIN_BULK_SEMANTIC_MAX_SESSION_CHARS:-1600}
@@ -426,7 +426,7 @@ services:
     env_file:
       # graph LLM/embedding 키(LLM_BRAIN_EMBEDDING_*·LLM_BRAIN_LLM_*·
       # LLM_BRAIN_GRAPH_LLM_PROVIDER·LLM_BRAIN_GRAPH_EXTRACT_ENTITIES·API key 등)는
-      # 운영자 brain env 파일에서 주입한다 — 키 이름은 worker 코드(graphiti_adapter.from_env)가
+      # 운영자 brain env 파일에서 주입한다 — 키 이름은 worker 설정 판독부가
       # 읽는 정본을 그대로 쓴다(여기서 재정의해 오타로 갈라지지 않게 함).
       - ${LLM_BRAIN_ENV_FILE:?set LLM_BRAIN_ENV_FILE (brain env, e.g. /home/ops/Projects/neurons/.env)}
     environment:

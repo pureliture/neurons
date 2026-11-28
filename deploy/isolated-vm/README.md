@@ -6,7 +6,7 @@ loopback 전용 port로 띄운다. 운영 cluster, `neurons-ops`, 실제 데이�
 ```bash
 export ISO_COUCHDB_PASSWORD=... ISO_COUCHDB_SECRET=... ISO_PG_PASSWORD=... ISO_NEO4J_PASSWORD=...
 docker compose -f deploy/isolated-vm/compose.yaml up -d --wait
-# worker/tests/test_pg_neo4j_card_e2e.py 용 no-auth Neo4j (tmpfs, 일회용)
+# worker/tests/test_pg_authority_e2e.py 용 no-auth Neo4j (tmpfs, 일회용)
 docker compose -f deploy/isolated-vm/compose.yaml --profile e2e up -d --wait neo4j-e2e
 ```
 
