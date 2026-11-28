@@ -44,7 +44,14 @@ from .server_runtime import (
 )
 from .state_db import RAGIngressStateDB
 from .state_sink import StateDBIngressSink
-from ..redaction import redact_text_v2
+from .couchdb_delivery_backend import _payload_has_pi_wire, _wire_payload_is_conservatively_redacted
+from ..couchdb_source.document_model import PiSourceStreamRejected, validate_pi_source_stream
+# Fixed producer reason codes for a redaction failure. The validator reports
+# them as wire rejections; the ingress status must still name redaction so the
+# two fail-closed paths stay distinguishable in state and reports.
+_PI_WIRE_REDACTION_REASONS = frozenset(
+    {"pi_source_leak_blocked", "pi_source_redaction_not_fixed_point"}
+)
 
 SHADOW_LOG_DDL = """
 CREATE TABLE IF NOT EXISTS shadow_ingest_log (
@@ -178,26 +185,8 @@ def _new_lease_owner() -> str:
     return f"shadow-worker:{os.getpid()}:{uuid.uuid4().hex}"
 
 
-def _wire_payload_is_conservatively_redacted(value: object) -> bool:
-    """Return whether every persisted wire string is already ``redact_text_v2`` safe.
 
-    Canonical state retains the full enqueue payload for replay, so accepting a
-    string that conservative redaction would change would retain an unsafe body
-    even if a later delivery-time redaction hid it from CouchDB.  Validate every
-    string leaf rather than only ``document.body`` because metadata and source
-    fields are persisted too.
-    """
-    if isinstance(value, str):
-        return redact_text_v2(value) == value
-    if isinstance(value, Mapping):
-        return all(
-            _wire_payload_is_conservatively_redacted(key)
-            and _wire_payload_is_conservatively_redacted(item)
-            for key, item in value.items()
-        )
-    if isinstance(value, (list, tuple)):
-        return all(_wire_payload_is_conservatively_redacted(item) for item in value)
-    return True
+
 
 
 def process_payload(payload: dict, *, store: IngestStateStore,
@@ -211,7 +200,12 @@ def process_payload(payload: dict, *, store: IngestStateStore,
     backend enforce full public-ingress redaction. Any other ``IndexAdapter``
     implementation keeps its own direct redaction -> dedup -> submit -> observer
     behavior."""
+    has_wire = "piSourceStream" in payload
+    incoming_wire = payload.get("piSourceStream")
     payload = normalize_ingest_job_payload(payload)
+    if has_wire and "piSourceStream" not in payload:
+        payload = dict(payload)
+        payload["piSourceStream"] = incoming_wire
     document = document_from_ingress_payload(payload)
     ik = document.idempotency_key
     if isinstance(backend, CouchDBDeliveryBackend):
@@ -226,6 +220,31 @@ def process_payload(payload: dict, *, store: IngestStateStore,
                 status="quarantined_wire_redaction", idempotency_key=ik,
                 content_hash_present=bool(document.content_hash), delivered=False,
             )
+
+        if _payload_has_pi_wire(payload):
+            try:
+                validate_pi_source_stream(payload["piSourceStream"])
+            except PiSourceStreamRejected as exc:
+                # The producer's public-safe text fixed point is authoritative.
+                # A leak is a redaction quarantine even when the validator
+                # surfaces it as a wire rejection; every other reject stays a
+                # contract quarantine. Both happen before canonical acceptance,
+                # backend submit, or any source write.
+                status = (
+                    "quarantined_wire_redaction"
+                    if exc.reason in _PI_WIRE_REDACTION_REASONS
+                    else "quarantined_wire_contract"
+                )
+                store.record(
+                    idempotency_key=ik, content_hash=document.content_hash,
+                    document_kind=document.document_kind, target_profile=document.target_profile,
+                    status=status, delivered=False, now_iso=_now_iso(),
+                )
+                return ShadowResult(
+                    status=status, idempotency_key=ik,
+                    content_hash_present=bool(document.content_hash), delivered=False,
+                )
+
         accepted = StateDBIngressSink(state_db=state_db).accept_payload(payload)
         already_present = bool(accepted.get("already_present"))
         if not already_present:

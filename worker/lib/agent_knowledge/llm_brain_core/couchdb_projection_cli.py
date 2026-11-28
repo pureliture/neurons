@@ -153,7 +153,64 @@ def main(argv: list[str] | None = None) -> int:
         default=_projection_deadline_seconds(),
         help="Wall-clock deadline for one projection run; 0 disables the deadline.",
     )
+    parser.add_argument("--pi-source-jsonl", default="")
+    parser.add_argument("--pi-state-db", default="")
+    parser.add_argument("--pi-owner", default="")
+    parser.add_argument("--pg-dsn", default="")
+    parser.add_argument("--neo4j-uri", default="")
+    parser.add_argument("--neo4j-user", default="")
+    parser.add_argument("--neo4j-password-env", default="LLM_BRAIN_NEO4J_PASSWORD")
+    parser.add_argument("--pi-provider", default="")
+    parser.add_argument("--pi-model", default="")
+    from .pi_compact.correction_cli import (
+        DEFAULT_BUDGET_BYTES,
+        DEFAULT_EXTRACTOR_VERSION,
+        DEFAULT_PROMPT_VERSION,
+        DEFAULT_TTL_SECONDS,
+    )
+
+    parser.add_argument("--pi-budget-bytes", type=int, default=DEFAULT_BUDGET_BYTES)
+    parser.add_argument("--pi-ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
+    parser.add_argument("--pi-extractor-version", default=DEFAULT_EXTRACTOR_VERSION)
+    parser.add_argument("--pi-prompt-version", default=DEFAULT_PROMPT_VERSION)
     args = parser.parse_args(argv)
+    if args.pi_source_jsonl or args.pi_state_db:
+        try:
+            pi_report = run_pi_backfill(
+                pi_source_jsonl=(
+                    Path(args.pi_source_jsonl) if args.pi_source_jsonl else None
+                ),
+                state_db_path=(Path(args.pi_state_db) if args.pi_state_db else None),
+                ledger_path=Path(args.ledger),
+                project=str(args.project or ""),
+                owner=str(args.pi_owner or ""),
+                budget_bytes=int(args.pi_budget_bytes),
+                ttl_seconds=int(args.pi_ttl_seconds),
+                extractor_version=str(args.pi_extractor_version),
+                prompt_version=str(args.pi_prompt_version),
+                runtime_dir=Path(args.runtime_dir) if args.runtime_dir else None,
+                graph_required=bool(args.graph_required),
+                pg_dsn=str(args.pg_dsn),
+                neo4j_uri=str(args.neo4j_uri),
+                neo4j_user=str(args.neo4j_user),
+                neo4j_password_env=str(args.neo4j_password_env),
+                provider=str(args.pi_provider),
+                model=str(args.pi_model),
+            )
+        except Exception as exc:
+            diag = extract_safe_error_diagnostics(exc)
+            error_report: dict[str, Any] = {
+                "schema_version": COUCHDB_GRAPH_PROJECTION_SCHEMA_VERSION,
+                "status": "failed",
+                "error_class": diag["error_class"],
+                "reason_code": diag["reason_code"],
+                "message": "couchdb graph projection failed",
+                "raw_paths_printed": False,
+            }
+            print(json.dumps(error_report, sort_keys=True), file=sys.stderr)
+            return 1
+        print(json.dumps(pi_report, sort_keys=True))
+        return 0 if pi_report.get("status") in ("ok", "already_running") else 1
 
     try:
         source_store = _build_source_store(
@@ -208,6 +265,229 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     return 0
 
+
+def run_pi_backfill(
+    *,
+    pi_source_jsonl: Path | None = None,
+    ledger_path: Path | None = None,
+    project: str = "",
+    owner: str = "",
+    budget_bytes: int = 4096,
+    ttl_seconds: int = 300,
+    extractor_version: str = "pi-window.v1",
+    prompt_version: str = "pi-graph.v1",
+    runtime_dir: Path | None = None,
+    graph_required: bool = False,
+    pg_dsn: str = "",
+    neo4j_uri: str = "",
+    neo4j_user: str = "",
+    neo4j_password_env: str = "LLM_BRAIN_NEO4J_PASSWORD",
+    provider: str = "",
+    model: str = "",
+    pg: Any = None,
+    store: Any = None,
+    client: Any = None,
+    state_db: Any = None,
+    state_db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Projection CLI entry point backed by the canonical Pi window pipeline."""
+    from .pi_compact.correction_cli import (
+        DEFAULT_BUDGET_BYTES,
+        DEFAULT_EXTRACTOR_VERSION,
+        DEFAULT_OWNER,
+        DEFAULT_PROMPT_VERSION,
+        DEFAULT_TTL_SECONDS,
+        PI_PIPELINE_SCHEMA_VERSION,
+        PiPipelineError,
+        _DSN_ENV_NAMES,
+        _NEO4J_URI_ENV_NAMES,
+        _pick_env,
+        build_pi_runtime,
+        iter_source_snapshots,
+        iter_delivery_source_snapshots,
+        load_source_snapshot,
+        run_pi_window_pipeline,
+    )
+
+    budget_bytes = int(budget_bytes or DEFAULT_BUDGET_BYTES)
+    ttl_seconds = int(ttl_seconds or DEFAULT_TTL_SECONDS)
+    extractor_version = str(extractor_version or DEFAULT_EXTRACTOR_VERSION)
+    prompt_version = str(prompt_version or DEFAULT_PROMPT_VERSION)
+    if graph_required and pg is None and store is None:
+        if not (
+            _pick_env(os.environ, _DSN_ENV_NAMES)
+            and _pick_env(os.environ, _NEO4J_URI_ENV_NAMES)
+        ):
+            raise PiPipelineError("pi graph backend is not configured")
+
+    lock_handle, locked_report = _acquire_runtime_lock(runtime_dir)
+    if locked_report is not None:
+        return locked_report
+
+    started = time.monotonic()
+    run_id = "run:" + hashlib.sha256(
+        f"{time.time_ns()}:{os.getpid()}".encode("utf-8")
+    ).hexdigest()
+    progress_path = runtime_dir / "pi-backfill-progress.jsonl" if runtime_dir else None
+    sessions: list[dict[str, Any]] = []
+    try:
+        if pi_source_jsonl is not None:
+            snapshots = iter_source_snapshots(pi_source_jsonl)
+            delivery_gaps: tuple[str, ...] = ()
+        else:
+            if state_db is None:
+                if state_db_path is None:
+                    raise PiPipelineError("pi delivery state db is not configured")
+                from agent_knowledge.rag_ingress.state_db import RAGIngressStateDB
+
+                state_db = RAGIngressStateDB(state_db_path, read_only=True)
+            snapshots, delivery_gaps = iter_delivery_source_snapshots(
+                state_db, project=project
+            )
+            sessions.extend(
+                {"status": "gap", "reason_code": reason} for reason in delivery_gaps
+            )
+        pg, store, client = build_pi_runtime(
+            pg=pg,
+            store=store,
+            client=client,
+            pg_dsn=pg_dsn,
+            neo4j_uri=neo4j_uri,
+            neo4j_user=neo4j_user,
+            neo4j_password_env=neo4j_password_env,
+            provider=provider,
+            model=model,
+        )
+        _write_jsonl(
+            progress_path,
+            {
+                "event": "start",
+                "run_ref": _project_ref(run_id),
+                "selected": len(snapshots) + len(delivery_gaps),
+                "project_ref": _project_ref(project),
+                "started_at": _utc_now_iso(),
+            },
+        )
+        for snapshot in snapshots:
+            try:
+                load_source_snapshot(snapshot)
+            except Exception as exc:
+                sessions.append(
+                    {"status": "gap", "reason_code": str(type(exc).__name__)}
+                )
+                continue
+            snapshot_project = str(snapshot.get("project") or "")
+            effective_project = str(project or snapshot_project or "")
+            if not effective_project or (
+                project and snapshot_project and snapshot_project != project
+            ):
+                sessions.append({"status": "gap", "reason_code": "pi_source_project_mismatch"})
+                continue
+            sessions.append(
+                run_pi_window_pipeline(
+                    pg=pg,
+                    store=store,
+                    client=client,
+                    snapshot=snapshot,
+                    project=effective_project,
+                    owner=owner or DEFAULT_OWNER,
+                    extractor_version=extractor_version,
+                    prompt_version=prompt_version,
+                    budget_bytes=budget_bytes,
+                    ttl_seconds=ttl_seconds,
+                )
+            )
+        _write_jsonl(
+            progress_path,
+            {
+                "event": "complete",
+                "run_ref": _project_ref(run_id),
+                "sessions": len(sessions),
+                "completed_at": _utc_now_iso(),
+            },
+        )
+    finally:
+        if lock_handle is not None:
+            _release_runtime_lock(lock_handle)
+
+    statuses = [str(item.get("status") or "failed") for item in sessions]
+    healthy = [status for status in statuses if status in {"ok", "already_running"}]
+    if not statuses or not healthy:
+        status = "failed"
+    elif len(healthy) == len(statuses):
+        status = "ok"
+    else:
+        status = "partial"
+    counts = {
+        "windows_sliced": 0,
+        "windows_extracted": 0,
+        "windows_reused": 0,
+        "windows_resumed": 0,
+        "windows_promoted": 0,
+        "model_calls": 0,
+        "cursor_advances": 0,
+    }
+    gaps: list[str] = []
+    for item in sessions:
+        for key in counts:
+            counts[key] += int((item.get("counts") or {}).get(key, 0) or 0)
+        gaps.extend(str(value) for value in item.get("gaps", ()) if value)
+        if item.get("status") in {"gap", "failed"} and item.get("reason_code"):
+            gaps.append(str(item["reason_code"]))
+    failures = sum(1 for item_status in statuses if item_status in {"gap", "failed"})
+    return {
+        "schema_version": COUCHDB_GRAPH_PROJECTION_SCHEMA_VERSION,
+        "projection_schema_version": PROJECTION_SCHEMA_VERSION,
+        "status": status,
+        "run_ref": _project_ref(run_id),
+        "canonical_counts": {
+            "source_snapshots": len(sessions),
+            "eligible_snapshots": len(healthy),
+            "selected_snapshots": len(sessions),
+        },
+        "filters": {
+            "project_set": bool(project),
+            "project_ref": _project_ref(project),
+            "provider": provider,
+        },
+        "selection": {"unresolved_snapshots": failures},
+        "limit": 0,
+        "truncated": False,
+        "graph_enabled": True,
+        "target_extraction_level": "pi_window",
+        "runtime_lock": {"enabled": runtime_dir is not None, "acquired": runtime_dir is not None},
+        "scheduler": {
+            "persistent_cursor_enabled": False,
+            "scope_ref": "",
+            "cursor_offset": 0,
+            "cursor_advance": 0,
+        },
+        "projection": {
+            "attempted": len(sessions),
+            "projected": counts["windows_promoted"],
+            "duplicates": counts["windows_reused"] + counts["windows_resumed"],
+            "skipped_resumed": 0,
+            "skipped_disabled": 0,
+            "skipped_inconsistent": 0,
+            "skipped_deferred": 0,
+            "failed": failures,
+            "failure_rate": (failures / len(sessions)) if sessions else 0.0,
+            "stopped_after_max_projects": False,
+        },
+        "metrics": {"elapsed_total_ms": int((time.monotonic() - started) * 1000)},
+        "by_provider": {},
+        "project_count": 1 if project else 0,
+        "pi": {
+            "schema_version": PI_PIPELINE_SCHEMA_VERSION,
+            "engine": "pi_window_pipeline",
+            "source_lane": (
+                "delivery_state_db" if pi_source_jsonl is None else "jsonl"
+            ),
+            "counts": counts,
+            "gaps": sorted(set(gaps)),
+        },
+        "raw_paths_printed": False,
+    }
 
 def run_couchdb_projection(
     *,

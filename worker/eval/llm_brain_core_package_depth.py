@@ -105,6 +105,17 @@ OBJECT_SUBPACKAGE_MODULES = frozenset({
     "temporal_acceptance_derive",
 })
 
+PI_COMPACT_SUBPACKAGE_MODULES = frozenset({
+    "adapter",
+    "correction",
+    "correction_cli",
+    "extractor",
+    "models",
+    "neo4j_store",
+    "pilot_runner",
+    "slicer",
+})
+
 
 def _package_root(start: Path | None = None) -> Path:
     here = (start or Path(__file__)).resolve()
@@ -157,6 +168,17 @@ def _object_subpackage_modules(package_root: Path) -> frozenset[str]:
     )
 
 
+def _pi_compact_subpackage_modules(package_root: Path) -> frozenset[str]:
+    pi_root = package_root / "pi_compact"
+    if not pi_root.is_dir():
+        return frozenset()
+    return frozenset(
+        path.stem
+        for path in pi_root.glob("*.py")
+        if path.name != "__init__.py"
+    )
+
+
 def _imports_object_subpackage(root_module_path: Path, module: str) -> bool:
     tree = ast.parse(root_module_path.read_text(encoding="utf-8"))
     expected = f"objects.{module}"
@@ -205,6 +227,11 @@ def check_package_depth(package_root: Path | None = None) -> list[str]:
             violations.append(
                 f"llm_brain_core root object module {module!r} must be a compatibility shim"
             )
+    pi_modules = _pi_compact_subpackage_modules(root)
+    for module in sorted(PI_COMPACT_SUBPACKAGE_MODULES - pi_modules):
+        violations.append(f"llm_brain_core pi_compact subpackage module {module!r} is missing")
+    for module in sorted(pi_modules - PI_COMPACT_SUBPACKAGE_MODULES):
+        violations.append(f"llm_brain_core pi_compact subpackage module {module!r} is unclassified")
 
     return violations
 

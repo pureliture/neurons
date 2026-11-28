@@ -17,15 +17,17 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Iterable, Mapping
 from ..rag_ingress.rag_ready_document import (
     SecretLikeMetadataError,
     assert_no_secret_like_metadata,
 )
-from ..rag_ingress.server_runtime import public_ingress_leak_violations
+from ..rag_ingress.server_runtime import MAX_REQUEST_BYTES, public_ingress_leak_violations
 from ..redaction import redact_public_ingress_text
 from ..session_memory.transcript_model import (
+    MAX_TRANSCRIPT_CHUNK_TEXT_CHARS,
     REDACTION_VERSION,
     ToolEvidenceSummaryRecord,
     TranscriptChunk,
@@ -412,6 +414,408 @@ def assert_hash_like(field: str, value: str) -> None:
         raise ValueError(f"{field} is required")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", value):
         raise ValueError(f"{field} must be a 'sha256:<hex>' hash, never a raw value")
+
+# --- Pi source-stream receive contract -------------------------------------
+# Producer wire: dendrite ``pi_source_stream.v1`` on part 1. Incoming wire is
+# validated, never mutated; no attestation field is copied into stored docs.
+
+PI_SOURCE_WIRE_SCHEMA_VERSION = "pi_source_stream.v1"
+# Canonical chain seed; the literal producer label is never accepted on receive.
+PI_SOURCE_PREFIX_SEED = sha256_hash("dendrite-pi-source-prefix.v1")
+PI_SOURCE_REDACTION_VERSION = REDACTION_VERSION
+
+_PI_WIRE_KEYS = frozenset(
+    {
+        "schema_version",
+        "provider",
+        "session_id_hash",
+        "source_locator_hash",
+        "source_revision",
+        "records",
+        "spans",
+        "attestation",
+        "extraction_eligible",
+    }
+)
+_PI_RECORD_KEYS = frozenset(
+    {
+        "source_ordinal",
+        "position",
+        "kind",
+        "role",
+        "observed_at",
+        "timestamp_quality",
+        "redacted_text",
+        "summary_context",
+        "raw_record_sha256",
+        "redacted_record_sha256",
+        "prefix_digest_after",
+        "event_id_hash",
+        "parent_id_hash",
+    }
+)
+_PI_POSITION_KEYS = frozenset(
+    {"position_kind", "raw_byte_start", "raw_byte_end", "sqlite_row_key"}
+)
+_PI_SPAN_KEYS = frozenset(
+    {"source_ordinal", "redacted_utf8_start", "redacted_utf8_end"}
+)
+_PI_ATTESTATION_KEYS = frozenset(
+    {
+        "provider",
+        "session_id_hash",
+        "source_locator_hash",
+        "source_revision",
+        "scanned_ordinal_start",
+        "scanned_ordinal_end",
+        "total_raw_records",
+        "emitted_turn_records",
+        "emitted_compaction_records",
+        "intentionally_filtered_records",
+        "corrupt_or_unknown_records",
+        "stream_complete",
+        "compaction_events_preserved",
+        "redaction_untruncated",
+        "prefix_digest",
+        "redaction_version",
+    }
+)
+_PI_SAFE_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]{0,127}\Z")
+
+
+class PiSourceStreamRejected(ValueError):
+    """Fail-closed receive failure; ``reason`` is a fixed public-safe code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class PiSourceRecordView:
+    source_ordinal: int
+    kind: str
+    observed_at: str
+    redacted_text: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class PiSourceStreamView:
+    """Attestation-free result: only what document builders are allowed to see."""
+
+    provider: str
+    session_id_hash: str
+    source_locator_hash: str
+    source_revision_digest: str
+    redaction_version: str
+    records: tuple[PiSourceRecordView, ...]
+
+
+def _pi_reject(reason: str) -> PiSourceStreamRejected:
+    return PiSourceStreamRejected(reason)
+
+
+def _pi_mapping(value: object, allowed: frozenset[str], reason: str) -> dict:
+    if not isinstance(value, Mapping) or set(value) != allowed:
+        raise _pi_reject(reason)
+    return dict(value)
+
+
+def _pi_int(value: object, reason: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise _pi_reject(reason)
+    return value
+
+
+def _pi_bool(value: object, reason: str) -> bool:
+    if not isinstance(value, bool):
+        raise _pi_reject(reason)
+    return value
+
+
+def _pi_token(value: object, reason: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 128
+        or not _PI_SAFE_TOKEN.fullmatch(value)
+    ):
+        raise _pi_reject(reason)
+    return value
+
+
+def _pi_hash(value: object, reason: str) -> str:
+    if not isinstance(value, str):
+        raise _pi_reject(reason)
+    try:
+        assert_hash_like("pi_source_hash", value)
+    except ValueError:
+        raise _pi_reject(reason) from None
+    return value
+
+
+def _pi_clean(text: str, reason: str) -> None:
+    try:
+        assert_source_text_clean(text)
+    except SourceRedactionLeak:
+        raise _pi_reject(reason) from None
+
+
+def validate_pi_source_stream(wire: object) -> PiSourceStreamView:
+    """Validate the producer wire end to end; failures carry only a reason code."""
+    stream = _pi_mapping(wire, _PI_WIRE_KEYS, "pi_source_wire_invalid")
+    if stream["schema_version"] != PI_SOURCE_WIRE_SCHEMA_VERSION:
+        raise _pi_reject("pi_source_schema_unsupported")
+    if not _pi_bool(stream["extraction_eligible"], "pi_source_not_extraction_eligible"):
+        raise _pi_reject("pi_source_not_extraction_eligible")
+
+    provider = _pi_token(stream["provider"], "pi_source_provider_invalid")
+    session_id_hash = _pi_hash(stream["session_id_hash"], "pi_source_session_id_invalid")
+    source_locator_hash = _pi_hash(stream["source_locator_hash"], "pi_source_locator_invalid")
+    source_revision = _pi_token(stream["source_revision"], "pi_source_revision_invalid")
+    attestation = _pi_mapping(
+        stream["attestation"], _PI_ATTESTATION_KEYS, "pi_source_attestation_invalid"
+    )
+    if (
+        attestation["provider"] != provider
+        or attestation["session_id_hash"] != session_id_hash
+        or attestation["source_locator_hash"] != source_locator_hash
+        or attestation["source_revision"] != source_revision
+        or attestation["redaction_version"] != PI_SOURCE_REDACTION_VERSION
+    ):
+        raise _pi_reject("pi_source_attestation_identity_mismatch")
+    for key in ("stream_complete", "compaction_events_preserved", "redaction_untruncated"):
+        if not _pi_bool(attestation[key], "pi_source_attestation_incomplete"):
+            raise _pi_reject("pi_source_attestation_incomplete")
+
+    count_keys = (
+        "total_raw_records",
+        "emitted_turn_records",
+        "emitted_compaction_records",
+        "intentionally_filtered_records",
+        "corrupt_or_unknown_records",
+    )
+    counts = {key: _pi_int(attestation[key], "pi_source_attestation_invalid") for key in count_keys}
+    scan_start = _pi_int(attestation["scanned_ordinal_start"], "pi_source_attestation_invalid")
+    scan_end = _pi_int(attestation["scanned_ordinal_end"], "pi_source_attestation_invalid")
+    if scan_start > scan_end or scan_end > counts["total_raw_records"]:
+        raise _pi_reject("pi_source_scan_bounds_invalid")
+    accounted = sum(counts[key] for key in count_keys[1:])
+    if accounted != counts["total_raw_records"]:
+        raise _pi_reject("pi_source_record_accounting_invalid")
+    attested_prefix = _pi_hash(attestation["prefix_digest"], "pi_source_prefix_invalid")
+
+    raw_records = stream["records"]
+    raw_spans = stream["spans"]
+    if (
+        not isinstance(raw_records, list)
+        or not raw_records
+        or not isinstance(raw_spans, list)
+        or len(raw_spans) != len(raw_records)
+    ):
+        raise _pi_reject("pi_source_records_invalid")
+
+    records: list[PiSourceRecordView] = []
+    prefix = PI_SOURCE_PREFIX_SEED
+    byte_offset = 0
+    previous_ordinal = -1
+    turns = 0
+    compactions = 0
+    for raw_record, raw_span in zip(raw_records, raw_spans):
+        record = _pi_mapping(raw_record, _PI_RECORD_KEYS, "pi_source_record_invalid")
+        ordinal = _pi_int(record["source_ordinal"], "pi_source_record_invalid")
+        if ordinal <= previous_ordinal:
+            raise _pi_reject("pi_source_ordinal_order_invalid")
+        previous_ordinal = ordinal
+
+        position = _pi_mapping(record["position"], _PI_POSITION_KEYS, "pi_source_position_invalid")
+        position_kind = position["position_kind"]
+        if position_kind == "jsonl_bytes":
+            if position["sqlite_row_key"] is not None:
+                raise _pi_reject("pi_source_position_invalid")
+            byte_start = _pi_int(position["raw_byte_start"], "pi_source_position_invalid")
+            byte_end = _pi_int(position["raw_byte_end"], "pi_source_position_invalid")
+            if byte_start > byte_end:
+                raise _pi_reject("pi_source_position_invalid")
+        elif position_kind == "sqlite_row":
+            if position["raw_byte_start"] is not None or position["raw_byte_end"] is not None:
+                raise _pi_reject("pi_source_position_invalid")
+            _pi_int(position["sqlite_row_key"], "pi_source_position_invalid")
+        else:
+            raise _pi_reject("pi_source_position_invalid")
+
+        kind = record["kind"]
+        role = record["role"]
+        if kind == "turn":
+            if role not in ("user", "assistant") or record["summary_context"] is not None:
+                raise _pi_reject("pi_source_record_invalid")
+            turns += 1
+        elif kind == "compaction_complete":
+            if role is not None:
+                raise _pi_reject("pi_source_record_invalid")
+            compactions += 1
+        else:
+            raise _pi_reject("pi_source_record_invalid")
+
+        quality = record["timestamp_quality"]
+        observed = record["observed_at"]
+        if quality == "missing":
+            if observed is not None:
+                raise _pi_reject("pi_source_timestamp_invalid")
+            observed_at = ""
+        elif quality == "exact_turn_ts":
+            observed_at = _pi_token(observed, "pi_source_timestamp_invalid")
+        else:
+            raise _pi_reject("pi_source_timestamp_invalid")
+
+        text = record["redacted_text"]
+        summary = record["summary_context"]
+        if not isinstance(text, str) or len(text) > MAX_TRANSCRIPT_CHUNK_TEXT_CHARS:
+            raise _pi_reject("pi_source_record_over_size_limit")
+        if summary is not None and (
+            not isinstance(summary, str) or len(summary) > MAX_TRANSCRIPT_CHUNK_TEXT_CHARS
+        ):
+            raise _pi_reject("pi_source_record_over_size_limit")
+        _pi_clean(text, "pi_source_leak_blocked")
+        if summary is not None:
+            _pi_clean(summary, "pi_source_leak_blocked")
+        if redact_public_ingress_text(text) != text or (
+            summary is not None and redact_public_ingress_text(summary) != summary
+        ):
+            raise _pi_reject("pi_source_redaction_not_fixed_point")
+
+        raw_hash = _pi_hash(record["raw_record_sha256"], "pi_source_record_hash_invalid")
+        if _pi_hash(record["redacted_record_sha256"], "pi_source_record_hash_invalid") != sha256_hash(
+            text
+        ):
+            raise _pi_reject("pi_source_record_hash_invalid")
+        for optional_key in ("event_id_hash", "parent_id_hash"):
+            if record[optional_key] is not None:
+                _pi_hash(record[optional_key], "pi_source_record_hash_invalid")
+        prefix = sha256_hash(f"{prefix}\n{ordinal}\n{kind}\n{raw_hash}")
+        if record["prefix_digest_after"] != prefix:
+            raise _pi_reject("pi_source_prefix_invalid")
+
+        span = _pi_mapping(raw_span, _PI_SPAN_KEYS, "pi_source_span_invalid")
+        byte_end = byte_offset + len(text.encode("utf-8"))
+        if (
+            _pi_int(span["source_ordinal"], "pi_source_span_invalid") != ordinal
+            or _pi_int(span["redacted_utf8_start"], "pi_source_span_invalid") != byte_offset
+            or _pi_int(span["redacted_utf8_end"], "pi_source_span_invalid") != byte_end
+        ):
+            raise _pi_reject("pi_source_span_invalid")
+        byte_offset = byte_end + 1
+        records.append(PiSourceRecordView(ordinal, kind, observed_at, text))
+
+    if turns != counts["emitted_turn_records"] or compactions != counts["emitted_compaction_records"]:
+        raise _pi_reject("pi_source_record_accounting_invalid")
+    if prefix != attested_prefix:
+        raise _pi_reject("pi_source_prefix_invalid")
+
+    body = "\n".join(record.redacted_text for record in records)
+    if len(body.encode("utf-8")) > MAX_REQUEST_BYTES:
+        raise _pi_reject("pi_source_body_over_size_limit")
+    _pi_clean(body, "pi_source_leak_blocked")
+    return PiSourceStreamView(
+        provider=provider,
+        session_id_hash=session_id_hash,
+        source_locator_hash=source_locator_hash,
+        source_revision_digest=sha256_hash(source_revision),
+        redaction_version=PI_SOURCE_REDACTION_VERSION,
+        records=tuple(records),
+    )
+
+
+def build_pi_source_stream_session_document(
+    *, stream: PiSourceStreamView, project: str
+) -> dict:
+    """Build the source-identity document; only hashes leave the receive gate."""
+    if not isinstance(stream, PiSourceStreamView) or not stream.records:
+        raise _pi_reject("pi_source_records_invalid")
+    first = stream.records[0].observed_at
+    last = stream.records[-1].observed_at
+    session = TranscriptSession(
+        session_id_hash=stream.session_id_hash,
+        provider=stream.provider,
+        project=project,
+        started_at=first,
+        ended_at=last,
+        observed_at_start=first,
+        observed_at_end=last,
+        source_hash=sha256_hash("\n".join(r.redacted_text for r in stream.records)),
+        materialized_at="",
+        source_status="source_locator_private_spool_only",
+        source_locator_hash=stream.source_locator_hash,
+    )
+    return build_transcript_session_document(session=session)
+
+
+def build_pi_source_stream_documents(
+    *, stream: PiSourceStreamView, project: str
+) -> tuple[dict, ...]:
+    """Build untruncated chunk docs, splitting only at validated record spans."""
+    if not isinstance(stream, PiSourceStreamView) or not stream.records:
+        raise _pi_reject("pi_source_records_invalid")
+    groups: list[tuple[int, int]] = []
+    group_start = 0
+    chars = 0
+    for index, record in enumerate(stream.records):
+        text_chars = len(record.redacted_text)
+        if text_chars > MAX_TRANSCRIPT_CHUNK_TEXT_CHARS:
+            raise _pi_reject("pi_source_record_over_size_limit")
+        separator = 1 if index > group_start else 0
+        if chars + separator + text_chars > MAX_TRANSCRIPT_CHUNK_TEXT_CHARS:
+            if index == group_start:
+                raise _pi_reject("pi_source_record_over_size_limit")
+            groups.append((group_start, index))
+            group_start = index
+            chars = 0
+            separator = 0
+        chars += separator + text_chars
+    groups.append((group_start, len(stream.records)))
+
+    char_offsets: list[int] = []
+    offset = 0
+    for record in stream.records:
+        char_offsets.append(offset)
+        offset += len(record.redacted_text) + 1
+
+    documents: list[dict] = []
+    for part_index, (start, end) in enumerate(groups, 1):
+        group = stream.records[start:end]
+        body = "\n".join(record.redacted_text for record in group)
+        char_start = char_offsets[start]
+        char_end = char_offsets[end - 1] + len(group[-1].redacted_text)
+        chunk_id = sha256_hash(
+            f"{stream.source_revision_digest}:{stream.session_id_hash}:{char_start}:{char_end}"
+        )
+        doc = _base_document(
+            doc_type=SourceDocType.CONVERSATION_CHUNK,
+            doc_id=conversation_chunk_doc_id(stream.session_id_hash, chunk_id),
+            provider=stream.provider,
+            project=project,
+            session_id_hash=stream.session_id_hash,
+            source_locator_hash=stream.source_locator_hash,
+            redaction_version=stream.redaction_version,
+        )
+        doc.update(
+            {
+                "chunk_id": chunk_id,
+                "turn_start_index": group[0].source_ordinal,
+                "turn_end_index": group[-1].source_ordinal,
+                "char_start": char_start,
+                "char_end": char_end,
+                "part_index": part_index,
+                "part_count": len(groups),
+                "observed_at_start": group[0].observed_at,
+                "observed_at_end": group[-1].observed_at,
+                "content_hash": sha256_hash(body),
+                "source_status": "source_locator_private_spool_only",
+                "body": body,
+            }
+        )
+        documents.append(_finalize(doc))
+    return tuple(documents)
 
 
 # --- document builders --------------------------------------------------------
@@ -840,4 +1244,10 @@ __all__ = [
     "ToolEvidenceSummaryRecord",
     "TranscriptChunk",
     "TranscriptSession",
+    "PiSourceStreamRejected",
+    "PiSourceStreamView",
+    "PI_SOURCE_WIRE_SCHEMA_VERSION",
+    "validate_pi_source_stream",
+    "build_pi_source_stream_session_document",
+    "build_pi_source_stream_documents",
 ]

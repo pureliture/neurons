@@ -143,6 +143,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--couchdb-db", default="")
     parser.add_argument("--couchdb-user", default="")
     parser.add_argument("--couchdb-password-env", default="COUCHDB_PASSWORD")
+    parser.add_argument("--pi-source-jsonl", default="")
+    parser.add_argument("--pi-state-db", default="")
+    parser.add_argument("--pi-owner", default="")
+    parser.add_argument("--pg-dsn", default="")
+    parser.add_argument("--neo4j-uri", default="")
+    parser.add_argument("--neo4j-user", default="")
+    parser.add_argument("--neo4j-password-env", default="LLM_BRAIN_NEO4J_PASSWORD")
+    parser.add_argument("--pi-provider", default="")
+    parser.add_argument("--pi-model", default="")
+    parser.add_argument("--pi-budget-bytes", type=int, default=4096)
+    parser.add_argument("--pi-ttl-seconds", type=int, default=300)
+    parser.add_argument("--pi-extractor-version", default="pi-window.v1")
+    parser.add_argument("--pi-prompt-version", default="pi-graph.v1")
     args = parser.parse_args(argv)
 
     report = run_graph_trigger(
@@ -160,6 +173,19 @@ def main(argv: list[str] | None = None) -> int:
         couchdb_db=str(args.couchdb_db or ""),
         couchdb_user=str(args.couchdb_user or ""),
         couchdb_password_env=str(args.couchdb_password_env or "COUCHDB_PASSWORD"),
+        pi_source_jsonl=str(args.pi_source_jsonl or "") or None,
+        pi_state_db=str(args.pi_state_db or "") or None,
+        pi_owner=str(args.pi_owner or ""),
+        pg_dsn=str(args.pg_dsn or ""),
+        neo4j_uri=str(args.neo4j_uri or ""),
+        neo4j_user=str(args.neo4j_user or ""),
+        neo4j_password_env=str(args.neo4j_password_env or "LLM_BRAIN_NEO4J_PASSWORD"),
+        pi_provider=str(args.pi_provider or ""),
+        model=str(args.pi_model or ""),
+        budget_bytes=int(args.pi_budget_bytes),
+        ttl_seconds=int(args.pi_ttl_seconds),
+        extractor_version=str(args.pi_extractor_version),
+        prompt_version=str(args.pi_prompt_version),
     )
     print(json.dumps(report, sort_keys=True))
     return 0 if report["status"] in {"dry_run", "ok", "already_running"} else 1
@@ -181,6 +207,19 @@ def run_graph_trigger(
     couchdb_db: str = "",
     couchdb_user: str = "",
     couchdb_password_env: str = "COUCHDB_PASSWORD",
+    pi_source_jsonl: str | None = None,
+    pi_state_db: str | None = None,
+    pi_owner: str = "",
+    pg_dsn: str = "",
+    neo4j_uri: str = "",
+    neo4j_user: str = "",
+    neo4j_password_env: str = "LLM_BRAIN_NEO4J_PASSWORD",
+    pi_provider: str = "",
+    model: str = "",
+    budget_bytes: int = 4096,
+    ttl_seconds: int = 300,
+    extractor_version: str = "pi-window.v1",
+    prompt_version: str = "pi-graph.v1",
     graph_main: ChildMain = couchdb_projection_cli.main,
 ) -> dict[str, Any]:
     progress_jsonl = runtime_dir / "graph-trigger-progress.jsonl"
@@ -201,6 +240,19 @@ def run_graph_trigger(
         couchdb_db=couchdb_db,
         couchdb_user=couchdb_user,
         couchdb_password_env=couchdb_password_env,
+        pi_source_jsonl=pi_source_jsonl,
+        pi_state_db=pi_state_db,
+        pi_owner=pi_owner,
+        pg_dsn=pg_dsn,
+        neo4j_uri=neo4j_uri,
+        neo4j_user=neo4j_user,
+        neo4j_password_env=neo4j_password_env,
+        pi_provider=pi_provider or provider,
+        pi_model=model,
+        pi_budget_bytes=budget_bytes,
+        pi_ttl_seconds=ttl_seconds,
+        pi_extractor_version=extractor_version,
+        pi_prompt_version=prompt_version,
     )
     plan = {
         "mode": "execute" if execute else "dry_run",
@@ -210,6 +262,10 @@ def run_graph_trigger(
         "child_argv_count": len(child_argv),
         "runtime_lock": "graph-project.lock",
         "raw_paths_printed": False,
+        "pi_window_pipeline": bool(pi_source_jsonl or pi_state_db),
+        "pi_source_lane": (
+            "jsonl" if pi_source_jsonl else ("delivery_state_db" if pi_state_db else "")
+        ),
     }
     if not execute:
         return {
@@ -256,6 +312,19 @@ def _child_argv(
     couchdb_db: str,
     couchdb_user: str,
     couchdb_password_env: str,
+    pi_source_jsonl: str | None,
+    pi_state_db: str | None,
+    pi_owner: str,
+    pg_dsn: str,
+    neo4j_uri: str,
+    neo4j_user: str,
+    neo4j_password_env: str,
+    pi_provider: str,
+    pi_model: str,
+    pi_budget_bytes: int,
+    pi_ttl_seconds: int,
+    pi_extractor_version: str,
+    pi_prompt_version: str,
 ) -> list[str]:
     argv = [
         "--ledger",
@@ -291,6 +360,28 @@ def _child_argv(
         argv.extend(["--couchdb-user", couchdb_user])
     if couchdb_password_env:
         argv.extend(["--couchdb-password-env", couchdb_password_env])
+    if pi_source_jsonl:
+        argv.extend(["--pi-source-jsonl", str(pi_source_jsonl)])
+    if pi_state_db:
+        argv.extend(["--pi-state-db", str(pi_state_db)])
+    if pi_owner:
+        argv.extend(["--pi-owner", str(pi_owner)])
+    if pg_dsn:
+        argv.extend(["--pg-dsn", str(pg_dsn)])
+    if neo4j_uri:
+        argv.extend(["--neo4j-uri", str(neo4j_uri)])
+    if neo4j_user:
+        argv.extend(["--neo4j-user", str(neo4j_user)])
+    if neo4j_password_env:
+        argv.extend(["--neo4j-password-env", str(neo4j_password_env)])
+    if pi_provider:
+        argv.extend(["--pi-provider", str(pi_provider)])
+    if pi_model:
+        argv.extend(["--pi-model", str(pi_model)])
+    argv.extend(["--pi-budget-bytes", str(int(pi_budget_bytes))])
+    argv.extend(["--pi-ttl-seconds", str(int(pi_ttl_seconds))])
+    argv.extend(["--pi-extractor-version", str(pi_extractor_version)])
+    argv.extend(["--pi-prompt-version", str(pi_prompt_version)])
     return argv
 
 
@@ -351,10 +442,17 @@ def _derive_side_effects(report: dict[str, Any]) -> tuple[bool, bool]:
     projected = _coerce_int(projection.get("projected"))
     duplicates = _coerce_int(projection.get("duplicates"))
     failed = _coerce_int(projection.get("failed"))
-    # 그래프에 새 에피소드가 기록됐으면 mutation.
+    pi = report.get("pi")
+    pi = pi if isinstance(pi, dict) else {}
+    pi_counts = pi.get("counts")
+    pi_counts = pi_counts if isinstance(pi_counts, dict) else {}
+    pi_model_calls = _coerce_int(pi_counts.get("model_calls"))
+    # 그래프에 새 사실이 기록됐으면 mutation.
     mutation_performed = projected > 0
-    # projected/duplicate/failed 어느 쪽이든 그래프 백엔드에 접촉했으면 network.
-    network_used = mutation_performed or duplicates > 0 or failed > 0
+    # projected/duplicate/failed/pi model call 어느 쪽이든 백엔드에 접촉한 신호.
+    network_used = (
+        mutation_performed or duplicates > 0 or failed > 0 or pi_model_calls > 0
+    )
     return mutation_performed, network_used
 
 

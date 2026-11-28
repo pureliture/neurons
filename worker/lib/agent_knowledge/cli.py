@@ -157,6 +157,8 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "brain-export": _lazy_handler(".llm_brain_core.portable_cli", "export_main"),
     "brain-import": _lazy_handler(".llm_brain_core.portable_cli", "import_main"),
     "brain-project": _lazy_handler(".llm_brain_core.projection_cli"),
+    "graph-fact-correct": _lazy_handler(".llm_brain_core.pi_compact.correction_cli"),
+    "pi-pilot": _lazy_handler(".llm_brain_core.pi_compact.pilot_runner"),
     "backfill": _pending_server_command("backfill"),
     "context-for-prompt": _pending_server_command("context-for-prompt"),
     "derived-memory-resources": _pending_server_command("derived-memory-resources"),

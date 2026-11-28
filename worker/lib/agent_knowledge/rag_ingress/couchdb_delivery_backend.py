@@ -142,6 +142,8 @@ from .server_runtime import (
     apply_server_redaction,
     public_ingress_leak_violations,
 )
+from ..couchdb_source.historical_import import ImportStatus, import_pi_source_stream_live
+from ..redaction import redact_text_v2
 from .state_db import RAGIngressStateDB
 
 
@@ -183,6 +185,44 @@ def _redacted_reason_code(exc: SourceContractViolation) -> str:
     code = str(getattr(exc, "reason_code", "") or "").strip().lower()
     if not code or any(char not in _REASON_CODE_ALLOWED for char in code):
         return "unclassified"
+    return code
+
+
+_PI_WIRE_FIELD = "piSourceStream"
+
+
+def _payload_has_pi_wire(payload: Mapping[str, object]) -> bool:
+    """Wire presence is explicit; a missing field keeps the chunk path untouched."""
+    return _PI_WIRE_FIELD in payload
+
+
+def _wire_payload_is_conservatively_redacted(value: object) -> bool:
+    """Return whether every persisted wire string is already ``redact_text_v2`` safe.
+
+    Canonical state retains the full enqueue payload for replay, so accepting a
+    string that conservative redaction would change would retain an unsafe body
+    even if a later delivery-time redaction hid it from CouchDB. Validate every
+    string leaf rather than only ``document.body`` because metadata and source
+    fields are persisted too.
+    """
+    if isinstance(value, str):
+        return redact_text_v2(value) == value
+    if isinstance(value, Mapping):
+        return all(
+            _wire_payload_is_conservatively_redacted(key)
+            and _wire_payload_is_conservatively_redacted(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return all(_wire_payload_is_conservatively_redacted(item) for item in value)
+    return True
+
+
+def _pi_reason_code(value: object) -> str:
+    """Keep only a fixed, public-safe wire reason identifier."""
+    code = str(value or "").strip().lower()
+    if not code or any(char not in _REASON_CODE_ALLOWED for char in code):
+        return "pi_source_rejected"
     return code
 
 
@@ -435,6 +475,66 @@ class CouchDBDeliveryBackend:
                 document_ref="",
                 run="",
                 status="payload_unavailable" if gate == PAYLOAD_MISSING else "payload_integrity_mismatch",
+            )
+
+        if _payload_has_pi_wire(payload):
+            if not _wire_payload_is_conservatively_redacted(payload):
+                return DeliveryBackendEvidence(
+                    idempotency_key=job.idempotency_key,
+                    payload_hash=job.payload_hash,
+                    dataset_ref="", document_ref="",
+                    run="pi_source_wire_redaction", status="quarantined",
+                )
+            try:
+                redacted = apply_server_redaction(payload)
+                raw_source = redacted.get("source") or {}
+                raw_document = ((redacted.get("payload") or {}).get("document") or {})
+                raw_metadata = raw_document.get("metadata") or {}
+                if not isinstance(raw_source, Mapping) or not isinstance(raw_metadata, Mapping):
+                    return _payload_integrity_evidence(job, run="invalid_stored_payload_shape")
+                project = str(raw_metadata.get("project") or raw_source.get("project") or "")
+                result = import_pi_source_stream_live(
+                    wire=payload[_PI_WIRE_FIELD], project=project, store=self._store,
+                )
+            except _PAYLOAD_PREPARATION_ERRORS:
+                return _payload_integrity_evidence(job, run="invalid_stored_payload_shape")
+            except Exception as exc:
+                raise DeliveryOutcomeUncertain(exc.__class__.__name__) from exc
+
+            if result.status == ImportStatus.PI_SOURCE_REJECTED:
+                reason = _pi_reason_code(result.notes[0] if result.notes else "")
+                return DeliveryBackendEvidence(
+                    idempotency_key=job.idempotency_key,
+                    payload_hash=job.payload_hash,
+                    dataset_ref="", document_ref="",
+                    run="pi_source_rejected:" + reason, status="quarantined",
+                )
+            if result.status != ImportStatus.IMPORTED:
+                return DeliveryBackendEvidence(
+                    idempotency_key=job.idempotency_key,
+                    payload_hash=job.payload_hash,
+                    dataset_ref="", document_ref="",
+                    run="pi_source_" + _pi_reason_code(result.status),
+                    status="failed_retryable",
+                )
+            session_id_hash = result.session_id_hash
+            self._notify_session_changed(
+                session_id_hash=session_id_hash,
+                provider=result.provider,
+                project=project,
+                payload_hash=str(job.payload_hash or ""),
+            )
+            return DeliveryBackendEvidence(
+                idempotency_key=job.idempotency_key,
+                payload_hash=job.payload_hash,
+                dataset_ref=f"couchdb:{getattr(self._store, 'db', 'couchdb')}",
+                document_ref=session_doc_id(session_id_hash),
+                run=(
+                    "pi_source_duplicate"
+                    if "pi_source_active_duplicate" in result.notes
+                    else "pi_source_import"
+                ),
+                status="succeeded",
             )
 
         if job.document_kind == SourceDocType.REPO_USAGE_PATTERN:

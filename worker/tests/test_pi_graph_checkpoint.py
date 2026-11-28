@@ -1,0 +1,487 @@
+"""Pi graph checkpoint: PG lease/CAS, durable output and support gate.
+
+Tests use an offline SQL-trace connection. It records the exact statements and
+parameters issued by ``PgVectorStore`` and returns scripted rows; it never
+contacts PostgreSQL or a model. Lease races, duplicate commits, stale epochs,
+rollback and dispute failures are asserted at the SQL/transaction boundary.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+from typing import Any
+from pathlib import Path
+
+import pytest
+
+from agent_knowledge.llm_brain_core.pi_compact.models import (
+    EvidenceRef,
+    SourceCursor,
+    WindowLease,
+)
+from agent_knowledge.postgres_store.pgvector_store import (
+    PgVectorStore,
+    WindowLease as StoreWindowLease,
+    _pi_lease_from_row,
+    _pi_safe_output,
+    pi_support_id,
+)
+
+
+PROJECT = "pi-checkpoint-test"
+SESSION = "sha256:" + "a" * 64
+WINDOW = "pi-window-1"
+OPERATION = "pi-operation-1"
+LEASE_UNTIL_TEXT = "2026-11-28T12:00:00Z"
+EVIDENCE_FIELDS = {
+    "source_ordinal",
+    "redacted_utf8_start",
+    "redacted_utf8_end",
+    "quote_sha256",
+    "observed_at",
+    "timestamp_quality",
+}
+PREFIX_B = "sha256:" + "b" * 64
+PREFIX_D = "sha256:" + "d" * 64
+QUOTE_C = "sha256:" + "c" * 64
+
+
+@dataclass(frozen=True)
+class _Window:
+    window_id: str
+    project: str
+    session_id_hash: str
+
+
+@dataclass
+class _Evidence:
+    source_ordinal: int
+    redacted_utf8_start: int
+    redacted_utf8_end: int
+    quote_sha256: str
+    observed_at: str
+    timestamp_quality: str
+    exact_quote: str = ""
+
+
+@dataclass
+class _Entity:
+    canonical_key: str
+    name: str
+    entity_type: str
+    summary: str
+    evidence: list[Any]
+
+
+@dataclass
+class _Fact:
+    fact_id: str
+    slot_key: str
+    subject_key: str
+    predicate: str
+    object_value: str
+    object_entity_key: str | None
+    fact_text: str
+    slot_cardinality: str
+    state_change: str
+    prior_value_hint: str | None
+    asserted_at: str
+    timestamp_quality: str
+    evidence: list[Any]
+
+
+@dataclass
+class _Result:
+    operation_id: str
+    window_id: str
+    extractor_version: str
+    prompt_version: str
+    operation_kind: str
+    entities: list[Any]
+    facts: list[Any]
+
+
+class _TraceCursor:
+    def __init__(self, connection: "_TraceConnection") -> None:
+        self.connection = connection
+        self.rows: list[Any] = []
+        self.rowcount = 0
+
+    def __enter__(self) -> "_TraceCursor":
+        return self
+
+    def __exit__(self, *_args: Any) -> bool:
+        return False
+
+    def execute(self, query: str, params: Any = ()) -> None:
+        normalized = " ".join(query.split())
+        self.connection.calls.append((normalized, tuple(params)))
+        if self.connection.fail_on and self.connection.fail_on in normalized:
+            raise RuntimeError("injected PostgreSQL failure")
+        rows, rowcount = (
+            self.connection.responses.pop(0) if self.connection.responses else ([], 0)
+        )
+        self.rows = list(rows)
+        self.rowcount = len(self.rows) if rowcount is None else rowcount
+
+    def fetchone(self) -> Any:
+        return self.rows.pop(0) if self.rows else None
+
+    def fetchall(self) -> list[Any]:
+        rows, self.rows = self.rows, []
+        return rows
+
+
+class _TraceConnection:
+    def __init__(self, responses: list[tuple[list[Any], int | None]] | None = None, *, fail_on: str = "") -> None:
+        self.responses = list(responses or [])
+        self.fail_on = fail_on
+        self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.events: list[str] = []
+
+    def cursor(self) -> _TraceCursor:
+        return _TraceCursor(self)
+
+    def commit(self) -> None:
+        self.events.append("commit")
+
+    def rollback(self) -> None:
+        self.events.append("rollback")
+
+    def close(self) -> None:
+        self.events.append("close")
+
+
+def _store(connection: _TraceConnection) -> PgVectorStore:
+    store = PgVectorStore(dsn="offline-test-only")
+    store._open_connection = lambda: connection  # type: ignore[method-assign]
+    return store
+
+
+def _lease(epoch: int = 2) -> WindowLease:
+    return WindowLease(
+        project=PROJECT,
+        session_id_hash=SESSION,
+        owner="worker-1",
+        lease_epoch=epoch,
+        lease_until=LEASE_UNTIL_TEXT,
+        committed_cursor=SourceCursor(
+            source_ordinal=4,
+            redacted_utf8_offset=80,
+            prefix_digest=PREFIX_B,
+        ),
+        prefix_digest=PREFIX_B,
+    )
+
+
+def _lease_row(epoch: int = 3) -> dict[str, Any]:
+    return {
+        "project": PROJECT,
+        "session_id_hash": SESSION,
+        "owner": "worker-1",
+        "lease_epoch": epoch,
+        "lease_until": LEASE_UNTIL_TEXT,
+        "committed_cursor": {
+            "source_ordinal": 4,
+            "redacted_utf8_offset": 80,
+            "prefix_digest": PREFIX_B,
+        },
+        "prefix_digest": PREFIX_B,
+    }
+
+
+def _window() -> _Window:
+    return _Window(window_id=WINDOW, project=PROJECT, session_id_hash=SESSION)
+
+
+def _result(summary: str = "Editor preference") -> _Result:
+    evidence = _Evidence(
+        source_ordinal=4,
+        redacted_utf8_start=10,
+        redacted_utf8_end=46,
+        quote_sha256=QUOTE_C,
+        observed_at="2026-11-28T09:00:00+00:00",
+        timestamp_quality="exact_turn_ts",
+        exact_quote="/private/raw line Bearer leaked-token",
+    )
+    return _Result(
+        operation_id=OPERATION,
+        window_id=WINDOW,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="window",
+        entities=[
+            _Entity(
+                canonical_key="editor:pi",
+                name="Pi",
+                entity_type="tool",
+                summary=summary,
+                evidence=[evidence],
+            )
+        ],
+        facts=[
+            _Fact(
+                fact_id="fact-1",
+                slot_key="editor",
+                subject_key="editor:pi",
+                predicate="uses",
+                object_value="pi",
+                object_entity_key=None,
+                fact_text="Editor uses pi.",
+                slot_cardinality="one",
+                state_change="assert",
+                prior_value_hint=None,
+                asserted_at="2026-11-28T09:00:00+00:00",
+                timestamp_quality="exact_turn_ts",
+                evidence=[evidence],
+            )
+        ],
+    )
+
+
+def _output_fingerprint(window: _Window, result: _Result) -> tuple[str, str]:
+    text = json.dumps(_pi_safe_output(window, result), ensure_ascii=False, separators=(",", ":"))
+    return text, hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _new_cursor(offset: int = 96) -> SourceCursor:
+    return SourceCursor(
+        source_ordinal=5,
+        redacted_utf8_offset=offset,
+        prefix_digest=PREFIX_D,
+    )
+
+
+def test_acquire_uses_epoch_cas_and_refuses_live_foreign_owner():
+    granted_connection = _TraceConnection([([_lease_row(3)], 1)])
+    granted = _store(granted_connection)
+    lease = granted.acquire_pi_session_lease(PROJECT, SESSION, "worker-1", 60)
+
+    assert isinstance(lease, WindowLease)
+    assert StoreWindowLease is WindowLease
+    assert isinstance(lease.committed_cursor, SourceCursor)
+    assert lease.lease_epoch == 3
+    assert lease.lease_until == LEASE_UNTIL_TEXT
+    sql, params = granted_connection.calls[0]
+    assert "ON CONFLICT (project, session_id_hash) DO UPDATE" in sql
+    assert "lease_epoch + 1" in sql
+    assert "lease_until <= clock_timestamp()" in sql
+    assert params[:3] == (PROJECT, SESSION, "worker-1")
+    assert granted_connection.events == ["commit", "close"]
+
+    denied_connection = _TraceConnection([([], 0)])
+    denied = _store(denied_connection)
+    assert denied.acquire_pi_session_lease(PROJECT, SESSION, "worker-2", 60) is None
+    assert "WHERE pi_session_leases.lease_until <= clock_timestamp()" in (
+        denied_connection.calls[0][0]
+    )
+
+
+def test_renew_rejects_stale_epoch_and_rolls_back():
+    connection = _TraceConnection([([], 0)])
+    store = _store(connection)
+
+    with pytest.raises(RuntimeError, match="stale"):
+        store.renew_pi_session_lease(_lease(), 60)
+
+    sql, params = connection.calls[0]
+    assert "lease_epoch = %s" in sql
+    assert "lease_until > clock_timestamp()" in sql
+    assert params == (60, PROJECT, SESSION, "worker-1", 2)
+    assert connection.events == ["rollback", "close"]
+
+
+def test_save_writes_public_safe_output():
+    window, result = _window(), _result()
+    output_text, output_hash = _output_fingerprint(window, result)
+    connection = _TraceConnection(
+        [
+            ([{"lease_epoch": 2}], 1),
+            ([], 0),
+            ([{"output_hash": output_hash}], 1),
+        ]
+    )
+    _store(connection).save_durable_pi_extraction(_lease(), window, result)
+
+    insert_sql, insert_params = connection.calls[1]
+    assert insert_sql.startswith("INSERT INTO pi_extraction_outputs")
+    assert insert_params[5] == output_text
+    saved = json.loads(insert_params[5])
+    evidence = saved["facts"][0]["evidence"][0]
+    assert set(evidence) == EVIDENCE_FIELDS
+    assert "exact_quote" not in json.dumps(saved)
+    assert "/private/" not in json.dumps(saved)
+    assert "Bearer" not in json.dumps(saved)
+    assert connection.events == ["commit", "close"]
+
+
+def test_save_gate_rejects_unsafe_semantics_before_any_sql():
+    connection = _TraceConnection()
+    with pytest.raises(ValueError):
+        _store(connection).save_durable_pi_extraction(
+            _lease(), _window(), _result(summary="path /private/ops is unsafe")
+        )
+    assert connection.calls == []
+    assert connection.events == []
+
+
+def test_save_requires_live_lease_epoch():
+    connection = _TraceConnection([([], 0)])
+    with pytest.raises(RuntimeError, match="stale"):
+        _store(connection).save_durable_pi_extraction(_lease(), _window(), _result())
+    assert len(connection.calls) == 1
+    assert connection.events == ["rollback", "close"]
+
+
+def test_commit_advances_cursor_and_registers_supports_in_one_cas():
+    window, result = _window(), _result()
+    output_text, output_hash = _output_fingerprint(window, result)
+    connection = _TraceConnection(
+        [
+            ([{"lease_epoch": 2}], 1),
+            ([{"output_json": output_text, "output_hash": output_hash}], 1),
+            ([{"operation_id": OPERATION}], 1),
+        ]
+    )
+    store = _store(connection)
+    store.commit_pi_window_operation(
+        _lease(),
+        WINDOW,
+        OPERATION,
+        _new_cursor(),
+        superseded_window_ids=("pi-window-0",),
+    )
+
+    statements = [sql for sql, _ in connection.calls]
+    assert statements[0].startswith("UPDATE pi_session_leases")
+    assert "committed_cursor = %s::jsonb" in statements[0]
+    assert "lease_epoch = %s" in statements[0]
+    assert statements[1].startswith("SELECT output_json")
+    assert statements[2].startswith("INSERT INTO pi_window_operations")
+    assert any(item.startswith("INSERT INTO pi_fact_supports") for item in statements)
+    assert statements[-1].startswith("UPDATE pi_window_operations")
+    assert "'superseded'" in statements[-1]
+    assert connection.events == ["commit", "close"]
+
+    payload = json.dumps([params for _, params in connection.calls])
+    assert "exact_quote" not in payload
+    assert "/private/" not in payload
+    assert pi_support_id(
+        PROJECT,
+        WINDOW,
+        OPERATION,
+        "fact-1",
+        json.loads(output_text)["facts"][0]["evidence"][0],
+    ) in payload
+
+
+def test_commit_rejects_stale_lease_before_any_operation_write():
+    connection = _TraceConnection([([], 0)])
+    with pytest.raises(RuntimeError, match="stale"):
+        _store(connection).commit_pi_window_operation(
+            _lease(), WINDOW, OPERATION, _new_cursor()
+        )
+    assert len(connection.calls) == 1
+    assert not any("pi_window_operations" in sql for sql, _ in connection.calls)
+    assert connection.events == ["rollback", "close"]
+
+
+def test_commit_refuses_missing_durable_output():
+    connection = _TraceConnection([([{"lease_epoch": 2}], 1), ([], 0)])
+    with pytest.raises(RuntimeError, match="durable output is missing"):
+        _store(connection).commit_pi_window_operation(
+            _lease(), WINDOW, OPERATION, _new_cursor()
+        )
+    assert len(connection.calls) == 2
+    assert not any("INSERT INTO pi_window_operations" in sql for sql, _ in connection.calls)
+    assert connection.events == ["rollback", "close"]
+
+
+def test_dispute_excludes_supports_and_never_reports_db_failure_as_success():
+    succeeded = _TraceConnection([([], 2)])
+    correction = _store(succeeded).dispute_pi_supports(
+        PROJECT, "fact-1", ["s-1", "s-2"], "user_correction"
+    )
+    assert correction.startswith("pi-correction:")
+    sql, params = succeeded.calls[0]
+    assert sql.startswith("UPDATE pi_fact_supports")
+    assert "disputed_at = COALESCE(disputed_at, NOW())" in sql
+    assert params[0] == "user_correction" and params[3] == "fact-1"
+    assert succeeded.events == ["commit", "close"]
+
+    failed = _TraceConnection([([], 2)], fail_on="UPDATE pi_fact_supports")
+    with pytest.raises(RuntimeError, match="injected PostgreSQL failure"):
+        _store(failed).dispute_pi_supports(PROJECT, "fact-1", ["s-1", "s-2"], "user_correction")
+    assert failed.events == ["rollback", "close"]
+
+    partial = _TraceConnection([([], 1)])
+    with pytest.raises(RuntimeError, match="did not cover every support"):
+        _store(partial).dispute_pi_supports(PROJECT, "fact-1", ["s-1", "s-2"], "user_correction")
+    assert partial.events == ["rollback", "close"]
+
+
+def test_verify_supports_is_one_batched_fail_closed_query():
+    connection = _TraceConnection([([{"support_id": "s-1"}], 1)])
+    result = _store(connection).verify_committed_pi_supports(
+        PROJECT, [(WINDOW, OPERATION, "s-1"), (WINDOW, OPERATION, "s-2")]
+    )
+    assert result == {"s-1"}
+    assert len(connection.calls) == 1
+    sql, params = connection.calls[0]
+    assert "s.disputed_at IS NULL" in sql
+    assert "o.state = 'committed'" in sql
+    assert "(s.window_id, s.operation_id, s.support_id) IN" in sql
+    assert params == (PROJECT, WINDOW, OPERATION, "s-1", WINDOW, OPERATION, "s-2")
+    assert connection.events == ["rollback", "close"]
+
+    broken = _TraceConnection([], fail_on="SELECT s.support_id")
+    with pytest.raises(RuntimeError, match="injected PostgreSQL failure"):
+        _store(broken).verify_committed_pi_supports(PROJECT, {(WINDOW, OPERATION, "s-1")})
+    assert broken.events == ["rollback", "close"]
+
+
+def test_promotion_requires_committed_operation():
+    connection = _TraceConnection([([], 0)])
+    with pytest.raises(RuntimeError, match="not committed"):
+        _store(connection).mark_pi_operation_promoted(PROJECT, WINDOW, OPERATION)
+    assert connection.events == ["rollback", "close"]
+
+
+def test_lease_row_maps_legacy_prefix_and_cursor_to_canonical_types():
+    row = _lease_row()
+    row["prefix_digest"] = ""
+    row["committed_cursor"] = {
+        "source_ordinal": 4,
+        "redacted_utf8_start": 0,
+        "redacted_utf8_end": 80,
+    }
+    lease = _pi_lease_from_row(row)
+    assert isinstance(lease, WindowLease)
+    assert isinstance(lease.committed_cursor, SourceCursor)
+    assert lease.prefix_digest.startswith("sha256:")
+    assert lease.committed_cursor.redacted_utf8_offset == 80
+    assert lease.lease_until == LEASE_UNTIL_TEXT
+
+
+def test_evidence_ref_is_canonical_without_quote_text():
+    output = _pi_safe_output(_window(), _result())
+    ref = EvidenceRef(**output["facts"][0]["evidence"][0])
+    assert ref.quote_sha256 == QUOTE_C
+    assert "exact_quote" not in json.dumps(output)
+
+
+def test_schema_contains_only_additive_pi_checkpoint_tables():
+    schema = (
+        Path(__file__).resolve().parents[1]
+        / "lib/agent_knowledge/postgres_store/pgvector_schema.sql"
+    ).read_text(encoding="utf-8")
+    for table in (
+        "pi_session_leases",
+        "pi_extraction_outputs",
+        "pi_window_operations",
+        "pi_fact_supports",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in schema
+    assert "exact_quote" not in schema

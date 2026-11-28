@@ -1012,3 +1012,181 @@ def test_public_redaction_output_passes_wire_and_leak_gates():
     assert public_ingress_leak_violations("Bearer ghp_ABCdef0123456789xyzQQ012345")
     assert public_ingress_leak_violations("postgresql://alice:hunter2xyz@db.internal/app")
     assert public_ingress_leak_violations("token: ghp_ABCdef0123456789xyzQQ012345")
+
+
+def _pi_wire(texts=("user fact about alpha", "", "assistant answer"), revision="rev-001") -> dict:
+    from agent_knowledge.couchdb_source import document_model as dm
+
+    digest = dm.PI_SOURCE_PREFIX_SEED
+    byte_offset = 0
+    records: list[dict] = []
+    spans: list[dict] = []
+    turns = compactions = 0
+    for index, text in enumerate(texts):
+        ordinal = index + 2
+        is_compaction = index == 1
+        kind = "compaction_complete" if is_compaction else "turn"
+        role = None if is_compaction else ("user" if index % 2 == 0 else "assistant")
+        turns += int(not is_compaction)
+        compactions += int(is_compaction)
+        raw_hash = dm.sha256_hash(f"raw-{revision}-{ordinal}")
+        digest = dm.sha256_hash(f"{digest}\n{ordinal}\n{kind}\n{raw_hash}")
+        byte_end = byte_offset + len(text.encode("utf-8"))
+        records.append(
+            {
+                "source_ordinal": ordinal,
+                "position": {
+                    "position_kind": "jsonl_bytes",
+                    "raw_byte_start": ordinal * 100,
+                    "raw_byte_end": ordinal * 100 + len(text.encode("utf-8")),
+                    "sqlite_row_key": None,
+                },
+                "kind": kind,
+                "role": role,
+                "observed_at": None if is_compaction else f"2026-11-28T00:00:{ordinal:02d}Z",
+                "timestamp_quality": "missing" if is_compaction else "exact_turn_ts",
+                "redacted_text": text,
+                "summary_context": "compaction notes" if is_compaction else None,
+                "raw_record_sha256": raw_hash,
+                "redacted_record_sha256": dm.sha256_hash(text),
+                "prefix_digest_after": digest,
+                "event_id_hash": None,
+                "parent_id_hash": None,
+            }
+        )
+        spans.append(
+            {
+                "source_ordinal": ordinal,
+                "redacted_utf8_start": byte_offset,
+                "redacted_utf8_end": byte_end,
+            }
+        )
+        byte_offset = byte_end + 1
+    return {
+        "schema_version": dm.PI_SOURCE_WIRE_SCHEMA_VERSION,
+        "provider": "pi-test",
+        "session_id_hash": dm.sha256_hash("pi-live-session"),
+        "source_locator_hash": dm.sha256_hash("/private/pi/live.jsonl"),
+        "source_revision": revision,
+        "records": records,
+        "spans": spans,
+        "attestation": {
+            "provider": "pi-test",
+            "session_id_hash": dm.sha256_hash("pi-live-session"),
+            "source_locator_hash": dm.sha256_hash("/private/pi/live.jsonl"),
+            "source_revision": revision,
+            "scanned_ordinal_start": 2,
+            "scanned_ordinal_end": len(texts) + 2,
+            "total_raw_records": len(texts) + 2,
+            "emitted_turn_records": turns,
+            "emitted_compaction_records": compactions,
+            "intentionally_filtered_records": 2,
+            "corrupt_or_unknown_records": 0,
+            "stream_complete": True,
+            "compaction_events_preserved": True,
+            "redaction_untruncated": True,
+            "prefix_digest": digest,
+            "redaction_version": dm.PI_SOURCE_REDACTION_VERSION,
+        },
+        "extraction_eligible": True,
+    }
+
+
+def _pi_payload(*, tag: str, wire: dict) -> dict:
+    payload = _couchdb_payload(tag=tag, body="pi wire summary")
+    payload["piSourceStream"] = wire
+    return payload
+
+
+def test_pi_wire_live_ingress_imports_source_and_dedupes_replay(tmp_path):
+    import json
+
+    from agent_knowledge.couchdb_source import document_model as dm
+
+    store = IngestStateStore(tmp_path / "ingress.sqlite", canonical_state=True)
+    backend, couchdb_store = _couchdb_backend(store)
+    wire = _pi_wire()
+    payload = _pi_payload(tag="pi-wire-live", wire=wire)
+
+    result = process_payload(payload, store=store, backend=backend, deliver=True)
+    assert result.status == "delivered"
+    chunks = couchdb_store.find_by_session(
+        session_id_hash=wire["session_id_hash"], doc_type=dm.SourceDocType.CONVERSATION_CHUNK
+    )
+    assert len(chunks) == 1
+    assert chunks[0]["body"] == "user fact about alpha\n\nassistant answer"
+    assert not any(
+        key in json.dumps(chunks[0])
+        for key in ("attestation", "records", "spans", "event_id_hash", "raw_record_sha256")
+    )
+    doc_count = len(couchdb_store._docs)
+
+    replay = process_payload(payload, store=store, backend=backend, deliver=True)
+    assert replay.status == "deduplicated"
+    assert len(couchdb_store._docs) == doc_count
+
+
+def test_pi_wire_invalid_contract_is_quarantined_without_source_mutation(tmp_path):
+    store = IngestStateStore(tmp_path / "ingress.sqlite", canonical_state=True)
+    backend, couchdb_store = _couchdb_backend(store)
+    wire = _pi_wire()
+    wire["schema_version"] = "pi_source_stream.v2"
+    payload = _pi_payload(tag="pi-wire-invalid", wire=wire)
+
+    result = process_payload(payload, store=store, backend=backend, deliver=True)
+
+    assert result.status == "quarantined_wire_contract"
+    assert result.delivered is False
+    assert couchdb_store._docs == {}
+    assert store.state_db.get_row(
+        "delivery_jobs", "idempotency_key", payload["idempotencyKey"]
+    ) is None
+
+
+def test_pi_wire_unredacted_is_quarantined_before_source_mutation(tmp_path):
+    store = IngestStateStore(tmp_path / "ingress.sqlite", canonical_state=True)
+    backend, couchdb_store = _couchdb_backend(store)
+    wire = _pi_wire()
+    wire["records"][0]["redacted_text"] = "/Users/example/private/token value"
+    payload = _pi_payload(tag="pi-wire-unredacted", wire=wire)
+
+    result = process_payload(payload, store=store, backend=backend, deliver=True)
+
+    assert result.status == "quarantined_wire_redaction"
+    assert result.delivered is False
+    assert couchdb_store._docs == {}
+
+
+def test_pi_wire_new_content_activates_successor_after_ingress(tmp_path):
+    from agent_knowledge.couchdb_source.source_revision import (
+        activate_source_revision,
+        resolve_active_source_revision,
+    )
+
+    store = IngestStateStore(tmp_path / "ingress.sqlite", canonical_state=True)
+    backend, couchdb_store = _couchdb_backend(store)
+    first_wire = _pi_wire()
+    first = process_payload(
+        _pi_payload(tag="pi-wire-first", wire=first_wire),
+        store=store, backend=backend, deliver=True,
+    )
+    assert first.status == "delivered"
+    session_id_hash = first_wire["session_id_hash"]
+    activate_source_revision(store=couchdb_store, session_id_hash=session_id_hash)
+    predecessor = resolve_active_source_revision(
+        store=couchdb_store, session_id_hash=session_id_hash
+    )
+
+    second_wire = _pi_wire(
+        texts=("new pi turn", "", "new pi answer"), revision="rev-002"
+    )
+    second = process_payload(
+        _pi_payload(tag="pi-wire-successor", wire=second_wire),
+        store=store, backend=backend, deliver=True,
+    )
+    assert second.status == "delivered"
+    successor = resolve_active_source_revision(
+        store=couchdb_store, session_id_hash=session_id_hash
+    )
+    assert successor.source_hash != predecessor.source_hash
+    assert len(successor.conversation_chunks) == 2

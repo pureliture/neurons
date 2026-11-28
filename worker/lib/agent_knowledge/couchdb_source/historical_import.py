@@ -28,14 +28,19 @@ from dataclasses import dataclass, field
 from typing import Callable, Mapping
 
 from .document_model import (
+    PiSourceStreamRejected,
     SourceRedactionLeak,
     active_source_revision_pointer_doc_id,
     build_conversation_chunk_document,
     build_coverage_manifest_document,
+    build_pi_source_stream_documents,
+    build_pi_source_stream_session_document,
     build_source_revision_token,
     build_source_locator_hash,
     build_transcript_session_document,
     coverage_manifest_doc_id,
+    SourceDocType,
+    validate_pi_source_stream,
 )
 from .project_authority import ProjectAuthorityInput, resolve_project
 from .session_memory_materializer import (
@@ -49,7 +54,7 @@ from .source_revision import (
     activate_source_revision,
     resolve_active_source_revision,
 )
-from .source_store import CouchDBSourceStore, SourceStoreConflict
+from .source_store import CouchDBSourceStore, SourceStoreConflict, payload_hash
 from ..session_memory.transcript_chunking import build_transcript_chunks
 from ..session_memory.transcript_model import canonicalize_provider
 from ..session_memory.transcript_parsers import ParsedTranscript, parse_transcript_source
@@ -87,6 +92,7 @@ class ImportStatus:
     ACTIVE_SOURCE_REVISION_BLOCKED = "active_source_revision_blocked"
     ACTIVE_SOURCE_REVISION_UNCERTAIN = "active_source_revision_uncertain"
     SOURCE_STORE_CONFLICT = "source_store_conflict"
+    PI_SOURCE_REJECTED = "pi_source_rejected"
 
 
 @dataclass(frozen=True)
@@ -376,6 +382,343 @@ def import_historical_source(
     )
 
 
+@dataclass(frozen=True)
+class _PiResolution:
+    """Minimal duck-typed resolution for the shared import-result helpers."""
+
+    project: str
+    notes: tuple[str, ...] = ()
+    source: str = "pi_source_stream"
+    ambiguous: bool = False
+    index_mismatch: bool = False
+    eligible_for_retirement: bool = False
+
+
+def import_pi_source_stream(
+    *,
+    wire: Mapping[str, object],
+    project: str,
+    store: CouchDBSourceStore,
+    strict_put_if_absent: bool = False,
+) -> ImportResult:
+    """Receive ``payload.piSourceStream`` and keep the successor CAS contract.
+
+    Invalid wire is rejected before any store access. Reason codes are fixed;
+    no wire value, attestation, or raw transcript body is echoed.
+    """
+    try:
+        stream = validate_pi_source_stream(wire)
+    except PiSourceStreamRejected as exc:
+        return ImportResult(
+            provider="",
+            status=ImportStatus.PI_SOURCE_REJECTED,
+            notes=(exc.reason, "no_source_mutation"),
+        )
+
+    resolution = _PiResolution(project=project)
+    try:
+        session_doc = build_pi_source_stream_session_document(stream=stream, project=project)
+        chunk_docs = build_pi_source_stream_documents(stream=stream, project=project)
+    except PiSourceStreamRejected as exc:
+        return ImportResult(
+            provider=stream.provider,
+            status=ImportStatus.PI_SOURCE_REJECTED,
+            notes=(exc.reason, "no_source_mutation"),
+        )
+
+    source_documents = [session_doc, *chunk_docs]
+    session_id_hash = stream.session_id_hash
+    source_locator_hash = stream.source_locator_hash
+    try:
+        active = _active_revision_after_write(store=store, session_id_hash=session_id_hash)
+    except SourceRevisionResolutionError:
+        return _active_revision_blocked_result(
+            provider=stream.provider,
+            session_id_hash=session_id_hash,
+            resolution=resolution,
+        )
+    if active is not None:
+        return _active_revision_blocked_result(
+            provider=stream.provider,
+            session_id_hash=session_id_hash,
+            resolution=resolution,
+        )
+
+    active_predecessor: ResolvedSourceRevision | None = None
+    source_write_started = False
+    try:
+        for document in source_documents:
+            if strict_put_if_absent or active_predecessor is not None:
+                stored = store.put_if_absent(document)
+            else:
+                stored = store.put(document)
+            source_write_started = source_write_started or stored.outcome != "duplicate"
+            active_predecessor = active_predecessor or _active_revision_after_write(
+                store=store, session_id_hash=session_id_hash
+            )
+        if active_predecessor is not None:
+            _reconcile_successor_after_source_write(
+                store=store,
+                session_id_hash=session_id_hash,
+                predecessor=active_predecessor,
+                source_documents=source_documents,
+                provider=stream.provider,
+                project=resolution.project,
+            )
+            return _imported_result(
+                provider=stream.provider,
+                session_id_hash=session_id_hash,
+                resolution=resolution,
+                conversation_chunk_count=len(chunk_docs),
+                successor_activated=True,
+            )
+
+        # Coverage pins the stored (post-redaction) chunk bodies, not the wire.
+        coverage_doc = build_coverage_manifest_document(
+            session_id_hash=session_id_hash,
+            provider=stream.provider,
+            project=resolution.project,
+            conversation_chunk_count=len(chunk_docs),
+            tool_evidence_bundle_count=0,
+            conversation_content_hashes=[doc["content_hash"] for doc in chunk_docs],
+            tool_evidence_coverage_hashes=[],
+            conversation_revision_tokens=[
+                build_source_revision_token(doc, material_hash_field="content_hash")
+                for doc in chunk_docs
+            ],
+            source_locator_hash=source_locator_hash,
+        )
+        if strict_put_if_absent:
+            store.put_if_absent(coverage_doc)
+        else:
+            store.put(coverage_doc)
+
+        active_predecessor = _active_revision_after_write(
+            store=store, session_id_hash=session_id_hash
+        )
+        if active_predecessor is not None:
+            _reconcile_successor_after_source_write(
+                store=store,
+                session_id_hash=session_id_hash,
+                predecessor=active_predecessor,
+                source_documents=source_documents,
+                provider=stream.provider,
+                project=resolution.project,
+            )
+            return _imported_result(
+                provider=stream.provider,
+                session_id_hash=session_id_hash,
+                resolution=resolution,
+                conversation_chunk_count=len(chunk_docs),
+                successor_activated=True,
+            )
+    except (SourceStoreConflict, SourceRevisionResolutionError) as exc:
+        if strict_put_if_absent and isinstance(exc, SourceStoreConflict):
+            notes = ("existing_source_document_preserved",)
+            if source_write_started:
+                notes = ("source_write_started_before_conflict", *notes)
+            return ImportResult(
+                provider=stream.provider,
+                status=ImportStatus.SOURCE_STORE_CONFLICT,
+                session_id_hash=session_id_hash,
+                project=resolution.project,
+                project_source=resolution.source,
+                project_ambiguous=resolution.ambiguous,
+                notes=notes,
+            )
+        active_predecessor = _active_revision_after_write_or_none(
+            store=store, session_id_hash=session_id_hash
+        )
+        if active_predecessor is not None and not source_write_started:
+            return _active_revision_blocked_result(
+                provider=stream.provider,
+                session_id_hash=session_id_hash,
+                resolution=resolution,
+            )
+        if active_predecessor is not None:
+            try:
+                _reconcile_successor_after_source_write(
+                    store=store,
+                    session_id_hash=session_id_hash,
+                    predecessor=active_predecessor,
+                    source_documents=source_documents,
+                    provider=stream.provider,
+                    project=resolution.project,
+                )
+            except (SourceStoreConflict, SourceRevisionResolutionError):
+                pass
+            else:
+                return _imported_result(
+                    provider=stream.provider,
+                    session_id_hash=session_id_hash,
+                    resolution=resolution,
+                    conversation_chunk_count=len(chunk_docs),
+                    successor_activated=True,
+                )
+        return _active_revision_uncertain_result(
+            provider=stream.provider,
+            session_id_hash=session_id_hash,
+            resolution=resolution,
+        )
+    return _imported_result(
+        provider=stream.provider,
+        session_id_hash=session_id_hash,
+        resolution=resolution,
+        conversation_chunk_count=len(chunk_docs),
+    )
+
+
+def import_pi_source_stream_live(
+    *,
+    wire: Mapping[str, object],
+    project: str,
+    store: CouchDBSourceStore,
+    strict_put_if_absent: bool = True,
+) -> ImportResult:
+    """Live-ingress receive: dedupe an active revision, then import with successor CAS.
+
+    The compatibility writer in :func:`import_pi_source_stream` refuses a
+    pre-existing active pointer. Live ingress instead reports an exact active
+    wire as a no-mutation duplicate and publishes an explicit successor for
+    genuinely new content. Reason codes stay fixed; no wire value is echoed.
+    """
+    try:
+        stream = validate_pi_source_stream(wire)
+    except PiSourceStreamRejected as exc:
+        return ImportResult(
+            provider="",
+            status=ImportStatus.PI_SOURCE_REJECTED,
+            notes=(exc.reason, "no_source_mutation"),
+        )
+
+    resolution = _PiResolution(project=project)
+    session_id_hash = stream.session_id_hash
+    try:
+        active = _active_revision_after_write(store=store, session_id_hash=session_id_hash)
+    except SourceRevisionResolutionError:
+        return _active_revision_blocked_result(
+            provider=stream.provider,
+            session_id_hash=session_id_hash,
+            resolution=resolution,
+        )
+    if active is None:
+        return import_pi_source_stream(
+            wire=wire,
+            project=project,
+            store=store,
+            strict_put_if_absent=strict_put_if_absent,
+        )
+
+    if len(active.sessions) != 1:
+        return _active_revision_blocked_result(
+            provider=stream.provider,
+            session_id_hash=session_id_hash,
+            resolution=resolution,
+        )
+    try:
+        predecessor_origins = frozenset(active_source_origin_document_ids(active))
+    except SourceRevisionResolutionError:
+        return _active_revision_blocked_result(
+            provider=stream.provider,
+            session_id_hash=session_id_hash,
+            resolution=resolution,
+        )
+
+    # The active session pins its identity project. A later ingress envelope
+    # can carry a different per-message routing tag; letting that tag into the
+    # successor source set would mix projects and fail activation's
+    # single-project contract before coverage/projection could converge.
+    project = str(active.sessions[0].get("project") or project)
+    try:
+        session_doc = build_pi_source_stream_session_document(stream=stream, project=project)
+        chunk_docs = build_pi_source_stream_documents(stream=stream, project=project)
+    except PiSourceStreamRejected as exc:
+        return ImportResult(
+            provider=stream.provider,
+            status=ImportStatus.PI_SOURCE_REJECTED,
+            notes=(exc.reason, "no_source_mutation"),
+        )
+    source_documents = [session_doc, *chunk_docs]
+
+    expected_by_id = {str(document["_id"]): document for document in chunk_docs}
+    active_by_id = {str(document["_id"]): document for document in active.conversation_chunks}
+    active_session = active.sessions[0]
+    coverage = store.get(coverage_manifest_doc_id(session_id_hash)) or {}
+    duplicate = (
+        len(expected_by_id) == len(chunk_docs)
+        and bool(expected_by_id)
+        and expected_by_id.keys() <= active_by_id.keys()
+        and str(active_session.get("_id") or "") == str(session_doc["_id"])
+        and str(active_session.get("provider") or "") == stream.provider
+        and str(active_session.get("project") or "") == project
+        and all(
+            payload_hash(active_by_id[document_id]) == payload_hash(document)
+            for document_id, document in expected_by_id.items()
+        )
+        and str(coverage.get("source_hash") or "") == active.source_hash
+        and str(coverage.get("active_source_manifest_id") or "") == str(active.manifest_id or "")
+    )
+    if duplicate:
+        return ImportResult(
+            provider=stream.provider,
+            status=ImportStatus.IMPORTED,
+            session_id_hash=session_id_hash,
+            project=project,
+            project_source=resolution.source,
+            conversation_chunk_count=len(chunk_docs),
+            notes=("pi_source_active_duplicate", "no_source_mutation"),
+        )
+
+    # The active session document is the session identity anchor; newer content
+    # is carried by content-addressed successor chunks. A changed session body
+    # at the predecessor's origin id is not a conflict, while every other
+    # changed source document stays fail-closed.
+    successor_documents: list[dict] = []
+    for document in source_documents:
+        existing = store.get(str(document["_id"]))
+        if existing is not None and payload_hash(existing) != payload_hash(document):
+            if (
+                str(document.get("doc_type") or "") == SourceDocType.TRANSCRIPT_SESSION
+                and str(existing.get("_id") or "") in predecessor_origins
+                and str(existing.get("session_id_hash") or "") == session_id_hash
+            ):
+                continue
+            return ImportResult(
+                provider=stream.provider,
+                status=ImportStatus.SOURCE_STORE_CONFLICT,
+                session_id_hash=session_id_hash,
+                project=project,
+                project_source=resolution.source,
+                notes=("existing_source_document_preserved", "no_source_mutation"),
+            )
+        successor_documents.append(document)
+
+    try:
+        for document in successor_documents:
+            store.put_if_absent(document)
+        _reconcile_successor_after_source_write(
+            store=store,
+            session_id_hash=session_id_hash,
+            predecessor=active,
+            source_documents=successor_documents,
+            provider=stream.provider,
+            project=project,
+        )
+    except (SourceStoreConflict, SourceRevisionResolutionError):
+        return _active_revision_uncertain_result(
+            provider=stream.provider,
+            session_id_hash=session_id_hash,
+            resolution=resolution,
+        )
+    return _imported_result(
+        provider=stream.provider,
+        session_id_hash=session_id_hash,
+        resolution=resolution,
+        conversation_chunk_count=len(chunk_docs),
+        successor_activated=True,
+    )
+
+
 def _active_revision_after_write(
     *,
     store: CouchDBSourceStore,
@@ -577,4 +920,6 @@ __all__ = [
     "ImportResult",
     "import_historical_source",
     "import_historical_sources",
+    "import_pi_source_stream",
+    "import_pi_source_stream_live",
 ]

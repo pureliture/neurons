@@ -4,6 +4,7 @@ import copy
 import math
 import os
 import re
+import inspect
 import sqlite3
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
@@ -62,6 +63,11 @@ from .session_memory.brain_query import (
     run_brain_query_v2,
 )
 from .session_memory.brain_read_model import LegacyLedgerBrainReadModel, PgStewardBrainReadModel, build_semantic_recall
+from .llm_brain_core.graph_first_resolver import (
+    SOURCE_SESSION_GRAPH,
+    is_session_graph_fact,
+    session_graph_fact_card,
+)
 
 
 _SYNTHETIC_CANARY_PROVIDER = "lbrain-temporal-canary"
@@ -2142,6 +2148,95 @@ class KnowledgeSearchService:
         ensure_public_safe(result, "brain_object_explain_authority_overlay")
         return result
 
+    def _session_graph_facts(
+        self,
+        *,
+        brain_id: str,
+        query: str,
+        limit: int,
+        as_of: str = "",
+    ) -> tuple[list[dict[str, Any]], str]:
+        """Read only PG-verified Pi facts; a graph/PG error exposes no candidate."""
+        search = getattr(self.graph_adapter, "search_context", None)
+        if not callable(search):
+            return [], "unavailable"
+        arguments: dict[str, Any] = {
+            "brain_id": brain_id,
+            "query": query,
+            "limit": max(1, min(int(limit), 10)),
+        }
+        if as_of:
+            arguments["as_of"] = as_of
+        try:
+            parameters = inspect.signature(search).parameters
+            accepts_kwargs = any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters.values()
+            )
+            if "include_historical" in parameters or accepts_kwargs:
+                arguments["include_historical"] = False
+        except (TypeError, ValueError):
+            pass
+        try:
+            result = search(**arguments)
+        except Exception:
+            return [], "error"
+        status = str(getattr(result, "status", "unavailable") or "unavailable")
+        if status != "available":
+            return [], "error" if status == "error" else "unavailable"
+        cards: list[dict[str, Any]] = []
+        for episode in getattr(result, "episodes", ()) or ():
+            if not is_session_graph_fact(episode):
+                continue
+            card = session_graph_fact_card(episode, as_of=as_of)
+            if card is not None:
+                cards.append(card)
+        return cards, "verified"
+
+    def _with_session_graph(
+        self,
+        result: dict[str, Any],
+        *,
+        brain_id: str,
+        query: str,
+        limit: int,
+        as_of: str = "",
+    ) -> dict[str, Any]:
+        cards, status = self._session_graph_facts(
+            brain_id=brain_id, query=query, limit=limit, as_of=as_of
+        )
+        facts: list[dict[str, Any]] = []
+        for card in cards:
+            typed = card.get("typed_payload") or {}
+            facts.append(
+                {
+                    "source": SOURCE_SESSION_GRAPH,
+                    "authority_source": card.get("authority_source"),
+                    "memory_id": card.get("memory_id"),
+                    "fact_id": typed.get("fact_id"),
+                    "window_id": typed.get("window_id"),
+                    "operation_id": typed.get("operation_id"),
+                    "fact_text": card.get("summary"),
+                    "subject_key": typed.get("subject_key"),
+                    "predicate": typed.get("predicate"),
+                    "object_value": typed.get("object_value"),
+                    "object_entity_key": typed.get("object_entity_key"),
+                    "currentness": card.get("currentness"),
+                    "asserted_at": typed.get("asserted_at"),
+                    "timestamp_quality": typed.get("timestamp_quality"),
+                    "temporal_conflict": bool(card.get("temporal_conflict")),
+                    "supports": typed.get("supports"),
+                    "disputed_support_ids": typed.get("disputed_support_ids", []),
+                }
+            )
+        ensure_public_safe(facts, "brain.query session_graph")
+        response = dict(result)
+        response["session_graph"] = facts
+        audit = dict(response.get("audit") or {})
+        audit["session_graph_status"] = status
+        response["audit"] = audit
+        return response
+
     def core_brain(self, *, project: str = ""):
         return build_runtime_brain_service(
             project=project,
@@ -2234,9 +2329,15 @@ class KnowledgeSearchService:
                 date_from=date_from,
                 date_to=date_to,
             )
-            return build_temporal_brain_query_response(
+            return self._with_session_graph(
+                build_temporal_brain_query_response(
+                    brain_id=brain_id,
+                    temporal_response=temporal_response,
+                ),
                 brain_id=brain_id,
-                temporal_response=temporal_response,
+                query=query,
+                limit=limit,
+                as_of=as_of,
             )
         read_model = (
             PgStewardBrainReadModel(self.pgvector_store)
@@ -2292,7 +2393,9 @@ class KnowledgeSearchService:
             if semantic_failure_type:
                 audit["native_memory_error_type"] = semantic_failure_type
             result["audit"] = audit
-        return result
+        return self._with_session_graph(
+            result, brain_id=brain_id, query=query, limit=limit, as_of=as_of
+        )
 
     def _brain_query_index_search(self, query: str, brain_id: str) -> list[dict]:
         from .session_memory.brain_query import project_from_brain_id
