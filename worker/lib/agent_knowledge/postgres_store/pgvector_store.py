@@ -27,6 +27,7 @@ from ..llm_brain_core.pi_compact.models import (
     SourceCursor,
     WindowLease,
 )
+from ..llm_brain_core.pi_compact.slicer import GENESIS_CURSOR_PREFIX_DIGEST
 from ..local_embedding.canonical import card_input_v1, compute_input_hash
 from ..model_connectors import (
     DEFAULT_EMBEDDING_DIM,
@@ -5058,7 +5059,7 @@ class PgVectorStore:
                 {
                     "source_ordinal": 0,
                     "redacted_utf8_offset": 0,
-                    "prefix_digest": _PI_EMPTY_PREFIX_DIGEST,
+                    "prefix_digest": GENESIS_CURSOR_PREFIX_DIGEST,
                 }
             )
         )
@@ -5089,7 +5090,7 @@ class PgVectorStore:
                               lease_until, committed_cursor, prefix_digest
                     """,
                     (project, session_id_hash, owner, ttl, initial_cursor,
-                     _PI_EMPTY_PREFIX_DIGEST, ttl),
+                     GENESIS_CURSOR_PREFIX_DIGEST, ttl),
                 )
                 row = cur.fetchone()
         if row is None:
