@@ -34,7 +34,7 @@ COPY --from=pi-node /usr/local/bin/node /usr/local/bin/node
 COPY --from=pi-node /usr/local/bin/npm /usr/local/bin/npm
 COPY --from=pi-node /usr/local/bin/npx /usr/local/bin/npx
 COPY --from=pi-node /usr/local/bin/pi /usr/local/bin/pi
-COPY --from=pi-node /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+COPY --from=pi-node /usr/local/bin/cli-runtime.js /usr/local/bin/cli-runtime.js
 RUN pi --version
 
 # Fixed app identity (1000:1000) matches the unmodified worker image's appuser.
