@@ -212,6 +212,20 @@ def _child_env(passthrough_names: Sequence[str]) -> dict[str, str]:
     return env
 
 
+def _text_from_content_blocks(content: Any) -> str | None:
+    """Join text blocks only; thinking/tool blocks are never read or retained."""
+    if not isinstance(content, list):
+        return None
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, Mapping) or block.get("type") != "text":
+            continue
+        text = block.get("text")
+        if isinstance(text, str):
+            parts.append(text)
+    return "".join(parts) if parts else None
+
+
 def _message_end_text(record: Mapping[str, Any]) -> str | None:
     """Read authoritative final assistant text from a Pi message_end event."""
     message = record.get("message")
@@ -220,16 +234,7 @@ def _message_end_text(record: Mapping[str, Any]) -> str | None:
     content = message.get("content")
     if isinstance(content, str):
         return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if not isinstance(block, Mapping):
-                return None
-            if block.get("type") != "text" or not isinstance(block.get("text"), str):
-                return None
-            parts.append(block["text"])
-        return "".join(parts)
-    return None
+    return _text_from_content_blocks(content)
 
 
 class PiRpcClient:
@@ -340,6 +345,9 @@ class PiRpcClient:
                             event.get("delta"), str
                         ):
                             raise PiRpcError("pi rpc text delta was not text")
+                        event_text = _text_from_content_blocks(event.get("content"))
+                        if event_text is not None:
+                            final_text = event_text
                 elif kind == "response":
                     if record.get("id") != request_id or record.get("command") != "prompt":
                         continue
