@@ -293,7 +293,7 @@ def test_operation_id_is_stable_and_has_no_retry_counter() -> None:
     assert first.operation_id == second.operation_id
 
 
-def test_rpc_client_sends_one_correlated_prompt_with_read_only_tools() -> None:
+def test_rpc_client_sends_one_correlated_prompt_with_no_tools() -> None:
     fake = _FakeProc(_records())
     text, captured = _prompt_with(fake)
     assert text == '{"sessions":[]}'
@@ -302,7 +302,7 @@ def test_rpc_client_sends_one_correlated_prompt_with_read_only_tools() -> None:
     for flag in (
         "--mode",
         "--no-session",
-        "--tools",
+        "--no-tools",
         "--no-extensions",
         "--no-mcp",
         "--no-skills",
@@ -310,8 +310,7 @@ def test_rpc_client_sends_one_correlated_prompt_with_read_only_tools() -> None:
         "--no-approve",
     ):
         assert flag in argv
-    assert argv[argv.index("--tools") + 1] == "read,grep,find,ls"
-    assert "--no-tools" not in argv
+    assert "--tools" not in argv
     assert captured["cwd"] == "/var/empty-pi-cwd"
     assert captured["env"]["HOME"] == "/home/appuser"
     assert captured["env"]["TMPDIR"] == "/tmp/pi-work"
