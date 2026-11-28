@@ -89,6 +89,11 @@ ROOT_MODULE_AREA_MANIFEST: dict[str, frozenset[str]] = {
 
 ROOT_MODULE_AREAS = ROOT_MODULE_AREA_MANIFEST
 
+# Root modules that may be declared in ROOT_MODULE_AREAS before the physical
+# module lands in the flat package. Exempt from the stale-entry check only:
+# classification, CLI re-export, and subpackage guards still apply to them.
+FORWARD_DECLARED_ROOT_MODULES = frozenset({"local_graph_safety"})
+
 OBJECT_SUBPACKAGE_MODULES = frozenset({
     "agent_context_consumer",
     "artifact_preference_evaluator",
@@ -204,7 +209,9 @@ def check_package_depth(package_root: Path | None = None) -> list[str]:
     classified_modules = _classified_modules()
     for module in sorted(actual_modules - classified_modules):
         violations.append(f"llm_brain_core root module {module!r} is unclassified")
-    for module in sorted(classified_modules - actual_modules):
+    for module in sorted(
+        classified_modules - actual_modules - FORWARD_DECLARED_ROOT_MODULES
+    ):
         violations.append(f"llm_brain_core root module manifest entry {module!r} is stale")
 
     cli_modules = {

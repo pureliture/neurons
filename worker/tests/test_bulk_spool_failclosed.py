@@ -69,17 +69,31 @@ def test_broken_json_fails_closed_and_cleans_spool():
 def test_outer_cli_failure_records_allowlisted_reason(monkeypatch, capsys):
     from agent_knowledge.llm_brain_core import bulk_semantic_cli as cli
 
+    projection_calls: list[dict[str, object]] = []
+
     def boom(**kwargs):
+        projection_calls.append(kwargs)
         raise ValueError("synthetic failure")
 
+    # The outer CLI intentionally rejects an invalid trial premise before any
+    # external state is built; satisfy it so the synthetic projection failure
+    # actually traverses the outer classification path.
+    monkeypatch.setenv("NEURON_TRIAL_MODE", "1")
     monkeypatch.setattr(cli, "_build_source_store", lambda **kwargs: object())
     monkeypatch.setattr(cli, "run_couchdb_bulk_semantic_projection", boom)
-    rc = cli.main(["--ledger", ":memory:"])
+    rc = cli.main([
+        "--ledger", ":memory:",
+        "--trial-neo4j-writer",
+        "--full-input-policy-version", "policy-failclosed",
+    ])
     report = json.loads(capsys.readouterr().err)
     assert rc == 1
+    assert len(projection_calls) == 1
+    assert report["error_class"] == "ValueError"
+    assert report["error_reason"] == "source_invalid"
     assert report["failure_reasons"] == {"source_invalid": 1}
+    assert report["raw_paths_printed"] is False
     assert "synthetic failure" not in json.dumps(report)
-
 
 def test_stale_partial_spool_from_dead_worker_is_removed():
     stale = namespace_base(_DOCUMENT_NAMESPACE) / "stale-partial"

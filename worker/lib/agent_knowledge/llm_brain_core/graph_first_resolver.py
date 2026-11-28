@@ -397,20 +397,19 @@ class GraphFirstResolver:
                         "query": request.query,
                         "limit": _CARD_LIMIT,
                     }
-                    if request.as_of:
-                        graph_kwargs["as_of"] = request.as_of
                     try:
                         parameters = inspect.signature(
                             self._graph_adapter.search_context
                         ).parameters
-                        accepts_kwargs = any(
-                            parameter.kind is inspect.Parameter.VAR_KEYWORD
-                            for parameter in parameters.values()
-                        )
-                        if "include_historical" in parameters or accepts_kwargs:
-                            graph_kwargs["include_historical"] = request.include_historical
                     except (TypeError, ValueError):
-                        pass
+                        parameters = {}
+                    # 어댑터가 선언하지 않은 옵션은 **kwargs 래퍼를 통해서도 주입하지 않는다.
+                    # 래퍼가 실제 구현으로 전달할 때 TypeError가 나면 graph lookup 전체가
+                    # unavailable이 되어 권위 있는 graph evidence가 fallback/에러로 사라진다.
+                    if request.as_of and "as_of" in parameters:
+                        graph_kwargs["as_of"] = request.as_of
+                    if "include_historical" in parameters:
+                        graph_kwargs["include_historical"] = request.include_historical
                     graph_result = self._graph_adapter.search_context(**graph_kwargs)
                     graph_status = self._public_graph_status(getattr(graph_result, "status", "unavailable"))
                     shadow_read = self._shadow_read_status(getattr(graph_result, "details", ()))
