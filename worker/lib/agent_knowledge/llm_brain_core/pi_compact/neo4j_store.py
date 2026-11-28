@@ -229,7 +229,7 @@ SET f.slot_key=row.slot_key, f.subject_key=row.subject_key,
 """
 
 _STAGE_FACT_SUPPORTS = """
-UNWIND $supports AS row
+UNWIND $fact_supports AS row
 MERGE (s:PiSupport {project:$project, support_id:row.support_id})
 SET s.window_id=row.window_id, s.operation_id=$operation_id,
     s.fact_id=row.fact_id, s.entity_key='', s.lease_epoch=$lease_epoch,
@@ -245,7 +245,7 @@ MERGE (s)-[:SUPPORTS]->(f)
 """
 
 _STAGE_ENTITY_SUPPORTS = """
-UNWIND $supports AS row
+UNWIND $entity_supports AS row
 MERGE (s:PiSupport {project:$project, support_id:row.support_id})
 SET s.window_id=row.window_id, s.operation_id=$operation_id,
     s.fact_id='', s.entity_key=row.entity_key, s.lease_epoch=$lease_epoch,
