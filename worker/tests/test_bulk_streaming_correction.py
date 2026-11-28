@@ -20,7 +20,6 @@ from agent_knowledge.llm_brain_core.bulk_semantic import (
     BulkSemanticExtractionResult,
     BulkSemanticSessionResult,
     BulkSemanticWriteReport,
-    DeterministicGraphitiSemanticWriter,
     OpenAICompatibleBulkSemanticExtractor,
 )
 from agent_knowledge.session_memory.transcript_model import TranscriptChunk, TranscriptSession
@@ -66,6 +65,16 @@ class _SelectiveWriter:
             projected=len(receipts), entities_written=len(receipts), relations_written=0,
             chunk_receipts=receipts,
         )
+    def close(self) -> None:
+        return None
+
+
+class _WriterMustNotRun:
+    def write_batch(self, inputs, extraction, *, allow_empty_sessions=False):
+        raise AssertionError("writer must not run when source validation fails")
+
+    def close(self) -> None:
+        return None
 
 
 def _seed(store, project, bodies, *, evidence="", secret_marker="", omit_provenance=False):
@@ -108,8 +117,12 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("LLM_BRAIN_BULK_FREE_MODEL_ALLOWLIST", "free-model")
     store = InMemoryCouchDBSourceStore()
     monkeypatch.setattr(cli, "_build_source_store", lambda **kw: store)
+    monkeypatch.setenv("TRIAL_NEO4J_URI", "bolt://synthetic.invalid:7687")
+    monkeypatch.setenv("TRIAL_NEO4J_PASSWORD", "synthetic-password")
+    monkeypatch.setattr(cli, "Neo4jShadowWriter",
+                        lambda uri, user, password: _WriterMustNotRun())
     args = ["--ledger", str(tmp_path / "ledger.db"), "--runtime-dir", str(tmp_path / "runtime"),
-            "--full-input-policy-version", PFX + "v1", "--limit", "1"]
+            "--trial-neo4j-writer", "--full-input-policy-version", PFX + "v1", "--limit", "1"]
     return dict(store=store, args=args, tmp=tmp_path, monkeypatch=monkeypatch)
 
 
@@ -131,8 +144,8 @@ def test_per_chunk_receipts_allow_out_of_order_success_only(env, capsys):
     env["monkeypatch"].setattr(OpenAICompatibleBulkSemanticExtractor, "from_env",
                                classmethod(lambda cls, **kw: extractor))
     # Only back chunk succeeds: prefix-based logic would wrongly mark chunk 0.
-    env["monkeypatch"].setattr(DeterministicGraphitiSemanticWriter, "from_env",
-                               classmethod(lambda cls, **kw: _SelectiveWriter(("-c2",))))
+    env["monkeypatch"].setattr(cli, "Neo4jShadowWriter",
+                               lambda uri, user, password: _SelectiveWriter(("-c2",)))
     rc, report = _run_report(env, capsys)
     assert rc == 0, json.dumps(report, sort_keys=True)
     state = PgChunkState(os.environ["TRIAL_PG_DSN"])

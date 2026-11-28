@@ -12,7 +12,6 @@ from agent_knowledge.model_connectors import (
     DEFAULT_EMBEDDING_PROFILE_ID,
     EmbeddingSpec,
     FunctionRerankerClient,
-    GraphitiCrossEncoderAdapter,
     ModelConnectionConfig,
     ModelConnectorConfigError,
     ModelEndpointSpec,
@@ -23,10 +22,6 @@ from agent_knowledge.model_connectors import (
     resolve_embedding_spec,
     resolve_model_connection_config,
     resolve_reranker_spec,
-)
-from agent_knowledge.model_connectors.embedding_cache import CachedEmbedder
-from agent_knowledge.model_connectors.openai_compatible import (
-    build_openai_compatible_graphiti_components,
 )
 
 
@@ -96,7 +91,6 @@ def test_model_connection_config_preserves_env_precedence_and_omits_secrets():
     config = resolve_model_connection_config(
         {
             "LLM_BRAIN_GRAPH_LLM_PROVIDER": "ollama",
-            "GRAPHITI_LLM_PROVIDER": "should-lose",
             "LLM_BRAIN_LLM_MODEL": "primary-llm",
             "MODEL_NAME": "legacy-llm",
             "LLM_BRAIN_SMALL_LLM_MODEL": "primary-small",
@@ -185,11 +179,6 @@ def test_ollama_embedding_defaults_keep_native_nomic_profile():
 
 
 
-def test_shared_graphiti_cross_encoder_rejects_score_count_mismatch():
-    graphiti = GraphitiCrossEncoderAdapter(FunctionRerankerClient(lambda _q, _texts: [1.0]))
-
-    with pytest.raises(ValueError, match="reranker returned wrong score count"):
-        asyncio.run(graphiti.rank("q", ["a", "b"]))
 
 
 def test_openai_compatible_reranker_client_preserves_duplicate_passage_scores():
@@ -316,87 +305,12 @@ def test_model_policy_denies_gemini_chat_but_allows_embedding_and_gemma_maas():
     policy.validate(ModelEndpointSpec(provider="gemma4-maas", model="gemma"), capability="structured_extraction")
 
 
-def test_openai_compatible_graphiti_components_fail_closed_when_model_missing():
-    config = ModelConnectionConfig(
-        llm=ModelEndpointSpec(provider="openai-compatible", base_url="http://example.test/v1"),
-        embedding=EmbeddingSpec(model="embed", base_url="http://example.test/v1"),
-        reranker=RerankerSpec(provider="openai-compatible", base_url="http://example.test/v1"),
-    )
-
-    with pytest.raises(ModelConnectorConfigError, match="LLM_BRAIN_LLM_MODEL"):
-        build_openai_compatible_graphiti_components(config)
-
-
-def test_openai_compatible_graphiti_components_fail_closed_when_embedding_missing():
-    config = ModelConnectionConfig(
-        llm=ModelEndpointSpec(
-            provider="openai-compatible",
-            model="llm",
-            base_url="http://example.test/v1",
-        ),
-        embedding=EmbeddingSpec(base_url="http://example.test/v1"),
-        reranker=RerankerSpec(
-            provider="openai-compatible",
-            model="llm",
-            base_url="http://example.test/v1",
-        ),
-    )
-
-    with pytest.raises(ModelConnectorConfigError, match="LLM_BRAIN_EMBEDDING_MODEL"):
-        build_openai_compatible_graphiti_components(config)
-
-
-def test_openai_compatible_graphiti_components_validate_embedding_provider_independently():
-    config = ModelConnectionConfig(
-        llm=ModelEndpointSpec(
-            provider="ollama",
-            model="llm",
-            base_url="http://llm.test/v1",
-        ),
-        embedding=EmbeddingSpec(
-            provider="openai-compatible",
-            base_url="http://embed.test/v1",
-        ),
-        reranker=RerankerSpec(
-            provider="ollama",
-            model="llm",
-            base_url="http://llm.test/v1",
-        ),
-    )
-
-    with pytest.raises(ModelConnectorConfigError, match="LLM_BRAIN_EMBEDDING_MODEL"):
-        build_openai_compatible_graphiti_components(config)
-
-
-def test_openai_compatible_graphiti_components_fail_closed_for_unknown_provider():
-    config = ModelConnectionConfig(
-        llm=ModelEndpointSpec(provider="typo-provider", model="llm", base_url="http://example.test/v1"),
-        embedding=EmbeddingSpec(model="embed", base_url="http://example.test/v1"),
-        reranker=RerankerSpec(provider="typo-provider", model="llm", base_url="http://example.test/v1"),
-    )
-
-    with pytest.raises((ModelConnectorConfigError, PolicyViolation)):
-        build_openai_compatible_graphiti_components(config)
-
-
-def test_openai_compatible_graphiti_components_use_shared_cross_encoder_adapter():
-    config = ModelConnectionConfig(
-        llm=ModelEndpointSpec(provider="ollama", model="llm", base_url="http://localhost:11434/v1"),
-        embedding=EmbeddingSpec(model="embed", base_url="http://localhost:11434/v1"),
-        reranker=RerankerSpec(provider="ollama", model="llm", base_url="http://localhost:11434/v1"),
-    )
-
-    _llm_client, embedder, cross_encoder = build_openai_compatible_graphiti_components(config)
-
-    assert isinstance(cross_encoder, GraphitiCrossEncoderAdapter)
-    assert isinstance(embedder, CachedEmbedder)
-    assert embedder.config.embedding_dim == config.embedding.dim
 
 
 def test_importing_model_connectors_does_not_load_heavy_llm_brain_core():
     code = (
         "import sys; import agent_knowledge.model_connectors as _m; "
-        "leaked = sorted(k for k in sys.modules if 'llm_brain_core' in k or 'graphiti_core' in k); "
+        "leaked = sorted(k for k in sys.modules if 'llm_brain_core' in k); "
         "assert not leaked, leaked"
     )
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)

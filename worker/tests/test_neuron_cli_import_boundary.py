@@ -57,6 +57,8 @@ def test_lazy_command_handlers_import_their_targets_only_when_dispatched(monkeyp
         "couchdb-graph-bulk-semantic": (".llm_brain_core.bulk_semantic_cli", "main"),
         "couchdb-bulk-semantic-trigger": (".llm_brain_core.bulk_semantic_trigger_cli", "main"),
         "couchdb-graph-status": (".llm_brain_core.graph_projection_status_cli", "main"),
+        "graph-fact-correct": (".llm_brain_core.pi_compact.correction_cli", "main"),
+        "pi-pilot": (".llm_brain_core.pi_compact.pilot_runner", "main"),
         "couchdb-projection-invalidation-canary": (".rag_ingress.projection_invalidation_canary", "main"),
         "couchdb-temporal-revision-rebuild": (".rag_ingress.temporal_revision_rebuild", "main"),
         "local-embedding": (".local_embedding.cli", "main"),

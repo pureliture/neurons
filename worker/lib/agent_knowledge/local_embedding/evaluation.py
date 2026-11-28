@@ -17,8 +17,6 @@ from dataclasses import asdict, dataclass
 import math
 from typing import Any, Callable, Sequence
 
-from graphiti_core.local_profile import format_graph_node_embedding_input
-
 from .canonical import (
     aggregate_chunk_vectors_v1,
     card_input_v1,
@@ -731,8 +729,8 @@ def run_sanitized_quality_evaluation(
     entity_false_merges = 0
     entity_false_splits = 0
     for pair in entity_pairs:
-        left_input = format_graph_node_embedding_input(pair.left_name)
-        right_input = format_graph_node_embedding_input(pair.right_name)
+        left_input = pair.left_name
+        right_input = pair.right_name
         left_vec = _embed_canonical_text(left_input, raw_chunk_embedder)
         right_vec = _embed_canonical_text(right_input, raw_chunk_embedder)
         predicted_merge = _should_merge_entity_pair(pair, left_vec, right_vec)

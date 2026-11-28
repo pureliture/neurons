@@ -17,7 +17,6 @@ from agent_knowledge.llm_brain_core.bulk_semantic import (
     BulkRequestLimitExceeded,
     BulkSemanticSessionInput,
     OpenAICompatibleBulkSemanticExtractor,
-    OpenAICompatibleEmbeddingBatcher,
     _urllib_post,
     _urllib_post_no_redirects,
 )
@@ -330,10 +329,6 @@ def test_full_input_cli_wires_no_redirect_while_legacy_consumers_keep_default(mo
     assert full_input_extractor._disallow_redirects is True
     assert full_input_extractor._post_fn is _urllib_post_no_redirects
 
-    batcher = OpenAICompatibleEmbeddingBatcher(
-        base_url="http://127.0.0.1:8080/v1", model="text-embedding-synthetic"
-    )
-    assert batcher._post_fn is _urllib_post
 
     recorded_stream: list[tuple[dict[str, object], OpenAICompatibleBulkSemanticExtractor]] = []
     real_from_env = OpenAICompatibleBulkSemanticExtractor.from_env
@@ -393,14 +388,13 @@ def test_full_input_cli_wires_no_redirect_while_legacy_consumers_keep_default(mo
         "_select_sessions_bounded",
         lambda *a, **kw: type("_Sel", (), {"sessions": [], "source_count": 0, "eligible_count": 0})(),
     )
-    monkeypatch.setattr(cli.DeterministicGraphitiSemanticWriter, "from_env", classmethod(lambda cls: _FakeWriter()))
     legacy_report = cli.run_couchdb_bulk_semantic_projection(
         ledger_path=tmp_path / "legacy.db",
         source_store=object(),
         limit=0,
         runtime_dir=tmp_path / "rt-legacy",
         extractor=None,
-        writer=None,
+        writer=_FakeWriter(),
         full_input_policy_version="",
     )
     assert legacy_report["status"] == "ok"
@@ -417,7 +411,7 @@ def test_full_input_cli_wires_no_redirect_while_legacy_consumers_keep_default(mo
         limit=0,
         runtime_dir=tmp_path / "rt-full",
         extractor=None,
-        writer=None,
+        writer=_FakeWriter(),
         full_input_policy_version="policy-nonstream-v1",
     )
     assert full_report["status"] == "ok"

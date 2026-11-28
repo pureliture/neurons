@@ -19,7 +19,6 @@ from agent_knowledge.llm_brain_core.bulk_semantic import (
     BulkSemanticExtractionResult,
     BulkSemanticSessionResult,
     BulkSemanticWriteReport,
-    DeterministicGraphitiSemanticWriter,
     OpenAICompatibleBulkSemanticExtractor,
 )
 from agent_knowledge.llm_brain_core.bulk_stream_runner import run_streamed_full_input
@@ -70,6 +69,7 @@ class _Extractor:
 
 class _CapturingWriter:
     def __init__(self):
+        self.closes = 0
         self.payloads = []
 
     def write_batch(self, inputs, extraction, *, allow_empty_sessions=False):
@@ -78,11 +78,15 @@ class _CapturingWriter:
             projected=len(inputs), entities_written=len(inputs), relations_written=0,
             chunk_receipts={item.session_key: "receipt:" + item.session_key for item in inputs},
         )
+    def close(self) -> None:
+        self.closes += 1
 
 
 def test_cli_full_input_payload_has_token_and_shadow_group(tmp_path, monkeypatch):
     monkeypatch.setenv("NEURON_TRIAL_MODE", "1")
     monkeypatch.setenv("LLM_BRAIN_BULK_FREE_MODEL_ALLOWLIST", "free-model")
+    monkeypatch.setenv("TRIAL_NEO4J_URI", "bolt://synthetic.invalid:7687")
+    monkeypatch.setenv("TRIAL_NEO4J_PASSWORD", "synthetic-password")
     store = InMemoryCouchDBSourceStore()
     project = PFX + "cli"
     _seed(store, project)
@@ -90,16 +94,17 @@ def test_cli_full_input_payload_has_token_and_shadow_group(tmp_path, monkeypatch
     monkeypatch.setattr(OpenAICompatibleBulkSemanticExtractor, "from_env",
                         classmethod(lambda cls, **kw: _Extractor()))
     writer = _CapturingWriter()
-    monkeypatch.setattr(DeterministicGraphitiSemanticWriter, "from_env",
-                        classmethod(lambda cls, **kw: writer))
+    monkeypatch.setattr(cli, "Neo4jShadowWriter", lambda uri, user, password: writer)
     rc = cli.main(["--ledger", str(tmp_path / "ledger.db"),
                    "--runtime-dir", str(tmp_path / "rt"),
+                   "--trial-neo4j-writer",
                    "--full-input-policy-version", PFX + "v1", "--limit", "1"])
     assert rc == 0
     assert writer.payloads
     assert all(int(p.get("fence_token") or 0) > 0 for p in writer.payloads)
     assert all(str(p.get("graph_group_id") or "").startswith("shadow_")
                for p in writer.payloads)
+    assert writer.closes == 1
 
 
 @pytest.mark.skipif(not os.environ.get("TRIAL_NEO4J_URI"), reason="no isolated Neo4j")

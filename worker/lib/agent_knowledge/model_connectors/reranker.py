@@ -21,7 +21,7 @@ class RerankerClient(Protocol):
         """Return scores aligned with ``texts``."""
 
     async def ascore(self, query: str, texts: list[str]) -> list[float]:
-        """Async version for event-loop based consumers such as Graphiti."""
+        """Async version for event-loop based consumers."""
 
 
 class FunctionRerankerClient:
@@ -156,20 +156,6 @@ class OpenAICompatibleRerankerClient:
         return _score_from_response(response)
 
 
-class GraphitiCrossEncoderAdapter:
-    """Graphiti cross_encoder facade over the shared RerankerClient."""
-
-    def __init__(self, reranker: RerankerClient) -> None:
-        self._reranker = reranker
-
-    async def rank(self, query: str, passages: list[str]) -> list[tuple[str, float]]:
-        scores = await self._reranker.ascore(str(query or ""), list(passages))
-        _require_score_count(scores, passages)
-        ranked = [(passage, float(score)) for passage, score in zip(passages, scores, strict=True)]
-        ranked.sort(reverse=True, key=lambda item: item[1])
-        return ranked
-
-
 class CandidateReranker:
     """Reorders dictionary candidates with a shared RerankerClient."""
 
@@ -284,7 +270,6 @@ def _top_logprobs(choice: Any) -> list[Any]:
 __all__ = [
     "CandidateReranker",
     "FunctionRerankerClient",
-    "GraphitiCrossEncoderAdapter",
     "OpenAICompatibleRerankerClient",
     "RankFn",
     "RerankerClient",

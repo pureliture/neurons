@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextvars
 import hashlib
+import inspect
 import json
 import os
 import sys
@@ -53,6 +54,11 @@ _NON_CARD_ENTITY_TYPES = frozenset({"Session", "SourceRef", "LocalEvidenceEdge"}
 # session_memory는 다른 에이전트 세션에서 만들어진 session_memory_chunks 행이다.
 SOURCE_GRAPH_CARD = "graph_card"
 SOURCE_SESSION_MEMORY = "session_memory"
+
+# Pi 세션 그래프는 derived lane이다. PG 승인 카드(source=graph_card)로 승격하지 않는다.
+SOURCE_SESSION_GRAPH = "session_graph"
+_DERIVED_AUTHORITY_SOURCE = "derived_session_graph"
+_DERIVED_ENTITY_TYPES = frozenset({"PiFact"})
 # Reciprocal rank fusion 상수. 두 lane의 1위가 동점이면 graph/권위 card가 먼저 온다.
 _RRF_K = 60
 _SESSION_CHUNK_MIN_SIMILARITY = 0.45
@@ -386,10 +392,34 @@ class GraphFirstResolver:
                 graph_status = "unavailable"
             else:
                 try:
-                    graph_result = self._graph_adapter.search_context(
-                        brain_id=f"/project/{request.project}", query=request.query, limit=_CARD_LIMIT,
-                        **({"as_of": request.as_of} if request.as_of else {}),
+                    graph_kwargs: dict[str, Any] = {
+                        "brain_id": f"/project/{request.project}",
+                        "query": request.query,
+                        "limit": _CARD_LIMIT,
+                    }
+                    # 인스턴스에 덮어쓴 래퍼는 실제 어댑터 계약을 감춘다. 클래스
+                    # 시그니처를 먼저 보고, 실패하면 인스턴스 시그니처로 폴백한다.
+                    parameters: Mapping[str, inspect.Parameter] = {}
+                    for candidate in (
+                        getattr(type(self._graph_adapter), "search_context", None),
+                        getattr(self._graph_adapter, "search_context", None),
+                    ):
+                        if candidate is None:
+                            continue
+                        try:
+                            parameters = inspect.signature(candidate).parameters
+                        except (TypeError, ValueError):
+                            continue
+                        break
+                    accepts_kwargs = any(
+                        parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters.values()
                     )
+                    if request.as_of and ("as_of" in parameters or accepts_kwargs):
+                        graph_kwargs["as_of"] = request.as_of
+                    if "include_historical" in parameters or accepts_kwargs:
+                        graph_kwargs["include_historical"] = request.include_historical
+                    graph_result = self._graph_adapter.search_context(**graph_kwargs)
                     graph_status = self._public_graph_status(getattr(graph_result, "status", "unavailable"))
                     shadow_read = self._shadow_read_status(getattr(graph_result, "details", ()))
                 except Exception:
@@ -428,6 +458,11 @@ class GraphFirstResolver:
         graph_cards, join_status = self._join_graph_candidates(
             request, tuple(getattr(graph_result, "episodes", ()) or ())
         )
+        graph_path = (
+            "session_graph"
+            if graph_cards and all(card.get("source") == SOURCE_SESSION_GRAPH for card in graph_cards)
+            else "graph_neo4j"
+        )
         if graph_cards is None:
             return self._error_payload(request, error_code="authority_store_unavailable")
         if unprojected:
@@ -437,7 +472,7 @@ class GraphFirstResolver:
                 cards, merged, lexical_count = self._merge_session_memory(
                     request, cards, prefetched_chunk_cards=prefetched_chunk_cards
                 )
-                retrieval_path = "graph_neo4j" if graph_cards else "pgvector_fallback"
+                retrieval_path = graph_path if graph_cards else "pgvector_fallback"
                 return self._serialize(
                     request,
                     cards,
@@ -461,7 +496,7 @@ class GraphFirstResolver:
                     request,
                     cards,
                     metadata=self._metadata(
-                        retrieval_path="graph_neo4j",
+                        retrieval_path=graph_path,
                         graph_status="projection_lag",
                         authority_join_status=join_status,
                         fallback_used=fallback_used,
@@ -536,7 +571,7 @@ class GraphFirstResolver:
             request,
             cards,
             metadata=self._metadata(
-                retrieval_path="graph_neo4j",
+                retrieval_path=graph_path,
                 graph_status="available",
                 authority_join_status=join_status,
                 fallback_used=False,
@@ -555,9 +590,15 @@ class GraphFirstResolver:
         keys: list[tuple[str, str] | None] = []
         ids: list[str] = []
         saw_missing = False
+        derived_cards: list[dict[str, Any]] = []
         instant = _parse_temporal_instant(request.as_of) or datetime.now(timezone.utc)
         graph_temporal_by_id: dict[str, dict[str, Any]] = {}
         for episode in episodes:
+            if is_session_graph_fact(episode):
+                derived = session_graph_fact_card(episode, as_of=request.as_of)
+                if derived is not None:
+                    derived_cards.append(derived)
+                continue
             payload = getattr(episode, "payload", None)
             payload = payload if isinstance(payload, Mapping) else {}
             entity_type = str(getattr(episode, "entity_type", "") or "")
@@ -631,7 +672,7 @@ class GraphFirstResolver:
                     }
 
         if not ids:
-            return [], "unavailable" if saw_missing else "verified"
+            return derived_cards, "unavailable" if saw_missing else "verified"
         try:
             authorized = self._store.list_authorized_cards(
                 project=request.project,
@@ -686,13 +727,13 @@ class GraphFirstResolver:
             # A partial canonical join must remain observable: returning some
             # verified cards does not erase a missing or changed graph key.
             if saw_mismatch:
-                return result, "mismatch"
+                return [*result, *derived_cards], "mismatch"
             if saw_missing:
-                return result, "unavailable"
-            return result, "verified"
+                return [*result, *derived_cards], "unavailable"
+            return [*result, *derived_cards], "verified"
         if saw_mismatch:
-            return [], "mismatch"
-        return [], "unavailable" if saw_missing else "verified"
+            return derived_cards, "mismatch"
+        return derived_cards, "unavailable" if saw_missing else "verified"
 
     def _resolve_fallback(
         self,
@@ -1451,6 +1492,9 @@ class GraphFirstResolver:
             SOURCE_GRAPH_CARD: sum(1 for item in items if item.get("source") == SOURCE_GRAPH_CARD),
             SOURCE_SESSION_MEMORY: sum(1 for item in items if item.get("source") == SOURCE_SESSION_MEMORY),
         }
+        derived_count = sum(1 for item in items if item.get("source") == SOURCE_SESSION_GRAPH)
+        if derived_count:
+            sources[SOURCE_SESSION_GRAPH] = derived_count
         payload: dict[str, Any] = {
             "schema_version": "lbrain_slim_context.v1",
             "project": request.project,
@@ -1598,6 +1642,132 @@ class GraphFirstResolver:
             raise ValueError("cursor does not match this request or candidates")
         return decoded
 
+
+def is_session_graph_fact(episode: Any) -> bool:
+    """Identify a Pi fact episode whose supports passed the adapter's PG gate."""
+    payload = getattr(episode, "payload", None)
+    if not isinstance(payload, Mapping):
+        return False
+    return (
+        str(getattr(episode, "entity_type", "") or "") in _DERIVED_ENTITY_TYPES
+        and str(payload.get("source") or "") == SOURCE_SESSION_GRAPH
+        and str(payload.get("authority_source") or "") == _DERIVED_AUTHORITY_SOURCE
+    )
+
+
+def _derived_text(value: Any, *, limit: int = 256) -> str:
+    return public_safe_text(str(value) if value is not None else "", max_chars=limit)
+
+
+def _session_graph_supports(payload: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Copy only opaque support locators; exact quotes never enter a public item."""
+    raw = payload.get("supports")
+    if not isinstance(raw, (list, tuple)):
+        return [], []
+    accepted: list[dict[str, Any]] = []
+    disputed: list[str] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        support_id = str(item.get("support_id") or "")
+        if not support_id:
+            continue
+        status = str(
+            item.get("dispute_status") or item.get("verification_status") or "verified_active"
+        ).strip().lower()
+        if status in {"disputed", "dispute", "inactive", "revoked"}:
+            disputed.append(_derived_text(support_id, limit=128))
+            continue
+        entry: dict[str, Any] = {
+            "support_id": _derived_text(support_id, limit=128),
+            "dispute_status": "verified_active",
+        }
+        for field in ("source_ordinal", "redacted_utf8_start", "redacted_utf8_end"):
+            value = item.get(field)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                entry[field] = value
+        for field in ("quote_sha256", "observed_at", "timestamp_quality"):
+            value = item.get(field)
+            if value is not None:
+                entry[field] = _derived_text(value, limit=128)
+        accepted.append(entry)
+    return accepted, disputed
+
+
+def session_graph_fact_card(episode: Any, *, as_of: str = "") -> dict[str, Any] | None:
+    """Map one gated PiFact episode to a derived item, never to an authority card."""
+    payload = getattr(episode, "payload", None)
+    if not isinstance(payload, Mapping) or not is_session_graph_fact(episode):
+        return None
+    fact_id = str(payload.get("fact_id") or "").strip()
+    window_id = str(payload.get("window_id") or "").strip()
+    operation_id = str(payload.get("operation_id") or "").strip()
+    fact_text = str(payload.get("fact_text") or "").strip()
+    content_hash = str(getattr(episode, "content_hash", "") or "")
+    if not fact_id or not window_id or not operation_id or not fact_text:
+        return None
+    if not content_hash.startswith("sha256:"):
+        return None
+    quality = str(payload.get("timestamp_quality") or "missing").strip().lower()
+    if quality not in {"exact_turn_ts", "missing"}:
+        return None
+    raw_currentness = str(payload.get("currentness") or "").strip().lower()
+    conflict = bool(payload.get("temporal_conflict"))
+    if raw_currentness == "history":
+        currentness = "superseded"
+    elif raw_currentness in {"conflict", "conflicted"}:
+        currentness, conflict = "conflicted", True
+    elif raw_currentness in {"current", "duplicate"}:
+        currentness = "current"
+    else:
+        return None
+    asserted_at = payload.get("asserted_at")
+    asserted_at = "" if quality == "missing" or not asserted_at else _derived_text(asserted_at, limit=64)
+    if as_of:
+        as_of_dt = _parse_temporal_instant(as_of)
+        asserted_dt = _parse_temporal_instant(asserted_at)
+        if as_of_dt is not None and asserted_dt is not None and asserted_dt > as_of_dt:
+            return None
+    supports, disputed = _session_graph_supports(payload)
+    if not supports:
+        return None
+    typed: dict[str, Any] = {
+        "fact_id": _derived_text(fact_id, limit=128),
+        "window_id": _derived_text(window_id, limit=128),
+        "operation_id": _derived_text(operation_id, limit=128),
+        "subject_key": _derived_text(payload.get("subject_key"), limit=256),
+        "slot_key": _derived_text(payload.get("slot_key"), limit=256),
+        "predicate": _derived_text(payload.get("predicate"), limit=256),
+        "object_value": _derived_text(payload.get("object_value"), limit=4096),
+        "object_entity_key": _derived_text(payload.get("object_entity_key"), limit=256),
+        "asserted_at": asserted_at,
+        "timestamp_quality": quality,
+        "graph_currentness": raw_currentness,
+        "supports": supports,
+    }
+    if disputed:
+        typed["disputed_support_ids"] = disputed
+    card: dict[str, Any] = {
+        "memory_id": "pi_fact:" + _derived_text(fact_id, limit=120),
+        "card_type": "session_fact",
+        "title": _derived_text(f"{typed['subject_key']} {typed['predicate']}".strip(), limit=200),
+        "summary": _derived_text(fact_text, limit=4096),
+        "currentness": currentness,
+        "content_hash": content_hash,
+        "source": SOURCE_SESSION_GRAPH,
+        "authority_source": _DERIVED_AUTHORITY_SOURCE,
+        "valid_from": asserted_at,
+        "valid_to": "",
+        "lifecycle_status": "derived",
+        "typed_payload": typed,
+    }
+    if conflict:
+        card["temporal_conflict"] = True
+    superseded_by = payload.get("superseded_by")
+    if isinstance(superseded_by, str) and superseded_by:
+        card["superseded_by"] = [_derived_text(superseded_by, limit=128)]
+    ensure_public_safe(card, "PiFact derived item")
+    return card
 
 def _parse_temporal_instant(value: Any) -> datetime | None:
     if value is None:

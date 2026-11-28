@@ -1,22 +1,18 @@
 """실제 PostgreSQL과 공개 MCP dispatch 사이의 Graph-first 수직 검증."""
 
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from types import SimpleNamespace
 import uuid
 
 import pytest
 
 from agent_knowledge.knowledge_search_service import KnowledgeSearchService, DisabledRetiredIndexBridgeClient
 from agent_knowledge.ledger import Ledger
-from agent_knowledge.llm_brain_core.models import GraphMemoryResult, OntologyEpisode
-from agent_knowledge.llm_brain_core.graphiti_adapter import GraphitiNeo4jGraphMemoryAdapter, _AsyncLoopRunner
 from agent_knowledge.mcp_jsonrpc import handle_jsonrpc_message
 from agent_knowledge.mcp_payload import tool_result_bytes
 import agent_knowledge.llm_brain_core.graph_first_resolver as resolver_module
-from agent_knowledge.postgres_store.pgvector_store import MemoryCard, PgVectorStore, make_dummy_vector
+from agent_knowledge.postgres_store.pgvector_store import MemoryCard, PgVectorStore
 
 PG_DSN = os.environ.get("LBRAIN_TEST_PG_DSN", "")
 pytestmark = pytest.mark.skipif(not PG_DSN, reason="전용 PostgreSQL integration DSN 필요")

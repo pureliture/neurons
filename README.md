@@ -67,7 +67,7 @@ Owned here:
 - `ledger.py`, transcript ingest worker, replay/reconcile/backfill server state
 - CouchDB transcript source plane and session/project-memory build/read surfaces
 - brain query, MemoryCard, native-memory mirror/sync/reconcile
-- Graphiti/Neo4j derived graph index and the Graph-first target read plane
+- Neo4j derived graph index and the Graph-first target read plane
   (public cutover status is recorded below)
 - 사용자 MCP surface: `mcp-stdio`와 기본 `mcp-http`는
   `brain.resolve`, `memory_candidate_create`만 노출한다.
@@ -132,7 +132,7 @@ Public/private split:
 | **CouchDB transcript pipeline** | redacted transcript source(6 doc family) → builder → recall projection | neurons (worker) | 🟢 live |
 | **Session/project-memory** | session-memory build + RetiredIndexBridge recall projection | neurons (worker) | 🟢 live (project-memory는 deferred view) |
 | **Brain query · MemoryCard** | ledger의 accepted card를 canonical로 read; MCP read surface | neurons (worker) | 🟢 live (read-only) |
-| **Graph-memory** | Graphiti/Neo4j 파생 인덱스; 목표 조회는 Graph-first | neurons (worker) | 🟡 cold projection configured · public cutover pending |
+| **Graph-memory** | Neo4j 파생 인덱스; 목표 조회는 Graph-first | neurons (worker) | 🟡 cold projection configured · public cutover pending |
 | **GC safety lane** | fail-closed GC/quarantine/repair planner | neurons (worker) | 🟡 dry-run 기본 · approval-gated |
 | **neuron-knowledge / MCP** | server-owned command router + read-only MCP stdio | neurons (worker) | 🟢 live |
 
@@ -152,7 +152,7 @@ read/resolve · legacy MCP stdio 10 tools(ledger read-only) · boundary guard.
 #### 🟡 / ⚫ gate 뒤
 
 live queue consume(별도 compose project) · `INGRESS_DELIVERY_BACKEND=couchdb`(유일한 sink) ·
-ledger **PostgreSQL**(`NEURON_LEDGER_PG_DSN`) · **Graphiti/Neo4j cold projection**
+ledger **PostgreSQL**(`NEURON_LEDGER_PG_DSN`) · **Neo4j cold projection**
 (`llm-brain-core`) · Graph-first public route/PG authority join(cutover pending) ·
 live write/GC(`--execute` + approval JSON + API key).
 
@@ -467,7 +467,7 @@ builder cron이 per-session **session-memory**를 materialize한다
 ## 🧠 Brain query · MemoryCard · recall
 
 > 현재 호환 read path는 **local ledger의 accepted/current MemoryCard**를 반환한다.
-> rationalization target에서는 PostgreSQL authority를 확인한 Graphiti/Neo4j 후보가
+> rationalization target에서는 PostgreSQL authority를 확인한 Neo4j 후보가
 > Graph-first가 되며, 그 cutover 전까지는 아래 legacy 경로를 운영 완료로 해석하지 않는다.
 
 - `brain.query` · `brain.resolve` + `BrainReadService`의 ContextPack tool이 ledger에서 카드를 서빙한다.
@@ -500,7 +500,7 @@ memory_candidate_create
 
 `brain.resolve`는 같은 호스트의 여러 에이전트가 프로젝트별로 공유하는 **공용 뇌 read 경로**다.
 
-- `query`가 있으면 기본 `mode=query`다. Graphiti/Neo4j 후보를 PostgreSQL 권위(승인 card의
+- `query`가 있으면 기본 `mode=query`다. Neo4j 후보를 PostgreSQL 권위(승인 card의
   `content_hash` join)로 검증한 뒤, 다른 에이전트 세션에서 만들어진 `session_memory_chunks`
   결과를 **항상** rank fusion으로 병합하고 중복을 제거한다(chunk끼리는 `content_hash`,
   card↔chunk는 `content_hash` 일치 또는 본문 정규화 sha256 일치 시 권위 card만 남김).
@@ -530,13 +530,12 @@ memory_candidate_create
 
 <div align="center">
 <img src="https://img.shields.io/badge/🟡_CUTOVER_PENDING-Graph--first-64748b?style=for-the-badge" alt="Graph-first cutover pending" />
-<img src="https://img.shields.io/badge/graphiti--core-0.30.1-8b5cf6?style=for-the-badge" alt="graphiti" />
 <img src="https://img.shields.io/badge/neo4j-driver_6.2.0-018BFF?style=for-the-badge&logo=neo4j&logoColor=white" alt="neo4j" />
 </div>
 
 <br/>
 
-> Graphiti/Neo4j 기반 **파생 knowledge-graph 인덱스**다. `authority='derived_index'` —
+> Neo4j 기반 **파생 knowledge-graph 인덱스**다. `authority='derived_index'` —
 > **절대 권위가 아니다.** PostgreSQL authority 위에 놓인 Graph-first 조회 후보 색인이며,
 > public router와 authority join이 연결되기 전까지는 target architecture로 표시한다.
 
@@ -552,7 +551,7 @@ memory_candidate_create
    `true`로 켤 때만 `--extract-entities`를 전달한다.
 
 Neo4j 연결 불가 시 `UnavailableGraphMemoryAdapter`로 degrade한다. public
-`brain.resolve`의 Graphiti/Neo4j-first router, canonical PostgreSQL join,
+`brain.resolve`의 Neo4j-first router, canonical PostgreSQL join,
 `graph_projection_outbox` writer/consumer는 별도 cutover milestone이며 아직 완료로
 표시하지 않는다.
 
@@ -561,7 +560,7 @@ opaque id, hash, lifecycle, scope 같은 metadata-first episode만 저장하고,
 text는 선택적 `HybridTextMirror`에 둔다. read path는 mirror hit을 metadata episode에
 episode-id exact lookup으로 public-safe hint join하지만, canonical winner는 여전히
 artifact/MemoryCard ledger다. 이 전환 계층은 `GraphMemoryAdapter` 프로토콜을 그대로
-구현하므로 기존 Graphiti/Neo4j, fake/null adapter 호출부를 깨지 않는다.
+구현하므로 기존 Neo4j, fake/null adapter 호출부를 깨지 않는다.
 
 <br/>
 
@@ -659,7 +658,7 @@ bash scripts/postcheck.sh --offline --timeout 30 \
 
 `nats-jetstream` + `ingress-api` + Python `ingress-worker-py`가 기본 가동.
 단 worker는 **SAFE shadow** 기본값(격리 stream, `ALLOW_LIVE_QUEUE=0`,
-delivery OFF). Java worker는 `profiles:["retired"]`; Graphiti/Neo4j cold
+delivery OFF). Java worker는 `profiles:["retired"]`; Neo4j cold
 projection은 `llm-brain-core`, MCP는 `llm-brain-mcp`로 분리한다. 모든 포트는
 loopback 바인딩.
 
@@ -816,7 +815,7 @@ neuron-knowledge local-embedding serve --host 127.0.0.1 --port 18120  # 로컬 M
 - [Spring Boot system requirements](https://docs.spring.io/spring-boot/system-requirements.html)
 - [NATS JetStream streams](https://docs.nats.io/nats-concepts/jetstream/streams)
 - [NATS JetStream consumers](https://docs.nats.io/nats-concepts/jetstream/consumers)
-- [Graphiti](https://help.getzep.com/graphiti) · [Neo4j](https://neo4j.com/docs/)
+- [Neo4j](https://neo4j.com/docs/)
 
 <br/>
 

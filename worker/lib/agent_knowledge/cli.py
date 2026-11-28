@@ -157,6 +157,8 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "brain-export": _lazy_handler(".llm_brain_core.portable_cli", "export_main"),
     "brain-import": _lazy_handler(".llm_brain_core.portable_cli", "import_main"),
     "brain-project": _lazy_handler(".llm_brain_core.projection_cli"),
+    "graph-fact-correct": _lazy_handler(".llm_brain_core.pi_compact.correction_cli"),
+    "pi-pilot": _lazy_handler(".llm_brain_core.pi_compact.pilot_runner"),
     "backfill": _pending_server_command("backfill"),
     "context-for-prompt": _pending_server_command("context-for-prompt"),
     "derived-memory-resources": _pending_server_command("derived-memory-resources"),
@@ -167,10 +169,10 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "couchdb-session-memory-build": couchdb_build_cli.main,
     "couchdb-session-memory-watch": _lazy_handler(".couchdb_source.watch_cli"),
     "couchdb-migration-flow": _lazy_handler(".couchdb_source.migration_flow_cli"),
-    "couchdb-graph-trigger": _lazy_handler(".llm_brain_core.graph_trigger_cli"),
-    "couchdb-graph-project": _lazy_handler(".llm_brain_core.couchdb_projection_cli"),
     "couchdb-graph-bulk-semantic": _lazy_handler(".llm_brain_core.bulk_semantic_cli"),
     "couchdb-bulk-semantic-trigger": _lazy_handler(".llm_brain_core.bulk_semantic_trigger_cli"),
+    "couchdb-graph-trigger": _lazy_handler(".llm_brain_core.graph_trigger_cli"),
+    "couchdb-graph-project": _lazy_handler(".llm_brain_core.couchdb_projection_cli"),
     "couchdb-graph-status": _lazy_handler(".llm_brain_core.graph_projection_status_cli"),
     "couchdb-projection-invalidation-canary": _lazy_handler(".rag_ingress.projection_invalidation_canary"),
     "couchdb-temporal-metadata-backfill": temporal_metadata_backfill.main,
@@ -304,11 +306,12 @@ def _build_recall_service(
     retired_index_bridge = build_index_client()
     try:
         graph_adapter = build_graph_adapter_from_env(
-            enable_flag=True if args.enable_graph else None,
-            required_flag=bool(args.graph_required),
+            enable_flag=True if getattr(args, "enable_graph", False) else None,
+            required_flag=bool(getattr(args, "graph_required", False)),
         )
     except Exception as exc:
         raise _ServiceWiringError(1, f"graph adapter unavailable: {type(exc).__name__}") from exc
+
     # A configured PG lane owns session archive recall. Construction failures
     # must be visible; the retired bridge is not a fallback.
     from .rag_ingress.pg_recall import build_pg_brain_query_search_from_env

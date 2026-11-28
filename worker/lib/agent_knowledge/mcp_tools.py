@@ -224,9 +224,8 @@ def list_public_agent_tools() -> list[dict]:
             "name": BRAIN_RESOLVE_TOOL_NAME,
             "description": (
                 "통합 LLM-Brain 읽기 도구(공용 뇌). query가 있으면 기본 mode='query'로 "
-                "Graphiti/Neo4j 우선 질의 후 PG 권위 card와 다른 에이전트의 session-memory를 "
-                "rank fusion으로 병합해 돌려준다(items[].source=graph_card|session_memory). "
-                "프로젝트 활성 컨텍스트(mode='context'), 카드 목록(mode='list')도 지원한다. "
+                "그래프 우선 질의 후 PG 권위 card, PG 검증된 derived session_graph 사실, 다른 에이전트의 "
+                "session-memory를 rank fusion으로 병합해 돌려준다(items[].source=graph_card|session_graph|session_memory). "
                 "그래프 장애·미투영 시 PG fallback과 검색 경로·신선도(metadata.freshness)를 명시한다. "
                 "응답 본문은 절단하지 않고 128KB 예산으로 페이지를 채우며, 더 긴 본문은 items[].id를 "
                 "memory_id로 보내 query 없이 next_cursor로 이어 받는다. 필드만 필요하면 fields로 고른다."
@@ -413,7 +412,7 @@ def list_admin_tools() -> list[dict]:
         },
         {
             "name": BRAIN_QUERY_TOOL_NAME,
-            "description": "brain_id 기준으로 승인된 neuron memory를 질의한다. 날짜 selector 또는 ISO 날짜 질의는 observed/event time 기준 temporal recall을 수행한다.",
+            "description": "brain_id 기준으로 승인된 neuron memory를 질의한다. PG 검증된 session_graph 사실은 session_graph 레인에 별도 표시한다. 날짜 selector 또는 ISO 날짜 질의는 observed/event time 기준 temporal recall을 수행한다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -458,7 +457,7 @@ def list_admin_tools() -> list[dict]:
         },
         {
             "name": BRAIN_MEMORY_SEARCH_TOOL_NAME,
-            "description": "승인된 최신 LLM-Brain memory를 검색하고 파생 graph 결과는 별도 표시한다.",
+            "description": "승인된 최신 LLM-Brain memory와 session-memory를 함께 검색하고 파생 graph 결과는 별도 표시한다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

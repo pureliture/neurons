@@ -10,7 +10,7 @@ visible to its caller rather than silently turning into data loss.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 import hashlib
 import json
@@ -19,6 +19,14 @@ import re
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from ..public_safe_util import ensure_public_safe, hash_payload, require_sha256
+from ..llm_brain_core.pi_compact.models import (
+    EvidenceRef,
+    ExtractionResult,
+    ExtractionWindow,
+    SourceCursor,
+    WindowLease,
+)
 from ..local_embedding.canonical import card_input_v1, compute_input_hash
 from ..model_connectors import (
     DEFAULT_EMBEDDING_DIM,
@@ -264,6 +272,238 @@ class LocalOutboxJob:
         return self.incarnation
 
 
+
+
+_PI_EMPTY_PREFIX_DIGEST = "sha256:" + hashlib.sha256(b"").hexdigest()
+_PI_REASON_CODE_RE = re.compile(r"[a-z0-9_]{1,48}")
+
+
+def _pi_prefix_digest(value: Any, field: str = "prefix_digest") -> str:
+    """Map the legacy empty DB marker to the canonical sha256 empty-prefix digest."""
+    if value is None or value == "":
+        return _PI_EMPTY_PREFIX_DIGEST
+    return require_sha256(_pi_require_text(value, field), field)
+
+
+
+
+def _pi_get(value: Any, name: str, default: Any = None) -> Any:
+    if isinstance(value, Mapping):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def _pi_require_text(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"PI {field} must be a non-empty string")
+    return value
+
+
+def _pi_nonnegative_int(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"PI {field} must be a non-negative integer")
+    try:
+        result = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"PI {field} must be a non-negative integer") from None
+    if result < 0:
+        raise ValueError(f"PI {field} must be a non-negative integer")
+    return result
+
+
+def _pi_sequence(value: Any, field: str) -> tuple[Any, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    raise ValueError(f"PI {field} must be a list or tuple")
+
+
+def _pi_cursor_from_value(value: Any, prefix_digest: Any = None) -> SourceCursor:
+    """Normalize a canonical object, DB jsonb or legacy cursor into SourceCursor."""
+    data = _json_value(value) if isinstance(value, str) else value
+    ordinal = _pi_nonnegative_int(_pi_get(data, "source_ordinal", 0), "source_ordinal")
+    offset = _pi_get(data, "redacted_utf8_offset")
+    if offset is None:
+        # Pre-canonical rows stored a half-open end instead of a resume offset.
+        offset = _pi_get(data, "redacted_utf8_end", 0)
+    return SourceCursor(
+        source_ordinal=ordinal,
+        redacted_utf8_offset=_pi_nonnegative_int(offset, "redacted_utf8_offset"),
+        prefix_digest=_pi_prefix_digest(
+            prefix_digest if prefix_digest is not None else _pi_get(data, "prefix_digest")
+        ),
+    )
+
+
+def _pi_cursor_dict(cursor: Any) -> dict[str, Any]:
+    return asdict(_pi_cursor_from_value(cursor))
+
+
+def _pi_evidence_dict(value: Any) -> dict[str, Any]:
+    """Validate through canonical EvidenceRef; never persist quote text."""
+
+    digest = _pi_require_text(_pi_get(value, "quote_sha256"), "quote_sha256")
+    if not digest.startswith("sha256:"):
+        if not _PI_HASH_RE.fullmatch(digest):
+            raise ValueError("PI quote_sha256 must be a sha256 digest")
+        digest = "sha256:" + digest
+    quality = _pi_require_text(_pi_get(value, "timestamp_quality"), "timestamp_quality")
+    if quality not in {"exact_turn_ts", "missing"}:
+        raise ValueError("PI timestamp_quality is unsupported")
+    observed = _pi_get(value, "observed_at")
+    ref = EvidenceRef(
+        source_ordinal=_pi_nonnegative_int(_pi_get(value, "source_ordinal"), "source_ordinal"),
+        redacted_utf8_start=_pi_nonnegative_int(
+            _pi_get(value, "redacted_utf8_start"), "redacted_utf8_start"
+        ),
+        redacted_utf8_end=_pi_nonnegative_int(
+            _pi_get(value, "redacted_utf8_end"), "redacted_utf8_end"
+        ),
+        quote_sha256=digest,
+        observed_at=_pi_require_text(observed, "observed_at")
+        if quality == "exact_turn_ts"
+        else None,
+        timestamp_quality=quality,  # type: ignore[arg-type]
+    )
+    return asdict(ref)
+
+
+def pi_support_id(
+    project: str,
+    window_id: str,
+    operation_id: str,
+    fact_id: str,
+    evidence: Any,
+    entity_key: str = "",
+) -> str:
+    """Mirror pi_compact.neo4j_store.support_id_for (pi_support.v1) for PG writes."""
+
+    ref = _pi_evidence_dict(evidence)
+    return hash_payload(
+        [
+            "pi_support.v1",
+            _pi_require_text(project, "project"),
+            str(fact_id or ""),
+            str(entity_key or ""),
+            _pi_require_text(window_id, "window_id"),
+            _pi_require_text(operation_id, "operation_id"),
+            ref["source_ordinal"],
+            ref["redacted_utf8_start"],
+            ref["redacted_utf8_end"],
+        ]
+    )
+
+
+def _pi_timestamp_text(value: Any, field: str = "lease_until") -> str:
+    """Canonical WindowLease stores lease_until as an ISO-8601 string."""
+    if isinstance(value, datetime):
+        instant = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return instant.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return _pi_require_text(value, field)
+
+
+def _pi_row_prefix(row: Any) -> str:
+    column = _row_value(row, "prefix_digest", 6)
+    if column not in (None, ""):
+        return _pi_prefix_digest(column)
+    raw_cursor = _row_value(row, "committed_cursor", 5)
+    cursor = _json_value(raw_cursor) if isinstance(raw_cursor, str) else raw_cursor
+    return _pi_prefix_digest(_pi_get(cursor, "prefix_digest"))
+
+
+def _pi_lease_from_row(row: Any) -> WindowLease:
+    prefix_digest = _pi_row_prefix(row)
+    raw_cursor = _row_value(row, "committed_cursor", 5)
+    return WindowLease(
+        project=_pi_require_text(_row_value(row, "project", 0), "project"),
+        session_id_hash=_pi_require_text(_row_value(row, "session_id_hash", 1), "session_id_hash"),
+        owner=_pi_require_text(_row_value(row, "owner", 2), "owner"),
+        lease_epoch=_pi_nonnegative_int(_row_value(row, "lease_epoch", 3), "lease_epoch"),
+        lease_until=_pi_timestamp_text(_row_value(row, "lease_until", 4)),
+        committed_cursor=_pi_cursor_from_value(raw_cursor, prefix_digest=prefix_digest),
+        prefix_digest=prefix_digest,
+    )
+
+
+def _pi_lease_identity(lease: Any) -> tuple[str, str, str, int]:
+    project = _pi_require_text(_pi_get(lease, "project"), "project")
+    session = _pi_require_text(_pi_get(lease, "session_id_hash"), "session_id_hash")
+    owner = _pi_require_text(_pi_get(lease, "owner"), "owner")
+    epoch = _pi_nonnegative_int(_pi_get(lease, "lease_epoch"), "lease_epoch")
+    if epoch < 1:
+        raise ValueError("PI lease_epoch must be positive")
+    return project, session, owner, epoch
+
+
+def _pi_safe_output(window: ExtractionWindow, result: ExtractionResult) -> dict[str, Any]:
+    """Allowlisted, public-safe projection of a model result for durable storage."""
+
+    project = _pi_require_text(_pi_get(window, "project"), "window project")
+    window_id = _pi_require_text(_pi_get(window, "window_id"), "window_id")
+    operation_id = _pi_require_text(_pi_get(result, "operation_id"), "operation_id")
+    if _pi_require_text(_pi_get(result, "window_id"), "result window_id") != window_id:
+        raise ValueError("PI extraction result window mismatch")
+    output: dict[str, Any] = {
+        "operation_id": operation_id,
+        "window_id": window_id,
+        "extractor_version": _pi_require_text(
+            _pi_get(result, "extractor_version"), "extractor_version"
+        ),
+        "prompt_version": _pi_require_text(_pi_get(result, "prompt_version"), "prompt_version"),
+        "operation_kind": _pi_require_text(_pi_get(result, "operation_kind"), "operation_kind"),
+        "entities": [],
+        "facts": [],
+        "supports": [],
+    }
+    for entity in _pi_sequence(_pi_get(result, "entities"), "entities"):
+        refs = [
+            _pi_evidence_dict(item)
+            for item in _pi_sequence(_pi_get(entity, "evidence"), "entity evidence")
+        ]
+        entry = {
+            name: _pi_get(entity, name)
+            for name in ("canonical_key", "name", "entity_type", "summary")
+        }
+        entry["evidence"] = refs
+        ensure_public_safe(entry, "pi_extraction_entity")
+        output["entities"].append(entry)
+    for fact in _pi_sequence(_pi_get(result, "facts"), "facts"):
+        fact_id = _pi_require_text(_pi_get(fact, "fact_id"), "fact_id")
+        refs = [
+            _pi_evidence_dict(item)
+            for item in _pi_sequence(_pi_get(fact, "evidence"), "fact evidence")
+        ]
+        entry = {
+            name: _pi_get(fact, name)
+            for name in (
+                "fact_id",
+                "slot_key",
+                "subject_key",
+                "predicate",
+                "object_value",
+                "object_entity_key",
+                "fact_text",
+                "slot_cardinality",
+                "state_change",
+                "prior_value_hint",
+                "asserted_at",
+                "timestamp_quality",
+            )
+        }
+        entry["evidence"] = refs
+        support_ids = [
+            pi_support_id(project, window_id, operation_id, fact_id, ref) for ref in refs
+        ]
+        entry["support_ids"] = support_ids
+        ensure_public_safe(entry, "pi_extraction_fact")
+        output["facts"].append(entry)
+        for support_id, ref in zip(support_ids, refs):
+            output["supports"].append(
+                {"support_id": support_id, "fact_id": fact_id, "evidence": ref}
+            )
+    ensure_public_safe(output, "pi_extraction_output")
+    return output
 class PgVectorStore:
     """Real PostgreSQL store for cards, chunks, edges, and embedding jobs.
 
@@ -4792,6 +5032,535 @@ class PgVectorStore:
             "quarantine_reason": _optional_str(_row_value(row, "last_error", 13)),
         }
 
+
+    # ------------------------------------------------------------------
+    # Pi graph checkpoint lane. Every method is a real PostgreSQL CAS;
+    # no in-memory store or simulated success path exists here.
+    # ------------------------------------------------------------------
+
+    def acquire_pi_session_lease(
+        self,
+        project: str,
+        session_id_hash: str,
+        owner: str,
+        ttl_seconds: int,
+    ) -> WindowLease | None:
+        """Fence a Pi session. A live lease held by another owner is refused."""
+
+        project = _pi_require_text(project, "project")
+        session_id_hash = _pi_require_text(session_id_hash, "session_id_hash")
+        owner = _pi_require_text(owner, "owner")
+        ttl = _pi_nonnegative_int(ttl_seconds, "ttl_seconds")
+        if ttl < 1:
+            raise ValueError("PI ttl_seconds must be positive")
+        initial_cursor = _json_text(
+            _pi_cursor_dict(
+                {
+                    "source_ordinal": 0,
+                    "redacted_utf8_offset": 0,
+                    "prefix_digest": _PI_EMPTY_PREFIX_DIGEST,
+                }
+            )
+        )
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO pi_session_leases (
+                        project, session_id_hash, owner, lease_epoch, lease_until,
+                        committed_cursor, prefix_digest, created_at, updated_at
+                    ) VALUES (
+                        %s, %s, %s, 1, clock_timestamp() + (%s * INTERVAL '1 second'),
+                        %s::jsonb, %s, NOW(), NOW()
+                    )
+                    ON CONFLICT (project, session_id_hash) DO UPDATE SET
+                        lease_epoch = CASE
+                            WHEN pi_session_leases.lease_until > clock_timestamp()
+                             AND pi_session_leases.owner = EXCLUDED.owner
+                            THEN pi_session_leases.lease_epoch
+                            ELSE pi_session_leases.lease_epoch + 1
+                        END,
+                        owner = EXCLUDED.owner,
+                        lease_until = clock_timestamp() + (%s * INTERVAL '1 second'),
+                        updated_at = NOW()
+                    WHERE pi_session_leases.lease_until <= clock_timestamp()
+                       OR pi_session_leases.owner = EXCLUDED.owner
+                    RETURNING project, session_id_hash, owner, lease_epoch,
+                              lease_until, committed_cursor, prefix_digest
+                    """,
+                    (project, session_id_hash, owner, ttl, initial_cursor,
+                     _PI_EMPTY_PREFIX_DIGEST, ttl),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return None
+        return _pi_lease_from_row(row)
+
+    def renew_pi_session_lease(
+        self,
+        lease: WindowLease,
+        ttl_seconds: int,
+    ) -> WindowLease:
+        """Extend a lease only while the same owner still holds its epoch."""
+
+        project, session, owner, epoch = _pi_lease_identity(lease)
+        ttl = _pi_nonnegative_int(ttl_seconds, "ttl_seconds")
+        if ttl < 1:
+            raise ValueError("PI ttl_seconds must be positive")
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE pi_session_leases
+                       SET lease_until = clock_timestamp() + (%s * INTERVAL '1 second'),
+                           updated_at = NOW()
+                     WHERE project = %s
+                       AND session_id_hash = %s
+                       AND owner = %s
+                       AND lease_epoch = %s
+                       AND lease_until > clock_timestamp()
+                    RETURNING project, session_id_hash, owner, lease_epoch,
+                              lease_until, committed_cursor, prefix_digest
+                    """,
+                    (ttl, project, session, owner, epoch),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    raise RuntimeError("PI lease is stale or no longer owned")
+        return _pi_lease_from_row(row)
+
+    def save_durable_pi_extraction(
+        self,
+        lease: WindowLease,
+        window: ExtractionWindow,
+        result: ExtractionResult,
+    ) -> None:
+        """Persist a public-safe extraction output under a live lease epoch."""
+
+        project, session, owner, epoch = _pi_lease_identity(lease)
+        window_id = _pi_require_text(_pi_get(window, "window_id"), "window_id")
+        if _pi_require_text(_pi_get(window, "project"), "window project") != project:
+            raise ValueError("PI window project does not match lease")
+        if _pi_require_text(_pi_get(window, "session_id_hash"), "window session") != session:
+            raise ValueError("PI window session does not match lease")
+        output = _pi_safe_output(window, result)
+        operation_id = output["operation_id"]
+        output_text = _json_text(output)
+        output_hash = hashlib.sha256(output_text.encode("utf-8")).hexdigest()
+        ensure_public_safe(output, "pi_extraction_output")
+
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT lease_epoch
+                      FROM pi_session_leases
+                     WHERE project = %s
+                       AND session_id_hash = %s
+                       AND owner = %s
+                       AND lease_epoch = %s
+                       AND lease_until > clock_timestamp()
+                       FOR UPDATE
+                    """,
+                    (project, session, owner, epoch),
+                )
+                if cur.fetchone() is None:
+                    raise RuntimeError("PI lease is stale or no longer owned")
+                cur.execute(
+                    """
+                    INSERT INTO pi_extraction_outputs (
+                        operation_id, window_id, project, session_id_hash,
+                        lease_epoch, output_json, output_hash, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s, NOW())
+                    ON CONFLICT (operation_id, window_id) DO NOTHING
+                    """,
+                    (
+                        operation_id,
+                        window_id,
+                        project,
+                        session,
+                        epoch,
+                        output_text,
+                        output_hash,
+                    ),
+                )
+                cur.execute(
+                    """
+                    SELECT output_hash
+                      FROM pi_extraction_outputs
+                     WHERE operation_id = %s
+                       AND window_id = %s
+                       AND lease_epoch = %s
+                    """,
+                    (operation_id, window_id, epoch),
+                )
+                stored = cur.fetchone()
+                if stored is None or str(_row_value(stored, "output_hash", 0)) != output_hash:
+                    raise RuntimeError("PI durable output identity changed")
+
+    def load_durable_pi_extraction(
+        self,
+        lease: WindowLease,
+        window: ExtractionWindow,
+        operation_id: str,
+        new_cursor: SourceCursor,
+    ) -> dict[str, Any] | None:
+        """Reuse a durable output only while its complete identity is unchanged.
+
+        The stored output is rebuilt through the same allowlist used on write,
+        so the persisted sha256 is checked against canonical bytes rather than
+        jsonb key order.
+        """
+
+        project, session, owner, epoch = _pi_lease_identity(lease)
+        window_id = _pi_require_text(_pi_get(window, "window_id"), "window_id")
+        if _pi_require_text(_pi_get(window, "project"), "window project") != project:
+            raise ValueError("PI window project does not match lease")
+        if _pi_require_text(_pi_get(window, "session_id_hash"), "window session") != session:
+            raise ValueError("PI window session does not match lease")
+        operation_id = _pi_require_text(operation_id, "operation_id")
+        expected_cursor = _pi_cursor_dict(new_cursor)
+
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT x.project, x.session_id_hash, x.window_id, x.operation_id,
+                           x.lease_epoch, x.output_json, x.output_hash, o.cursor_json
+                      FROM pi_extraction_outputs x
+                      LEFT JOIN pi_window_operations o
+                        ON o.project = x.project
+                       AND o.window_id = x.window_id
+                       AND o.operation_id = x.operation_id
+                     WHERE x.operation_id = %s
+                       AND x.window_id = %s
+                    """,
+                    (operation_id, window_id),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return None
+
+        if (
+            str(_row_value(row, "project", 0) or "") != project
+            or str(_row_value(row, "session_id_hash", 1) or "") != session
+            or str(_row_value(row, "window_id", 2) or "") != window_id
+            or str(_row_value(row, "operation_id", 3) or "") != operation_id
+        ):
+            raise RuntimeError("PI durable output identity changed")
+        if _pi_nonnegative_int(_row_value(row, "lease_epoch", 4), "lease_epoch") != epoch:
+            raise RuntimeError("PI durable output lease epoch changed")
+
+        stored_cursor = _row_value(row, "cursor_json", 7)
+        if stored_cursor is not None and _pi_cursor_dict(stored_cursor) != expected_cursor:
+            raise RuntimeError("PI durable output cursor changed")
+
+        raw_output = _json_value(_row_value(row, "output_json", 5))
+        if not isinstance(raw_output, Mapping):
+            raise RuntimeError("PI durable output is malformed")
+        if (
+            _pi_require_text(_pi_get(raw_output, "operation_id"), "output operation_id")
+            != operation_id
+            or _pi_require_text(_pi_get(raw_output, "window_id"), "output window_id")
+            != window_id
+        ):
+            raise RuntimeError("PI durable output identity changed")
+        rebuilt = _pi_safe_output(window, raw_output)
+        if str(_row_value(row, "output_hash", 6) or "") != hashlib.sha256(
+            _json_text(rebuilt).encode("utf-8")
+        ).hexdigest():
+            raise RuntimeError("PI durable output hash mismatch")
+        return rebuilt
+
+    def commit_pi_window_operation(
+        self,
+        lease: WindowLease,
+        window_id: str,
+        operation_id: str,
+        new_cursor: SourceCursor,
+        superseded_window_ids: Sequence[str] = (),
+    ) -> None:
+        """Advance the cursor and commit the receipt in one lease-fenced CAS."""
+
+        project, session, owner, epoch = _pi_lease_identity(lease)
+        window_id = _pi_require_text(window_id, "window_id")
+        operation_id = _pi_require_text(operation_id, "operation_id")
+        canonical_cursor = _pi_cursor_from_value(new_cursor)
+        cursor = asdict(canonical_cursor)
+        cursor_text = _json_text(cursor)
+        prefix_digest = canonical_cursor.prefix_digest
+        superseded = tuple(
+            dict.fromkeys(
+                _pi_require_text(item, "superseded_window_id")
+                for item in _pi_sequence(superseded_window_ids, "superseded_window_ids")
+            )
+        )
+        receipt = {
+            "window_id": window_id,
+            "operation_id": operation_id,
+            "lease_epoch": epoch,
+            "cursor": cursor,
+            "superseded_window_ids": list(superseded),
+        }
+        ensure_public_safe(receipt, "pi_window_receipt")
+        receipt_text = _json_text(receipt)
+
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE pi_session_leases
+                       SET committed_cursor = %s::jsonb,
+                           prefix_digest = %s,
+                           updated_at = NOW()
+                     WHERE project = %s
+                       AND session_id_hash = %s
+                       AND owner = %s
+                       AND lease_epoch = %s
+                       AND lease_until > clock_timestamp()
+                       AND (
+                            committed_cursor IS NULL
+                            OR COALESCE((committed_cursor->>'source_ordinal')::bigint, 0) < %s
+                            OR (
+                                COALESCE((committed_cursor->>'source_ordinal')::bigint, 0) = %s
+                                AND COALESCE(
+                                    (committed_cursor->>'redacted_utf8_offset')::bigint,
+                                    (committed_cursor->>'redacted_utf8_end')::bigint,
+                                    0
+                                ) <= %s
+                            )
+                       )
+                    RETURNING lease_epoch
+                    """,
+                    (
+                        cursor_text,
+                        prefix_digest,
+                        project,
+                        session,
+                        owner,
+                        epoch,
+                        cursor["source_ordinal"],
+                        cursor["source_ordinal"],
+                        cursor["redacted_utf8_offset"],
+                    ),
+                )
+                if cur.fetchone() is None:
+                    raise RuntimeError("PI lease is stale or cursor cannot move backwards")
+
+                cur.execute(
+                    """
+                    SELECT output_json, output_hash
+                      FROM pi_extraction_outputs
+                     WHERE operation_id = %s
+                       AND window_id = %s
+                       AND lease_epoch = %s
+                    """,
+                    (operation_id, window_id, epoch),
+                )
+                stored = cur.fetchone()
+                if stored is None:
+                    raise RuntimeError("PI durable output is missing for this operation")
+                output_hash = str(_row_value(stored, "output_hash", 1))
+                raw_output = _json_value(_row_value(stored, "output_json", 0))
+                if not isinstance(raw_output, dict):
+                    raise RuntimeError("PI durable output is malformed")
+
+                cur.execute(
+                    """
+                    INSERT INTO pi_window_operations (
+                        project, window_id, operation_id, lease_epoch, state,
+                        cursor_json, prefix_digest, output_hash, receipt_json,
+                        committed_at, created_at, updated_at
+                    ) VALUES (
+                        %s, %s, %s, %s, 'committed', %s::jsonb, %s, %s,
+                        %s::jsonb, NOW(), NOW(), NOW()
+                    )
+                    ON CONFLICT (project, window_id, operation_id) DO UPDATE SET
+                        state = CASE
+                            WHEN pi_window_operations.state = 'superseded'
+                            THEN 'superseded' ELSE 'committed'
+                        END,
+                        receipt_json = EXCLUDED.receipt_json,
+                        updated_at = NOW()
+                    """,
+                    (
+                        project,
+                        window_id,
+                        operation_id,
+                        epoch,
+                        cursor_text,
+                        prefix_digest,
+                        output_hash,
+                        receipt_text,
+                    ),
+                )
+
+                for support in _pi_sequence(raw_output.get("supports"), "supports"):
+                    if not isinstance(support, Mapping):
+                        raise RuntimeError("PI durable support is malformed")
+                    fact_id = _pi_require_text(support.get("fact_id"), "support fact_id")
+                    support_id = _pi_require_text(support.get("support_id"), "support_id")
+                    evidence = _pi_evidence_dict(support.get("evidence"))
+                    cur.execute(
+                        """
+                        INSERT INTO pi_fact_supports (
+                            project, support_id, fact_id, window_id, operation_id,
+                            lease_epoch, evidence_json, created_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, NOW())
+                        ON CONFLICT (project, support_id) DO NOTHING
+                        """,
+                        (
+                            project,
+                            support_id,
+                            fact_id,
+                            window_id,
+                            operation_id,
+                            epoch,
+                            _json_text(evidence),
+                        ),
+                    )
+
+                if superseded:
+                    cur.execute(
+                        """
+                        UPDATE pi_window_operations
+                           SET state = 'superseded', updated_at = NOW()
+                         WHERE project = %s
+                           AND window_id = ANY(%s::text[])
+                           AND window_id <> %s
+                           AND state = 'committed'
+                        """,
+                        (project, list(superseded), window_id),
+                    )
+
+    def mark_pi_operation_promoted(
+        self,
+        project: str,
+        window_id: str,
+        operation_id: str,
+    ) -> None:
+        """Record the Neo4j promotion receipt without reactivating a window."""
+
+        project = _pi_require_text(project, "project")
+        window_id = _pi_require_text(window_id, "window_id")
+        operation_id = _pi_require_text(operation_id, "operation_id")
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE pi_window_operations
+                       SET promoted_at = COALESCE(promoted_at, NOW()), updated_at = NOW()
+                     WHERE project = %s
+                       AND window_id = %s
+                       AND operation_id = %s
+                       AND state = 'committed'
+                    """,
+                    (project, window_id, operation_id),
+                )
+                if cur.rowcount != 1:
+                    raise RuntimeError("PI operation is not committed and active")
+
+    def dispute_pi_supports(
+        self,
+        project: str,
+        fact_id: str,
+        support_ids: Sequence[str],
+        reason_code: str,
+    ) -> str:
+        """Exclude specific supports before any source text is loaded."""
+
+        project = _pi_require_text(project, "project")
+        fact_id = _pi_require_text(fact_id, "fact_id")
+        reason_code = _pi_require_text(reason_code, "reason_code")
+        if not _PI_REASON_CODE_RE.fullmatch(reason_code):
+            raise ValueError("PI dispute reason_code is not a code")
+        supports = tuple(
+            dict.fromkeys(
+                _pi_require_text(item, "support_id")
+                for item in _pi_sequence(support_ids, "support_ids")
+            )
+        )
+        if not supports:
+            raise ValueError("PI dispute requires at least one support")
+        canonical = json.dumps(
+            [project, fact_id, list(supports), reason_code],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        correction_id = "pi-correction:" + hashlib.sha256(
+            canonical.encode("utf-8")
+        ).hexdigest()
+
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE pi_fact_supports
+                       SET disputed_at = COALESCE(disputed_at, NOW()),
+                           dispute_reason_code = COALESCE(dispute_reason_code, %s),
+                           dispute_correction_id = COALESCE(dispute_correction_id, %s)
+                     WHERE project = %s
+                       AND fact_id = %s
+                       AND support_id = ANY(%s::text[])
+                    """,
+                    (reason_code, correction_id, project, fact_id, list(supports)),
+                )
+                if cur.rowcount != len(supports):
+                    raise RuntimeError("PI dispute did not cover every support")
+        return correction_id
+
+    def verify_committed_pi_supports(
+        self,
+        project: str,
+        supports: Sequence[tuple[str, str, str]] | set[tuple[str, str, str]],
+    ) -> set[str]:
+        """One batched PG check: committed, active, undisputed support only."""
+
+        project = _pi_require_text(project, "project")
+        if isinstance(supports, (set, frozenset)):
+            raw = tuple(supports)
+        else:
+            raw = _pi_sequence(supports, "supports")
+        triples: list[tuple[str, str, str]] = []
+        for triple in raw:
+            parts = tuple(triple) if isinstance(triple, (list, tuple)) else ()
+            if len(parts) != 3:
+                raise ValueError("PI support verification tuple must have three fields")
+            triples.append(
+                (
+                    _pi_require_text(parts[0], "window_id"),
+                    _pi_require_text(parts[1], "operation_id"),
+                    _pi_require_text(parts[2], "support_id"),
+                )
+            )
+        unique = tuple(dict.fromkeys(triples))
+        if not unique:
+            return set()
+        placeholders = ", ".join(["(%s, %s, %s)"] * len(unique))
+        params: list[Any] = [project]
+        for window_id, operation_id, support_id in unique:
+            params.extend((window_id, operation_id, support_id))
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT s.support_id
+                      FROM pi_fact_supports s
+                      JOIN pi_window_operations o
+                        ON o.project = s.project
+                       AND o.window_id = s.window_id
+                       AND o.operation_id = s.operation_id
+                     WHERE s.project = %s
+                       AND s.disputed_at IS NULL
+                       AND o.state = 'committed'
+                       AND (s.window_id, s.operation_id, s.support_id) IN (
+                           VALUES {placeholders}
+                       )
+                    """,
+                    tuple(params),
+                )
+                rows = cur.fetchall()
+        return {str(_row_value(row, "support_id", 0)) for row in rows}
     @staticmethod
     def _validate_card(card: MemoryCard) -> None:
         if not card.memory_id or not card.project or not card.card_type:
@@ -5300,6 +6069,8 @@ __all__ = [
     "OutboxJob",
     "LocalOutboxJob",
     "PgVectorStore",
+    "WindowLease",
+    "pi_support_id",
     "compute_cosine_similarity",
     "make_dummy_vector",
     "compute_identity_lock_id",

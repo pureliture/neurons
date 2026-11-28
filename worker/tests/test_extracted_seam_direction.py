@@ -39,19 +39,6 @@ _RULES = (
         ),
     ),
     ImportDirectionRule(
-        relative_path="llm_brain_core/graph_scope.py",
-        forbidden_modules=frozenset(
-            {
-                "graphiti_adapter",
-                "graphiti_backend",
-                "graphiti_core",
-                "agent_knowledge.llm_brain_core.graphiti_adapter",
-                "agent_knowledge.llm_brain_core.graphiti_backend",
-                "agent_knowledge.llm_brain_core.graphiti_core",
-            }
-        ),
-    ),
-    ImportDirectionRule(
         relative_path="session_memory/autopilot_loop.py",
         forbidden_modules=frozenset(
             {
@@ -119,24 +106,9 @@ def test_guard_follows_absolute_and_relative_package_reexports(tmp_path: Path) -
         "session_memory/regeneration_index_sync.py",
         "from agent_knowledge.session_memory import SessionMemoryRegenerationRunner\n",
     )
-    _write_fixture_source(
-        package_root,
-        "llm_brain_core/__init__.py",
-        "from .graphiti_adapter import GraphitiNeo4jGraphMemoryAdapter\n",
-    )
-    _write_fixture_source(
-        package_root,
-        "llm_brain_core/graph_scope.py",
-        "from . import GraphitiNeo4jGraphMemoryAdapter\n",
-    )
 
     regeneration_violations = _violations_for(
         _RULES[0],
-        package_root=package_root,
-        repo_root=tmp_path,
-    )
-    graph_violations = _violations_for(
-        _RULES[2],
         package_root=package_root,
         repo_root=tmp_path,
     )
@@ -144,10 +116,6 @@ def test_guard_follows_absolute_and_relative_package_reexports(tmp_path: Path) -
     assert regeneration_violations == [
         "worker/lib/agent_knowledge/session_memory/regeneration_index_sync.py:1: "
         "from agent_knowledge.session_memory import SessionMemoryRegenerationRunner"
-    ]
-    assert graph_violations == [
-        "worker/lib/agent_knowledge/llm_brain_core/graph_scope.py:1: "
-        "from . import GraphitiNeo4jGraphMemoryAdapter"
     ]
 
 
@@ -172,25 +140,6 @@ def test_guard_reports_direct_absolute_and_relative_imports(tmp_path: Path) -> N
     ]
 
 
-def test_guard_reports_forbidden_module_submodule_imports(tmp_path: Path) -> None:
-    package_root = tmp_path / "worker" / "lib" / "agent_knowledge"
-    _write_fixture_source(
-        package_root,
-        "llm_brain_core/graph_scope.py",
-        "import graphiti_core.nodes\n"
-        "from graphiti_core.nodes import EpisodicNode\n",
-    )
-
-    assert _violations_for(
-        _RULES[2],
-        package_root=package_root,
-        repo_root=tmp_path,
-    ) == [
-        "worker/lib/agent_knowledge/llm_brain_core/graph_scope.py:1: "
-        "import graphiti_core.nodes",
-        "worker/lib/agent_knowledge/llm_brain_core/graph_scope.py:2: "
-        "from graphiti_core.nodes import EpisodicNode",
-    ]
 
 
 def test_curation_service_requires_curation_module_provenance(tmp_path: Path) -> None:
@@ -251,17 +200,6 @@ def test_guard_tracks_forbidden_package_facade_attributes(tmp_path: Path) -> Non
         "import agent_knowledge.session_memory as sm\n"
         "sm.RetiredIndexBridgeMemoryCardProjectionClient\n",
     )
-    _write_fixture_source(
-        package_root,
-        "llm_brain_core/__init__.py",
-        "from .graphiti_adapter import GraphitiNeo4jGraphMemoryAdapter\n",
-    )
-    _write_fixture_source(
-        package_root,
-        "llm_brain_core/graph_scope.py",
-        "import agent_knowledge.llm_brain_core as core\n"
-        "core.GraphitiNeo4jGraphMemoryAdapter\n",
-    )
 
     assert _violations_for(
         _RULES[0],
@@ -272,20 +210,12 @@ def test_guard_tracks_forbidden_package_facade_attributes(tmp_path: Path) -> Non
         "sm.SessionMemoryRegenerationRunner"
     ]
     assert _violations_for(
-        _RULES[3],
+        _RULES[2],
         package_root=package_root,
         repo_root=tmp_path,
     ) == [
         "worker/lib/agent_knowledge/session_memory/autopilot_loop.py:2: "
         "sm.RetiredIndexBridgeMemoryCardProjectionClient"
-    ]
-    assert _violations_for(
-        _RULES[2],
-        package_root=package_root,
-        repo_root=tmp_path,
-    ) == [
-        "worker/lib/agent_knowledge/llm_brain_core/graph_scope.py:2: "
-        "core.GraphitiNeo4jGraphMemoryAdapter"
     ]
 
 
@@ -304,7 +234,7 @@ def test_package_facade_import_without_forbidden_export_is_allowed(tmp_path: Pat
     )
 
     assert _violations_for(
-        _RULES[3],
+        _RULES[2],
         package_root=package_root,
         repo_root=tmp_path,
     ) == []
@@ -334,17 +264,6 @@ def test_guard_tracks_from_import_package_and_module_aliases(tmp_path: Path) -> 
         "from agent_knowledge.session_memory import index_projection as p\n"
         "p.RetiredIndexBridgeMemoryCardProjectionClient\n",
     )
-    _write_fixture_source(
-        package_root,
-        "llm_brain_core/__init__.py",
-        "from .graphiti_adapter import GraphitiNeo4jGraphMemoryAdapter\n",
-    )
-    _write_fixture_source(
-        package_root,
-        "llm_brain_core/graph_scope.py",
-        "from .. import llm_brain_core as core\n"
-        "core.GraphitiNeo4jGraphMemoryAdapter\n",
-    )
 
     assert _violations_for(
         _RULES[0],
@@ -355,20 +274,12 @@ def test_guard_tracks_from_import_package_and_module_aliases(tmp_path: Path) -> 
         "sm.SessionMemoryRegenerationRunner"
     ]
     assert _violations_for(
-        _RULES[3],
+        _RULES[2],
         package_root=package_root,
         repo_root=tmp_path,
     ) == [
         "worker/lib/agent_knowledge/session_memory/autopilot_loop.py:2: "
         "p.RetiredIndexBridgeMemoryCardProjectionClient"
-    ]
-    assert _violations_for(
-        _RULES[2],
-        package_root=package_root,
-        repo_root=tmp_path,
-    ) == [
-        "worker/lib/agent_knowledge/llm_brain_core/graph_scope.py:2: "
-        "core.GraphitiNeo4jGraphMemoryAdapter"
     ]
 
 

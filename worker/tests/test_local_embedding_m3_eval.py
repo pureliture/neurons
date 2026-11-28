@@ -1,19 +1,13 @@
-"""M3 verification tests: Fork manifest integrity, quality gates (>=50 queries, >=20 entity pairs),
-paid fallback blocking, and fail-closed cutover readiness.
-"""
+"""M3 verification tests: quality gates (>=50 queries, >=20 entity pairs), paid fallback blocking, and fail-closed cutover readiness."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 import os
 from pathlib import Path
 from typing import Sequence
 
 import pytest
 
-import graphiti_core
-from agent_knowledge.llm_brain_core.bulk_semantic import OpenAICompatibleEmbeddingBatcher
 from agent_knowledge.local_embedding import (
     LOCAL_EMBEDDING_DIM,
     LOCAL_EMBEDDING_MODEL_ALIAS,
@@ -21,7 +15,6 @@ from agent_knowledge.local_embedding import (
     LOCAL_MODEL2VEC_REVISION,
     LocalEmbeddingCutoverReport,
     LocalModel2VecEngine,
-    Neo4jBackfillProgress,
     PgBackfillProgress,
     build_sanitized_entity_dedup_pairs,
     build_sanitized_eval_corpus,
@@ -38,37 +31,6 @@ CACHED_MODEL_DIR_ENV = os.environ.get("NEURON_LOCAL_EMBEDDING_MODEL_DIR", "").st
 CACHED_MODEL_DIR = Path(CACHED_MODEL_DIR_ENV) if CACHED_MODEL_DIR_ENV else None
 
 
-def test_vendored_graphiti_fork_manifest_integrity() -> None:
-    """Verify graphiti_core is loaded from worker/lib/graphiti_core and FORK_MANIFEST.json hashes match."""
-    fork_dir = Path(graphiti_core.__file__).resolve().parent
-    expected_root = Path(__file__).resolve().parents[1] / "lib" / "graphiti_core"
-    assert fork_dir == expected_root, f"Expected vendored graphiti_core at {expected_root}, got {fork_dir}"
-
-    manifest_path = fork_dir / "FORK_MANIFEST.json"
-    notice_path = fork_dir / "NOTICE"
-    assert manifest_path.is_file()
-    assert notice_path.is_file()
-
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert manifest["package"] == "graphiti-core"
-    assert manifest["upstream_version"] == "0.30.1"
-    assert manifest["license"] == "Apache-2.0"
-    assert manifest["local_profile_id"] == LOCAL_EMBEDDING_PROFILE_ID
-
-    for rel_path, meta in manifest["added_files"].items():
-        target = fork_dir / rel_path
-        assert target.is_file(), f"Missing added fork file: {rel_path}"
-        actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-        assert actual_sha == meta["fork_sha256"], f"Hash mismatch for added file {rel_path}"
-
-    for rel_path, meta in manifest["modified_files"].items():
-        target = fork_dir / rel_path
-        assert target.is_file(), f"Missing modified fork file: {rel_path}"
-        actual_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-        assert actual_sha == meta["fork_sha256"], f"Hash mismatch for modified file {rel_path}"
-        assert meta["fork_sha256"] != meta["upstream_sha256"], (
-            f"Modified file {rel_path} has identical fork and upstream hashes"
-        )
 
 
 def test_sanitized_eval_dataset_minimum_bounds() -> None:
@@ -170,16 +132,6 @@ def test_paid_embedding_fallback_blocked_across_connectors_and_adapters(
             dimension=3072,
         )
 
-    # 2) bulk semantic: local profile without a local URL must NOT fall back to OPENAI_BASE_URL
-    with pytest.raises(PaidEmbeddingFallbackBlockedError):
-        OpenAICompatibleEmbeddingBatcher.from_env(paid_env)
-    with pytest.raises(PaidEmbeddingFallbackBlockedError):
-        OpenAICompatibleEmbeddingBatcher(
-            base_url="https://api.openai.com/v1",
-            model=LOCAL_EMBEDDING_MODEL_ALIAS,
-            embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
-        )
-
     # 3) PG/MCP recall provider: local model + paid base url is rejected at construction
     from agent_knowledge.rag_ingress.embedding_provider import build_openai_embedding_provider
 
@@ -236,7 +188,7 @@ def test_local_service_down_never_contacts_paid_hosts(monkeypatch: pytest.Monkey
 
 
 def test_cutover_readiness_fail_closed_gate() -> None:
-    """evaluate_cutover_readiness returns ready=True only when all PG and Neo4j backlog/quarantine counts are 0."""
+    """evaluate_cutover_readiness returns ready=True only when all PG backlog/quarantine counts are 0."""
     clean_pg = PgBackfillProgress(
         eligible_cards=10,
         ready_cards=10,
@@ -254,21 +206,9 @@ def test_cutover_readiness_fail_closed_gate() -> None:
         outbox_dead_letter=0,
         quarantined=0,
     )
-    clean_neo4j = Neo4jBackfillProgress(
-        group_ids_scanned=("neurons",),
-        eligible_entities=15,
-        ready_entities=15,
-        missing_or_dirty_entities=0,
-        eligible_edges=20,
-        ready_edges=20,
-        missing_or_dirty_edges=0,
-        groups_fenced_busy=0,
-        groups_quarantined=0,
-    )
 
     ready_report: LocalEmbeddingCutoverReport = evaluate_cutover_readiness(
         pg_progress=clean_pg,
-        neo4j_progress=clean_neo4j,
     )
     assert ready_report.ready is True
     assert ready_report.blocking_reasons == ()
@@ -279,13 +219,8 @@ def test_cutover_readiness_fail_closed_gate() -> None:
         missing_cards=1,
         outbox_dead_letter=2,
     )
-    dirty_neo4j = Neo4jBackfillProgress(
-        missing_or_dirty_edges=3,
-        groups_quarantined=1,
-    )
     blocked_report = evaluate_cutover_readiness(
         pg_progress=dirty_pg,
-        neo4j_progress=dirty_neo4j,
     )
     assert blocked_report.ready is False
 
@@ -298,7 +233,6 @@ def test_cutover_readiness_fail_closed_gate() -> None:
     )
     unverified_report = evaluate_cutover_readiness(
         pg_progress=unverified_receipts_pg,
-        neo4j_progress=clean_neo4j,
     )
     assert unverified_report.ready is False
     assert (
@@ -309,11 +243,8 @@ def test_cutover_readiness_fail_closed_gate() -> None:
     # In direct migrated reader mode, unverified couchdb receipts do not block cutover
     direct_report = evaluate_cutover_readiness(
         pg_progress=unverified_receipts_pg,
-        neo4j_progress=clean_neo4j,
         direct_migrated_reader=True,
     )
     assert direct_report.ready is True
     assert "pg_missing_cards=1" in blocked_report.blocking_reasons
     assert "pg_outbox_dead_letter=2" in blocked_report.blocking_reasons
-    assert "neo4j_missing_or_dirty_edges=3" in blocked_report.blocking_reasons
-    assert "neo4j_groups_quarantined=1" in blocked_report.blocking_reasons

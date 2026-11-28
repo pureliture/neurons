@@ -1,9 +1,8 @@
-"""M2: extract_entities path idempotency, composite (episode_id, extraction_level)
-tracking, level-aware resume, and write-time redaction hard gate.
+"""M2: composite (episode_id, extraction_level) tracking and level-aware resume.
 
-All unit/stub: no live Neo4j, no live LLM. The Graphiti backend is a fake whose
-add_episode records calls and returns a stub AddEpisodeResults-shaped object so
-the write-time redaction gate can be exercised deterministically.
+All unit/stub: no live Neo4j, no live LLM, no live CouchDB. Store, worker, and
+CLI contracts are exercised against the existing ledger/SQLite store and the
+repo's generic graph fakes.
 """
 
 from __future__ import annotations
@@ -12,16 +11,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
-import pytest
 
 from agent_knowledge.cli import main as neuron_main
 from agent_knowledge.ledger import Ledger
 from agent_knowledge.llm_brain_core.graph import FakeGraphMemoryAdapter
-from agent_knowledge.llm_brain_core.graphiti_adapter import (
-    GraphitiNeo4jGraphMemoryAdapter,
-)
 from agent_knowledge.llm_brain_core.ledger_adapter import (
     EXTRACTION_LEVEL_ENTITY,
     EXTRACTION_LEVEL_EPISODIC,
@@ -71,64 +65,6 @@ def _episode(
     )
 
 
-class _EntityFakeDriver:
-    """Async driver stand-in supporting EpisodicNode.save() for the entity path.
-
-    The M2 fix ensure-saves the episode_id-keyed EpisodicNode BEFORE
-    add_episode(uuid=episode_id) (which graphiti backs with get_by_uuid that
-    would otherwise raise NodeNotFoundError). save() issues one execute_query
-    MERGE; we record write uuids (reads pass routing_='r') so a test can assert
-    the ensure-save wrote exactly the episode_id node.
-    """
-
-    provider = None
-    graph_operations_interface = None
-
-    def __init__(self) -> None:
-        self.saved_uuids: list[str] = []
-
-    async def execute_query(self, query, **params):
-        if "routing_" not in params:
-            uuid = params.get("uuid") or params.get("episode_uuid")
-            if uuid:
-                self.saved_uuids.append(str(uuid))
-        return ([], None, None)
-
-
-class _EntityFakeGraphiti:
-    """Graphiti stand-in for the entity (add_episode) path.
-
-    Records add_episode calls (including kwargs so the uuid pass-through can be
-    asserted) and returns a stub results object holding the EntityNode/EntityEdge
-    text the write-time redaction gate inspects. The driver supports the M2
-    ensure-save (EpisodicNode.save) the entity path now issues before add_episode.
-    """
-
-    def __init__(
-        self,
-        *,
-        nodes: list | None = None,
-        edges: list | None = None,
-    ) -> None:
-        self.added: list[dict] = []
-        self._nodes = nodes or []
-        self._edges = edges or []
-        self.driver = _EntityFakeDriver()
-
-    @property
-    def saved_uuids(self) -> list[str]:
-        return self.driver.saved_uuids
-
-    async def add_episode(self, **kwargs):
-        self.added.append(dict(kwargs))
-        return SimpleNamespace(
-            episode=SimpleNamespace(uuid=kwargs.get("uuid")),
-            episodic_edges=[],
-            nodes=list(self._nodes),
-            edges=list(self._edges),
-            communities=[],
-            community_edges=[],
-        )
 
 
 def _card(memory_id, summary, typed_payload, *, project="neurons"):
@@ -152,149 +88,8 @@ def _card(memory_id, summary, typed_payload, *, project="neurons"):
     }
 
 
-# --------------------------------------------------------------------------- #
-# TDD 1: adapter entity idempotency + uuid pass-through
-# --------------------------------------------------------------------------- #
 
 
-def test_entity_path_passes_uuid_and_is_idempotent_on_reupsert():
-    graphiti = _EntityFakeGraphiti()
-    extracted: set[str] = set()
-
-    async def _entity_extracted(driver, episode_id):
-        _ = driver
-        return episode_id in extracted
-
-    adapter = GraphitiNeo4jGraphMemoryAdapter(
-        graphiti,
-        default_group_id="/project/neurons",
-        extract_entities=True,
-        entity_extracted=_entity_extracted,
-    )
-    episode = _episode("entity-idem")
-
-    first = adapter.upsert_episode(episode)
-    # Simulate the entity pass having extracted entities for this episode.
-    extracted.add(episode.episode_id)
-    second = adapter.upsert_episode(episode)
-
-    assert first == "inserted"
-    assert second == "duplicate"
-    # add_episode ran exactly once; the duplicate short-circuits before a second
-    # extraction (no LLM re-billing).
-    assert len(graphiti.added) == 1
-    # uuid=episode_id is passed so Graphiti reuses the existing EpisodicNode
-    # instead of minting a random uuid.
-    assert graphiti.added[0]["uuid"] == episode.episode_id
-    # M2 fix: the first pass ensure-saves the episode_id node before add_episode,
-    # so add_episode's get_by_uuid finds it (no NodeNotFoundError). C-full then
-    # restores canonical JSON content after extraction, so the first pass saves
-    # twice. The duplicate short-circuits before both writes.
-    assert graphiti.saved_uuids == [episode.episode_id, episode.episode_id]
-
-
-def test_entity_path_existing_episodic_node_still_runs_entity_extraction():
-    # An EpisodicNode existing (episodic pass) is NOT enough to skip the entity
-    # pass: the entity-extracted probe is distinct from episode-exists, so the
-    # entity pass still runs when only the episodic node exists.
-    graphiti = _EntityFakeGraphiti()
-
-    async def _episode_exists(driver, episode_id):
-        _ = (driver, episode_id)
-        return True  # episodic node already present
-
-    async def _entity_extracted(driver, episode_id):
-        _ = (driver, episode_id)
-        return False  # but no entities extracted yet
-
-    adapter = GraphitiNeo4jGraphMemoryAdapter(
-        graphiti,
-        default_group_id="/project/neurons",
-        extract_entities=True,
-        episode_exists=_episode_exists,
-        entity_extracted=_entity_extracted,
-    )
-
-    result = adapter.upsert_episode(_episode("entity-after-episodic"))
-
-    assert result == "inserted"
-    assert len(graphiti.added) == 1
-
-
-# --------------------------------------------------------------------------- #
-# TDD 5: write-time redaction hard gate
-# --------------------------------------------------------------------------- #
-
-
-def _never_extracted(driver, episode_id):
-    async def _probe():
-        _ = (driver, episode_id)
-        return False
-
-    return _probe()
-
-
-def test_write_time_redaction_blocks_private_path_in_extracted_node_name():
-    graphiti = _EntityFakeGraphiti(
-        nodes=[SimpleNamespace(name="see /Users/example/private", summary="ok")],
-    )
-    adapter = GraphitiNeo4jGraphMemoryAdapter(
-        graphiti,
-        default_group_id="/project/neurons",
-        extract_entities=True,
-        entity_extracted=_never_extracted,
-    )
-
-    with pytest.raises(ValueError, match="private or raw content"):
-        adapter.upsert_episode(_episode("redact-node-name"))
-
-
-def test_write_time_redaction_blocks_secret_assignment_in_extracted_edge_fact():
-    graphiti = _EntityFakeGraphiti(
-        edges=[SimpleNamespace(name="RELATES_TO", fact="config sets API_KEY=abc123")],
-    )
-    adapter = GraphitiNeo4jGraphMemoryAdapter(
-        graphiti,
-        default_group_id="/project/neurons",
-        extract_entities=True,
-        entity_extracted=_never_extracted,
-    )
-
-    with pytest.raises(ValueError, match="private or raw content"):
-        adapter.upsert_episode(_episode("redact-edge-fact"))
-
-
-def test_write_time_redaction_does_not_echo_raw_secret_in_exception():
-    graphiti = _EntityFakeGraphiti(
-        nodes=[SimpleNamespace(name="x", summary="PASSWORD=hunter2-supersecret")],
-    )
-    adapter = GraphitiNeo4jGraphMemoryAdapter(
-        graphiti,
-        default_group_id="/project/neurons",
-        extract_entities=True,
-        entity_extracted=_never_extracted,
-    )
-
-    with pytest.raises(ValueError) as exc:
-        adapter.upsert_episode(_episode("redact-no-echo"))
-    # The raw secret value must never appear in the raised message.
-    assert "hunter2-supersecret" not in str(exc.value)
-    assert "EntityNode.summary" in str(exc.value)
-
-
-def test_write_time_redaction_allows_public_safe_extraction():
-    graphiti = _EntityFakeGraphiti(
-        nodes=[SimpleNamespace(name="Graph adapter", summary="A derived index.")],
-        edges=[SimpleNamespace(name="RELATES_TO", fact="adapter stores episodes.")],
-    )
-    adapter = GraphitiNeo4jGraphMemoryAdapter(
-        graphiti,
-        default_group_id="/project/neurons",
-        extract_entities=True,
-        entity_extracted=_never_extracted,
-    )
-
-    assert adapter.upsert_episode(_episode("redact-clean")) == "inserted"
 
 
 # --------------------------------------------------------------------------- #
@@ -596,40 +391,6 @@ def test_cli_reextract_entities_bypasses_entity_level_resume(tmp_path, monkeypat
     assert second["projection"]["duplicates"] == 1
 
 
-def test_cli_reextract_entities_sets_adapter_force_reextract_env(tmp_path, monkeypatch):
-    # Projection resume bypass alone is not enough: the Graphiti adapter has its
-    # own MENTIONS guard. --reextract-entities must set a second env bit so the
-    # adapter intentionally re-runs the entity pass for already-extracted nodes.
-    ledger_path = tmp_path / "ledger.sqlite3"
-    Ledger(ledger_path).upsert_llm_brain_memory_card(_accepted_task_card("mem_cli_force_env"))
-    captured_environ: dict[str, str] = {}
-
-    def _capture(environ=None, **kwargs):
-        _ = kwargs
-        assert environ is not None
-        captured_environ.update(environ)
-        return _EntityFlagFakeGraph()
-
-    monkeypatch.setattr(
-        "agent_knowledge.llm_brain_core.projection_cli.build_graph_adapter_from_env",
-        _capture,
-    )
-
-    assert neuron_main(
-        [
-            "brain-project",
-            "--ledger",
-            str(ledger_path),
-            "--project",
-            "neurons",
-            "--skip-source-refs",
-            "--enable-graph",
-            "--reextract-entities",
-        ]
-    ) == 0
-
-    assert captured_environ["LLM_BRAIN_GRAPH_EXTRACT_ENTITIES"] == "true"
-    assert captured_environ["LLM_BRAIN_GRAPH_FORCE_REEXTRACT_ENTITIES"] == "true"
 
 
 # --------------------------------------------------------------------------- #

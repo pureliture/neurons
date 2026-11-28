@@ -22,7 +22,6 @@ from .client import (
     CanonicalEmbeddingResult,
     CanonicalLocalEmbeddingClient,
     LocalEmbeddingClientError,
-    LocalModel2VecGraphitiEmbedder,
 )
 from .profile import (
     LEGACY_GEMINI_PROFILE_V1,
@@ -63,8 +62,8 @@ from .profile import (
     verify_model2vec_library_version,
     verify_model_directory,
 )
-# Evaluation helpers pull in graphiti_core and are loaded lazily via __getattr__
-# so lightweight canonical/profile imports stay independent of graph runtime deps.
+# Evaluation helpers are loaded lazily via __getattr__ so lightweight
+# canonical/profile imports stay independent of optional runtime deps.
 _EVALUATION_EXPORTS = frozenset(
     {
         "EvalCorpusCard",
@@ -88,13 +87,10 @@ from .service import (
 _TRANSITION_EXPORTS = frozenset(
     {
         "LocalEmbeddingCutoverReport",
-        "Neo4jBackfillProgress",
         "PgBackfillProgress",
-        "backfill_neo4j_local_embeddings",
         "backfill_pg_local_embeddings",
         "enqueue_missing_pg_local_embeddings",
         "evaluate_cutover_readiness",
-        "inspect_neo4j_local_embedding_state",
         "inspect_pg_local_embedding_state",
     }
 )
@@ -139,7 +135,6 @@ __all__ = [
     "LocalEmbeddingProfileDescriptor",
     "LocalEmbeddingServiceApplication",
     "LocalModel2VecEngine",
-    "LocalModel2VecGraphitiEmbedder",
     "PreparedCanonicalInput",
     "aggregate_chunk_vectors_v1",
     "card_input_v1",

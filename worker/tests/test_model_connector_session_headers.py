@@ -22,9 +22,6 @@ from agent_knowledge.model_connectors import (
     opencode_session_headers,
     opencode_session_id,
 )
-from agent_knowledge.model_connectors.openai_compatible import (
-    build_openai_compatible_graphiti_components,
-)
 
 OPENCODE_BASE_URLS = [
     "https://opencode.ai/zen/go/v1",
@@ -81,36 +78,6 @@ def test_graph_worker_session_id_is_a_stable_lane_label():
     assert GRAPH_WORKER_SESSION_ID == "neurons-graph-worker"
 
 
-def _graphiti_config(base_url: str) -> ModelConnectionConfig:
-    return ModelConnectionConfig(
-        llm=ModelEndpointSpec(provider="openai-compatible", model="llm", base_url=base_url),
-        embedding=EmbeddingSpec(provider="openai-compatible", model="embed", base_url=base_url),
-        reranker=RerankerSpec(provider="openai-compatible", model="llm", base_url=base_url),
-    )
-
-
-def test_graphiti_llm_client_sends_session_header_for_opencode_endpoint():
-    config = _graphiti_config("https://opencode.ai/zen/go/v1")
-
-    llm_client, _embedder, _cross_encoder = build_openai_compatible_graphiti_components(
-        config,
-        llm_api_key="test-key",
-        embedding_api_key="test-key",
-    )
-
-    assert llm_client.client.default_headers.get(OPENCODE_SESSION_HEADER) == GRAPH_WORKER_SESSION_ID
-
-
-def test_graphiti_llm_client_omits_session_header_for_other_providers():
-    config = _graphiti_config("http://model-gateway-proxy:8930/v1")
-
-    llm_client, _embedder, _cross_encoder = build_openai_compatible_graphiti_components(
-        config,
-        llm_api_key="test-key",
-        embedding_api_key="test-key",
-    )
-
-    assert OPENCODE_SESSION_HEADER not in llm_client.client.default_headers
 
 
 def test_reranker_clients_send_session_header_for_opencode_endpoint():

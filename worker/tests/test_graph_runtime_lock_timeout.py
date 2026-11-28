@@ -11,13 +11,11 @@ import pytest
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.llm_brain_core import couchdb_projection_cli
 from agent_knowledge.llm_brain_core.couchdb_projection_cli import GraphProjectionDeadlineExceeded
-from agent_knowledge.llm_brain_core.graphiti_adapter import GraphitiNeo4jGraphMemoryAdapter
 from test_couchdb_graph_projection_cli import (
     _EntityFlagFakeGraph,
     _project,
     _seed_session,
 )
-from test_graphiti_neo4j_adapter import _SlowAddGraphiti, _episode
 
 
 def test_dead_lock_holder_is_recovered_on_restart(tmp_path: Path) -> None:
@@ -52,7 +50,7 @@ def test_dead_lock_holder_is_recovered_on_restart(tmp_path: Path) -> None:
     assert report["projection"]["projected"] == 1
 
 
-def test_hung_llm_call_is_bounded_by_configured_timeout(monkeypatch) -> None:
+def test_graph_timeout_env_default_and_override(monkeypatch) -> None:
     monkeypatch.delenv("LLM_BRAIN_GRAPH_PRIMARY_ATTEMPT_TIMEOUT_SECONDS", raising=False)
     default_env = couchdb_projection_cli._graph_environ(
         extract_entities=True, reextract_entities=False
@@ -65,22 +63,7 @@ def test_hung_llm_call_is_bounded_by_configured_timeout(monkeypatch) -> None:
     env = couchdb_projection_cli._graph_environ(
         extract_entities=True, reextract_entities=False
     )
-    timeout = float(env["LLM_BRAIN_GRAPH_PRIMARY_ATTEMPT_TIMEOUT_SECONDS"])
-    assert timeout == 0.05
-
-    primary = _SlowAddGraphiti(delay_seconds=1.0)
-    adapter = GraphitiNeo4jGraphMemoryAdapter(
-        primary,
-        extract_entities=True,
-        primary_attempts=1,
-        primary_attempt_timeout_seconds=timeout,
-    )
-    episode = _episode("Task", "task:hung-llm", {"brain_id": "/project/neurons", "task": "hung"})
-
-    started = time.monotonic()
-    with pytest.raises(Exception):
-        adapter.upsert_episode(episode)
-    assert time.monotonic() - started < 1.0
+    assert float(env["LLM_BRAIN_GRAPH_PRIMARY_ATTEMPT_TIMEOUT_SECONDS"]) == 0.05
 
 
 def test_no_progress_run_exceeds_deadline_and_releases_lock(tmp_path: Path) -> None:

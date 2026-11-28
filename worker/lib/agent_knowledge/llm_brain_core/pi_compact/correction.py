@@ -1,0 +1,95 @@
+"""User-dispute driven Pi fact correction.
+
+PG dispute is the first durable step. Graph deactivation happens only after a
+confirmed dispute, and only for the exact support IDs named by the user. A
+failure never reports success: the persisted dispute keeps the bad support
+excluded even when the graph write or replacement extraction cannot finish.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from .._util import require_non_empty
+from .neo4j_store import (
+    PiPgAuthority,
+    PiNeo4jStore,
+    PiStoreError,
+    operation_id_for,
+)
+
+
+class PiCorrectionError(PiStoreError):
+    """Dispute or deactivation did not complete; success must not be reported."""
+
+
+@dataclass(frozen=True)
+class PiCorrectionReceipt:
+    dispute_id: str
+    correction_id: str
+    fact_id: str
+    support_ids: tuple[str, ...]
+
+
+def correct_fact(
+    *,
+    pg: PiPgAuthority,
+    store: PiNeo4jStore,
+    project: str,
+    fact_id: str,
+    support_ids: Any,
+    correction_id: str,
+    reason_code: str = "pi_fact_correction",
+) -> PiCorrectionReceipt:
+    """Dispute first, then deactivate exactly those supports in Neo4j."""
+    ids = tuple(dict.fromkeys(str(item) for item in (support_ids or ()) if str(item)))
+    if not ids:
+        raise ValueError("pi correction requires at least one support id")
+    scope = require_non_empty(str(project or ""), "project")
+    target = require_non_empty(str(fact_id or ""), "fact_id")
+    correction = require_non_empty(str(correction_id or ""), "correction_id")
+    reason = require_non_empty(str(reason_code or ""), "reason_code")
+
+    try:
+        dispute_id = pg.dispute_pi_supports(scope, target, ids, reason)
+    except Exception as exc:
+        raise PiCorrectionError("pi dispute was not recorded") from exc
+    if not dispute_id or not str(dispute_id).strip():
+        raise PiCorrectionError("pi dispute was not recorded")
+
+    try:
+        store.deactivate_supports(scope, ids, correction)
+    except Exception as exc:
+        raise PiCorrectionError("pi support deactivation failed after dispute") from exc
+
+    return PiCorrectionReceipt(
+        dispute_id=str(dispute_id),
+        correction_id=correction,
+        fact_id=target,
+        support_ids=ids,
+    )
+
+
+def resume_corrections(
+    *,
+    pg: PiPgAuthority,
+    store: PiNeo4jStore,
+    project: str,
+    session_id_hash: str,
+) -> int:
+    """Replay committed correction receipts without re-calling the model."""
+    return store.resume_unpromoted(
+        pg=pg,
+        project=require_non_empty(str(project or ""), "project"),
+        session_id_hash=require_non_empty(str(session_id_hash or ""), "session_id_hash"),
+    )
+
+
+__all__ = [
+    "PiCorrectionError",
+    "PiCorrectionReceipt",
+    "correct_fact",
+    "operation_id_for",
+    "resume_corrections",
+]

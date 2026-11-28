@@ -297,7 +297,7 @@ async def _dispatch_call_tool(
     (이벤트 루프 비블로킹) 결과/오류를 `CallToolResult`로 매핑한다."""
     args = {"name": name, "arguments": arguments or {}}
     try:
-        # graph 경로가 최대 300s 블로킹(graphiti_adapter)해도 루프/healthz/동시 요청 무영향.
+        # read 경로가 블로킹돼도 루프/healthz/동시 요청 무영향.
         # ledger 메서드는 per-call sqlite3 connection을 열어 스레드풀 실행이 안전하다.
         result = await run_in_threadpool(
             dispatch_tool_call, args, service, surface=surface, auth_token=auth_token

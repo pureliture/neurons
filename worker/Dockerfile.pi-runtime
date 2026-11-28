@@ -1,19 +1,61 @@
 # syntax=docker/dockerfile:1.7
 # Pi CLI runtime candidate. No build/push is performed by this task.
-FROM node:22.19.0-bookworm-slim
+# Graph-trigger lane: Python stays authoritative; Pi runs as an RPC child.
+FROM node:22.19.0-bookworm-slim AS pi-node
 
 # npm registry metadata for 1.7.0 declares engines.node >=22.19.0.
 RUN npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@1.7.0 \
     && npm cache clean --force \
     && pi --version
 
-# Pi reads ~/.pi/agent/models.json at runtime. No model config is baked in.
-RUN mkdir -p /home/node/.pi/agent && chown -R node:node /home/node/.pi
+FROM python:3.13-slim-bookworm
 
-USER node
-WORKDIR /home/node
-ENV HOME=/home/node
+ARG NEURONS_SOURCE_COMMIT
+RUN printf '%s' "${NEURONS_SOURCE_COMMIT}" | grep -Eq '^[0-9a-f]{40}$'
+LABEL org.opencontainers.image.revision=${NEURONS_SOURCE_COMMIT}
+LABEL org.opencontainers.image.source="https://github.com/pureliture/neurons"
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+WORKDIR /app
+COPY pyproject.toml ./
+COPY lib ./lib
+RUN python -m pip install --no-cache-dir ".[local-embedding]" \
+    && python -m pip install --no-cache-dir "nats-py>=2.6" \
+    && python -m pip install --no-cache-dir "openai>=1.91.0,<3" "httpx>=0.27,<1"
+
+# Both stages are Debian bookworm, so Node's glibc/libstdc++ ABI matches the
+# Python runtime. libstdc++6 is the only extra shared library Node needs here.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libstdc++6 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=pi-node /usr/local/bin/node /usr/local/bin/node
+COPY --from=pi-node /usr/local/bin/npm /usr/local/bin/npm
+COPY --from=pi-node /usr/local/bin/npx /usr/local/bin/npx
+COPY --from=pi-node /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+RUN ln -s /usr/local/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js /usr/local/bin/pi
+RUN pi --version
+
+# Fixed app identity (1000:1000) matches the unmodified worker image's appuser.
+# Pi reads $HOME/.pi/agent/models.json; that path links to the read-only Secret
+# mount at /var/run/secrets/pi/models.json. No model config or key is baked in;
+# kubelet's atomic projected-volume swap handles rotation behind the link.
+RUN groupadd --gid 1000 appuser \
+    && useradd --uid 1000 --gid 1000 --home-dir /home/appuser \
+       --create-home --shell /usr/sbin/nologin appuser \
+    && install -d -m 0700 -o appuser -g appuser /home/appuser/.pi/agent \
+    && ln -s /var/run/secrets/pi/models.json /home/appuser/.pi/agent/models.json \
+    && chown -h appuser:appuser /home/appuser/.pi/agent/models.json \
+    && install -d -m 0700 -o appuser -g appuser /tmp/pi-work \
+    && install -d -m 0555 -o root -g root /var/empty-pi-cwd
+
+ENV HOME=/home/appuser
+ENV TMPDIR=/tmp/pi-work
+
+USER appuser
+WORKDIR /var/empty-pi-cwd
 
 STOPSIGNAL SIGTERM
-ENTRYPOINT ["pi"]
-CMD ["--mode", "rpc", "--no-session"]
+# Deployment supplies --ledger and --runtime-dir; no fake server or stub here.
+ENTRYPOINT ["neuron-knowledge", "couchdb-graph-trigger"]

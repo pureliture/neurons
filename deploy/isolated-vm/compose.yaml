@@ -41,7 +41,7 @@ services:
       - "127.0.0.1:${ISO_NEO4J_HTTP_PORT:-27474}:7474"
       - "127.0.0.1:${ISO_NEO4J_BOLT_PORT:-27687}:7687"
     volumes: [neo4j-data:/data]
-  # Disposable no-auth Neo4j for worker/tests/test_pg_neo4j_card_e2e.py only.
+  # Disposable no-auth Neo4j for worker/tests/test_pg_authority_e2e.py only.
   neo4j-e2e:
     image: neo4j:5.26-community
     profiles: [e2e]

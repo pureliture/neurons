@@ -177,7 +177,7 @@ def _strip_antigravity_tool_result(text: str) -> str:
     is delivered as a plain string whose body is the command's stdout/stderr,
     preceded by an exit-code line. Keeping that body in the turn text would put
     raw command output into every downstream consumer -- conversation chunks,
-    session memory, and the Graphiti entity-extraction input -- even though the
+    session memory, and the downstream entity-extraction input -- even though the
     tool outcome is already summarised on the high-signal evidence lane
     (``extract_antigravity_tool_evidence``).
 

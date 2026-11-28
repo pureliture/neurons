@@ -1,0 +1,368 @@
+"""Deterministic regressions for window-bounded Pi RPC extraction."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import inspect
+import json
+from unittest.mock import patch
+
+import pytest
+
+from agent_knowledge.llm_brain_core.pi_compact.extractor import (
+    PI_GRAPH_SCHEMA,
+    PiRpcClient,
+    PiRpcError,
+    _child_env,
+    extract_window,
+)
+from agent_knowledge.llm_brain_core.pi_compact.models import (
+    SourceCursor,
+    SourcePosition,
+    SourceRecord,
+    SourceSpan,
+    stable_operation_id,
+    stable_window_id,
+)
+
+_H = "sha256:" + "a" * 64
+
+
+def _record(
+    ordinal: int,
+    text: str,
+    *,
+    observed_at: str | None = None,
+    quality: str = "missing",
+) -> SourceRecord:
+    return SourceRecord(
+        source_ordinal=ordinal,
+        position=SourcePosition("jsonl_bytes", 0, max(1, len(text.encode("utf-8")))),
+        kind="turn",
+        role="assistant",
+        observed_at=observed_at,
+        timestamp_quality=quality,  # type: ignore[arg-type]
+        redacted_text=text,
+        summary_context=None,
+        raw_record_sha256=_H,
+        redacted_record_sha256=_H,
+        prefix_digest_after=_H,
+    )
+
+
+def _window(
+    *records: SourceRecord, span_end: int | None = None, span_start: int = 0
+) -> object:
+    spans = tuple(
+        SourceSpan(
+            source_ordinal=record.source_ordinal,
+            redacted_utf8_start=span_start,
+            redacted_utf8_end=(
+                span_start + span_end
+                if span_end is not None
+                else span_start + len(record.redacted_text.encode("utf-8"))
+            ),
+        )
+        for record in records
+    )
+    window_id = stable_window_id("proj", _H, _H, "boundary", spans, _H)
+    first, last = records[0], records[-1]
+    return _Window(
+        window_id=window_id,
+        project="proj",
+        provider="synthetic",
+        session_id_hash=_H,
+        source_locator_hash=_H,
+        boundary_anchor="boundary",
+        start_cursor=SourceCursor(first.source_ordinal, 0, _H),
+        end_cursor=SourceCursor(last.source_ordinal, 0, _H),
+        target_records=records,
+        target_spans=spans,
+        slice_content_hash=_H,
+        observed_source_revision="rev-1",
+        context_compaction_summary="summary mentions Outside only",
+        context_prev_turn="previous turn mentions Outside only",
+        context_known_entities=("Outside",),
+    )
+
+
+class _Window:
+    """Duck-typed window fixture; the extractor reads only declared fields."""
+
+    def __init__(self, **kwargs: object) -> None:
+        for key, value in kwargs.items():
+            setattr(self, key, value)
+
+
+def _payload(
+    quote: str = "alpha", *, summary: str = "structured agent calls", ordinal: int = 4
+) -> dict:
+    evidence = [{"source_ordinal": ordinal, "exact_quote": quote}]
+    return {
+        "entities": [
+            {
+                "canonical_key": "pi-rpc",
+                "name": "Pi RPC",
+                "entity_type": "Service",
+                "summary": summary,
+                "evidence": evidence,
+            }
+        ],
+        "facts": [
+            {
+                "fact_id": "fact-1",
+                "slot_key": "slot-1",
+                "subject_key": "pi-rpc",
+                "predicate": "feeds",
+                "object_value": "graph",
+                "object_entity_key": "graph-key",
+                "fact_text": "Pi RPC feeds the graph",
+                "slot_cardinality": "one",
+                "state_change": "added",
+                "prior_value_hint": None,
+                "evidence": evidence,
+            }
+        ],
+    }
+
+
+class _FakeClient:
+    def __init__(self, payload: dict | None = None) -> None:
+        self.payload = payload if payload is not None else _payload()
+        self.messages: list[str] = []
+
+    def prompt(self, message: str) -> str:
+        self.messages.append(message)
+        return " \n" + json.dumps(self.payload, ensure_ascii=True) + " \n"
+
+
+def _run(payload: dict | None = None, window: object | None = None):
+    client = _FakeClient(payload)
+    window = window if window is not None else _window(_record(4, "alpha beta"))
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+    )
+    return result, client
+
+
+class _FakeStdin(io.StringIO):
+    def close(self) -> None:
+        pass
+
+
+class _FakeProc:
+    def __init__(self, records: list[dict], *, exit_code: int = 0) -> None:
+        self.stdin = _FakeStdin()
+        self.stdout = io.StringIO(
+            "".join(json.dumps(record) + "\n" for record in records)
+        )
+        self.exit_code = exit_code
+        self.wait_count = 0
+        self.killed = False
+
+    def poll(self) -> int:
+        return self.exit_code
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_count += 1
+        return self.exit_code
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def _records(*, success: bool = True, aborted: bool = False) -> list[dict]:
+    return [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": success,
+            "data": {"disposition": "started"},
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "streamed"},
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": '{"sessions":[]}'}],
+            },
+        },
+        {"type": "agent_settled", "aborted": aborted},
+    ]
+
+
+def _prompt_with(fake: _FakeProc, **kwargs: object) -> tuple[str, dict]:
+    captured: dict = {}
+
+    def _popen(*args: object, **popen_kwargs: object) -> _FakeProc:
+        captured["args"] = args[0]
+        captured.update(popen_kwargs)
+        return fake
+
+    with patch(
+        "agent_knowledge.llm_brain_core.pi_compact.extractor.subprocess.Popen",
+        side_effect=_popen,
+    ):
+        text = PiRpcClient(**kwargs).prompt("synthetic prompt")  # type: ignore[arg-type]
+    return text, captured
+
+
+def test_schema_requires_evidence_and_excludes_source_timestamps() -> None:
+    assert PI_GRAPH_SCHEMA["additionalProperties"] is False
+    entity = PI_GRAPH_SCHEMA["properties"]["entities"]["items"]
+    fact = PI_GRAPH_SCHEMA["properties"]["facts"]["items"]
+    assert "observed_at" not in entity["properties"]
+    assert "timestamp_quality" not in fact["properties"]
+    assert entity["properties"]["evidence"]["items"]["required"] == [
+        "source_ordinal",
+        "exact_quote",
+    ]
+
+
+def test_extract_window_resolves_evidence_and_drops_quotes() -> None:
+    result, client = _run()
+    assert len(client.messages) == 1
+    assert "alpha beta" in client.messages[0]  # target redacted text, not context
+    assert "Outside" in client.messages[0]  # context reference, not evidence
+    assert result.operation_id == stable_operation_id(
+        result.window_id, "extractor-v1", "prompt-v1", "initial"
+    )
+    ref = result.entities[0].evidence[0]
+    assert ref.source_ordinal == 4
+    assert (ref.redacted_utf8_start, ref.redacted_utf8_end) == (0, 5)
+    assert ref.quote_sha256 == "sha256:" + hashlib.sha256(b"alpha").hexdigest()
+    assert ref.observed_at is None and ref.timestamp_quality == "missing"
+    assert result.facts[0].asserted_at is None
+    assert "alpha" not in repr(result)
+    assert "Outside" not in repr(result.entities[0].evidence)
+
+
+def test_extract_window_rejects_context_or_other_window_evidence() -> None:
+    with pytest.raises(PiRpcError, match="outside the window"):
+        _run(_payload(quote="Outside", ordinal=99))
+
+
+def test_extract_window_rejects_ambiguous_quote() -> None:
+    window = _window(_record(4, "alpha alpha beta"))
+    with pytest.raises(PiRpcError, match="not unique"):
+        _run(window=window)
+
+
+def test_extract_window_rejects_quote_outside_target_span() -> None:
+    window = _window(_record(4, "alpha beta"), span_end=3)
+    with pytest.raises(PiRpcError, match="outside the target span"):
+        _run(window=window)
+
+
+def test_extract_window_keeps_absolute_offsets_for_nonzero_record_base() -> None:
+    window = _window(_record(4, "alpha beta"), span_start=60)
+    result, _ = _run(window=window)
+    ref = result.entities[0].evidence[0]
+    assert (ref.redacted_utf8_start, ref.redacted_utf8_end) == (60, 65)
+
+
+def test_extract_window_rejects_indeterminate_record_base() -> None:
+    window = _window(_record(4, "alpha beta"), span_start=60, span_end=3)
+    with pytest.raises(PiRpcError, match="indeterminate"):
+        _run(window=window)
+
+
+def test_extract_window_fails_public_safe_gate_without_leaking_text() -> None:
+    with pytest.raises(PiRpcError) as exc:
+        _run(_payload(summary="token API_KEY: s3cr3t"))
+    assert str(exc.value) == "pi rpc output failed public safety gate"
+    assert "s3cr3t" not in str(exc.value)
+
+
+def test_operation_id_is_stable_and_has_no_retry_counter() -> None:
+    params = inspect.signature(extract_window).parameters
+    assert "attempt" not in params and "attempt_seq" not in params
+    first, _ = _run()
+    window = _window(_record(4, "alpha beta"))
+    window.observed_source_revision = "rev-2"  # type: ignore[attr-defined]
+    second, _ = _run(window=window)
+    assert first.operation_id == second.operation_id
+
+
+def test_rpc_client_sends_one_correlated_prompt_with_read_only_tools() -> None:
+    fake = _FakeProc(_records())
+    text, captured = _prompt_with(fake)
+    assert text == '{"sessions":[]}'
+    assert fake.wait_count == 1 and fake.killed is False
+    argv = captured["args"]
+    for flag in (
+        "--mode",
+        "--no-session",
+        "--tools",
+        "--no-extensions",
+        "--no-mcp",
+        "--no-skills",
+        "--no-context-files",
+        "--no-approve",
+    ):
+        assert flag in argv
+    assert argv[argv.index("--tools") + 1] == "read,grep,find,ls"
+    assert "--no-tools" not in argv
+    assert captured["cwd"] == "/var/empty-pi-cwd"
+    assert captured["env"]["HOME"] == "/home/appuser"
+    assert captured["env"]["TMPDIR"] == "/tmp/pi-work"
+    command = json.loads(fake.stdin.getvalue().splitlines()[0])
+    assert command == {
+        "id": "pi-extract-1",
+        "type": "prompt",
+        "message": "synthetic prompt",
+    }
+
+
+def test_rpc_client_fails_closed_on_failed_response() -> None:
+    fake = _FakeProc(_records(success=False))
+    with pytest.raises(PiRpcError, match="prompt command failed"):
+        _prompt_with(fake)
+    assert fake.killed is False
+
+
+def test_rpc_client_fails_closed_on_aborted_settle() -> None:
+    fake = _FakeProc(_records(aborted=True))
+    with pytest.raises(PiRpcError, match="settled aborted"):
+        _prompt_with(fake)
+
+
+def test_rpc_client_fails_closed_without_final_message_end() -> None:
+    records = [item for item in _records() if item["type"] != "message_end"]
+    with pytest.raises(PiRpcError, match="no final assistant result"):
+        _prompt_with(_FakeProc(records))
+
+
+def test_rpc_client_fails_closed_on_tool_call_event() -> None:
+    records = _records()
+    records.insert(
+        1,
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "toolcall_start", "toolName": "bash"},
+        },
+    )
+    with pytest.raises(PiRpcError, match="tool call"):
+        _prompt_with(_FakeProc(records))
+
+
+def test_child_env_never_inherits_database_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "model-auth-only")
+    monkeypatch.setenv("SSL_CERT_FILE", "/tmp/ca.pem")
+    monkeypatch.setenv("PG_PASSWORD", "infra-secret")
+    env = _child_env(["ANTHROPIC_API_KEY", "SSL_CERT_FILE"])
+    assert env["HOME"] == "/home/appuser"
+    assert env["TMPDIR"] == "/tmp/pi-work"
+    assert "ANTHROPIC_API_KEY" in env and "SSL_CERT_FILE" in env
+    assert "PG_PASSWORD" not in env
+    with pytest.raises(PiRpcError, match="not allowed"):
+        _child_env(["PG_PASSWORD"])

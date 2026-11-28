@@ -19,7 +19,7 @@ import json
 from agent_knowledge.mcp_payload import tool_result_bytes
 from agent_knowledge.llm_brain_core._util import stable_json
 from agent_knowledge.llm_brain_core.graph_first_resolver import GraphFirstResolver
-from agent_knowledge.llm_brain_core.graphiti_adapter import _matches, _terms
+from agent_knowledge.llm_brain_core.terms import matches as _matches, terms as _terms
 from agent_knowledge.llm_brain_core.hybrid_graph import _match_score
 from agent_knowledge.llm_brain_core.models import OntologyEpisode
 

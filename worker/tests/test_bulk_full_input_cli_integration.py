@@ -24,7 +24,6 @@ from agent_knowledge.llm_brain_core.bulk_semantic import (
     BulkSemanticExtractionResult,
     BulkSemanticSessionResult,
     BulkSemanticWriteReport,
-    DeterministicGraphitiSemanticWriter,
     OpenAICompatibleBulkSemanticExtractor,
 )
 from agent_knowledge.llm_brain_core.graph_first_resolver import GraphFirstResolver
@@ -68,6 +67,7 @@ class _PaidExtractor(_FakeExtractor):
 class _ShadowWriter:
     def __init__(self) -> None:
         self.writes: list[dict] = []
+        self.closes = 0
 
     def write_batch(self, inputs, extraction, *, allow_empty_sessions=False):  # type: ignore[no-untyped-def]
         by_key = extraction.by_session_key()
@@ -87,6 +87,8 @@ class _ShadowWriter:
             relations_written=0,
             projected_natural_ids=tuple(i.episode.natural_id for i in inputs),
         )
+    def close(self) -> None:
+        self.closes += 1
 
 
 def _seed(store: InMemoryCouchDBSourceStore, bodies: list[str]) -> str:
@@ -132,15 +134,16 @@ def cli_env(tmp_path, monkeypatch):
     monkeypatch.setattr(
         OpenAICompatibleBulkSemanticExtractor, "from_env", classmethod(lambda cls, **kwargs: extractor)
     )
-    monkeypatch.setattr(
-        DeterministicGraphitiSemanticWriter, "from_env", classmethod(lambda cls, **kwargs: writer)
-    )
+    monkeypatch.setenv("TRIAL_NEO4J_URI", "bolt://synthetic.invalid:7687")
+    monkeypatch.setenv("TRIAL_NEO4J_PASSWORD", "synthetic-password")
+    monkeypatch.setattr(cli, "Neo4jShadowWriter", lambda uri, user, password: writer)
     monkeypatch.setenv("LLM_BRAIN_BULK_FREE_MODEL_ALLOWLIST", "free-model")
     args = [
         "--ledger", str(tmp_path / "ledger.db"),
         "--runtime-dir", str(tmp_path / "runtime"),
         "--project", PROJECT,
         "--limit", "1",
+        "--trial-neo4j-writer",
         "--full-input-policy-version", POLICY,
     ]
     return SimpleNamespace(store=store, extractor=extractor, writer=writer, args=args,
@@ -173,6 +176,7 @@ def test_real_cli_full_input_chunk_to_shadow_writer_and_restart_dedupe(cli_env, 
     assert len(cli_env.writer.writes) == 3
     assert all(write["group"].startswith("shadow_") for write in cli_env.writer.writes)
     assert len({write["text_digest"] for write in cli_env.writer.writes}) == 3
+    assert cli_env.writer.closes == 1
 
     state = FullInputState(cli_env.runtime)
     assert len(state.completed_chunks(PROJECT, POLICY)) == 3
@@ -183,6 +187,7 @@ def test_real_cli_full_input_chunk_to_shadow_writer_and_restart_dedupe(cli_env, 
     assert report2["projection"]["skipped_resumed"] >= 1, (report2, state._data)
     assert len(cli_env.extractor.calls) == calls_before
     assert len(cli_env.writer.writes) == 3
+    assert cli_env.writer.closes == 2
 
 
 def test_real_cli_reprocesses_after_source_hash_change(cli_env, capsys):

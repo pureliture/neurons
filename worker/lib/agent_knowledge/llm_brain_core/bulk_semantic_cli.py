@@ -43,7 +43,6 @@ from .bulk_semantic import (
     DEFAULT_BULK_SEMANTIC_ALLOW_EMPTY_SESSIONS,
     DEFAULT_BULK_SEMANTIC_MAX_SESSION_CHARS,
     DEFAULT_BULK_SEMANTIC_MAX_SESSIONS_PER_CALL,
-    DeterministicGraphitiSemanticWriter,
     OpenAICompatibleBulkSemanticExtractor,
     _urllib_post,
     _urllib_post_no_redirects,
@@ -222,6 +221,15 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["NEURON_SOURCE_CURRENTNESS_MAX_PAGE_BYTES"] = str(args.currentness_page_bytes)
 
     try:
+        if not args.trial_neo4j_writer:
+            raise RuntimeError(
+                "bulk semantic projection requires --trial-neo4j-writer; "
+                "no default writer is configured"
+            )
+        if os.environ.get("NEURON_TRIAL_MODE") != "1":
+            raise RuntimeError("trial Neo4j writer requires NEURON_TRIAL_MODE=1")
+        if not args.stream_mode and not str(args.full_input_policy_version or ""):
+            raise RuntimeError("trial Neo4j writer requires a full-input policy version")
         source_store = _build_source_store(
             couchdb_url=args.couchdb_url,
             couchdb_db=args.couchdb_db,
@@ -355,6 +363,17 @@ def run_couchdb_bulk_semantic_projection(
     use_trial_neo4j_writer: bool = False,
     privacy_forbidden_markers: tuple[str, ...] = (),
 ) -> dict[str, Any]:
+    if writer is None and not use_trial_neo4j_writer:
+        raise RuntimeError(
+            "bulk semantic projection requires an injected writer or "
+            "--trial-neo4j-writer; no default writer is configured"
+        )
+    if full_input_policy_version and os.environ.get("NEURON_TRIAL_MODE") != "1":
+        raise RuntimeError("full-input mode requires NEURON_TRIAL_MODE=1")
+    if use_trial_neo4j_writer and (
+        not full_input_policy_version or os.environ.get("NEURON_TRIAL_MODE") != "1"
+    ):
+        raise RuntimeError("trial Neo4j writer requires trial full-input mode")
     lock_handle, locked_report = _acquire_runtime_lock(runtime_dir)
     if locked_report is not None:
         return {
@@ -367,141 +386,144 @@ def run_couchdb_bulk_semantic_projection(
         }
 
     started = time.monotonic()
-    ledger = Ledger(ledger_path)
-    artifact_store = LedgerSessionMemoryArtifactStore(ledger)
-    projection_state_store = LedgerGraphProjectionStateStore(ledger)
-    if extractor is None:
-        extractor = (
-            OpenAICompatibleBulkSemanticExtractor.from_env(disallow_redirects=True)
-            if full_input_policy_version
-            else OpenAICompatibleBulkSemanticExtractor.from_env()
-        )
-    writer = writer or DeterministicGraphitiSemanticWriter.from_env()
+    writer_owned = False
+    try:
+        ledger = Ledger(ledger_path)
+        artifact_store = LedgerSessionMemoryArtifactStore(ledger)
+        projection_state_store = LedgerGraphProjectionStateStore(ledger)
+        if extractor is None:
+            extractor = (
+                OpenAICompatibleBulkSemanticExtractor.from_env(disallow_redirects=True)
+                if full_input_policy_version
+                else OpenAICompatibleBulkSemanticExtractor.from_env()
+            )
 
-    if full_input_policy_version and os.environ.get("NEURON_TRIAL_MODE") != "1":
-        raise RuntimeError("full-input mode requires NEURON_TRIAL_MODE=1")
-    if use_trial_neo4j_writer and (
-        not full_input_policy_version or os.environ.get("NEURON_TRIAL_MODE") != "1"
-    ):
-        raise RuntimeError("trial Neo4j writer requires trial full-input mode")
-    if use_trial_neo4j_writer:
-        neo4j_uri, neo4j_user, neo4j_password = resolve_trial_neo4j_config()
-        writer = Neo4jShadowWriter(
-            neo4j_uri,
-            neo4j_user,
-            neo4j_password,
+        if use_trial_neo4j_writer:
+            neo4j_uri, neo4j_user, neo4j_password = resolve_trial_neo4j_config()
+            writer = Neo4jShadowWriter(
+                neo4j_uri,
+                neo4j_user,
+                neo4j_password,
+            )
+            writer_owned = True
+
+        trial_pg_dsn = resolve_trial_pg_dsn() if full_input_policy_version else ""
+        full_input_state = full_input_state or (
+            PgChunkState(trial_pg_dsn)
+            if full_input_policy_version and trial_pg_dsn
+            else FullInputState(runtime_dir)
+            if full_input_policy_version and runtime_dir is not None
+            else None
         )
-    trial_pg_dsn = resolve_trial_pg_dsn() if full_input_policy_version else ""
-    full_input_state = full_input_state or (
-        PgChunkState(trial_pg_dsn)
-        if full_input_policy_version and trial_pg_dsn
-        else FullInputState(runtime_dir)
-        if full_input_policy_version and runtime_dir is not None
-        else None
-    )
-    if full_input_policy_version:
-        free_allowlist = frozenset(
-            item.strip()
-            for item in os.environ.get("LLM_BRAIN_BULK_FREE_MODEL_ALLOWLIST", "").split(",")
-            if item.strip()
+        if full_input_policy_version:
+            free_allowlist = frozenset(
+                item.strip()
+                for item in os.environ.get("LLM_BRAIN_BULK_FREE_MODEL_ALLOWLIST", "").split(",")
+                if item.strip()
+            )
+            enforce_free_only_extractor(extractor, free_allowlist)
+            if getattr(extractor, "_post_fn", None) is _urllib_post:
+                extractor._post_fn = _urllib_post_no_redirects
+                extractor._disallow_redirects = True
+        selection = _select_sessions_bounded(
+            source_store,
+            project=project,
+            provider=provider,
+            limit=limit,
+            projection_state_store=None if full_input_policy_version else projection_state_store,
+            extraction_level=EXTRACTION_LEVEL_ENTITY,
         )
-        enforce_free_only_extractor(extractor, free_allowlist)
-        if getattr(extractor, "_post_fn", None) is _urllib_post:
-            extractor._post_fn = _urllib_post_no_redirects
-            extractor._disallow_redirects = True
-    selection = _select_sessions_bounded(
-        source_store,
-        project=project,
-        provider=provider,
-        limit=limit,
-        projection_state_store=None if full_input_policy_version else projection_state_store,
-        extraction_level=EXTRACTION_LEVEL_ENTITY,
-    )
-    selected = selection.sessions
-    total_available = selection.source_count
-    max_sessions_per_call = max(1, int(max_sessions_per_call))
-    max_session_chars = max(200, int(max_session_chars))
-    report_every = max(1, int(report_every))
-    max_projects = max(0, int(max_projects))
-    budget_docs = (
-        int(max_session_member_docs)
-        if int(max_session_member_docs) > 0
-        else DEFAULT_MAX_SESSION_MEMBER_DOCS
-    )
-    budget_seconds = (
-        float(session_deadline_seconds)
-        if float(session_deadline_seconds) > 0
-        else DEFAULT_SESSION_DEADLINE_SECONDS
-    )
-    deferred_path = deferred_jsonl
-    if deferred_path is None:
-        # Deferral state must survive even for callers that pass no runtime dir;
-        # the ledger directory is always explicit and per-brain.
-        deferred_path = Path(ledger_path).parent / "bulk-semantic-deferred.jsonl"
-    deferred_records = _load_deferred_records(deferred_path)
-    deferred_updates: dict[str, dict[str, Any]] = {}
-    retried_hashes: set[str] = set()
-    priority_sessions: list[dict[str, Any]] = []
-    project_filter = str(project or "")
-    provider_filter = str(provider or "")
-    for session_id_hash, record in deferred_records.items():
-        record_project = str(record.get("project") or "")
-        record_provider = str(record.get("provider") or "")
-        if project_filter and record_project != project_filter:
-            continue
-        if provider_filter and record_provider != provider_filter:
-            continue
-        priority_sessions.append(
+        selected = selection.sessions
+        total_available = selection.source_count
+        max_sessions_per_call = max(1, int(max_sessions_per_call))
+        max_session_chars = max(200, int(max_session_chars))
+        report_every = max(1, int(report_every))
+        max_projects = max(0, int(max_projects))
+        budget_docs = (
+            int(max_session_member_docs)
+            if int(max_session_member_docs) > 0
+            else DEFAULT_MAX_SESSION_MEMBER_DOCS
+        )
+        budget_seconds = (
+            float(session_deadline_seconds)
+            if float(session_deadline_seconds) > 0
+            else DEFAULT_SESSION_DEADLINE_SECONDS
+        )
+        deferred_path = deferred_jsonl
+        if deferred_path is None:
+            # Deferral state must survive even for callers that pass no runtime dir;
+            # the ledger directory is always explicit and per-brain.
+            deferred_path = Path(ledger_path).parent / "bulk-semantic-deferred.jsonl"
+        deferred_records = _load_deferred_records(deferred_path)
+        deferred_updates: dict[str, dict[str, Any]] = {}
+        retried_hashes: set[str] = set()
+        priority_sessions: list[dict[str, Any]] = []
+        project_filter = str(project or "")
+        provider_filter = str(provider or "")
+        for session_id_hash, record in deferred_records.items():
+            record_project = str(record.get("project") or "")
+            record_provider = str(record.get("provider") or "")
+            if project_filter and record_project != project_filter:
+                continue
+            if provider_filter and record_provider != provider_filter:
+                continue
+            priority_sessions.append(
+                {
+                    "session_id_hash": session_id_hash,
+                    "project": record_project,
+                    "provider": record_provider,
+                    "_deferred_attempts": int(record.get("attempts") or 0),
+                }
+            )
+        if priority_sessions:
+            priority_sessions.sort(key=lambda item: item["session_id_hash"])
+            deferred_hashes = {item["session_id_hash"] for item in priority_sessions}
+            selected = priority_sessions + [
+                session for session in selected
+                if str(session.get("session_id_hash") or "") not in deferred_hashes
+            ]
+            if int(limit) > 0:
+                # Priority retries must not widen the operator-requested window.
+                selected = selected[: int(limit)]
+
+        # Only touched sessions from this bounded selection are cached; historical
+        # projection state is checked with an indexed exact-identity query above.
+        projected_cache: dict[str, dict[str, set[str]]] = {}
+        by_provider: Counter[str] = Counter()
+        by_project: Counter[str] = Counter()
+        failure_reasons: Counter[str] = Counter()
+        durations: list[int] = []
+        batch_items: list[tuple[dict[str, Any], Any]] = []
+        projected = skipped_resumed = failed = materialized = llm_batches = 0
+        deferred = deferred_exhausted = 0
+        entities_written = relations_written = 0
+        fallback_single_session_batches = 0
+        processed = 0
+        stopped_after_max_projects = False
+        full_input_source_invalid = 0
+        full_input_chunks = 0
+        full_input_meta: dict[str, dict[str, Any]] = {}
+
+        _write_jsonl(
+            progress_jsonl,
             {
-                "session_id_hash": session_id_hash,
-                "project": record_project,
-                "provider": record_provider,
-                "_deferred_attempts": int(record.get("attempts") or 0),
-            }
+                "event": "start",
+                "selected": len(selected),
+                "total_available": total_available,
+                "limit": int(limit),
+                "max_sessions_per_call": max_sessions_per_call,
+                "max_session_chars": max_session_chars,
+                "max_session_member_docs": budget_docs,
+                "session_deadline_seconds": budget_seconds,
+                "deferred_retried": len(priority_sessions),
+            },
         )
-    if priority_sessions:
-        priority_sessions.sort(key=lambda item: item["session_id_hash"])
-        deferred_hashes = {item["session_id_hash"] for item in priority_sessions}
-        selected = priority_sessions + [
-            session for session in selected
-            if str(session.get("session_id_hash") or "") not in deferred_hashes
-        ]
-        if int(limit) > 0:
-            # Priority retries must not widen the operator-requested window.
-            selected = selected[: int(limit)]
-
-    # Only touched sessions from this bounded selection are cached; historical
-    # projection state is checked with an indexed exact-identity query above.
-    projected_cache: dict[str, dict[str, set[str]]] = {}
-    by_provider: Counter[str] = Counter()
-    by_project: Counter[str] = Counter()
-    failure_reasons: Counter[str] = Counter()
-    durations: list[int] = []
-    batch_items: list[tuple[dict[str, Any], Any]] = []
-    projected = skipped_resumed = failed = materialized = llm_batches = 0
-    deferred = deferred_exhausted = 0
-    entities_written = relations_written = 0
-    fallback_single_session_batches = 0
-    processed = 0
-    stopped_after_max_projects = False
-    full_input_source_invalid = 0
-    full_input_chunks = 0
-    full_input_meta: dict[str, dict[str, Any]] = {}
-
-    _write_jsonl(
-        progress_jsonl,
-        {
-            "event": "start",
-            "selected": len(selected),
-            "total_available": total_available,
-            "limit": int(limit),
-            "max_sessions_per_call": max_sessions_per_call,
-            "max_session_chars": max_session_chars,
-            "max_session_member_docs": budget_docs,
-            "session_deadline_seconds": budget_seconds,
-            "deferred_retried": len(priority_sessions),
-        },
-    )
+    except BaseException:
+        if writer_owned:
+            writer.close()
+        if lock_handle is not None:
+            _release_runtime_lock(lock_handle)
+        raise
 
     try:
         for index, session in enumerate(selected, start=1):
@@ -952,6 +974,8 @@ def run_couchdb_bulk_semantic_projection(
             deferred_updates,
             retried_hashes,
         )
+        if writer_owned:
+            writer.close()
         if lock_handle is not None:
             _release_runtime_lock(lock_handle)
 

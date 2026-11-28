@@ -150,6 +150,22 @@ def run_bulk_semantic_trigger(
             "raw_paths_printed": False,
         }
 
+    if not trial_neo4j_writer:
+        return {
+            "schema_version": BULK_SEMANTIC_TRIGGER_SCHEMA_VERSION,
+            "status": "failed",
+            "execute": True,
+            "plan": plan,
+            "step": {
+                "name": "bulk_semantic",
+                "exit_code": 2,
+                "report": {},
+                "stderr_present": False,
+            },
+            "mutation_performed": False,
+            "network_used": False,
+            "raw_paths_printed": False,
+        }
     step = _call_child(bulk_main, child_argv)
     child_report = step.get("report") if isinstance(step.get("report"), dict) else {}
     child_status = str(child_report.get("status") or "")

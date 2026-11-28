@@ -475,3 +475,87 @@ CREATE TABLE IF NOT EXISTS graph_operation_journal (
 CREATE INDEX IF NOT EXISTS idx_graph_operation_journal_episode
     ON graph_operation_journal(group_id, episode_uuid, state);
 
+
+-- ==============================================================================
+-- 9. Pi graph checkpoint lane (additive; independent of the retired Graphiti
+-- fence schema). Only durable PG authority rows live here: a session lease,
+-- the public-safe extraction output, committed per-window receipts and
+-- per-support dispute state. No raw transcript, quote text, source locator
+-- body or secret is stored in these tables.
+-- Cursor jsonb uses canonical SourceCursor keys (source_ordinal,
+-- redacted_utf8_offset, prefix_digest); legacy rows with redacted_utf8_start/end
+-- or prefix_digest = '' are normalized at the PG boundary: '' means the sha256
+-- digest of the empty redacted prefix. Digest columns use sha256:<64 hex>.
+-- No source text, quote text, locator body or secret lives in these columns.
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS pi_session_leases (
+    project TEXT NOT NULL,
+    session_id_hash TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    lease_epoch BIGINT NOT NULL DEFAULT 1,
+    lease_until TIMESTAMPTZ NOT NULL,
+    committed_cursor JSONB NOT NULL DEFAULT '{}'::jsonb,
+    prefix_digest TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (project, session_id_hash),
+    CONSTRAINT chk_pi_session_leases_epoch CHECK (lease_epoch >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS pi_extraction_outputs (
+    operation_id TEXT NOT NULL,
+    window_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    session_id_hash TEXT NOT NULL,
+    lease_epoch BIGINT NOT NULL,
+    output_json JSONB NOT NULL CHECK (jsonb_typeof(output_json) = 'object'),
+    output_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (operation_id, window_id),
+    CONSTRAINT chk_pi_extraction_outputs_hash CHECK (output_hash ~ '^[0-9a-f]{64}$')
+);
+
+CREATE INDEX IF NOT EXISTS idx_pi_extraction_outputs_scope
+    ON pi_extraction_outputs(project, session_id_hash);
+
+CREATE TABLE IF NOT EXISTS pi_window_operations (
+    project TEXT NOT NULL,
+    window_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    lease_epoch BIGINT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'committed',
+    cursor_json JSONB NOT NULL,
+    prefix_digest TEXT NOT NULL DEFAULT '',
+    output_hash TEXT NOT NULL,
+    receipt_json JSONB NOT NULL,
+    committed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    promoted_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (project, window_id, operation_id),
+    CONSTRAINT chk_pi_window_operations_state CHECK (state IN ('committed', 'superseded')),
+    CONSTRAINT chk_pi_window_operations_hash CHECK (output_hash ~ '^[0-9a-f]{64}$')
+);
+
+CREATE INDEX IF NOT EXISTS idx_pi_window_operations_active
+    ON pi_window_operations(project, window_id, state)
+    WHERE state = 'committed';
+
+CREATE TABLE IF NOT EXISTS pi_fact_supports (
+    project TEXT NOT NULL,
+    support_id TEXT NOT NULL,
+    fact_id TEXT NOT NULL,
+    window_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    lease_epoch BIGINT NOT NULL,
+    evidence_json JSONB NOT NULL,
+    disputed_at TIMESTAMPTZ,
+    dispute_reason_code TEXT,
+    dispute_correction_id TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (project, support_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pi_fact_supports_fact
+    ON pi_fact_supports(project, fact_id)
+    WHERE disputed_at IS NULL;

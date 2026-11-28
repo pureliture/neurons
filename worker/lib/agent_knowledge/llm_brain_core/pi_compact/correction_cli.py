@@ -1,0 +1,931 @@
+"""Shared Pi CLI lane: canonical window pipeline and ``graph-fact-correct``.
+
+The pipeline uses only the canonical ``pi_compact.models`` wire types. It never
+copies the slicer's transport dataclasses, never invents a store or a model
+result, and never prints source text, quotes, DSNs or credentials. A failure
+leaves disputed evidence excluded and never moves a commit cursor.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+from dataclasses import fields
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+from ...postgres_store.pgvector_store import PgVectorStore
+from ...redaction import redact_text_v2
+from .._util import extract_safe_error_diagnostics
+from . import slicer
+from .extractor import PiRpcClient, extract_window
+from .models import (
+    ExtractionWindow,
+    GraphFactCandidate,
+    SourceCursor,
+    SourcePosition,
+    SourceRecord,
+    SourceSpan,
+    SourceStreamAttestation,
+    WindowLease,
+    stable_operation_id,
+    stable_window_id,
+)
+from .neo4j_store import PiNeo4jStore, support_id_for
+
+PI_PIPELINE_SCHEMA_VERSION = "neuron_pi_pipeline.v1"
+PI_CORRECTION_SCHEMA_VERSION = "neuron_pi_graph_fact_correction.v1"
+DEFAULT_EXTRACTOR_VERSION = "pi-window.v1"
+DEFAULT_PROMPT_VERSION = "pi-graph.v1"
+DEFAULT_BUDGET_BYTES = 4096
+DEFAULT_TTL_SECONDS = 300
+DEFAULT_OWNER = "neurons-pi-worker"
+_OK_STATUSES = frozenset({"ok", "already_running"})
+
+_PI_DELIVERY_WIRE_FIELD = "piSourceStream"
+_DELIVERY_REASON_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+
+def _pi_delivery_reason(exc: BaseException) -> str:
+    reason = str(getattr(exc, "reason", "") or "").strip().lower()
+    if not reason or any(char not in _DELIVERY_REASON_CHARS for char in reason):
+        return "pi_delivery_wire_invalid"
+    return "pi_delivery_" + reason
+
+def _pi_wire_is_redacted(value: Any) -> bool:
+    if isinstance(value, str):
+        return redact_text_v2(value) == value
+    if isinstance(value, Mapping):
+        return all(
+            _pi_wire_is_redacted(key) and _pi_wire_is_redacted(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, (list, tuple)):
+        return all(_pi_wire_is_redacted(item) for item in value)
+    return True
+
+def iter_delivery_source_snapshots(
+    state_db: Any,
+    *,
+    project: str = "",
+    page_size: int = 100,
+) -> tuple[tuple[Mapping[str, Any], ...], tuple[str, ...]]:
+    """Read redacted Pi wires from successful private delivery payloads.
+
+    Only delivery_jobs evidence with status ``succeeded`` and a matching
+    payload hash is eligible. Invalid or unredacted wire becomes a fixed
+    public-safe gap reason; it is never returned to the pipeline, so no commit
+    cursor can advance from it. No source value is written to a report.
+    """
+    from ...couchdb_source.document_model import (
+        PiSourceStreamRejected,
+        validate_pi_source_stream,
+    )
+
+    snapshots: list[Mapping[str, Any]] = []
+    gaps: list[str] = []
+    scope = str(project or "")
+    page = max(1, min(int(page_size or 100), 1000))
+    with state_db.connect() as connection:
+        cursor = connection.execute(
+            """
+            SELECT
+                payload.payload_json AS payload_json,
+                COALESCE(
+                    NULLIF(
+                      json_extract(
+                        payload.payload_json,
+                        '$.payload.document.metadata.project'
+                      ),
+                      ''
+                    ),
+                    json_extract(payload.payload_json, '$.source.project'),
+                    ''
+                  ) AS delivery_project
+            FROM delivery_payloads AS payload
+            JOIN delivery_jobs AS job
+              ON job.idempotency_key = payload.idempotency_key
+            WHERE json_valid(payload.payload_json)
+              AND json_type(
+                    CASE WHEN json_valid(payload.payload_json)
+                         THEN payload.payload_json ELSE '{}' END,
+                    '$.piSourceStream'
+                  ) IS NOT NULL
+              AND job.status = 'succeeded'
+              AND job.payload_hash = payload.payload_hash
+              AND (? = '' OR COALESCE(
+                    NULLIF(
+                      json_extract(
+                        payload.payload_json,
+                        '$.payload.document.metadata.project'
+                      ),
+                      ''
+                    ),
+                    json_extract(payload.payload_json, '$.source.project'),
+                    ''
+                  ) = ?)
+            ORDER BY payload.recorded_at ASC, payload.idempotency_key ASC
+            """,
+            (scope, scope),
+        )
+        while True:
+            rows = cursor.fetchmany(page)
+            if not rows:
+                break
+            for row in rows:
+                try:
+                    envelope = json.loads(str(row["payload_json"]))
+                except (TypeError, ValueError):
+                    gaps.append("pi_delivery_payload_invalid")
+                    continue
+                if not isinstance(envelope, Mapping):
+                    gaps.append("pi_delivery_payload_invalid")
+                    continue
+                wire = envelope.get(_PI_DELIVERY_WIRE_FIELD)
+                if not isinstance(wire, Mapping):
+                    gaps.append("pi_delivery_wire_missing")
+                    continue
+                if not _pi_wire_is_redacted(wire):
+                    gaps.append("pi_delivery_wire_unredacted")
+                    continue
+                try:
+                    validate_pi_source_stream(wire)
+                except PiSourceStreamRejected as exc:
+                    gaps.append(_pi_delivery_reason(exc))
+                    continue
+                snapshot: dict[str, Any] = {
+                    "kind": "pi_source_snapshot",
+                    "project": str(row["delivery_project"] or ""),
+                    "attestation": dict(wire["attestation"]),
+                    "records": [dict(record) for record in wire["records"]],
+                }
+                try:
+                    load_source_snapshot(snapshot)
+                except Exception:
+                    gaps.append("pi_delivery_snapshot_invalid")
+                    continue
+                snapshots.append(snapshot)
+    return tuple(snapshots), tuple(gaps)
+
+_AUTH_ENV_NAMES = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "GOOGLE_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+)
+_TLS_ENV_NAMES = (
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "NO_PROXY",
+)
+_DSN_ENV_NAMES = (
+    "NEURON_LBRAIN_PGVECTOR_DSN",
+    "LLM_BRAIN_PGVECTOR_DSN",
+    "NEURON_LEDGER_PG_DSN",
+)
+_NEO4J_URI_ENV_NAMES = ("LLM_BRAIN_NEO4J_URI", "NEO4J_URI")
+
+
+class PiPipelineError(RuntimeError):
+    """Fail-closed Pi CLI error; messages never contain source or secret data."""
+
+
+def _safe_reason(exc: BaseException) -> str:
+    try:
+        return str(extract_safe_error_diagnostics(exc).get("reason_code") or "pi_pipeline_failed")
+    except Exception:
+        return "pi_pipeline_failed"
+
+
+def _field(value: Any, name: str, default: Any = None) -> Any:
+    if value is None:
+        return default
+    if isinstance(value, Mapping):
+        return value.get(name, default)
+    return getattr(value, name, default)
+
+
+def _row_value(row: Any, name: str, index: int) -> Any:
+    if isinstance(row, Mapping):
+        return row.get(name)
+    try:
+        return row[index]
+    except (IndexError, KeyError, TypeError):
+        return None
+
+
+def _json_mapping(value: Any) -> dict[str, Any]:
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return {}
+        return dict(parsed) if isinstance(parsed, Mapping) else {}
+    return {}
+
+
+def _genesis_prefix() -> str:
+    """Read the slicer's published genesis; no local digest convention is added."""
+    return str(getattr(slicer, "GENESIS_PREFIX_DIGEST", "") or "sha256:" + "0" * 64)
+
+
+def cursor_from_mapping(value: Any) -> SourceCursor:
+    """Build the canonical cursor from a lease row or a canonical instance."""
+    if isinstance(value, SourceCursor):
+        return value
+    raw = _json_mapping(value)
+    offset = raw.get("redacted_utf8_offset")
+    if offset is None:
+        offset = raw.get("redacted_utf8_end", raw.get("redacted_utf8_start", 0))
+    prefix = str(raw.get("prefix_digest") or _genesis_prefix())
+    try:
+        return SourceCursor(int(raw.get("source_ordinal", 0)), int(offset), prefix)
+    except (TypeError, ValueError) as exc:
+        raise PiPipelineError("pi committed cursor is malformed") from exc
+
+
+def _canonical_lease(value: Any) -> WindowLease:
+    if isinstance(value, WindowLease):
+        return value
+    return WindowLease(
+        project=str(_field(value, "project", "") or ""),
+        session_id_hash=str(_field(value, "session_id_hash", "") or ""),
+        owner=str(_field(value, "owner", "") or ""),
+        lease_epoch=int(_field(value, "lease_epoch", 0) or 0),
+        lease_until=str(_field(value, "lease_until", "") or ""),
+        committed_cursor=cursor_from_mapping(_field(value, "committed_cursor")),
+        prefix_digest=str(_field(value, "prefix_digest", "") or ""),
+    )
+
+
+class PiPgAuthorityAdapter:
+    """Delegating PG authority with the unpromoted-receipt lookup in one place.
+
+    ``PgVectorStore`` owns the table contract; this wrapper only issues a read
+    of committed, unpromoted receipts and shapes them into canonical leases.
+    """
+
+    def __init__(self, store: Any) -> None:
+        self._store = store
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def load_unpromoted_pi_operations(
+        self, project: str, session_id_hash: str
+    ) -> tuple[Any, ...]:
+        scope = getattr(self._store, "_scope", None)
+        if scope is None:
+            raise PiPipelineError("pi pg store has no durable receipt scope")
+        with scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT o.window_id, o.operation_id, o.lease_epoch, o.cursor_json,
+                           o.receipt_json, l.owner, l.lease_until, l.prefix_digest
+                      FROM pi_window_operations o
+                      JOIN pi_extraction_outputs x
+                        ON x.project = o.project
+                       AND x.window_id = o.window_id
+                       AND x.operation_id = o.operation_id
+                      JOIN pi_session_leases l
+                        ON l.project = o.project
+                       AND l.session_id_hash = x.session_id_hash
+                     WHERE o.project = %s
+                       AND x.session_id_hash = %s
+                       AND o.state = 'committed'
+                       AND o.promoted_at IS NULL
+                     ORDER BY o.committed_at, o.window_id
+                    """,
+                    (project, session_id_hash),
+                )
+                rows = cur.fetchall()
+        entries: list[Any] = []
+        for row in rows or ():
+            window_id = str(_row_value(row, "window_id", 0) or "")
+            operation_id = str(_row_value(row, "operation_id", 1) or "")
+            cursor = _json_mapping(_row_value(row, "cursor_json", 3))
+            receipt = _json_mapping(_row_value(row, "receipt_json", 4))
+            lease = WindowLease(
+                project=project,
+                session_id_hash=session_id_hash,
+                owner=str(_row_value(row, "owner", 5) or ""),
+                lease_epoch=int(_row_value(row, "lease_epoch", 2) or 0),
+                lease_until=str(_row_value(row, "lease_until", 6) or ""),
+                committed_cursor=cursor_from_mapping(cursor),
+                prefix_digest=str(_row_value(row, "prefix_digest", 7) or ""),
+            )
+            entries.append(
+                SimpleNamespace(
+                    lease=lease,
+                    window=SimpleNamespace(
+                        window_id=window_id,
+                        project=project,
+                        session_id_hash=session_id_hash,
+                    ),
+                    result=SimpleNamespace(
+                        operation_id=operation_id,
+                        window_id=window_id,
+                        entities=(),
+                        facts=(),
+                    ),
+                    cursor=cursor,
+                    window_id=window_id,
+                    operation_id=operation_id,
+                    superseded_window_ids=tuple(
+                        str(item) for item in receipt.get("superseded_window_ids", ())
+                    ),
+                )
+            )
+        return tuple(entries)
+
+
+def _allowed_fields(model: type) -> frozenset[str]:
+    return frozenset(item.name for item in fields(model))
+
+
+def _check_fields(payload: Mapping[str, Any], allowed: frozenset[str], label: str) -> None:
+    if set(payload) - allowed:
+        raise PiPipelineError(f"pi source {label} has unsupported fields")
+
+
+def _canonical_record(value: Any) -> SourceRecord:
+    if isinstance(value, SourceRecord):
+        return value
+    values = {item.name: getattr(value, item.name) for item in fields(SourceRecord)}
+    position = values.get("position")
+    if not isinstance(position, SourcePosition):
+        values["position"] = SourcePosition(
+            **{item.name: getattr(position, item.name) for item in fields(SourcePosition)}
+        )
+    return SourceRecord(**values)
+
+
+def _canonical_attestation(value: Any) -> SourceStreamAttestation:
+    if isinstance(value, SourceStreamAttestation):
+        return value
+    return SourceStreamAttestation(
+        **{item.name: getattr(value, item.name) for item in fields(SourceStreamAttestation)}
+    )
+
+
+def load_source_snapshot(
+    payload: Mapping[str, Any],
+) -> tuple[SourceStreamAttestation, tuple[SourceRecord, ...]]:
+    """Validate a complete redacted snapshot without ever storing its text."""
+    if not isinstance(payload, Mapping):
+        raise PiPipelineError("pi source snapshot must be an object")
+    if str(payload.get("kind") or "pi_source_snapshot") != "pi_source_snapshot":
+        raise PiPipelineError("pi source snapshot kind is unsupported")
+    raw_attestation = payload.get("attestation")
+    raw_records = payload.get("records")
+    if not isinstance(raw_attestation, Mapping):
+        raise PiPipelineError("pi source attestation is missing")
+    if not isinstance(raw_records, (list, tuple)):
+        raise PiPipelineError("pi source records are missing")
+    _check_fields(raw_attestation, _allowed_fields(SourceStreamAttestation), "attestation")
+    records: list[SourceRecord] = []
+    for raw in raw_records:
+        if not isinstance(raw, Mapping):
+            raise PiPipelineError("pi source record must be an object")
+        _check_fields(raw, _allowed_fields(SourceRecord), "record")
+        values = dict(raw)
+        position = values.get("position")
+        if isinstance(position, Mapping):
+            values["position"] = SourcePosition(**dict(position))
+        records.append(SourceRecord(**values))
+    return SourceStreamAttestation(**dict(raw_attestation)), tuple(records)
+
+
+def iter_source_snapshots(path: Path) -> tuple[Mapping[str, Any], ...]:
+    """Read one JSON object per line; no line is ever written to a report."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise PiPipelineError("pi source snapshot file is unreadable") from exc
+    snapshots: list[Mapping[str, Any]] = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise PiPipelineError("pi source snapshot line is invalid json") from exc
+        if not isinstance(value, Mapping):
+            raise PiPipelineError("pi source snapshot line must be an object")
+        snapshots.append(value)
+    return tuple(snapshots)
+
+
+def canonical_window(
+    window: Any,
+    *,
+    project: str,
+    session_id_hash: str,
+    source_locator_hash: str,
+) -> ExtractionWindow:
+    """Project a slicer window onto the canonical wire contract."""
+    start = _field(window, "start_cursor") or _field(window, "start")
+    end = _field(window, "end_cursor") or _field(window, "end")
+    spans = tuple(
+        SourceSpan(
+            int(_field(item, "source_ordinal")),
+            int(_field(item, "redacted_utf8_start")),
+            int(_field(item, "redacted_utf8_end")),
+        )
+        for item in (_field(window, "target_spans", ()) or ())
+    )
+    content_hash = str(_field(window, "slice_content_hash", "") or "")
+    window_id = stable_window_id(
+        project,
+        session_id_hash,
+        source_locator_hash,
+        str(_field(window, "boundary_anchor", "") or ""),
+        spans,
+        content_hash,
+    )
+    return ExtractionWindow(
+        window_id=window_id,
+        project=project,
+        provider=str(_field(window, "provider", "") or ""),
+        session_id_hash=session_id_hash,
+        source_locator_hash=source_locator_hash,
+        boundary_anchor=str(_field(window, "boundary_anchor", "") or ""),
+        start_cursor=cursor_from_mapping(start),
+        end_cursor=cursor_from_mapping(end),
+        target_records=tuple(
+            _canonical_record(item) for item in (_field(window, "target_records", ()) or ())
+        ),
+        target_spans=spans,
+        slice_content_hash=content_hash,
+        observed_source_revision=str(_field(window, "observed_source_revision", "") or ""),
+        context_compaction_summary=_field(window, "context_compaction_summary"),
+        context_prev_turn=_field(window, "context_prev_turn"),
+        context_known_entities=tuple(_field(window, "context_known_entities", ()) or ()),
+    )
+
+
+def _support_triples(
+    project: str, window: ExtractionWindow, result: Any
+) -> list[tuple[str, str, str]]:
+    """Build sha256 support ids for canonical extracted facts only."""
+    triples: list[tuple[str, str, str]] = []
+    for fact in getattr(result, "facts", ()):
+        supports = tuple(
+            support_id_for(
+                project,
+                window.window_id,
+                str(_field(result, "operation_id", "")),
+                str(_field(fact, "fact_id", "")),
+                item,
+            )
+            for item in (_field(fact, "evidence", ()) or ())
+        )
+        # Construct the canonical candidate: its support allowlist is sha256 only.
+        GraphFactCandidate(
+            fact_id=str(_field(fact, "fact_id", "")),
+            operation_id=str(_field(result, "operation_id", "")),
+            window_id=window.window_id,
+            subject_key=str(_field(fact, "subject_key", "")),
+            predicate=str(_field(fact, "predicate", "")),
+            object_value=_field(fact, "object_value"),
+            object_entity_key=_field(fact, "object_entity_key"),
+            fact_text=str(_field(fact, "fact_text", "")),
+            asserted_at=_field(fact, "asserted_at"),
+            timestamp_quality=str(_field(fact, "timestamp_quality", "missing") or "missing"),
+            supports=supports,
+        )
+        triples.extend(
+            (window.window_id, str(_field(result, "operation_id", "")), support)
+            for support in supports
+        )
+    return triples
+
+
+def run_pi_window_pipeline(
+    *,
+    pg: Any,
+    store: Any,
+    client: Any,
+    snapshot: Mapping[str, Any],
+    project: str,
+    owner: str = DEFAULT_OWNER,
+    extractor_version: str = DEFAULT_EXTRACTOR_VERSION,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
+    operation_kind: str = "window",
+    correction_id: str | None = None,
+    budget_bytes: int = DEFAULT_BUDGET_BYTES,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    cursor_policy: str = "advance",
+    superseded_window_ids: Sequence[str] = (),
+    window_id_filter: str = "",
+    verify_supports: bool = False,
+) -> dict[str, Any]:
+    """Run the complete verified source -> durable -> promoted Pi sequence."""
+    counts = {
+        "windows_sliced": 0,
+        "windows_extracted": 0,
+        "windows_reused": 0,
+        "windows_resumed": 0,
+        "windows_promoted": 0,
+        "model_calls": 0,
+        "cursor_advances": 0,
+    }
+    report: dict[str, Any] = {
+        "schema_version": PI_PIPELINE_SCHEMA_VERSION,
+        "status": "failed",
+        "project_ref": hash_payload_text(project),
+        "operation_kind": operation_kind,
+        "counts": counts,
+        "gaps": [],
+        "raw_paths_printed": False,
+    }
+    try:
+        attestation, records = load_source_snapshot(snapshot)
+        provider = str(attestation.provider)
+        session_id_hash = str(attestation.session_id_hash)
+        source_locator_hash = str(attestation.source_locator_hash)
+        redaction_version = str(attestation.redaction_version)
+        report["source"] = {
+            "provider_ref": hash_payload_text(provider),
+            "session_id_hash": session_id_hash,
+            "source_locator_hash": source_locator_hash,
+            "revision_ref": hash_payload_text(str(attestation.source_revision)),
+            "redaction_version_ref": hash_payload_text(redaction_version),
+        }
+
+        pg_lease = pg.acquire_pi_session_lease(project, session_id_hash, owner, ttl_seconds)
+        if pg_lease is None:
+            report["status"] = "already_running"
+            return report
+        lease = _canonical_lease(pg_lease)
+        report["lease_epoch"] = lease.lease_epoch
+
+        prior_entries: tuple[Any, ...] = ()
+        if cursor_policy == "advance":
+            prior_entries = tuple(
+                pg.load_unpromoted_pi_operations(project, session_id_hash) or ()
+            )
+            for entry in prior_entries:
+                entry_lease = _canonical_lease(_field(entry, "lease", entry))
+                store.promote_operation(
+                    project,
+                    str(_field(entry, "window_id", "")),
+                    str(_field(entry, "operation_id", "")),
+                    entry_lease.lease_epoch,
+                    tuple(_field(entry, "superseded_window_ids", ()) or ()),
+                )
+                pg.mark_pi_operation_promoted(
+                    project,
+                    str(_field(entry, "window_id", "")),
+                    str(_field(entry, "operation_id", "")),
+                )
+                counts["windows_resumed"] += 1
+
+        committed = {
+            str(_field(entry, "window_id", "")): entry for entry in prior_entries
+        }
+        slice_result = slicer.slice_source_stream(
+            records=records,
+            attestation=_canonical_attestation(attestation),
+            project=project,
+            provider=provider,
+            session_id_hash=session_id_hash,
+            source_locator_hash=source_locator_hash,
+            redaction_version=redaction_version,
+            committed_cursor=(
+                lease.committed_cursor if cursor_policy == "advance" else None
+            ),
+            budget_bytes=int(budget_bytes),
+            context_known_entities=(),
+        )
+        slice_windows = tuple(_field(slice_result, "windows", ()) or ())
+        counts["windows_sliced"] = len(slice_windows)
+        gaps = tuple(str(_field(gap, "reason", "")) for gap in (_field(slice_result, "gaps", ()) or ()))
+        if gaps:
+            report["status"] = "gap"
+            report["gaps"] = sorted(set(gap for gap in gaps if gap))
+            return report
+
+        for slice_window in slice_windows:
+            window = canonical_window(
+                slice_window,
+                project=project,
+                session_id_hash=session_id_hash,
+                source_locator_hash=source_locator_hash,
+            )
+            if window_id_filter and window.window_id != window_id_filter:
+                continue
+            operation_id = stable_operation_id(
+                window.window_id,
+                extractor_version,
+                prompt_version,
+                operation_kind,
+                correction_id,
+            )
+            entry = committed.get(window.window_id)
+            if entry is not None and str(_field(entry, "operation_id", "")) == operation_id:
+                counts["windows_reused"] += 1
+                continue
+            new_cursor = (
+                window.end_cursor if cursor_policy == "advance" else lease.committed_cursor
+            )
+            result: Any = None
+            load_durable = getattr(pg, "load_durable_pi_extraction", None)
+            if callable(load_durable):
+                result = load_durable(lease, window, operation_id, new_cursor)
+            if result is None:
+                if cursor_policy == "advance":
+                    lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
+                result = extract_window(
+                    window,
+                    client=client,
+                    extractor_version=extractor_version,
+                    prompt_version=prompt_version,
+                    operation_kind=operation_kind,
+                    correction_id=correction_id,
+                )
+                counts["model_calls"] += 1
+                store.validate_output(lease, window, result)
+                pg.save_durable_pi_extraction(lease, window, result)
+            else:
+                counts["windows_reused"] += 1
+                store.validate_output(lease, window, result)
+            store.stage_operation(lease, window, result)
+            pg.commit_pi_window_operation(
+                lease,
+                window.window_id,
+                operation_id,
+                new_cursor,
+                tuple(superseded_window_ids),
+            )
+            if cursor_policy == "advance":
+                counts["cursor_advances"] += 1
+            store.promote_operation(
+                project,
+                window.window_id,
+                operation_id,
+                lease.lease_epoch,
+                tuple(superseded_window_ids),
+            )
+            pg.mark_pi_operation_promoted(project, window.window_id, operation_id)
+            counts["windows_promoted"] += 1
+            counts["windows_extracted"] += 1
+            if verify_supports:
+                triples = _support_triples(project, window, result)
+                if not triples:
+                    raise PiPipelineError("pi correction produced no evidence")
+                accepted = set(pg.verify_committed_pi_supports(project, triples) or ())
+                if any(support not in accepted for _, _, support in triples):
+                    raise PiPipelineError("pi support re-verification failed")
+                report["verified_supports"] = len(triples)
+        report["status"] = "ok"
+    except Exception as exc:
+        report["status"] = "failed"
+        report["reason_code"] = _safe_reason(exc)
+    return report
+
+
+def hash_payload_text(value: str) -> str:
+    """Short public-safe reference to a value that must never be printed."""
+    import hashlib
+
+    return "ref:" + hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:24]
+
+
+def _pick_env(environ: Mapping[str, str], names: Sequence[str]) -> str:
+    for name in names:
+        value = str(environ.get(name, "") or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def build_pi_runtime(
+    *,
+    environ: Mapping[str, str] | None = None,
+    pg: Any = None,
+    store: Any = None,
+    client: Any = None,
+    pg_dsn: str = "",
+    neo4j_uri: str = "",
+    neo4j_user: str = "",
+    neo4j_password_env: str = "LLM_BRAIN_NEO4J_PASSWORD",
+    provider: str = "",
+    model: str = "",
+) -> tuple[Any, Any, Any]:
+    """Construct real runtime collaborators; configuration is never reported."""
+    env = os.environ if environ is None else environ
+    if pg is None:
+        dsn = str(pg_dsn or "").strip() or _pick_env(env, _DSN_ENV_NAMES)
+        if not dsn:
+            raise PiPipelineError("pi pg dsn is not configured")
+        pg = PiPgAuthorityAdapter(PgVectorStore(dsn=dsn))
+    if store is None:
+        uri = str(neo4j_uri or "").strip() or _pick_env(env, _NEO4J_URI_ENV_NAMES)
+        if not uri:
+            raise PiPipelineError("pi neo4j uri is not configured")
+        store = PiNeo4jStore(
+            uri=uri,
+            user=str(neo4j_user or env.get("LLM_BRAIN_NEO4J_USER", "neo4j") or "neo4j"),
+            password=str(env.get(str(neo4j_password_env or ""), "") or ""),
+        )
+    if client is None:
+        client = PiRpcClient(
+            provider=str(provider or env.get("PI_PROVIDER", "") or ""),
+            model=str(model or env.get("PI_MODEL", "") or ""),
+            passthrough_env_names=_AUTH_ENV_NAMES + _TLS_ENV_NAMES,
+        )
+    return pg, store, client
+
+
+def run_graph_fact_correction(
+    *,
+    project: str,
+    fact_id: str,
+    support_ids: Sequence[str],
+    source_snapshot: Mapping[str, Any] | None = None,
+    window_id: str = "",
+    reason_code: str = "pi_fact_correction",
+    pg: Any = None,
+    store: Any = None,
+    client: Any = None,
+    pg_dsn: str = "",
+    neo4j_uri: str = "",
+    neo4j_user: str = "",
+    neo4j_password_env: str = "LLM_BRAIN_NEO4J_PASSWORD",
+    provider: str = "",
+    model: str = "",
+    owner: str = DEFAULT_OWNER,
+    extractor_version: str = DEFAULT_EXTRACTOR_VERSION,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
+    budget_bytes: int = DEFAULT_BUDGET_BYTES,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Dispute first; re-extract only from an available, verified source."""
+    ids = tuple(dict.fromkeys(str(item) for item in (support_ids or ()) if str(item)))
+    report: dict[str, Any] = {
+        "schema_version": PI_CORRECTION_SCHEMA_VERSION,
+        "status": "failed",
+        "fact_ref": hash_payload_text(str(fact_id or "")),
+        "support_count": len(ids),
+        "source_present": source_snapshot is not None,
+        "mutation_performed": False,
+        "raw_paths_printed": False,
+    }
+    if not str(project or "").strip() or not str(fact_id or "").strip() or not ids:
+        report["reason_code"] = "pi_correction_arguments_invalid"
+        return report
+    if dry_run:
+        report["status"] = "dry_run"
+        report["plan"] = {
+            "dispute_first": True,
+            "reextract_from_source": True,
+            "verify_sha256_supports": True,
+        }
+        return report
+    try:
+        pg, store, client = build_pi_runtime(
+            pg=pg,
+            store=store,
+            client=client,
+            pg_dsn=pg_dsn,
+            neo4j_uri=neo4j_uri,
+            neo4j_user=neo4j_user,
+            neo4j_password_env=neo4j_password_env,
+            provider=provider,
+            model=model,
+        )
+        dispute_id = str(
+            pg.dispute_pi_supports(project, str(fact_id), ids, str(reason_code or ""))
+            or ""
+        ).strip()
+        if not dispute_id:
+            raise PiPipelineError("pi dispute was not recorded")
+        store.deactivate_supports(project, ids, dispute_id)
+        report["mutation_performed"] = True
+        report["dispute_recorded"] = True
+        if source_snapshot is None:
+            report["status"] = "excluded_source_missing"
+            return report
+        if not str(window_id or "").strip():
+            report["status"] = "excluded_source_missing"
+            report["reason_code"] = "pi_correction_window_unresolved"
+            return report
+        retry = run_pi_window_pipeline(
+            pg=pg,
+            store=store,
+            client=client,
+            snapshot=source_snapshot,
+            project=project,
+            owner=owner,
+            extractor_version=extractor_version,
+            prompt_version=prompt_version,
+            operation_kind="correction",
+            correction_id=dispute_id,
+            budget_bytes=budget_bytes,
+            ttl_seconds=ttl_seconds,
+            cursor_policy="hold",
+            superseded_window_ids=(str(window_id),),
+            window_id_filter=str(window_id),
+            verify_supports=True,
+        )
+        report["pipeline"] = retry
+        report["status"] = "ok" if retry.get("status") in _OK_STATUSES else "failed"
+        if report["status"] == "failed":
+            report["reason_code"] = str(retry.get("reason_code") or "pi_correction_failed")
+    except Exception as exc:
+        report["status"] = "failed"
+        report["reason_code"] = _safe_reason(exc)
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="neuron-knowledge graph-fact-correct")
+    parser.add_argument("--ledger", default="")
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--fact-id", required=True)
+    parser.add_argument("--support-id", action="append", default=[])
+    parser.add_argument("--source-jsonl", default="")
+    parser.add_argument("--window-id", default="")
+    parser.add_argument("--reason-code", default="pi_fact_correction")
+    parser.add_argument("--owner", default=DEFAULT_OWNER)
+    parser.add_argument("--pg-dsn", default="")
+    parser.add_argument("--neo4j-uri", default="")
+    parser.add_argument("--neo4j-user", default="")
+    parser.add_argument("--neo4j-password-env", default="LLM_BRAIN_NEO4J_PASSWORD")
+    parser.add_argument("--provider", default="")
+    parser.add_argument("--model", default="")
+    parser.add_argument("--pi-budget-bytes", type=int, default=DEFAULT_BUDGET_BYTES)
+    parser.add_argument("--pi-ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    snapshot: Mapping[str, Any] | None = None
+    if args.source_jsonl:
+        snapshots = iter_source_snapshots(Path(args.source_jsonl))
+        if len(snapshots) != 1:
+            report = {
+                "schema_version": PI_CORRECTION_SCHEMA_VERSION,
+                "status": "failed",
+                "reason_code": "pi_correction_source_cardinality",
+                "raw_paths_printed": False,
+            }
+            print(json.dumps(report, sort_keys=True))
+            return 1
+        snapshot = snapshots[0]
+    report = run_graph_fact_correction(
+        project=str(args.project),
+        fact_id=str(args.fact_id),
+        support_ids=tuple(args.support_id),
+        source_snapshot=snapshot,
+        window_id=str(args.window_id),
+        reason_code=str(args.reason_code),
+        pg_dsn=str(args.pg_dsn),
+        neo4j_uri=str(args.neo4j_uri),
+        neo4j_user=str(args.neo4j_user),
+        neo4j_password_env=str(args.neo4j_password_env),
+        provider=str(args.provider),
+        model=str(args.model),
+        owner=str(args.owner),
+        budget_bytes=int(args.pi_budget_bytes),
+        ttl_seconds=int(args.pi_ttl_seconds),
+        dry_run=bool(args.dry_run),
+    )
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report.get("status") in {*_OK_STATUSES, "dry_run"} else 1
+
+
+__all__ = [
+    "DEFAULT_BUDGET_BYTES",
+    "DEFAULT_EXTRACTOR_VERSION",
+    "DEFAULT_OWNER",
+    "DEFAULT_PROMPT_VERSION",
+    "DEFAULT_TTL_SECONDS",
+    "PI_CORRECTION_SCHEMA_VERSION",
+    "PI_PIPELINE_SCHEMA_VERSION",
+    "PiPgAuthorityAdapter",
+    "PiPipelineError",
+    "build_pi_runtime",
+    "canonical_window",
+    "cursor_from_mapping",
+    "iter_delivery_source_snapshots",
+    "iter_source_snapshots",
+    "load_source_snapshot",
+    "main",
+    "run_graph_fact_correction",
+    "run_pi_window_pipeline",
+]
