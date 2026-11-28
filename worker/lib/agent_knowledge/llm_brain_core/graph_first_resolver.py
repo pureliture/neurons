@@ -396,19 +396,29 @@ class GraphFirstResolver:
                         "brain_id": f"/project/{request.project}",
                         "query": request.query,
                         "limit": _CARD_LIMIT,
-                        "include_historical": request.include_historical,
                     }
-                    try:
-                        parameters = inspect.signature(
-                            self._graph_adapter.search_context
-                        ).parameters
-                    except (TypeError, ValueError):
-                        parameters = {}
-                    # as_of는 어댑터가 선언한 경우에만 전달한다. 반면 include_historical은
-                    # **kwargs 래퍼를 포함해 항상 전달하고, 값을 받지 못하는 어댑터는
-                    # TypeError로 fail-closed된다(기존 경계 유지).
-                    if request.as_of and "as_of" in parameters:
+                    # 인스턴스에 덮어쓴 래퍼는 실제 어댑터 계약을 감춘다. 클래스
+                    # 시그니처를 먼저 보고, 실패하면 인스턴스 시그니처로 폴백한다.
+                    parameters: Mapping[str, inspect.Parameter] = {}
+                    for candidate in (
+                        getattr(type(self._graph_adapter), "search_context", None),
+                        getattr(self._graph_adapter, "search_context", None),
+                    ):
+                        if candidate is None:
+                            continue
+                        try:
+                            parameters = inspect.signature(candidate).parameters
+                        except (TypeError, ValueError):
+                            continue
+                        break
+                    accepts_kwargs = any(
+                        parameter.kind is inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters.values()
+                    )
+                    if request.as_of and ("as_of" in parameters or accepts_kwargs):
                         graph_kwargs["as_of"] = request.as_of
+                    if "include_historical" in parameters or accepts_kwargs:
+                        graph_kwargs["include_historical"] = request.include_historical
                     graph_result = self._graph_adapter.search_context(**graph_kwargs)
                     graph_status = self._public_graph_status(getattr(graph_result, "status", "unavailable"))
                     shadow_read = self._shadow_read_status(getattr(graph_result, "details", ()))
