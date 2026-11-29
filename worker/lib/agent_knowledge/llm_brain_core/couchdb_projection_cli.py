@@ -49,6 +49,7 @@ from .runtime import (
     session_source_revision_from_couchdb_source,
 )
 from .runtime_graph import build_graph_adapter_from_env
+from .pi_compact.report import aggregate_pi_run_report
 
 COUCHDB_GRAPH_PROJECTION_SCHEMA_VERSION = "llm_brain_couchdb_graph_projection.v1"
 GRAPH_PROJECTION_CURSOR_SCHEMA_VERSION = "llm_brain_graph_projection_cursor.v1"
@@ -410,84 +411,18 @@ def run_pi_backfill(
         if lock_handle is not None:
             _release_runtime_lock(lock_handle)
 
-    statuses = [str(item.get("status") or "failed") for item in sessions]
-    healthy = [status for status in statuses if status in {"ok", "already_running"}]
-    if not statuses or not healthy:
-        status = "failed"
-    elif len(healthy) == len(statuses):
-        status = "ok"
-    else:
-        status = "partial"
-    counts = {
-        "windows_sliced": 0,
-        "windows_extracted": 0,
-        "windows_reused": 0,
-        "windows_resumed": 0,
-        "windows_promoted": 0,
-        "model_calls": 0,
-        "cursor_advances": 0,
-    }
-    gaps: list[str] = []
-    for item in sessions:
-        for key in counts:
-            counts[key] += int((item.get("counts") or {}).get(key, 0) or 0)
-        gaps.extend(str(value) for value in item.get("gaps", ()) if value)
-        if item.get("status") in {"gap", "failed"} and item.get("reason_code"):
-            gaps.append(str(item["reason_code"]))
-    failures = sum(1 for item_status in statuses if item_status in {"gap", "failed"})
-    return {
-        "schema_version": COUCHDB_GRAPH_PROJECTION_SCHEMA_VERSION,
-        "projection_schema_version": PROJECTION_SCHEMA_VERSION,
-        "status": status,
-        "run_ref": _project_ref(run_id),
-        "canonical_counts": {
-            "source_snapshots": len(sessions),
-            "eligible_snapshots": len(healthy),
-            "selected_snapshots": len(sessions),
-        },
-        "filters": {
-            "project_set": bool(project),
-            "project_ref": _project_ref(project),
-            "provider": provider,
-        },
-        "selection": {"unresolved_snapshots": failures},
-        "limit": 0,
-        "truncated": False,
-        "graph_enabled": True,
-        "target_extraction_level": "pi_window",
-        "runtime_lock": {"enabled": runtime_dir is not None, "acquired": runtime_dir is not None},
-        "scheduler": {
-            "persistent_cursor_enabled": False,
-            "scope_ref": "",
-            "cursor_offset": 0,
-            "cursor_advance": 0,
-        },
-        "projection": {
-            "attempted": len(sessions),
-            "projected": counts["windows_promoted"],
-            "duplicates": counts["windows_reused"] + counts["windows_resumed"],
-            "skipped_resumed": 0,
-            "skipped_disabled": 0,
-            "skipped_inconsistent": 0,
-            "skipped_deferred": 0,
-            "failed": failures,
-            "failure_rate": (failures / len(sessions)) if sessions else 0.0,
-            "stopped_after_max_projects": False,
-        },
-        "metrics": {"elapsed_total_ms": int((time.monotonic() - started) * 1000)},
-        "by_provider": {},
-        "project_count": 1 if project else 0,
-        "pi": {
-            "schema_version": PI_PIPELINE_SCHEMA_VERSION,
-            "engine": "pi_window_pipeline",
-            "source_lane": (
-                "delivery_state_db" if pi_source_jsonl is None else "jsonl"
-            ),
-            "counts": counts,
-            "gaps": sorted(set(gaps)),
-        },
-        "raw_paths_printed": False,
-    }
+    return aggregate_pi_run_report(sessions).to_dict(
+        schema_version=COUCHDB_GRAPH_PROJECTION_SCHEMA_VERSION,
+        projection_schema_version=PROJECTION_SCHEMA_VERSION,
+        pi_schema_version=PI_PIPELINE_SCHEMA_VERSION,
+        run_ref=_project_ref(run_id),
+        project=project,
+        project_ref=_project_ref(project),
+        provider=provider,
+        source_lane=("delivery_state_db" if pi_source_jsonl is None else "jsonl"),
+        runtime_lock_enabled=runtime_dir is not None,
+        elapsed_ms=int((time.monotonic() - started) * 1000),
+    )
 
 def run_couchdb_projection(
     *,

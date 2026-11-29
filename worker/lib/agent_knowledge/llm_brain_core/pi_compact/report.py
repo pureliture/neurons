@@ -1,0 +1,141 @@
+"""Aggregation of Pi backfill session reports into one public run report.
+
+This module is the single owner of status, failure, gap and count rollups.
+The projection CLI delegates to it so no aggregation remains in the CLI.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+PI_RUN_COUNT_KEYS: tuple[str, ...] = (
+    "windows_sliced",
+    "windows_extracted",
+    "windows_reused",
+    "windows_resumed",
+    "windows_promoted",
+    "model_calls",
+    "cursor_advances",
+)
+
+_HEALTHY_STATUSES = frozenset({"ok", "already_running"})
+_FAILED_STATUSES = frozenset({"gap", "failed"})
+
+
+@dataclass(frozen=True)
+class PiRunReport:
+    """Derived aggregation of one Pi backfill run."""
+
+    sessions: tuple[Mapping[str, Any], ...]
+    counts: dict[str, int]
+    gaps: tuple[str, ...]
+    failures: int
+    healthy: int
+
+    @property
+    def status(self) -> str:
+        total = len(self.sessions)
+        if not total or not self.healthy:
+            return "failed"
+        if self.healthy == total:
+            return "ok"
+        return "partial"
+
+    def to_dict(
+        self,
+        *,
+        schema_version: str,
+        projection_schema_version: str,
+        pi_schema_version: str,
+        run_ref: str,
+        project: str,
+        project_ref: str,
+        provider: str,
+        source_lane: str,
+        runtime_lock_enabled: bool,
+        elapsed_ms: int,
+    ) -> dict[str, Any]:
+        """Render the same public report shape as the projection CLI."""
+        total = len(self.sessions)
+        return {
+            "schema_version": schema_version,
+            "projection_schema_version": projection_schema_version,
+            "status": self.status,
+            "run_ref": run_ref,
+            "canonical_counts": {
+                "source_snapshots": total,
+                "eligible_snapshots": self.healthy,
+                "selected_snapshots": total,
+            },
+            "filters": {
+                "project_set": bool(project),
+                "project_ref": project_ref,
+                "provider": provider,
+            },
+            "selection": {"unresolved_snapshots": self.failures},
+            "limit": 0,
+            "truncated": False,
+            "graph_enabled": True,
+            "target_extraction_level": "pi_window",
+            "runtime_lock": {
+                "enabled": runtime_lock_enabled,
+                "acquired": runtime_lock_enabled,
+            },
+            "scheduler": {
+                "persistent_cursor_enabled": False,
+                "scope_ref": "",
+                "cursor_offset": 0,
+                "cursor_advance": 0,
+            },
+            "projection": {
+                "attempted": total,
+                "projected": self.counts["windows_promoted"],
+                "duplicates": (
+                    self.counts["windows_reused"] + self.counts["windows_resumed"]
+                ),
+                "skipped_resumed": 0,
+                "skipped_disabled": 0,
+                "skipped_inconsistent": 0,
+                "skipped_deferred": 0,
+                "failed": self.failures,
+                "failure_rate": (self.failures / total) if total else 0.0,
+                "stopped_after_max_projects": False,
+            },
+            "metrics": {"elapsed_total_ms": elapsed_ms},
+            "by_provider": {},
+            "project_count": 1 if project else 0,
+            "pi": {
+                "schema_version": pi_schema_version,
+                "engine": "pi_window_pipeline",
+                "source_lane": source_lane,
+                "counts": dict(self.counts),
+                "gaps": sorted(set(self.gaps)),
+            },
+            "raw_paths_printed": False,
+        }
+
+
+def aggregate_pi_run_report(
+    sessions: Sequence[Mapping[str, Any]],
+) -> PiRunReport:
+    """Aggregate pipeline session reports into a single PiRunReport."""
+    statuses = [str(item.get("status") or "failed") for item in sessions]
+    healthy = sum(1 for item_status in statuses if item_status in _HEALTHY_STATUSES)
+    failures = sum(1 for item_status in statuses if item_status in _FAILED_STATUSES)
+    counts = {key: 0 for key in PI_RUN_COUNT_KEYS}
+    gaps: list[str] = []
+    for item in sessions:
+        for key in PI_RUN_COUNT_KEYS:
+            counts[key] += int((item.get("counts") or {}).get(key, 0) or 0)
+        gaps.extend(str(value) for value in item.get("gaps", ()) if value)
+        if item.get("status") in _FAILED_STATUSES and item.get("reason_code"):
+            gaps.append(str(item["reason_code"]))
+    return PiRunReport(
+        sessions=tuple(sessions),
+        counts=counts,
+        gaps=tuple(gaps),
+        failures=failures,
+        healthy=healthy,
+    )
