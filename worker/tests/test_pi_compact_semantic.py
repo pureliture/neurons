@@ -10,6 +10,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 import pytest
+from agent_knowledge.public_safe_util import OPAQUE_ID_RE
 
 from agent_knowledge.llm_brain_core.pi_compact.contract import (
     candidate_tokens,
@@ -264,6 +265,21 @@ def test_empty_model_state_change_is_normalized_to_asserted() -> None:
     assert result.facts[0].state_change == "asserted"
 
 
+def test_invalid_model_keys_are_normalized_to_opaque_ids() -> None:
+    payload = _payload()
+    payload["entities"][0]["canonical_key"] = "human readable key"
+    result, _ = _run(payload)
+    assert OPAQUE_ID_RE.fullmatch(result.entities[0].canonical_key)
+
+
+def test_unusable_model_quote_falls_back_to_full_target_text() -> None:
+    payload = _payload()
+    payload["entities"][0]["evidence"][0]["exact_quote"] = "alpha alpha"
+    result, _ = _run(payload)
+    ref = result.entities[0].evidence[0]
+    assert ref.quote_sha256 == "sha256:" + hashlib.sha256(b"alpha beta").hexdigest()
+
+
 def test_empty_extraction_with_candidate_tokens_needs_fact_retry() -> None:
     window = _window(_record(4, "alpha PI_EVIDENCE_4"))
     empty = SimpleNamespace(facts=(), entities=())
@@ -293,11 +309,11 @@ def test_extract_window_rejects_context_or_other_window_evidence() -> None:
     with pytest.raises(PiRpcError, match="outside the window"):
         _run(_payload(quote="Outside", ordinal=99))
 
-
-def test_extract_window_rejects_ambiguous_quote() -> None:
+def test_extract_window_falls_back_on_ambiguous_quote() -> None:
     window = _window(_record(4, "alpha alpha beta"))
-    with pytest.raises(PiRpcError, match="not unique"):
-        _run(window=window)
+    result, _ = _run(window=window)
+    ref = result.entities[0].evidence[0]
+    assert ref.quote_sha256 == "sha256:" + hashlib.sha256(b"alpha alpha beta").hexdigest()
 
 
 def test_extract_window_rejects_quote_outside_target_span() -> None:
