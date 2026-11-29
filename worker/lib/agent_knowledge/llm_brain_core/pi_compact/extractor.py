@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 import queue
-import re
 import signal
 import subprocess
 import threading
@@ -25,6 +24,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from ...public_safe_util import ensure_public_safe
+from . import contract
 from .models import (
     EvidenceRef,
     ExtractedEntity,
@@ -456,13 +456,7 @@ def _build_prompt(
         }
         for span in window.target_spans
     ]
-    candidate_tokens = sorted(
-        {
-            token
-            for record in window.target_records
-            for token in re.findall(r"[A-Z][A-Z0-9_]{3,}", str(record.redacted_text))
-        }
-    )
+    candidate_tokens = contract.candidate_tokens(window)
     payload = {
         "schema": PI_GRAPH_SCHEMA,
         "window_id": str(window.window_id),
@@ -482,7 +476,7 @@ def _build_prompt(
     return (
         "Return one minified JSON object that matches the schema exactly. "
         "For every target_ordinal, decide whether it asserts a fact. If it does, emit a fact for it. "
-        "Do not skip an assertion because the sentence is short, synthetic, or repetitive. "
+        "Do not skip an assertion because the sentence is short, templated, or repetitive. "
         "Use the explicit entity token in the turn as canonical_key/name/object_value when present. "
         "Cite an exact_quote substring from that ordinal's redacted_text. "
         "Context is reference only and is never evidence. Do not emit observed_at or timestamp_quality.\n"
@@ -683,7 +677,9 @@ def extract_window(
                 ),
                 fact_text=_safe_text(item["fact_text"], "fact_text"),
                 slot_cardinality=_safe_text(item["slot_cardinality"], "slot_cardinality"),
-                state_change=_safe_text(item["state_change"], "state_change") or "asserted",
+                state_change=contract.normalize_state_change(
+                    _safe_text(item["state_change"], "state_change")
+                ),
                 prior_value_hint=_safe_optional_text(
                     item["prior_value_hint"], "prior_value_hint"
                 ),
