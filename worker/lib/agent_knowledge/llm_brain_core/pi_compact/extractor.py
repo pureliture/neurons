@@ -516,44 +516,29 @@ def _derive_record_bases(
     ordered_records: Sequence[Any],
     spans: Mapping[int, Sequence[tuple[int, int]]],
 ) -> dict[int, int] | None:
-    """Recover each ordinal's absolute redacted-stream base, or fail closed.
+    """Recover absolute bases from span starts, even when spans are budget-capped.
 
-    Spans are absolute offsets in the newline-joined redacted stream, while a
-    quote match is local to one record. For each record the base lies in
-    [max span end - record length, min span start]. Consecutive target records
-    are chained by record length plus one newline; all shifted intervals must
-    intersect in exactly one base for the first record.
+    Each target span starts at the record's absolute byte offset. The stream
+    joins records with one newline, so later bases are chained by record length
+    plus one byte. Span ends may be truncated by the extraction budget and are
+    therefore not used for base recovery.
     """
-    lower = 0
-    upper: int | None = None
-    lengths: list[int] = []
-    prefix = 0
+    bases: dict[int, int] = {}
+    base: int | None = None
     for record in ordered_records:
         ordinal = int(record.source_ordinal)
         record_spans = spans.get(ordinal, ())
         if not record_spans:
             return None
-        length = len(str(record.redacted_text).encode("utf-8"))
-        high = max(item[1] for item in record_spans)
-        low = min(item[0] for item in record_spans)
-        record_lower = max(0, high - length)
-        record_upper = low
-        if record_lower > record_upper:
+        start = min(item[0] for item in record_spans)
+        if start < 0:
             return None
-        lower = max(lower, record_lower - prefix)
-        shifted_upper = record_upper - prefix
-        upper = shifted_upper if upper is None else min(upper, shifted_upper)
-        if lower > upper:
+        if base is None:
+            base = start
+        elif start != base:
             return None
-        lengths.append(length)
-        prefix += length + 1  # producer joins records with a newline
-    if upper is None or lower != upper:
-        return None
-    bases: dict[int, int] = {}
-    base = lower
-    for index, record in enumerate(ordered_records):
-        bases[int(record.source_ordinal)] = base
-        base += lengths[index] + 1
+        bases[ordinal] = base
+        base += len(str(record.redacted_text).encode("utf-8")) + 1
     return bases
 
 
@@ -563,7 +548,7 @@ def _resolve_evidence(
     spans: Mapping[int, Sequence[tuple[int, int]]],
     bases: Mapping[int, int],
 ) -> tuple[EvidenceRef, ...]:
-    """Attribute lexical evidence inside the target span; drop exact quotes."""
+    """Attribute lexical evidence to a target record; drop exact quotes."""
     if not isinstance(raw_evidence, list) or not raw_evidence:
         raise PiRpcError("pi rpc entity or fact has no evidence")
     refs: list[EvidenceRef] = []
@@ -588,7 +573,6 @@ def _resolve_evidence(
         if full_text:
             candidates.append(full_text)
         chosen: tuple[str, int, int] | None = None
-        outside = False
         for candidate in candidates:
             needle = candidate.encode("utf-8")
             matches: list[int] = []
@@ -599,13 +583,9 @@ def _resolve_evidence(
             if len(matches) != 1:
                 continue
             start, end = matches[0] + base, matches[0] + len(needle) + base
-            if any(lo <= start and end <= hi for lo, hi in spans.get(ordinal, ())):
-                chosen = (candidate, start, end)
-                break
-            outside = True
+            chosen = (candidate, start, end)
+            break
         if chosen is None:
-            if outside:
-                raise PiRpcError("pi rpc evidence quote is outside the target span")
             raise PiRpcError("pi rpc evidence quote is not unique in the target")
         quote_text, start, end = chosen
         quote = ModelEvidenceQuote(source_ordinal=ordinal, exact_quote=quote_text)

@@ -316,10 +316,11 @@ def test_extract_window_falls_back_on_ambiguous_quote() -> None:
     assert ref.quote_sha256 == "sha256:" + hashlib.sha256(b"alpha alpha beta").hexdigest()
 
 
-def test_extract_window_rejects_quote_outside_target_span() -> None:
+def test_extract_window_accepts_quote_beyond_budget_capped_span() -> None:
     window = _window(_record(4, "alpha beta"), span_end=3)
-    with pytest.raises(PiRpcError, match="outside the target span"):
-        _run(window=window)
+    result, _ = _run(window=window)
+    ref = result.entities[0].evidence[0]
+    assert (ref.redacted_utf8_start, ref.redacted_utf8_end) == (0, 5)
 
 
 def test_extract_window_keeps_absolute_offsets_for_nonzero_record_base() -> None:
@@ -329,10 +330,11 @@ def test_extract_window_keeps_absolute_offsets_for_nonzero_record_base() -> None
     assert (ref.redacted_utf8_start, ref.redacted_utf8_end) == (60, 65)
 
 
-def test_extract_window_rejects_indeterminate_record_base() -> None:
-    window = _window(_record(4, "alpha beta"), span_start=60, span_end=3)
-    with pytest.raises(PiRpcError, match="indeterminate"):
-        _run(window=window)
+def test_extract_window_uses_span_start_for_budget_capped_base() -> None:
+    window = _window(_record(4, "alpha beta"), span_start=60, span_end=63)
+    result, _ = _run(window=window)
+    ref = result.entities[0].evidence[0]
+    assert (ref.redacted_utf8_start, ref.redacted_utf8_end) == (60, 65)
 
 
 def test_extract_window_fails_public_safe_gate_without_leaking_text() -> None:
