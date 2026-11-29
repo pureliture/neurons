@@ -233,6 +233,8 @@ def test_extract_window_resolves_evidence_and_drops_quotes() -> None:
     assert len(client.messages) == 1
     assert "alpha beta" in client.messages[0]  # target redacted text, not context
     assert "Outside" in client.messages[0]  # context reference, not evidence
+    assert "For every target_ordinal, decide whether it asserts a fact" in client.messages[0]
+    assert "candidate_tokens_from_target_records" in client.messages[0]
     assert result.operation_id == stable_operation_id(
         result.window_id, "extractor-v1", "prompt-v1", "initial"
     )
