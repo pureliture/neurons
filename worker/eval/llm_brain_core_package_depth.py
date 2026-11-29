@@ -118,6 +118,7 @@ PI_COMPACT_SUBPACKAGE_MODULES = frozenset({
     "models",
     "neo4j_store",
     "pilot_runner",
+    "report",
     "slicer",
 })
 
