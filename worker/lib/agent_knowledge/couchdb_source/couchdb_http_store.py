@@ -105,6 +105,11 @@ class CouchDBResponseTooLarge(CouchDBError):
 
 COUCHDB_FIND_MAX_PAGE_RESPONSE_BYTES = 8 * 1024 * 1024
 SESSION_SCAN_CACHE_MAX_ENTRIES = 8
+# A session scan may only retain this many serialized document bytes; the
+# shared snapshot cache has a separate, smaller bound. Both fail closed rather
+# than letting one delivery message pin a session's whole transcript history.
+SESSION_SCAN_MAX_TOTAL_BYTES = 512 * 1024 * 1024
+SESSION_SCAN_CACHE_MAX_BYTES = 128 * 1024 * 1024
 
 
 def _urllib_transport(
@@ -163,9 +168,14 @@ class CouchDBHttpSourceStore:
         self.deadline_monotonic = deadline_monotonic
         self._session_scan_page_size = 10000
         self._session_scan_cache: OrderedDict[
-            tuple[str, str, tuple[str, ...]], tuple[str, tuple[dict, ...]]
+            tuple[str, str, tuple[str, ...]], tuple[str, tuple[dict, ...], int]
         ] = OrderedDict()
+        self._session_scan_cache_bytes = 0
         self._session_scan_cache_lock = threading.Lock()
+        self._session_scan_inflight: dict[
+            tuple[str, str, tuple[str, ...]], threading.Event
+        ] = {}
+        self._session_scan_inflight_lock = threading.Lock()
 
     # --- HTTP plumbing --------------------------------------------------------
 
@@ -1005,45 +1015,41 @@ class CouchDBHttpSourceStore:
             # original fresh-scan path instead of failing the read itself.
             return ""
 
-    def find_by_session(
+    def _cached_session_docs(
+        self,
+        cache_key: tuple[str, str, tuple[str, ...]],
+        fence: str,
+    ) -> tuple[dict, ...] | None:
+        if not fence:
+            return None
+        with self._session_scan_cache_lock:
+            cached = self._session_scan_cache.get(cache_key)
+            if cached is None:
+                return None
+            if cached[0] != fence:
+                # A write moved the fence: the old body is no longer a valid
+                # snapshot, even for a repeated read.
+                self._session_scan_cache.pop(cache_key, None)
+                self._session_scan_cache_bytes -= cached[2]
+                return None
+            self._session_scan_cache.move_to_end(cache_key)
+            return cached[1]
+
+    def _scan_session(
         self,
         *,
-        session_id_hash: str,
-        doc_type: str = "",
-        fields: list[str] | None = None,
+        cache_key: tuple[str, str, tuple[str, ...]],
+        selector: dict,
+        fields: list[str] | None,
+        fence: str,
         progress_callback=None,
     ) -> list[dict]:
-        selector: dict = {"session_id_hash": session_id_hash}
-        if doc_type:
-            selector["doc_type"] = doc_type
-        fields_key = tuple(fields or ())
-        cache_key = (session_id_hash, doc_type, fields_key)
-        fence = self._session_scan_fence()
-        cached_docs: tuple[dict, ...] | None = None
-        if fence:
-            with self._session_scan_cache_lock:
-                cached = self._session_scan_cache.get(cache_key)
-                if cached is not None:
-                    if cached[0] == fence:
-                        self._session_scan_cache.move_to_end(cache_key)
-                        cached_docs = cached[1]
-                    else:
-                        # A write moved the fence: the old body is no longer
-                        # a valid snapshot, even for a repeated read.
-                        self._session_scan_cache.pop(cache_key, None)
-            if cached_docs is not None:
-                docs = [copy.deepcopy(doc) for doc in cached_docs]
-                if progress_callback is not None:
-                    try:
-                        progress_callback(len(docs), 0)
-                    except Exception:
-                        pass
-                return docs
         # A prior oversized response taught this store a safe page ceiling.
         # Starting there avoids paying the whole 10000 -> N halving cascade
         # again on every session and every delivery message.
         page_size = self._session_scan_page_size
         docs: list[dict] = []
+        total_bytes = 0
         bookmark = ""
         while True:
             body: dict = {"selector": selector, "limit": page_size}
@@ -1071,6 +1077,14 @@ class CouchDBHttpSourceStore:
             page = payload.get("docs", [])
             if not page:
                 break
+            # Count serialized bytes before retaining the page. Page responses
+            # are individually bounded, but a session can span many pages.
+            total_bytes += sum(
+                len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
+                for doc in page
+            )
+            if total_bytes > SESSION_SCAN_MAX_TOTAL_BYTES:
+                raise CouchDBResponseTooLarge("session scan exceeded its total byte budget")
             docs.extend(page)
             # One event per successfully fetched page: no content or ids.
             if progress_callback is not None:
@@ -1086,22 +1100,77 @@ class CouchDBHttpSourceStore:
             if not next_bookmark or next_bookmark == bookmark:
                 break
             bookmark = next_bookmark
-        if not doc_type and (not fields or "doc_type" in fields):
+        if not selector.get("doc_type") and (not fields or "doc_type" in fields):
             docs = [doc for doc in docs if doc.get("doc_type") != SourceDocType.REPO_USAGE_PATTERN]
         docs.sort(key=lambda d: str(d.get("_id")))
         # Cache only a snapshot whose fence was unchanged across the whole
         # scan. A concurrent write during paging leaves no cached body, so a
-        # later read cannot reuse a partially updated session.
-        if fence and self._session_scan_fence() == fence:
+        # later read cannot reuse a partially updated session. Oversized
+        # snapshots are returned but never retained.
+        if fence and self._session_scan_fence() == fence and total_bytes <= SESSION_SCAN_CACHE_MAX_BYTES:
             with self._session_scan_cache_lock:
                 self._session_scan_cache[cache_key] = (
                     fence,
                     tuple(copy.deepcopy(doc) for doc in docs),
+                    total_bytes,
                 )
                 self._session_scan_cache.move_to_end(cache_key)
-                while len(self._session_scan_cache) > SESSION_SCAN_CACHE_MAX_ENTRIES:
-                    self._session_scan_cache.popitem(last=False)
+                self._session_scan_cache_bytes += total_bytes
+                while (
+                    len(self._session_scan_cache) > SESSION_SCAN_CACHE_MAX_ENTRIES
+                    or self._session_scan_cache_bytes > SESSION_SCAN_CACHE_MAX_BYTES
+                ):
+                    _, evicted, evicted_bytes = self._session_scan_cache.popitem(last=False)
+                    self._session_scan_cache_bytes -= evicted_bytes
         return docs
+
+    def find_by_session(
+        self,
+        *,
+        session_id_hash: str,
+        doc_type: str = "",
+        fields: list[str] | None = None,
+        progress_callback=None,
+    ) -> list[dict]:
+        selector: dict = {"session_id_hash": session_id_hash}
+        if doc_type:
+            selector["doc_type"] = doc_type
+        fields_key = tuple(fields or ())
+        cache_key = (session_id_hash, doc_type, fields_key)
+        while True:
+            cached_docs = self._cached_session_docs(cache_key, self._session_scan_fence())
+            if cached_docs is not None:
+                docs = [copy.deepcopy(doc) for doc in cached_docs]
+                if progress_callback is not None:
+                    try:
+                        progress_callback(len(docs), 0)
+                    except Exception:
+                        pass
+                return docs
+            # Concurrent messages for the same session share one bounded scan.
+            with self._session_scan_inflight_lock:
+                waiter = self._session_scan_inflight.get(cache_key)
+                if waiter is None:
+                    waiter = threading.Event()
+                    self._session_scan_inflight[cache_key] = waiter
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                waiter.wait()
+                continue
+            try:
+                return self._scan_session(
+                    cache_key=cache_key,
+                    selector=selector,
+                    fields=fields,
+                    fence=self._session_scan_fence(),
+                    progress_callback=progress_callback,
+                )
+            finally:
+                with self._session_scan_inflight_lock:
+                    self._session_scan_inflight.pop(cache_key, None)
+                waiter.set()
 
     def iter_by_session(
         self,

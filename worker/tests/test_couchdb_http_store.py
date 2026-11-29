@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import unquote, urlparse
 
 import pytest
@@ -1418,3 +1420,66 @@ def test_find_by_session_learns_page_ceiling_after_oversized_response():
     # The second scan starts at the learned ceiling instead of repeating the
     # entire halving cascade for the next message or the next session.
     assert transport.find_limits == [10000, 5000, 5000]
+
+
+def test_find_by_session_total_byte_budget_fails_closed(monkeypatch):
+    doc = _session_doc()
+    doc["body"] = "x" * 4096
+    transport = _SessionScanTransport([doc])
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984", db="transcript_source", transport=transport
+    )
+    monkeypatch.setattr(couchdb_http_store, "SESSION_SCAN_MAX_TOTAL_BYTES", 100)
+
+    with pytest.raises(CouchDBResponseTooLarge):
+        store.find_by_session(session_id_hash=_sid())
+    assert store._session_scan_cache == {}
+
+
+def test_find_by_session_cache_byte_budget_disables_unbounded_reuse(monkeypatch):
+    doc = _session_doc()
+    transport = _SessionScanTransport([doc])
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984", db="transcript_source", transport=transport
+    )
+    monkeypatch.setattr(couchdb_http_store, "SESSION_SCAN_CACHE_MAX_BYTES", 1)
+
+    assert store.find_by_session(session_id_hash=_sid()) == [doc]
+    assert store.find_by_session(session_id_hash=_sid()) == [doc]
+    assert transport.find_limits == [10000, 10000]
+    assert store._session_scan_cache == {}
+    assert store._session_scan_cache_bytes == 0
+
+
+def test_find_by_session_single_flight_shares_one_scan():
+    class _BlockingTransport(_SessionScanTransport):
+        def __init__(self, docs):
+            super().__init__(docs)
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.finds = 0
+
+        def __call__(self, method, url, headers, body):
+            if method == "POST" and urlparse(url).path.endswith("/_find"):
+                self.finds += 1
+                self.entered.set()
+                assert self.release.wait(10)
+            return super().__call__(method, url, headers, body)
+
+    doc = _session_doc()
+    transport = _BlockingTransport([doc])
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984", db="transcript_source", transport=transport
+    )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [
+            pool.submit(store.find_by_session, session_id_hash=_sid()) for _ in range(3)
+        ]
+        assert transport.entered.wait(10)
+        transport.release.set()
+        results = [future.result(timeout=10) for future in futures]
+
+    assert transport.finds == 1
+    assert all(result == [doc] for result in results)
+    assert len({id(result) for result in results}) == len(results)
