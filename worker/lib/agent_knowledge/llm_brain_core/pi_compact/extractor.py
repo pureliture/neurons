@@ -101,7 +101,7 @@ PI_GRAPH_SCHEMA: dict[str, Any] = {
     },
 }
 
-_DEFAULT_TIMEOUT_SECONDS = 120
+_DEFAULT_TIMEOUT_SECONDS = 600
 
 # Graph-runtime image contract: nonroot home, isolated temp dir, empty cwd.
 _PI_HOME = "/home/appuser"
