@@ -248,6 +248,13 @@ def test_extract_window_resolves_evidence_and_drops_quotes() -> None:
     assert "Outside" not in repr(result.entities[0].evidence)
 
 
+def test_empty_model_state_change_is_normalized_to_asserted() -> None:
+    payload = _payload()
+    payload["facts"][0]["state_change"] = ""
+    result, _ = _run(payload)
+    assert result.facts[0].state_change == "asserted"
+
+
 def test_extract_window_rejects_context_or_other_window_evidence() -> None:
     with pytest.raises(PiRpcError, match="outside the window"):
         _run(_payload(quote="Outside", ordinal=99))

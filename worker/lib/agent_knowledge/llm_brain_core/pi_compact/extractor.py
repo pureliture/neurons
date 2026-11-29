@@ -683,7 +683,7 @@ def extract_window(
                 ),
                 fact_text=_safe_text(item["fact_text"], "fact_text"),
                 slot_cardinality=_safe_text(item["slot_cardinality"], "slot_cardinality"),
-                state_change=_safe_text(item["state_change"], "state_change"),
+                state_change=_safe_text(item["state_change"], "state_change") or "asserted",
                 prior_value_hint=_safe_optional_text(
                     item["prior_value_hint"], "prior_value_hint"
                 ),
