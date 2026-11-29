@@ -7,6 +7,7 @@ import io
 import inspect
 import json
 from unittest.mock import patch
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,9 @@ from agent_knowledge.llm_brain_core.pi_compact.extractor import (
     PiRpcError,
     _child_env,
     extract_window,
+)
+from agent_knowledge.llm_brain_core.pi_compact.correction_cli import (
+    _empty_extraction_has_candidate_tokens,
 )
 from agent_knowledge.llm_brain_core.pi_compact.models import (
     SourceCursor,
@@ -253,6 +257,15 @@ def test_empty_model_state_change_is_normalized_to_asserted() -> None:
     payload["facts"][0]["state_change"] = ""
     result, _ = _run(payload)
     assert result.facts[0].state_change == "asserted"
+
+
+def test_empty_extraction_with_candidate_tokens_is_rejected() -> None:
+    window = _window(_record(4, "alpha PI_EVIDENCE_4"))
+    empty = SimpleNamespace(facts=(), entities=())
+    assert _empty_extraction_has_candidate_tokens(window, empty)
+    assert not _empty_extraction_has_candidate_tokens(
+        _window(_record(4, "plain text only")), empty
+    )
 
 
 def test_extract_window_rejects_context_or_other_window_evidence() -> None:
