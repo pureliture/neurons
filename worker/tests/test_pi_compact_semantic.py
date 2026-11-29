@@ -11,6 +11,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_knowledge.llm_brain_core.pi_compact.contract import (
+    candidate_tokens,
+    normalize_state_change,
+)
 from agent_knowledge.llm_brain_core.pi_compact.extractor import (
     PI_GRAPH_SCHEMA,
     PiRpcClient,
@@ -19,7 +23,7 @@ from agent_knowledge.llm_brain_core.pi_compact.extractor import (
     extract_window,
 )
 from agent_knowledge.llm_brain_core.pi_compact.correction_cli import (
-    _empty_extraction_has_candidate_tokens,
+    _needs_fact_retry,
 )
 from agent_knowledge.llm_brain_core.pi_compact.models import (
     SourceCursor,
@@ -238,7 +242,8 @@ def test_extract_window_resolves_evidence_and_drops_quotes() -> None:
     assert "alpha beta" in client.messages[0]  # target redacted text, not context
     assert "Outside" in client.messages[0]  # context reference, not evidence
     assert "For every target_ordinal, decide whether it asserts a fact" in client.messages[0]
-    assert "candidate_tokens_from_target_records" in client.messages[0]
+    assert "templated" in client.messages[0]
+    assert "synthetic" not in client.messages[0]
     assert result.operation_id == stable_operation_id(
         result.window_id, "extractor-v1", "prompt-v1", "initial"
     )
@@ -259,15 +264,29 @@ def test_empty_model_state_change_is_normalized_to_asserted() -> None:
     assert result.facts[0].state_change == "asserted"
 
 
-def test_empty_extraction_with_candidate_tokens_is_rejected() -> None:
+def test_empty_extraction_with_candidate_tokens_needs_fact_retry() -> None:
     window = _window(_record(4, "alpha PI_EVIDENCE_4"))
     empty = SimpleNamespace(facts=(), entities=())
-    assert _empty_extraction_has_candidate_tokens(window, empty)
-    assert not _empty_extraction_has_candidate_tokens(
-        _window(_record(4, "plain text only")), empty
-    )
+    assert _needs_fact_retry(window, empty)
+    assert not _needs_fact_retry(_window(_record(4, "plain text only")), empty)
     entity_only = SimpleNamespace(facts=(), entities=(object(),))
-    assert _empty_extraction_has_candidate_tokens(window, entity_only)
+    assert _needs_fact_retry(window, entity_only)
+
+
+def test_candidate_tokens_are_sorted_unique_and_ignore_short_tokens() -> None:
+    window = _window(
+        _record(4, "PI_ZED AB abcd PI_ALPHA PI_ALPHA"),
+        _record(5, "PI_BETA xy"),
+    )
+    assert candidate_tokens(window) == ("PI_ALPHA", "PI_BETA", "PI_ZED")
+
+
+def test_normalize_state_change_keeps_nonempty_strings_only() -> None:
+    assert normalize_state_change("added") == "added"
+    assert normalize_state_change(" ") == " "
+    assert normalize_state_change("") == "asserted"
+    assert normalize_state_change(None) == "asserted"
+    assert normalize_state_change(0) == "asserted"
 
 
 def test_extract_window_rejects_context_or_other_window_evidence() -> None:

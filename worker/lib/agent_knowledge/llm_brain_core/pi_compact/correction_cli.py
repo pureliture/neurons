@@ -14,7 +14,6 @@ from dataclasses import fields
 import json
 import os
 from pathlib import Path
-import re
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -23,8 +22,8 @@ from ...postgres_store.pgvector_store import PgVectorStore
 from ...public_safe_util import SafeReasonCode
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
+from . import contract, slicer
 from .extractor import PiRpcClient, PiRpcError, extract_window
-from . import slicer
 from .models import (
     ExtractionWindow,
     GraphFactCandidate,
@@ -51,16 +50,12 @@ _OK_STATUSES = frozenset({"ok", "already_running"})
 _PI_DELIVERY_WIRE_FIELD = "piSourceStream"
 _DELIVERY_REASON_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 
-_PI_CANDIDATE_TOKEN_RE = re.compile(r"[A-Z][A-Z0-9_]{3,}")
 
-
-def _empty_extraction_has_candidate_tokens(window: Any, result: Any) -> bool:
+def _needs_fact_retry(window: Any, result: Any) -> bool:
     if _field(result, "facts", ()):
         return False
-    return any(
-        _PI_CANDIDATE_TOKEN_RE.search(str(record.redacted_text))
-        for record in window.target_records
-    )
+    return bool(contract.candidate_tokens(window))
+
 
 def _pi_delivery_reason(exc: BaseException) -> str:
     reason = str(getattr(exc, "reason", "") or "").strip().lower()
@@ -677,7 +672,7 @@ def run_pi_window_pipeline(
                     correction_id=correction_id,
                 )
                 counts["model_calls"] += 1
-            if _empty_extraction_has_candidate_tokens(window, result):
+            if _needs_fact_retry(window, result):
                 raise PiPipelineError(
                     "pi extraction returned no facts for a window with candidate tokens"
                 )
