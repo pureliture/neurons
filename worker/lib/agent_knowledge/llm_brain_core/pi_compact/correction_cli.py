@@ -14,6 +14,7 @@ from dataclasses import fields
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -49,6 +50,17 @@ _OK_STATUSES = frozenset({"ok", "already_running"})
 
 _PI_DELIVERY_WIRE_FIELD = "piSourceStream"
 _DELIVERY_REASON_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+
+_PI_CANDIDATE_TOKEN_RE = re.compile(r"[A-Z][A-Z0-9_]{3,}")
+
+
+def _empty_extraction_has_candidate_tokens(window: Any, result: Any) -> bool:
+    if _field(result, "facts", ()) or _field(result, "entities", ()):
+        return False
+    return any(
+        _PI_CANDIDATE_TOKEN_RE.search(str(record.redacted_text))
+        for record in window.target_records
+    )
 
 def _pi_delivery_reason(exc: BaseException) -> str:
     reason = str(getattr(exc, "reason", "") or "").strip().lower()
@@ -652,7 +664,8 @@ def run_pi_window_pipeline(
             load_durable = getattr(pg, "load_durable_pi_extraction", None)
             if callable(load_durable):
                 result = load_durable(lease, window, operation_id, new_cursor)
-            if result is None:
+            extracted_now = result is None
+            if extracted_now:
                 if cursor_policy == "advance":
                     lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
                 result = extract_window(
@@ -664,11 +677,15 @@ def run_pi_window_pipeline(
                     correction_id=correction_id,
                 )
                 counts["model_calls"] += 1
-                store.validate_output(lease, window, result)
+            if _empty_extraction_has_candidate_tokens(window, result):
+                raise PiPipelineError(
+                    "pi extraction returned no facts for a window with candidate tokens"
+                )
+            store.validate_output(lease, window, result)
+            if extracted_now:
                 pg.save_durable_pi_extraction(lease, window, result)
             else:
                 counts["windows_reused"] += 1
-                store.validate_output(lease, window, result)
             store.stage_operation(lease, window, result)
             pg.commit_pi_window_operation(
                 lease,
