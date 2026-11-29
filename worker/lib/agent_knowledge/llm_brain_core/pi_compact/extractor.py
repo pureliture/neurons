@@ -516,15 +516,13 @@ def _derive_record_bases(
     ordered_records: Sequence[Any],
     spans: Mapping[int, Sequence[tuple[int, int]]],
 ) -> dict[int, int] | None:
-    """Recover absolute bases from span starts, even when spans are budget-capped.
+    """Use each target span start as that record's absolute byte base.
 
-    Each target span starts at the record's absolute byte offset. The stream
-    joins records with one newline, so later bases are chained by record length
-    plus one byte. Span ends may be truncated by the extraction budget and are
-    therefore not used for base recovery.
+    Producer spans may be budget-capped, so their ends and the newline-joined
+    record lengths cannot be used to chain bases. The span start is authoritative
+    for the record it belongs to and is sufficient to place local quote offsets.
     """
     bases: dict[int, int] = {}
-    base: int | None = None
     for record in ordered_records:
         ordinal = int(record.source_ordinal)
         record_spans = spans.get(ordinal, ())
@@ -533,12 +531,7 @@ def _derive_record_bases(
         start = min(item[0] for item in record_spans)
         if start < 0:
             return None
-        if base is None:
-            base = start
-        elif start != base:
-            return None
-        bases[ordinal] = base
-        base += len(str(record.redacted_text).encode("utf-8")) + 1
+        bases[ordinal] = start
     return bases
 
 
