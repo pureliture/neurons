@@ -23,7 +23,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from ...public_safe_util import ensure_public_safe
+from ...public_safe_util import OPAQUE_ID_RE, ensure_public_safe
 from . import contract
 from .models import (
     EvidenceRef,
@@ -499,6 +499,19 @@ def _safe_optional_text(value: Any, field: str) -> str | None:
     return _safe_text(value, field)
 
 
+def _safe_opaque_id(value: Any, field: str) -> str:
+    text = _safe_text(value, field)
+    if OPAQUE_ID_RE.fullmatch(text):
+        return text
+    return "id_" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+
+
+def _safe_optional_opaque_id(value: Any, field: str) -> str | None:
+    if value is None:
+        return None
+    return _safe_opaque_id(value, field)
+
+
 def _derive_record_bases(
     ordered_records: Sequence[Any],
     spans: Mapping[int, Sequence[tuple[int, int]]],
@@ -561,27 +574,41 @@ def _resolve_evidence(
         quote_text = item.get("exact_quote")
         if not isinstance(ordinal, int) or isinstance(ordinal, bool):
             raise PiRpcError("pi rpc evidence ordinal is invalid")
-        if not isinstance(quote_text, str) or not quote_text:
-            raise PiRpcError("pi rpc evidence quote is invalid")
-        quote = ModelEvidenceQuote(source_ordinal=ordinal, exact_quote=quote_text)
         record = records.get(ordinal)
         if record is None:
             raise PiRpcError("pi rpc evidence ordinal is outside the window")
         base = bases.get(ordinal)
         if base is None:
             raise PiRpcError("pi rpc evidence base is indeterminate")
-        needle = quote.exact_quote.encode("utf-8")
-        haystack = str(record.redacted_text).encode("utf-8")
-        matches: list[int] = []
-        position = haystack.find(needle)
-        while position >= 0:
-            matches.append(position)
-            position = haystack.find(needle, position + 1)
-        if len(matches) != 1:
+        full_text = str(record.redacted_text)
+        haystack = full_text.encode("utf-8")
+        candidates: list[str] = []
+        if isinstance(quote_text, str) and quote_text:
+            candidates.append(quote_text)
+        if full_text:
+            candidates.append(full_text)
+        chosen: tuple[str, int, int] | None = None
+        outside = False
+        for candidate in candidates:
+            needle = candidate.encode("utf-8")
+            matches: list[int] = []
+            position = haystack.find(needle)
+            while position >= 0:
+                matches.append(position)
+                position = haystack.find(needle, position + 1)
+            if len(matches) != 1:
+                continue
+            start, end = matches[0] + base, matches[0] + len(needle) + base
+            if any(lo <= start and end <= hi for lo, hi in spans.get(ordinal, ())):
+                chosen = (candidate, start, end)
+                break
+            outside = True
+        if chosen is None:
+            if outside:
+                raise PiRpcError("pi rpc evidence quote is outside the target span")
             raise PiRpcError("pi rpc evidence quote is not unique in the target")
-        start, end = matches[0] + base, matches[0] + len(needle) + base
-        if not any(lo <= start and end <= hi for lo, hi in spans.get(ordinal, ())):
-            raise PiRpcError("pi rpc evidence quote is outside the target span")
+        quote_text, start, end = chosen
+        quote = ModelEvidenceQuote(source_ordinal=ordinal, exact_quote=quote_text)
         refs.append(
             EvidenceRef(
                 source_ordinal=ordinal,
@@ -654,7 +681,7 @@ def extract_window(
         evidence = _resolve_evidence(item["evidence"], records, spans, bases)
         entities.append(
             ExtractedEntity(
-                canonical_key=_safe_text(item["canonical_key"], "canonical_key"),
+                canonical_key=_safe_opaque_id(item["canonical_key"], "canonical_key"),
                 name=_safe_text(item["name"], "name"),
                 entity_type=_safe_text(item["entity_type"], "entity_type"),
                 summary=_safe_text(item["summary"], "summary"),
@@ -667,12 +694,12 @@ def extract_window(
         asserted_at, timestamp_quality = _source_time(evidence)
         facts.append(
             ExtractedFact(
-                fact_id=_safe_text(item["fact_id"], "fact_id"),
-                slot_key=_safe_text(item["slot_key"], "slot_key"),
-                subject_key=_safe_text(item["subject_key"], "subject_key"),
+                fact_id=_safe_opaque_id(item["fact_id"], "fact_id"),
+                slot_key=_safe_opaque_id(item["slot_key"], "slot_key"),
+                subject_key=_safe_opaque_id(item["subject_key"], "subject_key"),
                 predicate=_safe_text(item["predicate"], "predicate"),
                 object_value=_safe_optional_text(item["object_value"], "object_value"),
-                object_entity_key=_safe_optional_text(
+                object_entity_key=_safe_optional_opaque_id(
                     item["object_entity_key"], "object_entity_key"
                 ),
                 fact_text=_safe_text(item["fact_text"], "fact_text"),
