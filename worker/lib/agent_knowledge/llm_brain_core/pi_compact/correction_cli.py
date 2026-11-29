@@ -55,7 +55,7 @@ _PI_CANDIDATE_TOKEN_RE = re.compile(r"[A-Z][A-Z0-9_]{3,}")
 
 
 def _empty_extraction_has_candidate_tokens(window: Any, result: Any) -> bool:
-    if _field(result, "facts", ()) or _field(result, "entities", ()):
+    if _field(result, "facts", ()):
         return False
     return any(
         _PI_CANDIDATE_TOKEN_RE.search(str(record.redacted_text))
