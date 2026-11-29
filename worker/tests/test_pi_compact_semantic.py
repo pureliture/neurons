@@ -266,6 +266,8 @@ def test_empty_extraction_with_candidate_tokens_is_rejected() -> None:
     assert not _empty_extraction_has_candidate_tokens(
         _window(_record(4, "plain text only")), empty
     )
+    entity_only = SimpleNamespace(facts=(), entities=(object(),))
+    assert _empty_extraction_has_candidate_tokens(window, entity_only)
 
 
 def test_extract_window_rejects_context_or_other_window_evidence() -> None:
