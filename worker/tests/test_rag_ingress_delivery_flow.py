@@ -189,7 +189,7 @@ def test_failure_class_counter_logs_each_quarantine_path(tmp_path, capsys):
         assert outcome in ("replayable", "quarantined")
         assert db.get_delivery_job(job_id)["last_error_class"] == expected_outcome
 
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
     counters = [row for row in records if row.get("phase") == "outcome_counter"]
     assert {row["outcome"] for row in counters} == {case[3] for case in cases}

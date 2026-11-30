@@ -984,7 +984,7 @@ def test_uncertain_conversion_logs_exception_class_without_message(tmp_path, cap
     job_id = _job_view(state_db, "idem_key_1").job_id
 
     assert executor.execute_once(job_id, max_attempts=3) == "replayable"
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
     diagnostics = [row for row in records if row.get("event") == "delivery_exception_diagnostic"]
     conversion = [row for row in diagnostics if row["phase"] == "uncertain_conversion"]
@@ -1023,7 +1023,7 @@ def test_source_store_conflict_counter_logs_class_without_conflict_text(tmp_path
 
     assert caught.value.exception_type == "SourceStoreConflict"
     assert caught.value.exception_module == SourceStoreConflict.__module__
-    output = capsys.readouterr().out
+    output = capsys.readouterr().err
     records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
     assert any(
         row["phase"] == "uncertain_conversion"

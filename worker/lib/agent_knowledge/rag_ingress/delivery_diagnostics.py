@@ -6,6 +6,7 @@ Exception text, payload bodies and selector values never enter the log line.
 from __future__ import annotations
 
 import json
+import sys
 
 _TOKEN_ALLOWED = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
 _CLASS_ALLOWED = frozenset(
@@ -74,6 +75,7 @@ def emit_delivery_exception_diagnostic(
                 },
                 sort_keys=True,
             ),
+            file=sys.stderr,
             flush=True,
         )
     except Exception:  # noqa: BLE001 - diagnostics must never fail delivery
