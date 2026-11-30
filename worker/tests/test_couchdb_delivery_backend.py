@@ -1107,11 +1107,12 @@ def test_session_changed_hook_is_not_called_when_submit_fails(tmp_path):
 
 
 class _LegacyScanCountingStore(InMemoryCouchDBSourceStore):
-    """Counts session-wide scans: one legacy resolve costs exactly three."""
+    """Counts session-wide scans and the bounded streaming reads replacing them."""
 
     def __init__(self) -> None:
         super().__init__()
         self.legacy_scans = 0
+        self.stream_scans = 0
 
     def find_by_session(
         self,
@@ -1129,6 +1130,10 @@ class _LegacyScanCountingStore(InMemoryCouchDBSourceStore):
             progress_callback=progress_callback,
         )
 
+    def iter_by_session(self, *args, **kwargs):
+        self.stream_scans += 1
+        return super().iter_by_session(*args, **kwargs)
+
 
 def test_verified_duplicate_with_fresh_coverage_costs_one_legacy_resolve(tmp_path):
     state_db = _state_db(tmp_path)
@@ -1142,13 +1147,14 @@ def test_verified_duplicate_with_fresh_coverage_costs_one_legacy_resolve(tmp_pat
     coverage_rev = store.get(coverage_id)["_rev"]
 
     store.legacy_scans = 0
+    store.stream_scans = 0
     evidence = backend.submit(_job_view(state_db, "idem_key_1"))
 
     assert evidence.status == "succeeded"
-    # Exactly one legacy load (session + chunk + bundle); the coverage rebuild,
-    # its convergence re-read, and the projection currentness resolve are all
-    # skipped for a verified duplicate whose manifest is already current.
-    assert store.legacy_scans == 3
+    # A verified duplicate does no full legacy load; the coverage check uses
+    # bounded metadata reads instead.
+    assert store.legacy_scans == 0
+    assert store.stream_scans > 0
     assert store.get(coverage_id)["_rev"] == coverage_rev
 
 
@@ -1166,13 +1172,14 @@ def test_new_chunk_keeps_fresh_convergence_read_and_reuses_memo_for_projection(t
 
     backend.submit(_job_view(state_db, "idem_key_1"))
     store.legacy_scans = 0
+    store.stream_scans = 0
     evidence = backend.submit(_job_view(state_db, "idem_key_2"))
 
     assert evidence.status == "succeeded"
-    # Two legacy loads: the post-write coverage snapshot and the mandatory
-    # convergence re-read. The projection resolve reuses the convergence memo
-    # instead of a third load (the pre-memo path cost 9 scans).
-    assert store.legacy_scans == 6
+    # No session-wide scan remains in the post-write coverage and convergence
+    # reads; both use bounded metadata readers.
+    assert store.legacy_scans == 0
+    assert store.stream_scans > 0
     coverage = store.get(coverage_manifest_doc_id(SESSION_ID_HASH))
     assert coverage["conversation_chunk_count"] == 2
     assert coverage["source_hash"] == resolve_active_source_revision(
@@ -1195,12 +1202,13 @@ def test_stale_coverage_on_duplicate_falls_through_to_reconciliation(tmp_path):
     store.put(stale)
 
     store.legacy_scans = 0
+    store.stream_scans = 0
     evidence = backend.submit(_job_view(state_db, "idem_key_1"))
 
     assert evidence.status == "succeeded"
-    # The freshness guard must not accept a manifest that disagrees with the
-    # resolved source: both the rebuild and its convergence read run.
-    assert store.legacy_scans == 6
+    # The freshness guard rebuilds from bounded reads; no full legacy scan.
+    assert store.legacy_scans == 0
+    assert store.stream_scans > 0
     assert store.get(coverage_id)["source_hash"] == healthy_hash
 
 

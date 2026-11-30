@@ -22,7 +22,12 @@ from .couchdb_currentness_stream import (
     CurrentnessStreamBudgetExceeded,
     CurrentnessStreamInvalid,
 )
-from .source_store import CouchDBSourceStore, SourceStoreConflict, SourceStoreError
+from .source_store import (
+    SESSION_QUERY_MAX_PAGE_SIZE,
+    CouchDBSourceStore,
+    SourceStoreConflict,
+    SourceStoreError,
+)
 
 
 _SOURCE_MEMBER_TYPES = frozenset(
@@ -150,11 +155,11 @@ class SourceResolutionMemo:
     hit.
     """
 
-    __slots__ = ("_entries", "_source_hashes")
-
+    __slots__ = ("_entries", "_source_hashes", "_metadata_entries")
     def __init__(self) -> None:
         self._entries: dict[str, tuple[str, ResolvedSourceRevision]] = {}
         self._source_hashes: dict[str, tuple[str, str]] = {}
+        self._metadata_entries: dict[str, tuple[str, ResolvedSourceRevision]] = {}
 
     @staticmethod
     def _pointer_token(pointer: Mapping[str, object] | None) -> str:
@@ -164,6 +169,10 @@ class SourceResolutionMemo:
 
     def get(self, session_id_hash: str) -> ResolvedSourceRevision | None:
         entry = self._entries.get(str(session_id_hash))
+        return entry[1] if entry is not None else None
+
+    def get_metadata(self, session_id_hash: str) -> ResolvedSourceRevision | None:
+        entry = self._metadata_entries.get(str(session_id_hash))
         return entry[1] if entry is not None else None
 
     def get_source_hash(self, session_id_hash: str) -> str | None:
@@ -194,10 +203,23 @@ class SourceResolutionMemo:
             resolved,
         )
 
+
+    def remember_metadata(
+        self,
+        resolved: ResolvedSourceRevision,
+        *,
+        pointer: Mapping[str, object] | None,
+    ) -> None:
+        self._metadata_entries[str(resolved.session_id_hash)] = (
+            self._pointer_token(pointer),
+            resolved,
+        )
+
     def invalidate(self, session_id_hash: str) -> None:
         key = str(session_id_hash)
         self._entries.pop(key, None)
         self._source_hashes.pop(key, None)
+        self._metadata_entries.pop(key, None)
 
     def observe_pointer(
         self,
@@ -216,6 +238,10 @@ class SourceResolutionMemo:
         hash_entry = self._source_hashes.get(key)
         if hash_entry is not None and hash_entry[0] != token:
             self._source_hashes.pop(key, None)
+            dropped = True
+        metadata_entry = self._metadata_entries.get(key)
+        if metadata_entry is not None and metadata_entry[0] != token:
+            self._metadata_entries.pop(key, None)
             dropped = True
         return dropped
 
@@ -904,6 +930,221 @@ def _load_legacy_documents(
     return documents
 
 
+# Metadata-only legacy resolution: the delivery path needs the exact source
+# hash plus a few scalar fields, never 7k full transcript bodies. Projecting
+# these fields with iter_by_session keeps one bounded page resident instead of
+# accumulating a whole session in find_by_session/_scan_session.
+_LEGACY_METADATA_FIELDS: dict[str, list[str]] = {
+    dm.SourceDocType.CONVERSATION_CHUNK: [
+        "_id",
+        "doc_type",
+        "session_id_hash",
+        "content_hash",
+        "coverage_hash",
+        "source_hash",
+        "observed_at_start",
+        "observed_at_end",
+        "turn_start_index",
+        "turn_end_index",
+        "part_index",
+        "part_count",
+        "char_start",
+        "char_end",
+        "source_snapshot_schema_version",
+        _SOURCE_SNAPSHOT_SCOPE,
+        _SOURCE_SNAPSHOT_ORIGIN_ID,
+        "current_source_scope",
+        "supersedes_source_document_hash",
+    ],
+    dm.SourceDocType.TOOL_EVIDENCE_BUNDLE: [
+        "_id",
+        "doc_type",
+        "session_id_hash",
+        "content_hash",
+        "coverage_hash",
+        "source_hash",
+        "observed_at_start",
+        "observed_at_end",
+        "part_index",
+        "part_count",
+        "evidence_index_start",
+        "evidence_index_end",
+        "source_snapshot_schema_version",
+        _SOURCE_SNAPSHOT_SCOPE,
+        _SOURCE_SNAPSHOT_ORIGIN_ID,
+        "current_source_scope",
+        "supersedes_source_document_hash",
+    ],
+}
+_LEGACY_METADATA_SESSION_PAGE_SIZE = 8
+
+
+def _iter_legacy_metadata_members(
+    *,
+    store: CouchDBSourceStore,
+    session_id_hash: str,
+    doc_type: str,
+    progress_callback=None,
+) -> Iterator[dict]:
+    """Stream scalar legacy member metadata; never retain a source body."""
+    fields = _LEGACY_METADATA_FIELDS.get(doc_type)
+    if fields is None:
+        raise SourceRevisionResolutionError("legacy metadata document type is invalid")
+    iterator = getattr(store, "iter_by_session", None)
+    if not callable(iterator):
+        raise SourceRevisionResolutionError("bounded legacy session reader is required")
+    done = 0
+    try:
+        rows = iterator(
+            session_id_hash=session_id_hash,
+            doc_type=doc_type,
+            fields=list(fields),
+            selector=None,
+            page_size=SESSION_QUERY_MAX_PAGE_SIZE,
+            max_page_bytes=currentness_page_bytes(),
+        )
+        for row in rows:
+            if not isinstance(row, Mapping):
+                raise SourceRevisionResolutionError("legacy metadata page is invalid")
+            document = dict(row)
+            if (
+                str(document.get("session_id_hash") or "") != session_id_hash
+                or str(document.get("doc_type") or "") != doc_type
+            ):
+                raise SourceRevisionResolutionError("legacy metadata page escaped its session scope")
+            if _is_immutable_source_copy(document):
+                continue
+            if doc_type in _BODY_MATERIAL_DOC_TYPES and not _has_material_hash_field(document):
+                raise SourceRevisionResolutionError(
+                    "legacy metadata scan requires a material hash for body-bearing source types"
+                )
+            done += 1
+            _emit_progress(progress_callback, done, 0)
+            yield document
+    except SourceRevisionResolutionError:
+        raise
+    except Exception as exc:
+        if getattr(exc, "code", "") == "couchdb_response_too_large":
+            raise SourceRevisionCurrentnessLimitError(
+                "legacy metadata page-byte limit exceeded; session remains pending",
+                reason_code="source_revision_page_bytes_exceeded",
+            ) from exc
+        raise
+
+
+def _iter_legacy_sessions(
+    *,
+    store: CouchDBSourceStore,
+    session_id_hash: str,
+) -> Iterator[dict]:
+    """Session aggregates are small scalar documents; keep them whole."""
+    iterator = getattr(store, "iter_by_session", None)
+    if not callable(iterator):
+        raise SourceRevisionResolutionError("bounded legacy session reader is required")
+    rows = iterator(
+        session_id_hash=session_id_hash,
+        doc_type=dm.SourceDocType.TRANSCRIPT_SESSION,
+        fields=None,
+        selector=None,
+        page_size=_LEGACY_METADATA_SESSION_PAGE_SIZE,
+        max_page_bytes=currentness_page_bytes(),
+    )
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise SourceRevisionResolutionError("legacy session page is invalid")
+        document = dict(row)
+        if (
+            str(document.get("session_id_hash") or "") != session_id_hash
+            or str(document.get("doc_type") or "") != dm.SourceDocType.TRANSCRIPT_SESSION
+        ):
+            raise SourceRevisionResolutionError("legacy session page escaped its session scope")
+        if not _is_immutable_source_copy(document):
+            yield document
+
+
+def _stream_legacy_metadata_resolution(
+    *,
+    store: CouchDBSourceStore,
+    session_id_hash: str,
+    progress_callback=None,
+) -> ResolvedSourceRevision:
+    """Resolve an unpinned legacy set from bounded, body-free reads.
+
+    The source hash uses the same member fields as the full-body resolver;
+    body-hash validation stays in the materialize path, which is unchanged.
+    """
+    sessions = list(_iter_legacy_sessions(store=store, session_id_hash=session_id_hash))
+    chunks = list(
+        _iter_legacy_metadata_members(
+            store=store,
+            session_id_hash=session_id_hash,
+            doc_type=dm.SourceDocType.CONVERSATION_CHUNK,
+            progress_callback=progress_callback,
+        )
+    )
+    bundles = list(
+        _iter_legacy_metadata_members(
+            store=store,
+            session_id_hash=session_id_hash,
+            doc_type=dm.SourceDocType.TOOL_EVIDENCE_BUNDLE,
+            progress_callback=progress_callback,
+        )
+    )
+    documents = [*sessions, *chunks, *bundles]
+    try:
+        source_hash = _source_hash(documents)
+    except (TypeError, ValueError) as exc:
+        raise SourceRevisionResolutionError("active source revision source is invalid") from exc
+    documents.sort(key=lambda document: str(document.get("_id") or ""))
+    return _resolved(
+        session_id_hash=session_id_hash,
+        documents=documents,
+        source_hash=source_hash,
+        manifest_id=None,
+        is_legacy_unpinned=True,
+        copy_documents=False,
+    )
+
+
+def resolve_legacy_source_metadata(
+    *,
+    session_id_hash: str,
+    store: CouchDBSourceStore,
+    memo: SourceResolutionMemo | None = None,
+    refresh: bool = False,
+    progress_callback=None,
+) -> ResolvedSourceRevision | None:
+    """Return a body-free legacy resolution, or None when a pointer exists.
+
+    Callers use ``None`` to fall back to the authoritative full resolver.
+    The returned members carry only scalar fields; they are not usable for
+    materialization. Stores without a bounded session reader keep the original
+    full-read path.
+    """
+    dm.assert_hash_like("session_id_hash", session_id_hash)
+    pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
+    if pointer is not None:
+        return None
+    if not callable(getattr(store, "iter_by_session", None)):
+        return None
+    if memo is not None and not refresh:
+        full = memo.get(session_id_hash)
+        if full is not None:
+            return full
+        cached = memo.get_metadata(session_id_hash)
+        if cached is not None:
+            return cached
+    resolved = _stream_legacy_metadata_resolution(
+        store=store,
+        session_id_hash=session_id_hash,
+        progress_callback=progress_callback,
+    )
+    if memo is not None:
+        memo.remember_metadata(resolved, pointer=pointer)
+    return resolved
+
+
+
 def _normalize_source_document_ids(source_document_ids: Iterable[str]) -> tuple[str, ...]:
     if isinstance(source_document_ids, (str, bytes)):
         raise SourceStoreConflict("source revision allowlist is invalid")
@@ -1480,7 +1721,7 @@ def resolve_active_source_hash(
         if cached is not None:
             return cached
     pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
-    if pointer is None:
+    if pointer is None and not callable(getattr(store, "iter_by_session", None)):
         documents = _load_legacy_documents(
             store=store,
             session_id_hash=session_id_hash,
@@ -1490,6 +1731,27 @@ def resolve_active_source_hash(
         if memo is not None:
             memo.remember_source_hash(session_id_hash, source_hash, pointer=pointer)
         return source_hash
+    if pointer is None:
+        legacy = resolve_legacy_source_metadata(
+            session_id_hash=session_id_hash,
+            store=store,
+            memo=memo,
+            refresh=refresh,
+        )
+        if legacy is not None:
+            members = (
+                legacy.sessions
+                or legacy.conversation_chunks
+                or legacy.tool_evidence_bundles
+            )
+            source_hash = legacy.source_hash if members else ""
+            if memo is not None:
+                memo.remember_source_hash(session_id_hash, source_hash, pointer=pointer)
+            return source_hash
+        # A pointer appeared during the streaming scan: resolve it below.
+        pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
+        if pointer is None:
+            raise SourceRevisionResolutionError("active source pointer changed during scan")
 
     # Pinned revisions still verify every member against the manifest before
     # reporting a hash; they are not the source of the legacy memory ramp.

@@ -46,6 +46,7 @@ from .source_revision import (
     SourceResolutionMemo,
     resolve_active_source_hash,
     resolve_active_source_revision,
+    resolve_legacy_source_metadata,
 )
 from .source_store import CouchDBSourceStore, SourceStoreConflict, SourceStoreError
 
@@ -299,11 +300,21 @@ def _coverage_snapshot(
     memo: SourceResolutionMemo | None = None,
     refresh: bool = False,
 ) -> tuple[dict, list[dict], str, str, bool] | None:
-    resolved = resolve_active_source_revision(
+    legacy = resolve_legacy_source_metadata(
         session_id_hash=session_id_hash,
         store=store,
         memo=memo,
         refresh=refresh,
+    )
+    resolved = (
+        legacy
+        if legacy is not None
+        else resolve_active_source_revision(
+            session_id_hash=session_id_hash,
+            store=store,
+            memo=memo,
+            refresh=refresh,
+        )
     )
     sessions = list(resolved.sessions)
     chunks = list(resolved.conversation_chunks)
@@ -1035,9 +1046,17 @@ def _update_session_materialization_if_source_current(
     *, materialized: MaterializedSessionMemory, store: CouchDBSourceStore
 ) -> bool:
     for _attempt in range(3):
-        resolved = resolve_active_source_revision(
+        legacy = resolve_legacy_source_metadata(
             session_id_hash=materialized.session_id_hash,
             store=store,
+        )
+        resolved = (
+            legacy
+            if legacy is not None
+            else resolve_active_source_revision(
+                session_id_hash=materialized.session_id_hash,
+                store=store,
+            )
         )
         if resolved.source_hash != materialized.source_hash:
             return False
