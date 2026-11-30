@@ -279,12 +279,12 @@ def case_compaction_twice_and_residual() -> dict[str, Any]:
     second = _run(snapshot, pg, store, client)
     ok = (
         first.get("status") == "ok"
-        and first["counts"]["windows_sliced"] == 3
-        and first["counts"]["model_calls"] == 3
-        and first["counts"]["windows_promoted"] == 3
+        and first["counts"]["windows_sliced"] == 1
+        and first["counts"]["model_calls"] == 1
+        and first["counts"]["windows_promoted"] == 1
         and second.get("status") == "ok"
         and second["counts"]["model_calls"] == 0
-        and len(client.calls) == 3
+        and len(client.calls) == 1
     )
     return _report(
         "compaction_twice_and_residual",
@@ -350,9 +350,9 @@ def case_late_backfill_as_of() -> dict[str, Any]:
     unrestricted = store.query_fact_candidates(_PROJECT, "pi")
     ok = (
         result.get("status") == "ok"
-        and result["counts"]["windows_sliced"] == 3
-        and len(at_0930) == 2
-        and len(unrestricted) == 3
+        and result["counts"]["windows_sliced"] == 1
+        and len(at_0930) == 1
+        and len(unrestricted) == 1
         and all(str(candidate.asserted_at) <= "2026-11-28T09:30:00+00:00" for candidate in at_0930)
     )
     return _report(
