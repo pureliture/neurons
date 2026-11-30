@@ -1231,7 +1231,7 @@ def test_verified_duplicate_with_fresh_coverage_costs_one_legacy_resolve(tmp_pat
     assert store.get(coverage_id)["_rev"] == coverage_rev
 
 
-def test_new_chunk_keeps_fresh_convergence_read_and_reuses_memo_for_projection(tmp_path):
+def test_new_chunk_applies_incremental_coverage_without_a_session_scan(tmp_path):
     state_db = _state_db(tmp_path)
     first = _payload()
     second = _payload(
@@ -1249,10 +1249,11 @@ def test_new_chunk_keeps_fresh_convergence_read_and_reuses_memo_for_projection(t
     evidence = backend.submit(_job_view(state_db, "idem_key_2"))
 
     assert evidence.status == "succeeded"
-    # No session-wide scan remains in the post-write coverage and convergence
-    # reads; both use bounded metadata readers.
+    # The verified aggregate from the previous delivery covers this new chunk,
+    # so neither the post-write coverage rebuild nor the projection flag scans
+    # the session again.
     assert store.legacy_scans == 0
-    assert store.stream_scans > 0
+    assert store.stream_scans == 0
     coverage = store.get(coverage_manifest_doc_id(SESSION_ID_HASH))
     assert coverage["conversation_chunk_count"] == 2
     assert coverage["source_hash"] == resolve_active_source_revision(
