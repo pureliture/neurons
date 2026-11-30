@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
+from .delivery_diagnostics import emit_delivery_exception_diagnostic
 from .state_db import RAGIngressStateDB
 
 
@@ -53,7 +54,20 @@ class DeliveryExecutionReceipt:
 
 
 class DeliveryOutcomeUncertain(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        exception_type: str = "",
+        exception_module: str = "",
+        reason_code: str = "",
+        stage: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.exception_type = exception_type
+        self.exception_module = exception_module
+        self.reason_code = reason_code
+        self.stage = stage
 
 
 class DeliveryBackend(Protocol):
@@ -154,7 +168,15 @@ class DeliveryExecutor:
         job = DeliveryJobView.from_row(self._state_db.get_delivery_job(job_id) or row)
         try:
             evidence = self._backend.submit(job)
-        except DeliveryOutcomeUncertain:
+        except DeliveryOutcomeUncertain as exc:
+            emit_delivery_exception_diagnostic(
+                phase="outcome_counter",
+                outcome="remote_outcome_uncertain",
+                stage=exc.stage,
+                exception_type=exc.exception_type or type(exc).__name__,
+                exception_module=exc.exception_module or type(exc).__module__,
+                reason_code=exc.reason_code,
+            )
             return DeliveryExecutionReceipt(
                 self._state_db.record_replayable_attempt(
                     job_id,
@@ -165,7 +187,21 @@ class DeliveryExecutor:
                 submit_attempted=True,
             )
 
+        # Terminal lanes also get a class counter: a deterministic contract
+        # violation is the only quarantine with an identifiable source class;
+        # the remaining integrity lanes are rule-based, not exceptions.
         if evidence.status in {"quarantined", "payload_unavailable", "payload_integrity_mismatch"}:
+            source_contract = evidence.run.startswith("source_contract_violation:")
+            emit_delivery_exception_diagnostic(
+                phase="outcome_counter",
+                outcome=f"delivery_{evidence.status}",
+                stage="quarantine_classification",
+                exception_type="SourceContractViolation" if source_contract else "none",
+                exception_module=(
+                    "agent_knowledge.couchdb_source.source_store" if source_contract else "none"
+                ),
+                reason_code=evidence.run or "unclassified",
+            )
             if not self._state_db.complete_delivery_with_evidence(
                 job_id,
                 lease_owner=self._lease_owner,

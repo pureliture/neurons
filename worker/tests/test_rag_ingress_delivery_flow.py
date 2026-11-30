@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
 
 from agent_knowledge.rag_ingress.delivery_executor import (
@@ -166,6 +167,35 @@ def test_payload_integrity_failure_is_terminal_quarantine_not_replayable(tmp_pat
     assert job["last_error_class"] == "delivery_payload_integrity_mismatch"
     assert job["lease_owner"] == ""
     assert job["lease_until"] == ""
+
+
+
+def test_failure_class_counter_logs_each_quarantine_path(tmp_path, capsys):
+    """uncertain / integrity / quarantine 경로가 각각 클래스 카운터를 남긴다."""
+    cases = (
+        ("job_uncertain_counter", "timeout_after_success", "succeeded", "remote_outcome_uncertain"),
+        ("job_integrity_counter", "success", "payload_integrity_mismatch", "delivery_payload_integrity_mismatch"),
+        ("job_quarantined_counter", "success", "quarantined", "delivery_quarantined"),
+    )
+    for job_id, mode, status, expected_outcome in cases:
+        db = _db(tmp_path / job_id)
+        _create_job(db, job_id=job_id)
+        backend = FakeDeliveryBackend()
+        backend.submit_mode = mode
+        backend.submit_status = status
+        outcome = DeliveryExecutor(
+            state_db=db, backend=backend, lease_owner="worker_counter"
+        ).execute_once(job_id, now=NOW, max_attempts=4)
+        assert outcome in ("replayable", "quarantined")
+        assert db.get_delivery_job(job_id)["last_error_class"] == expected_outcome
+
+    output = capsys.readouterr().err
+    records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    counters = [row for row in records if row.get("phase") == "outcome_counter"]
+    assert {row["outcome"] for row in counters} == {case[3] for case in cases}
+    assert all(row["exception_type"] and row["exception_module"] for row in counters)
+    assert all(row["reason_code"] for row in counters)
+    assert "timeout after remote success" not in output
 
 
 def test_replayable_record_rejects_a_stale_live_lease_owner_without_writing(tmp_path):

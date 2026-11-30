@@ -964,6 +964,77 @@ def test_submit_raises_uncertain_on_couchdb_error(tmp_path):
         backend.submit(_job_view(state_db, "idem_key_1"))
 
 
+def test_uncertain_conversion_logs_exception_class_without_message(tmp_path, capsys):
+    """원인 예외 타입·모듈·단계만 기록하고 예외 메시지/본문은 유출하지 않는다."""
+    secret = "selector body /Users/private SENSITIVE-MARKER-42"
+
+    class SecretBearingStore:
+        db = "secret"
+
+        def get(self, _doc_id):
+            raise CouchDBError(secret)
+
+    state_db = _state_db(tmp_path)
+    _seed(state_db, _payload())
+    executor = DeliveryExecutor(
+        state_db=state_db,
+        backend=CouchDBDeliveryBackend(state_db=state_db, store=SecretBearingStore()),
+        lease_owner="couchdb-worker",
+    )
+    job_id = _job_view(state_db, "idem_key_1").job_id
+
+    assert executor.execute_once(job_id, max_attempts=3) == "replayable"
+    output = capsys.readouterr().err
+    records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    diagnostics = [row for row in records if row.get("event") == "delivery_exception_diagnostic"]
+    conversion = [row for row in diagnostics if row["phase"] == "uncertain_conversion"]
+
+    assert conversion
+    assert conversion[0]["exception_type"] == "CouchDBError"
+    assert conversion[0]["exception_module"] == CouchDBError.__module__
+    assert conversion[0]["stage"] == "natural_key_lookup"
+    assert conversion[0]["outcome"] == "remote_outcome_uncertain"
+    assert any(
+        row["phase"] == "outcome_counter" and row["exception_type"] == "CouchDBError"
+        for row in diagnostics
+    )
+    assert secret not in output
+    assert "SENSITIVE" not in output
+    assert not {"message", "body", "selector", "payload"} & conversion[0].keys()
+
+
+def test_source_store_conflict_counter_logs_class_without_conflict_text(tmp_path, capsys):
+    """coverage 비수렴도 예외 클래스/단계만 남기고 충돌 메시지는 남기지 않는다."""
+
+    class ConflictStore(InMemoryCouchDBSourceStore):
+        def merge_transcript_session_aggregate(
+            self, *, incoming, max_attempts=3, source_hash_authoritative=False
+        ):
+            raise SourceStoreConflict(
+                "active source revision coverage did not converge secret-marker"
+            )
+
+    state_db = _state_db(tmp_path)
+    _seed(state_db, _payload())
+    backend = _backend(state_db, ConflictStore())
+
+    with pytest.raises(DeliveryOutcomeUncertain) as caught:
+        backend.submit(_job_view(state_db, "idem_key_1"))
+
+    assert caught.value.exception_type == "SourceStoreConflict"
+    assert caught.value.exception_module == SourceStoreConflict.__module__
+    output = capsys.readouterr().err
+    records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert any(
+        row["phase"] == "uncertain_conversion"
+        and row["exception_type"] == "SourceStoreConflict"
+        and row["stage"] == "couchdb_delivery"
+        for row in records
+    )
+    assert "secret-marker" not in output
+    assert "coverage did not converge" not in output
+
+
 
 
 
