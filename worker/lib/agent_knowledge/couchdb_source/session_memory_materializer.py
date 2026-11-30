@@ -222,6 +222,23 @@ class _CoverageAggregate:
 
 _COVERAGE_AGGREGATES: "OrderedDict[str, _CoverageAggregate]" = OrderedDict()
 _COVERAGE_AGGREGATES_LOCK = threading.Lock()
+_COVERAGE_REBUILD_LOCKS: "OrderedDict[str, threading.Lock]" = OrderedDict()
+_COVERAGE_REBUILD_LOCKS_GUARD = threading.Lock()
+_COVERAGE_REBUILD_LOCKS_MAX_ENTRIES = 256
+
+
+def _coverage_rebuild_lock(session_id_hash: str) -> threading.Lock:
+    """One first-rebuild per session, so a concurrent batch does not stampede."""
+
+    with _COVERAGE_REBUILD_LOCKS_GUARD:
+        lock = _COVERAGE_REBUILD_LOCKS.get(session_id_hash)
+        if lock is None:
+            lock = threading.Lock()
+            _COVERAGE_REBUILD_LOCKS[session_id_hash] = lock
+        _COVERAGE_REBUILD_LOCKS.move_to_end(session_id_hash)
+        while len(_COVERAGE_REBUILD_LOCKS) > _COVERAGE_REBUILD_LOCKS_MAX_ENTRIES:
+            _COVERAGE_REBUILD_LOCKS.popitem(last=False)
+        return lock
 
 
 def _coverage_token_record(document: Mapping[str, object]) -> dict:
@@ -401,19 +418,55 @@ def update_coverage_with_tool_evidence(
     Any doubt falls back to the authoritative rebuild.
     """
 
-    if appended_documents is not None:
-        try:
-            delta = _apply_coverage_delta(
-                session_id_hash=session_id_hash,
-                store=store,
-                appended_documents=appended_documents,
-            )
-        except (SourceStoreConflict, SourceStoreError):
-            delta = None
-            _forget_coverage_aggregate(session_id_hash)
+    if appended_documents is None:
+        return _rebuild_coverage(session_id_hash=session_id_hash, store=store, memo=memo)
+    delta = _safe_coverage_delta(
+        session_id_hash=session_id_hash,
+        store=store,
+        appended_documents=appended_documents,
+    )
+    if delta is not None:
+        return delta
+    # A cold process sees one message per session at a time. Serialize the first
+    # rebuild so a concurrent batch does not run N whole-session reads against
+    # the same session; the waiters then apply their own chunk to the new
+    # aggregate instead of rebuilding.
+    with _coverage_rebuild_lock(session_id_hash):
+        delta = _safe_coverage_delta(
+            session_id_hash=session_id_hash,
+            store=store,
+            appended_documents=appended_documents,
+        )
         if delta is not None:
             return delta
+        return _rebuild_coverage(
+            session_id_hash=session_id_hash, store=store, memo=memo
+        )
 
+
+def _safe_coverage_delta(
+    *,
+    session_id_hash: str,
+    store: CouchDBSourceStore,
+    appended_documents: Iterable[Mapping[str, object]],
+) -> dict | None:
+    try:
+        return _apply_coverage_delta(
+            session_id_hash=session_id_hash,
+            store=store,
+            appended_documents=appended_documents,
+        )
+    except (SourceStoreConflict, SourceStoreError):
+        _forget_coverage_aggregate(session_id_hash)
+        return None
+
+
+def _rebuild_coverage(
+    *,
+    session_id_hash: str,
+    store: CouchDBSourceStore,
+    memo: SourceResolutionMemo | None,
+) -> dict | None:
     for attempt in range(3):
         if attempt and memo is not None:
             # A retry exists because the previous snapshot lost a concurrent
