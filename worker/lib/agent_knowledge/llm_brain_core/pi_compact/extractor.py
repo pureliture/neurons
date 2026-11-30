@@ -23,7 +23,7 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from ...public_safe_util import OPAQUE_ID_RE, ensure_public_safe
+from ...public_safe_util import OPAQUE_ID_RE, SafeReasonCode, ensure_public_safe
 from . import contract
 from .models import (
     EvidenceRef,
@@ -137,8 +137,35 @@ _ALLOWED_TLS_ENV_NAMES: frozenset[str] = frozenset(
 )
 
 
+_PI_RPC_REASON_RULES: tuple[tuple[str, str], ...] = (
+    ("timed out", SafeReasonCode.PI_RPC_TIMEOUT.value),
+    ("stream closed", SafeReasonCode.PI_RPC_STREAM_CLOSED.value),
+    ("handled without a run", SafeReasonCode.PI_RPC_DECLINED.value),
+    ("command failed", SafeReasonCode.PI_RPC_DECLINED.value),
+    ("not acknowledged", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
+    ("did not settle", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
+    ("no final assistant result", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
+    ("aborted", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
+    ("could not start", SafeReasonCode.PI_RPC_PROCESS.value),
+    ("no stdin/stdout", SafeReasonCode.PI_RPC_PROCESS.value),
+    ("evidence", SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value),
+    ("window", SafeReasonCode.PI_RPC_PRECONDITION_FAILED.value),
+    ("json", SafeReasonCode.PI_RPC_INVALID_JSON.value),
+)
+
+
+def _pi_rpc_reason(message: str) -> str:
+    lowered = message.lower()
+    for needle, reason in _PI_RPC_REASON_RULES:
+        if needle in lowered:
+            return reason
+    return SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+
+
 class PiRpcError(RuntimeError):
-    """Pi RPC or extraction failed. Messages never contain source content."""
+    def __init__(self, message: str, reason_code: str | None = None) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code or _pi_rpc_reason(message)
 
 
 @runtime_checkable
