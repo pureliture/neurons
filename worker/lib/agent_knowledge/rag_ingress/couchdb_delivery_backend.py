@@ -452,10 +452,10 @@ class CouchDBDeliveryBackend:
 
     def submit(self, job: DeliveryJobView) -> DeliveryBackendEvidence:
         # One request-scoped memo per delivery attempt: the same session source
-        # is resolved once for the dedup gate, coverage, and projection. Every
-        # local source write below invalidates it before the next resolve, and
-        # the pre-write/post-write activation checks always read the pointer
-        # live, so a concurrent activation is never hidden by the memo.
+        # is resolved once for the dedup gate, coverage, and projection. Local
+        # writes observe the live pointer/update-seq tokens instead of wiping
+        # the memo; the pre-write/post-write activation checks always read the
+        # pointer live, so a concurrent activation is never hidden by the memo.
         memo = SourceResolutionMemo()
         # --- Gate 1: payload availability + integrity -------------------------
         try:
@@ -749,14 +749,14 @@ class CouchDBDeliveryBackend:
                 )
                 chunk_revision = self._store.put_if_absent(chunk_doc)
                 if chunk_revision.outcome != "duplicate":
-                    # A new immutable chunk changed the legacy source set; the
-                    # next resolve must include it.
-                    memo.invalidate(session_id_hash)
+                    # A new immutable chunk changed the legacy source set;
+                    # observe the new fence before the next resolve.
+                    memo.observe_write(session_id_hash, self._store)
                 upsert_transcript_session_aggregate(
                     store=self._store,
                     incoming=session_doc,
                 )
-                memo.invalidate(session_id_hash)
+                memo.observe_write(session_id_hash, self._store)
                 activated_after_legacy_write = _active_source_revision_before_ingress(
                     store=self._store,
                     session_id_hash=session_id_hash,
@@ -803,9 +803,8 @@ class CouchDBDeliveryBackend:
                         expected_predecessor=activated_after_legacy_write,
                     )
                     if activated.source_hash != activated_after_legacy_write.source_hash:
-                        # The activation published a successor source set; the
-                        # predecessor resolution in the memo is now stale.
-                        memo.invalidate(session_id_hash)
+                        # The activation moved the pointer; drop stale pins.
+                        memo.observe_write(session_id_hash, self._store)
                     coverage_doc = update_coverage_with_tool_evidence(
                         session_id_hash=session_id_hash,
                         store=self._store,
@@ -943,9 +942,8 @@ class CouchDBDeliveryBackend:
                     expected_predecessor=active_revision,
                 )
                 if activated.source_hash != active_revision.source_hash:
-                    # A successor source set was published; the predecessor
-                    # resolution in the memo is now stale.
-                    memo.invalidate(session_id_hash)
+                    # The activation moved the pointer; drop stale pins.
+                    memo.observe_write(session_id_hash, self._store)
                 # A retry may find its chunk in the active revision after the
                 # pointer CAS. Re-run activation with its complete mutable
                 # origin set before reconciling secondary records: unchanged

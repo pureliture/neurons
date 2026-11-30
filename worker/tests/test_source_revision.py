@@ -95,6 +95,17 @@ class _StreamTrackingStore(InMemoryCouchDBSourceStore):
         return super().iter_by_session(*args, **kwargs)
 
 
+class _FencedStreamStore(_StreamTrackingStore):
+    """Stream tracker with a mutable CouchDB-style update-sequence fence."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fence = "1-0001"
+
+    def read_change_sequence(self) -> str:
+        return self.fence
+
+
 def _current_source_copies(*documents: dict) -> list[dict]:
     return build_revision_scoped_source_documents(
         documents=documents,
@@ -1264,20 +1275,23 @@ def test_request_memo_collapses_one_legacy_resolve_and_has_no_negative_cache() -
     store.session_scans = 0
 
     first = resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo)
-    pointer_reads = store.pointer_reads
+    reads_after_first = store.pointer_reads
     scans = store.session_scans
 
     assert first.is_legacy_unpinned is True
-    assert pointer_reads == 1
+    assert reads_after_first == 1
     assert scans == 3  # one legacy load: session + chunk + bundle
 
+    # A memo hit still observes the live pointer revision before reuse.
     assert resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo) is first
-    assert store.pointer_reads == pointer_reads
+    assert store.pointer_reads == reads_after_first + 1
     assert store.session_scans == scans
 
     # A live read that still sees no pointer must keep the entry.
     assert memo.observe_pointer(sid, None) is False
     assert resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo) is first
+    assert store.pointer_reads == reads_after_first + 2
+    assert store.session_scans == scans
 
     # A refreshed read (coverage convergence) is never served from the memo.
     refreshed = resolve_active_source_revision(
@@ -1396,3 +1410,54 @@ def test_hash_only_resolution_uses_streaming_for_legacy_sessions() -> None:
     assert store.stream_scans >= 3
     assert memo.get(sid) is None
     assert memo.get_source_hash(sid) == expected
+
+
+def test_legacy_metadata_memo_reuses_only_while_fence_is_unchanged() -> None:
+    store = _FencedStreamStore()
+    sid = _session_id_hash()
+    _seed_session_source(store)
+    expected = resolve_active_source_revision(store=store, session_id_hash=sid)
+    memo = SourceResolutionMemo()
+
+    store.stream_scans = 0
+    first = resolve_legacy_source_metadata(store=store, session_id_hash=sid, memo=memo)
+    assert first is not None
+    assert first.source_hash == expected.source_hash
+    assert store.stream_scans == 3
+
+    assert resolve_legacy_source_metadata(store=store, session_id_hash=sid, memo=memo) is first
+    assert store.stream_scans == 3
+
+    store.fence = "2-0002"
+    second = resolve_legacy_source_metadata(store=store, session_id_hash=sid, memo=memo)
+    assert second is not None
+    assert second is not first
+    assert second.source_hash == first.source_hash
+    assert store.stream_scans == 6
+
+
+def test_hash_only_memo_fences_legacy_and_observes_activation() -> None:
+    from agent_knowledge.couchdb_source.source_revision import (
+        resolve_active_source_hash,
+    )
+
+    store = _FencedStreamStore()
+    sid = _session_id_hash()
+    _seed_session_source(store)
+    expected = resolve_active_source_revision(store=store, session_id_hash=sid).source_hash
+    memo = SourceResolutionMemo()
+
+    store.stream_scans = 0
+    assert resolve_active_source_hash(store=store, session_id_hash=sid, memo=memo) == expected
+    assert store.stream_scans == 3
+    assert resolve_active_source_hash(store=store, session_id_hash=sid, memo=memo) == expected
+    assert store.stream_scans == 3
+
+    store.fence = "2-0002"
+    assert resolve_active_source_hash(store=store, session_id_hash=sid, memo=memo) == expected
+    assert store.stream_scans == 6
+
+    activate_source_revision(store=store, session_id_hash=sid)
+    pinned_expected = resolve_active_source_revision(store=store, session_id_hash=sid).source_hash
+    assert resolve_active_source_hash(store=store, session_id_hash=sid, memo=memo) == pinned_expected
+    assert memo.get_source_hash(sid) == pinned_expected
