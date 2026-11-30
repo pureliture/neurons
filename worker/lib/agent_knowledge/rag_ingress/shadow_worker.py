@@ -27,9 +27,10 @@ import os
 import sqlite3
 import time
 import uuid
-from itertools import count
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -433,8 +434,18 @@ async def run_consume(*, nats_url: str, stream: str, subject: str, durable: str,
             log(f"session_change_stream_unavailable error={type(exc).__name__}")
     processed = 0
     results: list[str] = []
-    fetch_batch = max(int(fetch_batch), 1)
     concurrency = max(int(concurrency), 1)
+    # ``asyncio.to_thread`` runs on the loop's default executor, whose default
+    # size is ``min(32, cpu_count + 4)`` (8 on a 4-core node). That silently
+    # capped effective delivery concurrency at 8 while the semaphore admitted
+    # more, so extra fetched messages waited past their ack deadline and were
+    # redelivered. Size the pool to the configured concurrency instead, and
+    # never fetch more messages than can start immediately.
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(
+        ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="ingress-delivery")
+    )
+    fetch_batch = min(max(int(fetch_batch), 1), concurrency)
     # ``lease_owner`` is a process/run identifier, never a handler lease. Two
     # exact duplicate messages can be fetched in one concurrent batch, so each
     # handler must claim with a distinct owner or the same owner would bypass
@@ -451,6 +462,7 @@ async def run_consume(*, nats_url: str, stream: str, subject: str, durable: str,
                 if lease_owner_factory is not None
                 else f"{lease_owner_base}:handle-{handle_number}"
             )
+            started = time.monotonic()
             try:
                 payload = json.loads(msg.data.decode("utf-8"))
                 res = await asyncio.to_thread(
@@ -458,7 +470,11 @@ async def run_consume(*, nats_url: str, stream: str, subject: str, durable: str,
                     deliver=deliver, lease_owner=handler_lease_owner,
                 )
                 await msg.ack()
-                log(f"worker processed status={res.status} delivered={res.delivered}")
+                elapsed_ms = int((time.monotonic() - started) * 1000)
+                log(
+                    f"worker processed status={res.status} delivered={res.delivered} "
+                    f"elapsed_ms={elapsed_ms}"
+                )
                 if session_change_collector is not None:
                     await publish_collected_best_effort(js, session_change_collector, log=log)
                 return res.status

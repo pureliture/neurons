@@ -1190,3 +1190,90 @@ def test_pi_wire_new_content_activates_successor_after_ingress(tmp_path):
     )
     assert successor.source_hash != predecessor.source_hash
     assert len(successor.conversation_chunks) == 2
+
+
+def test_run_consume_never_fetches_more_than_it_can_start(tmp_path, monkeypatch):
+    """A batch wider than the worker pool waits past ack_wait and is redelivered.
+
+    ``asyncio.to_thread`` used to run on the loop default executor, capped at
+    ``min(32, cpu+4)``, so ``WORKER_CONCURRENCY=24`` on a 4-core node admitted
+    24 messages but started only 8. The later messages waited in the batch
+    gather, exceeded the 30s ack deadline, and were delivered again.
+    """
+    from agent_knowledge.rag_ingress import shadow_worker
+
+    store = IngestStateStore(tmp_path / "ingress.sqlite")
+    requested: list[int] = []
+    worker_limits: list[int] = []
+
+    class FakeMessage:
+        data = b"{}"
+        metadata = SimpleNamespace(num_delivered=1, sequence=SimpleNamespace(stream=1))
+
+        async def ack(self):
+            return None
+
+        async def nak(self, delay=None):
+            return None
+
+    class FakeSubscription:
+        served = 0
+
+        async def fetch(self, count, timeout):
+            del timeout
+            requested.append(count)
+            # Record the pool the loop will hand the blocking handler to.
+            loop = asyncio.get_running_loop()
+            executor = getattr(loop, "_default_executor", None)
+            if executor is not None:
+                worker_limits.append(executor._max_workers)
+            if self.served >= 3:
+                raise TimeoutError("idle")
+            self.served += 1
+            return [FakeMessage() for _ in range(min(count, 1))]
+
+    class FakeJetStream:
+        async def stream_info(self, _stream):
+            return object()
+
+        async def pull_subscribe(self, _subject, *, durable, stream):
+            del durable, stream
+            return FakeSubscription()
+
+    class FakeNatsConnection:
+        def jetstream(self):
+            return FakeJetStream()
+
+        async def drain(self):
+            return None
+
+    async def connect(_url):
+        return FakeNatsConnection()
+
+    monkeypatch.setitem(sys.modules, "nats", SimpleNamespace(connect=connect))
+    monkeypatch.setattr(
+        shadow_worker,
+        "process_payload",
+        lambda *args, **kwargs: SimpleNamespace(status="delivered", delivered=True),
+    )
+
+    result = asyncio.run(
+        shadow_worker.run_consume(
+            nats_url="nats://fake",
+            stream="RAG_INGRESS_SHADOW",
+            subject="rag.shadow.>",
+            durable="shadow-test",
+            store=store,
+            backend=None,
+            deliver=False,
+            max_messages=3,
+            idle_timeout=0.01,
+            fetch_batch=10,
+            concurrency=2,
+            log=lambda _line: None,
+        )
+    )
+
+    assert requested[0] == 2, "the first fetch must not exceed the configured concurrency"
+    assert set(worker_limits) == {2}, "the blocking pool must be sized to the concurrency"
+    assert result["processed"] == 3

@@ -1332,3 +1332,50 @@ def test_activation_after_legacy_write_is_observed_by_the_live_post_write_check(
     assert coverage["source_hash"] == resolved.source_hash
     projection = store.get(projection_state_doc_id(SESSION_ID_HASH))
     assert projection["projection_status"] == ProjectionStatus.PENDING
+
+
+def test_current_source_hash_skip_avoids_second_legacy_session_read(monkeypatch):
+    """A caller that just resolved the authoritative hash must not re-read the set.
+
+    The worker writes control documents between the coverage rebuild and the
+    projection flag, which moves the database fence and invalidates the request
+    memo. Without the skip, every legacy delivery paid a second full session
+    scan for a hash it already had.
+    """
+    from agent_knowledge.couchdb_source import session_memory_materializer
+
+    def _unexpected(*args, **kwargs):
+        raise AssertionError("current source hash must not be re-resolved")
+
+    monkeypatch.setattr(
+        session_memory_materializer, "_current_session_source_hash", _unexpected
+    )
+    store = InMemoryCouchDBSourceStore()
+    old_source_hash = sha256_hash("old-source")
+    new_source_hash = sha256_hash("new-source")
+    store.put(
+        build_projection_state_document(
+            session_id_hash=SESSION_ID_HASH,
+            provider=PROVIDER,
+            project=PROJECT,
+            projection_status=ProjectionStatus.PROJECTED,
+            active_content_hash=sha256_hash("old-artifact"),
+            source_hash=old_source_hash,
+            projected_source_hash=old_source_hash,
+        )
+    )
+
+    mark_projection_pending_if_source_changed(
+        session_id_hash=SESSION_ID_HASH,
+        provider=PROVIDER,
+        project=PROJECT,
+        source_hash=new_source_hash,
+        store=store,
+        source_changed=True,
+        source_hash_is_current=True,
+    )
+
+    state = store.get(projection_state_doc_id(SESSION_ID_HASH))
+    assert state["projection_status"] == ProjectionStatus.PENDING
+    assert state["source_hash"] == new_source_hash
+    assert state["projected_source_hash"] == old_source_hash

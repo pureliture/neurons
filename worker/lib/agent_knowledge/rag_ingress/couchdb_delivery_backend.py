@@ -872,6 +872,7 @@ class CouchDBDeliveryBackend:
                             != activated_after_legacy_write.source_hash
                         ),
                         memo=memo,
+                        source_hash_is_current=True,
                     )
                     active_duplicate = active_duplicate or chunk_revision.outcome == "duplicate"
                 else:
@@ -913,6 +914,7 @@ class CouchDBDeliveryBackend:
                         store=self._store,
                         source_changed=chunk_revision.outcome != "duplicate",
                         memo=memo,
+                        source_hash_is_current=bool(source_hash),
                     )
             else:
                 # A pointer makes the selected source set immutable. Resolve it
@@ -1025,6 +1027,7 @@ class CouchDBDeliveryBackend:
                     store=self._store,
                     source_changed=True,
                     memo=memo,
+                    source_hash_is_current=True,
                 )
 
         except SourceContractViolation as exc:
