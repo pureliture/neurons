@@ -77,6 +77,27 @@ def test_store_connection_failure_is_fail_closed(monkeypatch):
     assert not hasattr(store, "outbox")
 
 
+def test_store_connection_open_retries_transient_operational_error(monkeypatch):
+    import psycopg
+
+    from agent_knowledge.postgres_store import pgvector_store
+
+    sentinel = object()
+    calls: list[int] = []
+
+    def flaky_connect(*_args, **_kwargs):
+        calls.append(1)
+        if len(calls) < 3:
+            raise psycopg.OperationalError("synthetic transient failure")
+        return sentinel
+
+    monkeypatch.setattr(psycopg, "connect", flaky_connect)
+    monkeypatch.setattr(pgvector_store.time, "sleep", lambda _seconds: None)
+    store = PgVectorStore(dsn="postgresql://invalid.example.invalid/never")
+    assert store._open_connection() is sentinel
+    assert len(calls) == 3
+
+
 def test_schema_is_readable_without_claiming_execution():
     schema = PgVectorStore.schema_sql()
     assert "CREATE TABLE IF NOT EXISTS memory_cards" in schema

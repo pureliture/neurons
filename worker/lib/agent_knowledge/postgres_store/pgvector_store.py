@@ -17,6 +17,7 @@ import json
 import math
 import re
 from pathlib import Path
+import time
 from typing import Any, Iterator, Mapping, Sequence
 
 from ..llm_brain_core.pi_compact.models import (
@@ -52,6 +53,9 @@ from .pi_checkpoint_store import (
     pi_support_id,
 )
 
+
+_PG_CONNECT_ATTEMPTS = 3
+_PG_CONNECT_BACKOFF_SECONDS = (0.1, 0.3)
 # Gemini Embedding 2의 full output을 보존한다. 일반 ``vector`` 타입은 2,000
 # 차원 제한이 있으므로 DDL과 SQL cast는 ``halfvec(3072)``를 사용한다.
 VECTOR_DIMENSION = DEFAULT_EMBEDDING_DIM
@@ -332,11 +336,17 @@ class PgVectorStore(PiCheckpointStore):
         try:
             import psycopg
             from psycopg.rows import dict_row
-
-            return psycopg.connect(self.dsn, row_factory=dict_row)
         except Exception as exc:
-            # Do not include the DSN: it can contain a password or private host.
             raise ConnectionError("PostgreSQL connection failed") from exc
+        last_error: Exception | None = None
+        for attempt in range(_PG_CONNECT_ATTEMPTS):
+            try:
+                return psycopg.connect(self.dsn, row_factory=dict_row)
+            except psycopg.OperationalError as exc:
+                last_error = exc
+                if attempt + 1 < _PG_CONNECT_ATTEMPTS:
+                    time.sleep(_PG_CONNECT_BACKOFF_SECONDS[attempt])
+        raise ConnectionError("PostgreSQL connection failed") from last_error
 
     @contextmanager
     def _scope(self, *, conn: Any | None = None, write: bool = False) -> Iterator[Any]:
