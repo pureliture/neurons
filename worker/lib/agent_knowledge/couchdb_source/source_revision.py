@@ -146,26 +146,49 @@ class SourceResolutionMemo:
     """Request-scoped reuse of one session's resolved source.
 
     Entries live only for the caller's request. A cached revision is a snapshot:
-    a caller that must observe a concurrent activation performs a live pointer
-    read first and calls :meth:`observe_pointer`, which drops the entry when the
-    pointer document revision changed. Any local source write must call
-    :meth:`invalidate` before the next resolve. Unpinned sessions have no
-    pointer fence, so callers that must detect concurrent legacy writes (the
-    coverage convergence check) resolve with ``refresh=True`` instead of a memo
-    hit.
+    pinned entries carry the live pointer ``_rev``; unpinned entries carry the
+    database update-sequence fence. :meth:`observe_pointer` and
+    :meth:`observe_fence` drop entries whose token moved, and
+    :meth:`observe_write` reads both after a local source write. There is no
+    negative caching.
     """
 
     __slots__ = ("_entries", "_source_hashes", "_metadata_entries")
+
     def __init__(self) -> None:
-        self._entries: dict[str, tuple[str, ResolvedSourceRevision]] = {}
-        self._source_hashes: dict[str, tuple[str, str]] = {}
-        self._metadata_entries: dict[str, tuple[str, ResolvedSourceRevision]] = {}
+        self._entries: dict[str, tuple[tuple[str, str], ResolvedSourceRevision]] = {}
+        self._source_hashes: dict[str, tuple[tuple[str, str], str]] = {}
+        self._metadata_entries: dict[str, tuple[tuple[str, str], ResolvedSourceRevision]] = {}
 
     @staticmethod
-    def _pointer_token(pointer: Mapping[str, object] | None) -> str:
-        if pointer is None:
+    def _source_change_fence(store: CouchDBSourceStore) -> str:
+        reader = getattr(store, "read_change_sequence", None)
+        if not callable(reader):
             return ""
-        return str(pointer.get("_rev") or "")
+        try:
+            return str(reader())
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _pointer_token(pointer: Mapping[str, object] | None) -> tuple[str, str]:
+        if pointer is None:
+            return ("pointer", "")
+        return ("pointer", str(pointer.get("_rev") or ""))
+
+    @staticmethod
+    def _fence_token(fence: str) -> tuple[str, str]:
+        return ("fence", str(fence)) if fence else ("none", "")
+
+    @classmethod
+    def _entry_token(
+        cls,
+        pointer: Mapping[str, object] | None,
+        fence: str = "",
+    ) -> tuple[str, str]:
+        if pointer is not None:
+            return cls._pointer_token(pointer)
+        return cls._fence_token(fence)
 
     def get(self, session_id_hash: str) -> ResolvedSourceRevision | None:
         entry = self._entries.get(str(session_id_hash))
@@ -184,11 +207,12 @@ class SourceResolutionMemo:
         session_id_hash: str,
         source_hash: str,
         *,
-        pointer: Mapping[str, object] | None,
+        pointer: Mapping[str, object] | None = None,
+        fence: str = "",
     ) -> None:
         # Hash-only callers never retain source bodies in the request memo.
         self._source_hashes[str(session_id_hash)] = (
-            self._pointer_token(pointer),
+            self._entry_token(pointer, fence),
             str(source_hash),
         )
 
@@ -196,22 +220,23 @@ class SourceResolutionMemo:
         self,
         resolved: ResolvedSourceRevision,
         *,
-        pointer: Mapping[str, object] | None,
+        pointer: Mapping[str, object] | None = None,
+        fence: str = "",
     ) -> None:
         self._entries[str(resolved.session_id_hash)] = (
-            self._pointer_token(pointer),
+            self._entry_token(pointer, fence),
             resolved,
         )
-
 
     def remember_metadata(
         self,
         resolved: ResolvedSourceRevision,
         *,
-        pointer: Mapping[str, object] | None,
+        pointer: Mapping[str, object] | None = None,
+        fence: str = "",
     ) -> None:
         self._metadata_entries[str(resolved.session_id_hash)] = (
-            self._pointer_token(pointer),
+            self._entry_token(pointer, fence),
             resolved,
         )
 
@@ -226,24 +251,55 @@ class SourceResolutionMemo:
         session_id_hash: str,
         pointer: Mapping[str, object] | None,
     ) -> bool:
-        """Drop cached entries whose pointer revision changed; return True if dropped."""
+        """Drop stale pointer entries and all legacy entries on activation."""
 
         key = str(session_id_hash)
         token = self._pointer_token(pointer)
         dropped = False
-        entry = self._entries.get(key)
-        if entry is not None and entry[0] != token:
-            self._entries.pop(key, None)
-            dropped = True
-        hash_entry = self._source_hashes.get(key)
-        if hash_entry is not None and hash_entry[0] != token:
-            self._source_hashes.pop(key, None)
-            dropped = True
-        metadata_entry = self._metadata_entries.get(key)
-        if metadata_entry is not None and metadata_entry[0] != token:
-            self._metadata_entries.pop(key, None)
-            dropped = True
+        for entries in (self._entries, self._source_hashes, self._metadata_entries):
+            entry = entries.get(key)
+            if entry is None:
+                continue
+            kind, value = entry[0]
+            stale = value != token[1] if kind == "pointer" else pointer is not None
+            if stale:
+                entries.pop(key, None)
+                dropped = True
         return dropped
+
+    def observe_fence(self, session_id_hash: str, fence: str) -> bool:
+        """Drop legacy entries whose update-seq fence moved; empty fence is inert."""
+
+        if not fence:
+            return False
+        key = str(session_id_hash)
+        expected = str(fence)
+        dropped = False
+        for entries in (self._entries, self._source_hashes, self._metadata_entries):
+            entry = entries.get(key)
+            if entry is None:
+                continue
+            kind, value = entry[0]
+            if kind == "fence" and value != expected:
+                entries.pop(key, None)
+                dropped = True
+        return dropped
+
+    def observe_write(self, session_id_hash: str, store: CouchDBSourceStore) -> bool:
+        """Observe both tokens after a local write; fail closed without a fence."""
+
+        key = str(session_id_hash)
+        try:
+            pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
+        except Exception:
+            self.invalidate(key)
+            return True
+        dropped = self.observe_pointer(key, pointer)
+        fence = self._source_change_fence(store)
+        if not fence and pointer is None:
+            self.invalidate(key)
+            return True
+        return self.observe_fence(key, fence) or dropped
 
 
 def _canonical_hash(value: Mapping[str, object] | list[object]) -> str:
@@ -1123,11 +1179,15 @@ def resolve_legacy_source_metadata(
     """
     dm.assert_hash_like("session_id_hash", session_id_hash)
     pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
+    if memo is not None:
+        memo.observe_pointer(session_id_hash, pointer)
     if pointer is not None:
         return None
     if not callable(getattr(store, "iter_by_session", None)):
         return None
+    fence = SourceResolutionMemo._source_change_fence(store)
     if memo is not None and not refresh:
+        memo.observe_fence(session_id_hash, fence)
         full = memo.get(session_id_hash)
         if full is not None:
             return full
@@ -1139,8 +1199,10 @@ def resolve_legacy_source_metadata(
         session_id_hash=session_id_hash,
         progress_callback=progress_callback,
     )
-    if memo is not None:
-        memo.remember_metadata(resolved, pointer=pointer)
+    if memo is not None and (
+        not fence or SourceResolutionMemo._source_change_fence(store) == fence
+    ):
+        memo.remember_metadata(resolved, pointer=None, fence=fence)
     return resolved
 
 
@@ -1602,11 +1664,12 @@ def resolve_active_source_revision(
             )
 
     dm.assert_hash_like("session_id_hash", session_id_hash)
+    pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
     if memo is not None and not refresh:
+        memo.observe_pointer(session_id_hash, pointer)
         cached = memo.get(session_id_hash)
         if cached is not None:
             return cached
-    pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
     if pointer is None:
         documents = _load_legacy_documents(
             store=store,
@@ -1625,7 +1688,9 @@ def resolve_active_source_revision(
             copy_documents=False,
         )
         if memo is not None:
-            memo.remember(resolved, pointer=None)
+            fence = SourceResolutionMemo._source_change_fence(store)
+            if not fence or SourceResolutionMemo._source_change_fence(store) == fence:
+                memo.remember(resolved, pointer=None, fence=fence)
         return resolved
 
     parsed_pointer = _parse_pointer(pointer, session_id_hash=session_id_hash)
@@ -1705,22 +1770,25 @@ def resolve_active_source_hash(
 ) -> str:
     """Resolve the active source hash without retaining member bodies.
 
-    Legacy sessions have no pointer fence, so a convergence check must pass
-    ``refresh=True``; a request memo entry is otherwise safe for hash-only
-    callers and stores just the resolved hash.
+    Pinned entries are fenced by the live pointer revision; legacy entries by
+    the database update sequence. A convergence check still passes
+    ``refresh=True`` so it never reuses a snapshot from the request memo.
     """
 
     dm.assert_hash_like("session_id_hash", session_id_hash)
+    pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
+    fence = SourceResolutionMemo._source_change_fence(store)
     if memo is not None and not refresh:
+        memo.observe_pointer(session_id_hash, pointer)
+        memo.observe_fence(session_id_hash, fence)
         # A full resolution already in the request memo is a strictly cheaper
-        # source of the same hash: no second legacy scan and no body retention.
+        # source of the same hash: no second scan and no body retention.
         cached_resolved = memo.get(session_id_hash)
         if cached_resolved is not None:
             return cached_resolved.source_hash
         cached = memo.get_source_hash(session_id_hash)
         if cached is not None:
             return cached
-    pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
     if pointer is None and not callable(getattr(store, "iter_by_session", None)):
         documents = _load_legacy_documents(
             store=store,
@@ -1728,8 +1796,10 @@ def resolve_active_source_hash(
             progress_callback=None,
         )
         source_hash = _resolved_source_hash(documents) if documents else ""
-        if memo is not None:
-            memo.remember_source_hash(session_id_hash, source_hash, pointer=pointer)
+        if memo is not None and (
+            not fence or SourceResolutionMemo._source_change_fence(store) == fence
+        ):
+            memo.remember_source_hash(session_id_hash, source_hash, fence=fence)
         return source_hash
     if pointer is None:
         legacy = resolve_legacy_source_metadata(
@@ -1745,8 +1815,10 @@ def resolve_active_source_hash(
                 or legacy.tool_evidence_bundles
             )
             source_hash = legacy.source_hash if members else ""
-            if memo is not None:
-                memo.remember_source_hash(session_id_hash, source_hash, pointer=pointer)
+            if memo is not None and (
+                not fence or SourceResolutionMemo._source_change_fence(store) == fence
+            ):
+                memo.remember_source_hash(session_id_hash, source_hash, fence=fence)
             return source_hash
         # A pointer appeared during the streaming scan: resolve it below.
         pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))

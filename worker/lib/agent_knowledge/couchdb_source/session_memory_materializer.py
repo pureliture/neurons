@@ -193,8 +193,8 @@ def update_coverage_with_tool_evidence(
     for attempt in range(3):
         if attempt and memo is not None:
             # A retry exists because the previous snapshot lost a concurrent
-            # source update; it must observe the current source, not the memo.
-            memo.invalidate(session_id_hash)
+            # source update; observe fresh tokens rather than reusing it.
+            memo.observe_write(session_id_hash, store)
         snapshot = _coverage_snapshot(session_id_hash=session_id_hash, store=store, memo=memo)
         if snapshot is None:
             return None
@@ -230,7 +230,7 @@ def update_coverage_with_tool_evidence(
             if memo is not None:
                 # The aggregate document is a source member; its observed bounds
                 # and source hash feed the next resolution.
-                memo.invalidate(session_id_hash)
+                memo.observe_write(session_id_hash, store)
 
         # CouchDB's generic 409 retry can legally write a stale aggregate whose
         # revision was computed before a concurrent distinct chunk arrived.

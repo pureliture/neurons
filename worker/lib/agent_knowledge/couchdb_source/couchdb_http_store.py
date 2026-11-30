@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import copy
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -111,6 +112,16 @@ SESSION_SCAN_CACHE_MAX_ENTRIES = 8
 SESSION_SCAN_MAX_TOTAL_BYTES = 512 * 1024 * 1024
 SESSION_SCAN_CACHE_MAX_BYTES = 128 * 1024 * 1024
 
+SESSION_QUERY_CACHE_MAX_ENTRIES = 128
+SESSION_QUERY_CACHE_MAX_BYTES = 32 * 1024 * 1024
+SESSION_QUERY_CACHE_PAGE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _session_query_digest(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+
 
 def _urllib_transport(
     method: str,
@@ -176,6 +187,16 @@ class CouchDBHttpSourceStore:
             tuple[str, str, tuple[str, ...]], threading.Event
         ] = {}
         self._session_scan_inflight_lock = threading.Lock()
+        self._session_query_cache: OrderedDict[
+            tuple[tuple[object, ...], str],
+            tuple[str, tuple[tuple[dict, ...], str], int],
+        ] = OrderedDict()
+        self._session_query_cache_bytes = 0
+        self._session_query_cache_lock = threading.Lock()
+        self._session_query_inflight: dict[
+            tuple[tuple[object, ...], str], threading.Event
+        ] = {}
+        self._session_query_inflight_lock = threading.Lock()
 
     # --- HTTP plumbing --------------------------------------------------------
 
@@ -1015,6 +1036,26 @@ class CouchDBHttpSourceStore:
             # original fresh-scan path instead of failing the read itself.
             return ""
 
+    def _cached_session_query_page(
+        self,
+        cache_key: tuple[object, ...],
+        bookmark: str,
+        fence: str,
+    ) -> tuple[tuple[dict, ...], str] | None:
+        if not fence:
+            return None
+        page_key = (cache_key, bookmark)
+        with self._session_query_cache_lock:
+            cached = self._session_query_cache.get(page_key)
+            if cached is None:
+                return None
+            if cached[0] != fence:
+                self._session_query_cache.pop(page_key, None)
+                self._session_query_cache_bytes -= cached[2]
+                return None
+            self._session_query_cache.move_to_end(page_key)
+            return cached[1]
+
     def _cached_session_docs(
         self,
         cache_key: tuple[str, str, tuple[str, ...]],
@@ -1182,7 +1223,7 @@ class CouchDBHttpSourceStore:
         page_size: int = SESSION_QUERY_MAX_PAGE_SIZE,
         max_page_bytes: int = 524288,
     ) -> Iterator[dict]:
-        """Yield a bounded session-scoped query without accumulating all pages."""
+        """Yield a bounded session-scoped query; projected pages are fenced and reused."""
 
         if not session_id_hash or not doc_type:
             raise ValueError("session query requires exact session and document type")
@@ -1197,44 +1238,119 @@ class CouchDBHttpSourceStore:
             "doc_type": doc_type,
         }
         size = min(SESSION_QUERY_MAX_PAGE_SIZE, max(1, int(page_size)))
-        bookmark = ""
         normalized_fields = list(fields) if fields else None
+        # A projected page is small enough to retain; a full-body scan keeps the
+        # original streaming behaviour and never enters the shared page cache.
+        cacheable = bool(normalized_fields)
+        cache_key = (
+            self.base_url,
+            self.db,
+            session_id_hash,
+            doc_type,
+            _session_query_digest(normalized_fields),
+            _session_query_digest(extra_selector),
+            size,
+            max_page_bytes,
+        )
+        fence = self._session_scan_fence() if cacheable else ""
+        bookmark = ""
         while True:
-            body: dict = {
-                "selector": query_selector,
-                "limit": size,
-            }
-            if normalized_fields:
-                body["fields"] = list(normalized_fields)
-            if bookmark:
-                body["bookmark"] = bookmark
-            status, payload = self._request(
-                "POST",
-                f"/{self.db}/_find",
-                json_body=body,
-                max_response_bytes=max_page_bytes,
+            cached = (
+                self._cached_session_query_page(cache_key, bookmark, fence)
+                if cacheable
+                else None
             )
-            if status != 200:
-                raise CouchDBError(f"_find by session failed: HTTP {status}", status_code=status)
-            docs = payload.get("docs") if isinstance(payload, dict) else None
-            if not isinstance(docs, list):
-                raise CouchDBError("_find by session returned an invalid page")
-            if len(docs) > size:
-                raise CouchDBError("_find by session exceeded its requested page size")
-            if not docs:
-                return
-            for doc in docs:
-                if not isinstance(doc, dict):
-                    raise CouchDBError("_find by session returned an invalid document")
+            if cached is not None:
+                cached_docs, next_bookmark = cached
+                for doc in cached_docs:
+                    yield copy.deepcopy(doc)
+                bookmark = next_bookmark
+                if not bookmark:
+                    return
+                continue
+            page_key = (cache_key, bookmark)
+            if cacheable:
+                with self._session_query_inflight_lock:
+                    waiter = self._session_query_inflight.get(page_key)
+                    if waiter is None:
+                        waiter = threading.Event()
+                        self._session_query_inflight[page_key] = waiter
+                        leader = True
+                    else:
+                        leader = False
+            else:
+                waiter = None
+                leader = True
+            if not leader:
+                waiter.wait()
+                continue
+            try:
+                body: dict = {
+                    "selector": query_selector,
+                    "limit": size,
+                }
+                if normalized_fields:
+                    body["fields"] = list(normalized_fields)
+                if bookmark:
+                    body["bookmark"] = bookmark
+                status, payload = self._request(
+                    "POST",
+                    f"/{self.db}/_find",
+                    json_body=body,
+                    max_response_bytes=max_page_bytes,
+                )
+                if status != 200:
+                    raise CouchDBError(f"_find by session failed: HTTP {status}", status_code=status)
+                docs = payload.get("docs") if isinstance(payload, dict) else None
+                if not isinstance(docs, list):
+                    raise CouchDBError("_find by session returned an invalid page")
+                if len(docs) > size:
+                    raise CouchDBError("_find by session exceeded its requested page size")
+                if not docs:
+                    return
+                for doc in docs:
+                    if not isinstance(doc, dict):
+                        raise CouchDBError("_find by session returned an invalid document")
+                next_bookmark = str(payload.get("bookmark") or "")
+                if not next_bookmark:
+                    if len(docs) >= size:
+                        raise CouchDBError("_find by session omitted a required continuation bookmark")
+                elif next_bookmark == bookmark:
+                    raise CouchDBError("_find by session bookmark did not advance")
+                if cacheable and fence:
+                    page_bytes = sum(
+                        len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
+                        for doc in docs
+                    )
+                    if page_bytes <= SESSION_QUERY_CACHE_PAGE_MAX_BYTES:
+                        with self._session_query_cache_lock:
+                            self._session_query_cache[page_key] = (
+                                fence,
+                                (
+                                    tuple(copy.deepcopy(doc) for doc in docs),
+                                    next_bookmark,
+                                ),
+                                page_bytes,
+                            )
+                            self._session_query_cache.move_to_end(page_key)
+                            self._session_query_cache_bytes += page_bytes
+                            while (
+                                len(self._session_query_cache) > SESSION_QUERY_CACHE_MAX_ENTRIES
+                                or self._session_query_cache_bytes > SESSION_QUERY_CACHE_MAX_BYTES
+                            ):
+                                _, _, evicted_bytes = self._session_query_cache.popitem(last=False)
+                                self._session_query_cache_bytes -= evicted_bytes
+                page_docs = docs
+            finally:
+                if cacheable:
+                    with self._session_query_inflight_lock:
+                        self._session_query_inflight.pop(page_key, None)
+                    waiter.set()
+            for doc in page_docs:
                 yield doc
-            next_bookmark = str(payload.get("bookmark") or "")
-            if not next_bookmark:
-                if len(docs) >= size:
-                    raise CouchDBError("_find by session omitted a required continuation bookmark")
-                return
-            if next_bookmark == bookmark:
-                raise CouchDBError("_find by session bookmark did not advance")
             bookmark = next_bookmark
+            if not bookmark:
+                return
 
     def iter_by_session_descriptors(
         self,

@@ -1204,6 +1204,56 @@ def test_iter_by_session_sends_no_default_sort_and_paginates_by_bookmark():
     assert [body["limit"] for body in fake.find_bodies] == [2, 2, 2]
 
 
+
+def test_iter_by_session_caches_fenced_pages_and_coalesces_three_readers() -> None:
+    class FencedCouch(FakeCouch):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fence = "1-0001"
+
+        def __call__(self, method, url, headers, body):
+            if method == "GET" and urlparse(url).path == "/transcript_source":
+                return self._json(200, {"update_seq": self.fence})
+            return super().__call__(method, url, headers, body)
+
+    fake = FencedCouch()
+    store = _store(fake)
+    store.ensure_database()
+    for idx in range(5):
+        fake.dbs["transcript_source"][f"conversation_chunk:{idx}"] = {
+            "_id": f"conversation_chunk:{idx}",
+            "doc_type": dm.SourceDocType.CONVERSATION_CHUNK,
+            "session_id_hash": "s0",
+        }
+    kwargs = {
+        "session_id_hash": "s0",
+        "doc_type": dm.SourceDocType.CONVERSATION_CHUNK,
+        "fields": ["_id"],
+        "page_size": 2,
+    }
+
+    first = [doc["_id"] for doc in store.iter_by_session(**kwargs)]
+    assert len(fake.find_bodies) == 3
+    assert [doc["_id"] for doc in store.iter_by_session(**kwargs)] == first
+    assert len(fake.find_bodies) == 3
+
+    fake.fence = "2-0002"
+    assert [doc["_id"] for doc in store.iter_by_session(**kwargs)] == first
+    assert len(fake.find_bodies) == 6
+
+    fake.fence = "3-0003"
+    fake.find_bodies.clear()
+    barrier = threading.Barrier(3)
+
+    def read() -> list[str]:
+        barrier.wait()
+        return [doc["_id"] for doc in store.iter_by_session(**kwargs)]
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        results = list(pool.map(lambda _: read(), range(3)))
+    assert results == [first, first, first]
+    assert len(fake.find_bodies) == 3
+
 def test_iter_by_session_descriptors_retries_oversized_page_with_smaller_limit():
     from contextlib import contextmanager
 
