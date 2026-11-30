@@ -134,7 +134,7 @@ from .delivery_payload_gate import (
     PAYLOAD_OK,
     resolve_delivery_payload,
 )
-from .delivery_diagnostics import emit_delivery_exception_diagnostic
+from .delivery_diagnostics import emit_delivery_exception_diagnostic, safe_exception_site
 from .delivery_executor import (
     DeliveryBackendEvidence,
     DeliveryJobView,
@@ -209,6 +209,7 @@ def _uncertain(
         exception_type=error_type,
         exception_module=error_module,
         reason_code=code,
+        exception_site=safe_exception_site(exc),
     )
     return DeliveryOutcomeUncertain(
         message or error_type,
