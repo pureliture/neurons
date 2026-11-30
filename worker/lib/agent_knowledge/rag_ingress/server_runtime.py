@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from argparse import ArgumentParser
+from collections import OrderedDict
 from dataclasses import dataclass
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -195,6 +197,12 @@ def document_from_ingress_payload(payload: dict) -> RagReadyDocument:
 # conservatively-redacted content), so the worker re-checks that no real leak
 # (secret/credential/private path) survives the server redaction before delivery.
 _LEAK_PATTERNS = None
+_LEAK_VIOLATION_CACHE_MAX_ENTRIES = 256
+# The same delivery scans the same 130-180KB body surface several times (server
+# redaction, identity check, stored-document build). The scan is pure, so a
+# digest-keyed memo removes repeated regex passes without changing the verdict.
+_LEAK_VIOLATION_CACHE: "OrderedDict[str, tuple[str, ...]]" = OrderedDict()
+_LEAK_VIOLATION_CACHE_LOCK = threading.Lock()
 
 
 def _leak_patterns():
@@ -226,7 +234,18 @@ def public_ingress_leak_violations(text: str) -> list[str]:
     server full redaction). Used fail-closed: any hit -> quarantine, never deliver."""
     if not text:
         return []
-    return [name for name, pat in _leak_patterns() if pat.search(text)]
+    digest = sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    with _LEAK_VIOLATION_CACHE_LOCK:
+        cached = _LEAK_VIOLATION_CACHE.get(digest)
+        if cached is not None:
+            _LEAK_VIOLATION_CACHE.move_to_end(digest)
+            return list(cached)
+    violations = tuple(name for name, pat in _leak_patterns() if pat.search(text))
+    with _LEAK_VIOLATION_CACHE_LOCK:
+        _LEAK_VIOLATION_CACHE[digest] = violations
+        while len(_LEAK_VIOLATION_CACHE) > _LEAK_VIOLATION_CACHE_MAX_ENTRIES:
+            _LEAK_VIOLATION_CACHE.popitem(last=False)
+    return list(violations)
 
 
 def _redact_meta_value(value, redact):
