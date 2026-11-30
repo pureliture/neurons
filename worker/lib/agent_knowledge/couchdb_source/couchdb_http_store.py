@@ -1338,8 +1338,8 @@ class CouchDBHttpSourceStore:
                                 len(self._session_query_cache) > SESSION_QUERY_CACHE_MAX_ENTRIES
                                 or self._session_query_cache_bytes > SESSION_QUERY_CACHE_MAX_BYTES
                             ):
-                                _, _, evicted_bytes = self._session_query_cache.popitem(last=False)
-                                self._session_query_cache_bytes -= evicted_bytes
+                                _, cached_page = self._session_query_cache.popitem(last=False)
+                                self._session_query_cache_bytes -= cached_page[2]
                 page_docs = docs
             finally:
                 if cacheable:
