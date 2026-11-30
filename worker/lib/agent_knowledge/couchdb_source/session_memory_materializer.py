@@ -389,15 +389,27 @@ def mark_projection_pending_if_source_changed(
     store: CouchDBSourceStore,
     source_changed: bool,
     memo: SourceResolutionMemo | None = None,
+    source_hash_is_current: bool = False,
 ) -> dict:
+    """Flag the session's projection when ``source_hash`` moved.
+
+    ``source_hash_is_current`` lets a caller that just resolved the authoritative
+    set (and has not written a source member since) skip a second full session
+    read. The default re-resolves because those callers write control documents
+    in between, which moves the database fence that fences the request memo.
+    """
     del source_changed
     state_id = projection_state_doc_id(session_id_hash)
     for _attempt in range(3):
         existing = store.get(state_id)
-        current_source_hash = _current_session_source_hash(
-            session_id_hash=session_id_hash,
-            store=store,
-            memo=memo,
+        current_source_hash = (
+            source_hash
+            if source_hash_is_current
+            else _current_session_source_hash(
+                session_id_hash=session_id_hash,
+                store=store,
+                memo=memo,
+            )
         )
         if current_source_hash and source_hash != current_source_hash:
             return existing or {}
