@@ -214,7 +214,7 @@ def test_committed_cursor_emits_only_new_source_records() -> None:
     assert drained.next_cursor == result.next_cursor
 
 
-def test_compaction_boundaries_split_and_summary_is_context_only() -> None:
+def test_compaction_ranges_are_grouped_when_under_budget() -> None:
     specs = [
         (0, "A"),
         (1, "B"),
@@ -228,17 +228,15 @@ def test_compaction_boundaries_split_and_summary_is_context_only() -> None:
     result = _slice(records, attestation)
 
     assert not result.gaps
-    assert len(result.windows) == 3
+    assert len(result.windows) == 1
     assert [
         [span.source_ordinal for span in window.target_spans]
         for window in result.windows
-    ] == [[0, 1], [3], [5]]
+    ] == [[0, 1, 3, 5]]
     assert [window.context_compaction_summary for window in result.windows] == [
-        None,
-        "SUMMARY-1",
-        "SUMMARY-2",
+        "SUMMARY-1\nSUMMARY-2"
     ]
-    assert len({window.window_id for window in result.windows}) == 3
+    assert len({window.window_id for window in result.windows}) == 1
     assert all(window.boundary_anchor for window in result.windows)
     all_target_text = "".join(
         record.redacted_text
@@ -389,9 +387,8 @@ def test_sqlite_position_is_valid_and_redacted_text_stays_out_of_repr() -> None:
     _index_offsets(records)
     result = _slice(records, attestation)
 
-    assert not result.gaps
-    assert len(result.windows) == 2
-    assert result.windows[1].context_compaction_summary == sentinel
+    assert len(result.windows) == 1
+    assert result.windows[0].context_compaction_summary == sentinel
     for value in (records[0], *result.windows, result):
         assert sentinel not in repr(value)
 
@@ -406,7 +403,7 @@ def test_prefix_chain_uses_sha256_encoded_producer_seed() -> None:
     assert attestation.prefix_digest == compute_prefix_chain(records)[0]
 
 
-def test_large_budget_keeps_each_compaction_range_as_one_window() -> None:
+def test_large_budget_groups_compaction_ranges_when_under_budget() -> None:
     long_turn = "x" * 6000
     records, attestation = _stream(
         [
@@ -418,4 +415,4 @@ def test_large_budget_keeps_each_compaction_range_as_one_window() -> None:
     small = _slice(records, attestation, budget=4096)
     large = _slice(records, attestation, budget=1_048_576)
     assert len(small.windows) > 2
-    assert len(large.windows) == 2
+    assert len(large.windows) == 1

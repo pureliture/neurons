@@ -21,7 +21,7 @@ Invariants:
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 from ...public_safe_util import sha256_text
@@ -123,6 +123,18 @@ class _Piece:
         return self.end - self.start
 
 
+@dataclass(frozen=True)
+class _WindowUnit:
+    anchor: str
+    summary: str | None
+    cursor: SourceCursor
+    pieces: tuple[_Piece, ...]
+
+    @property
+    def size(self) -> int:
+        return sum(piece.size for piece in self.pieces)
+
+
 def _failed(cursor: SourceCursor, reason: str, ordinal: int | None = None) -> SliceResult:
     return SliceResult((), (SliceGap(reason, ordinal),), cursor)
 
@@ -210,6 +222,35 @@ def _group_pieces(pieces: Sequence[_Piece], budget_bytes: int) -> list[list[_Pie
             current, used = [], 0
         current.append(piece)
         used += piece.size
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _piece_end_cursor(
+    group: Sequence[_Piece], offsets: Mapping[int, tuple[int, int, int]], chain: Sequence[str]
+) -> SourceCursor:
+    last = group[-1]
+    last_index = offsets[last.record.source_ordinal][2]
+    return SourceCursor(
+        last.record.source_ordinal,
+        last.end,
+        chain[last_index]
+        if last.end == offsets[last.record.source_ordinal][1]
+        else prefix_before(chain, last_index),
+    )
+
+
+def _group_units(units: Sequence[_WindowUnit], budget_bytes: int) -> list[list[_WindowUnit]]:
+    groups: list[list[_WindowUnit]] = []
+    current: list[_WindowUnit] = []
+    used = 0
+    for unit in units:
+        if current and used + unit.size > budget_bytes:
+            groups.append(current)
+            current, used = [], 0
+        current.append(unit)
+        used += unit.size
     if current:
         groups.append(current)
     return groups
@@ -387,71 +428,73 @@ def slice_source_stream(
         segments.append((anchor, pending_summary, segment_start, segment_records))
 
     entities = tuple(context_known_entities)
-    windows: list[ExtractionWindow] = []
+    units: list[_WindowUnit] = []
     for anchor, summary, segment_cursor, segment in segments:
         pieces, piece_gap = _pieces(segment, offsets, segment_cursor, budget_bytes)
         if piece_gap is not None:
             return _failed(cursor, piece_gap.reason, piece_gap.source_ordinal)
-        group_cursor = segment_cursor
+        unit_cursor = segment_cursor
         for group in _group_pieces(pieces, budget_bytes):
-            spans = tuple(
-                SourceSpan(piece.record.source_ordinal, piece.start, piece.end)
-                for piece in group
+            units.append(_WindowUnit(anchor, summary, unit_cursor, tuple(group)))
+            unit_cursor = _piece_end_cursor(group, offsets, chain)
+
+    windows: list[ExtractionWindow] = []
+    for group_units in _group_units(units, budget_bytes):
+        pieces = tuple(piece for unit in group_units for piece in unit.pieces)
+        if len(group_units) == 1:
+            anchor = group_units[0].anchor
+            summary = group_units[0].summary
+        else:
+            anchor = f"group:{group_units[0].anchor}:{group_units[-1].anchor}"
+            summaries = [unit.summary for unit in group_units if unit.summary]
+            summary = "\n".join(dict.fromkeys(summaries)) if summaries else None
+        spans = tuple(
+            SourceSpan(piece.record.source_ordinal, piece.start, piece.end)
+            for piece in pieces
+        )
+        content = bytearray()
+        ordered_records: list[SourceRecord] = []
+        seen_ordinals: set[int] = set()
+        for piece in pieces:
+            if piece.record.source_ordinal not in seen_ordinals:
+                seen_ordinals.add(piece.record.source_ordinal)
+                ordered_records.append(piece.record)
+            record_start = offsets[piece.record.source_ordinal][0]
+            relative = piece.record.redacted_text.encode("utf-8")
+            content.extend(
+                relative[piece.start - record_start : piece.end - record_start]
             )
-            content = bytearray()
-            ordered_records: list[SourceRecord] = []
-            seen_ordinals: set[int] = set()
-            for piece in group:
-                if piece.record.source_ordinal not in seen_ordinals:
-                    seen_ordinals.add(piece.record.source_ordinal)
-                    ordered_records.append(piece.record)
-                record_start = offsets[piece.record.source_ordinal][0]
-                relative = piece.record.redacted_text.encode("utf-8")
-                content.extend(
-                    relative[
-                        piece.start - record_start : piece.end - record_start
-                    ]
-                )
-            content_hash = _sha256_bytes(bytes(content))
-            last = group[-1]
-            last_index = offsets[last.record.source_ordinal][2]
-            end_cursor = SourceCursor(
-                last.record.source_ordinal,
-                last.end,
-                chain[last_index]
-                if last.end == offsets[last.record.source_ordinal][1]
-                else prefix_before(chain, last_index),
+        content_hash = _sha256_bytes(bytes(content))
+        end_cursor = _piece_end_cursor(pieces, offsets, chain)
+        window_id = stable_window_id(
+            project,
+            session_id_hash,
+            source_locator_hash,
+            anchor,
+            spans,
+            content_hash,
+        )
+        windows.append(
+            ExtractionWindow(
+                window_id=window_id,
+                project=project,
+                provider=provider,
+                session_id_hash=session_id_hash,
+                source_locator_hash=source_locator_hash,
+                boundary_anchor=anchor,
+                start_cursor=group_units[0].cursor,
+                end_cursor=end_cursor,
+                target_records=tuple(ordered_records),
+                target_spans=spans,
+                slice_content_hash=content_hash,
+                observed_source_revision=attestation.source_revision,
+                context_compaction_summary=summary,
+                context_prev_turn=_previous_turn(
+                    records, pieces[0].record.source_ordinal
+                ),
+                context_known_entities=entities,
             )
-            window_id = stable_window_id(
-                project,
-                session_id_hash,
-                source_locator_hash,
-                anchor,
-                spans,
-                content_hash,
-            )
-            windows.append(
-                ExtractionWindow(
-                    window_id=window_id,
-                    project=project,
-                    provider=provider,
-                    session_id_hash=session_id_hash,
-                    source_locator_hash=source_locator_hash,
-                    boundary_anchor=anchor,
-                    start_cursor=group_cursor,
-                    end_cursor=end_cursor,
-                    target_records=tuple(ordered_records),
-                    target_spans=spans,
-                    slice_content_hash=content_hash,
-                    observed_source_revision=attestation.source_revision,
-                    context_compaction_summary=summary,
-                    context_prev_turn=_previous_turn(
-                        records, group[0].record.source_ordinal
-                    ),
-                    context_known_entities=entities,
-                )
-            )
-            group_cursor = end_cursor
+        )
 
     next_cursor = windows[-1].end_cursor if windows else cursor
     return SliceResult(tuple(windows), (), next_cursor)
