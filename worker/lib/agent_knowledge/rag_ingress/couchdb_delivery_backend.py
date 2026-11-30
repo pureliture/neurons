@@ -904,6 +904,11 @@ class CouchDBDeliveryBackend:
                             session_id_hash=session_id_hash,
                             store=self._store,
                             memo=memo,
+                            appended_documents=(
+                                (chunk_doc,)
+                                if chunk_revision.outcome != "duplicate"
+                                else None
+                            ),
                         )
                     source_hash = str((coverage_doc or {}).get("source_hash") or "")
                     mark_projection_pending_if_source_changed(

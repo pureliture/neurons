@@ -13,10 +13,14 @@ the CouchDB source intact.
 
 from __future__ import annotations
 
+import copy
 import datetime
 import logging
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Mapping, Protocol, runtime_checkable
+from typing import Iterable, Mapping, Protocol, runtime_checkable
 
 from ..rag_ingress.pg_embedding_chunks import (
     PG_INPUT_POLICY_VERSION,
@@ -27,7 +31,9 @@ from ..session_memory.chunk_overlap import ChunkView, canonicalize_chunk_views
 from .document_model import (
     OwnershipViolation,
     ProjectionStatus,
+    SourceDocType,
     INDEX_RECALL_PROFILE,
+    active_source_revision_pointer_doc_id,
     assert_index_target_allowed,
     build_coverage_manifest_document,
     build_projection_state_document,
@@ -35,6 +41,7 @@ from .document_model import (
     coverage_manifest_doc_id,
     observed_time_bounds,
     projection_state_doc_id,
+    session_doc_id as session_source_doc_id,
     sha256_hash,
 )
 from .hermes_project_scope import (
@@ -178,33 +185,244 @@ def coverage_manifest_is_current(
     return persisted
 
 
+_COVERAGE_TOKEN_FIELDS = (
+    "_id",
+    "doc_type",
+    "session_id_hash",
+    "content_hash",
+    "coverage_hash",
+    "observed_at_start",
+    "observed_at_end",
+    "turn_start_index",
+    "turn_end_index",
+    "part_index",
+    "part_count",
+    "char_start",
+    "char_end",
+    "evidence_index_start",
+    "evidence_index_end",
+)
+# The live worker delivers one chunk per message for a session that may hold
+# thousands of chunks. Rebuilding the whole-session coverage aggregate per
+# message is O(n) CouchDB document reads per delivery. One verified aggregate per
+# session lets each subsequent delivery apply its own appended chunk instead.
+_COVERAGE_AGGREGATE_MAX_ENTRIES = 16
+_COVERAGE_AGGREGATE_TTL_SECONDS = 1800.0
+
+
+@dataclass
+class _CoverageAggregate:
+    """In-process mirror of the persisted coverage aggregate for one session."""
+
+    manifest_rev: str
+    chunks: dict[str, dict]
+    bundles: dict[str, dict]
+    expires_at: float
+
+
+_COVERAGE_AGGREGATES: "OrderedDict[str, _CoverageAggregate]" = OrderedDict()
+_COVERAGE_AGGREGATES_LOCK = threading.Lock()
+
+
+def _coverage_token_record(document: Mapping[str, object]) -> dict:
+    """Keep only the scalar fields the source-hash token reads."""
+
+    return {
+        name: copy.deepcopy(document[name])
+        for name in _COVERAGE_TOKEN_FIELDS
+        if name in document
+    }
+
+
+def _forget_coverage_aggregate(session_id_hash: str) -> None:
+    with _COVERAGE_AGGREGATES_LOCK:
+        _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+
+
+def _remember_coverage_aggregate(
+    *,
+    session_id_hash: str,
+    manifest_rev: str,
+    chunks: Iterable[Mapping[str, object]],
+    bundles: Iterable[Mapping[str, object]],
+) -> None:
+    if not manifest_rev:
+        return
+    entry = _CoverageAggregate(
+        manifest_rev=str(manifest_rev),
+        chunks={str(doc.get("_id") or ""): _coverage_token_record(doc) for doc in chunks},
+        bundles={str(doc.get("_id") or ""): _coverage_token_record(doc) for doc in bundles},
+        expires_at=time.monotonic() + _COVERAGE_AGGREGATE_TTL_SECONDS,
+    )
+    with _COVERAGE_AGGREGATES_LOCK:
+        _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+        _COVERAGE_AGGREGATES[session_id_hash] = entry
+        while len(_COVERAGE_AGGREGATES) > _COVERAGE_AGGREGATE_MAX_ENTRIES:
+            _COVERAGE_AGGREGATES.popitem(last=False)
+
+
+def _apply_coverage_delta(
+    *,
+    session_id_hash: str,
+    store: CouchDBSourceStore,
+    appended_documents: Iterable[Mapping[str, object]],
+) -> dict | None:
+    """Apply one appended chunk to the verified aggregate, or return ``None``.
+
+    ``None`` means the caller must fall back to the authoritative whole-session
+    rebuild: no verified aggregate, a stale manifest revision (another writer
+    updated coverage), or an unexpected appended document type.
+    """
+
+    appended = [dict(document) for document in appended_documents]
+    if not appended:
+        return None
+    manifest_id = coverage_manifest_doc_id(session_id_hash)
+    session_id = session_source_doc_id(session_id_hash)
+    with _COVERAGE_AGGREGATES_LOCK:
+        entry = _COVERAGE_AGGREGATES.get(session_id_hash)
+        if entry is None:
+            return None
+        if entry.expires_at <= time.monotonic():
+            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+            return None
+        persisted = store.get(manifest_id)
+        if persisted is None or str(persisted.get("_rev") or "") != entry.manifest_rev:
+            # Another writer rebuilt coverage since our snapshot.
+            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+            return None
+        if store.get(active_source_revision_pointer_doc_id(session_id_hash)) is not None:
+            # An activation pins the source set; its coverage identity is
+            # different from the legacy aggregate this entry mirrors.
+            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+            return None
+        chunks = dict(entry.chunks)
+        bundles = dict(entry.bundles)
+        for document in appended:
+            record = _coverage_token_record(document)
+            doc_id = str(record.get("_id") or "")
+            if not doc_id or not str(record.get("content_hash") or ""):
+                return None
+            if str(record.get("session_id_hash") or session_id_hash) != session_id_hash:
+                return None
+            kind = str(record.get("doc_type") or "")
+            target = (
+                chunks
+                if kind == SourceDocType.CONVERSATION_CHUNK
+                else bundles
+                if kind == SourceDocType.TOOL_EVIDENCE_BUNDLE
+                else None
+            )
+            if target is None:
+                return None
+            if doc_id in target and target[doc_id] != record:
+                return None
+            target[doc_id] = record
+        session_document = store.get(session_id)
+        sessions = [session_document] if session_document is not None else []
+        chunk_rows = list(chunks.values())
+        bundle_rows = list(bundles.values())
+        observed_at_start, observed_at_end = _observed_bounds(
+            sessions=sessions,
+            chunks=chunk_rows,
+            bundles=bundle_rows,
+        )
+        doc = build_coverage_manifest_document(
+            session_id_hash=session_id_hash,
+            provider=str(persisted.get("provider") or ""),
+            project=str(persisted.get("project") or ""),
+            conversation_chunk_count=len(chunk_rows),
+            tool_evidence_bundle_count=len(bundle_rows),
+            conversation_content_hashes=[row.get("content_hash", "") for row in chunk_rows],
+            tool_evidence_coverage_hashes=[row.get("coverage_hash", "") for row in bundle_rows],
+            source_locator_hash=str(persisted.get("source_locator_hash") or ""),
+            ledger_comparison=persisted.get("ledger_comparison"),
+            project_authority=persisted.get("project_authority"),
+            observed_at_start=observed_at_start,
+            observed_at_end=observed_at_end,
+            conversation_revision_tokens=[
+                build_source_revision_token(row, material_hash_field="content_hash")
+                for row in chunk_rows
+            ],
+            tool_evidence_revision_tokens=[
+                build_source_revision_token(row, material_hash_field="content_hash")
+                for row in bundle_rows
+            ],
+        )
+        stored = store.put(doc)
+        if sessions:
+            session_doc = dict(sessions[0])
+            session_doc.update(
+                {
+                    "started_at": observed_at_start
+                    or str(session_doc.get("started_at") or ""),
+                    "ended_at": observed_at_end or str(session_doc.get("ended_at") or ""),
+                    "observed_at_start": observed_at_start,
+                    "observed_at_end": observed_at_end,
+                    "source_hash": str(doc.get("source_hash") or ""),
+                }
+            )
+            store.merge_transcript_session_aggregate(
+                incoming=session_doc,
+                source_hash_authoritative=True,
+            )
+        _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+        _COVERAGE_AGGREGATES[session_id_hash] = _CoverageAggregate(
+            manifest_rev=str(stored.rev or ""),
+            chunks=chunks,
+            bundles=bundles,
+            expires_at=time.monotonic() + _COVERAGE_AGGREGATE_TTL_SECONDS,
+        )
+        return doc
+
+
 def update_coverage_with_tool_evidence(
     *,
     session_id_hash: str,
     store: CouchDBSourceStore,
     memo: SourceResolutionMemo | None = None,
+    appended_documents: Iterable[Mapping[str, object]] | None = None,
 ) -> dict | None:
     """Rebuild the per-session coverage manifest with current tool evidence counts.
 
     Preserves the project_authority / ledger_comparison blocks from the existing
     manifest written during historical import.
+
+    ``appended_documents`` are source members this delivery just wrote. When a
+    verified whole-session aggregate from a previous delivery is still current
+    (its manifest revision is unchanged) they are applied to it instead of
+    re-reading the session, which keeps per-chunk delivery O(1) in CouchDB reads.
+    Any doubt falls back to the authoritative rebuild.
     """
+
+    if appended_documents is not None:
+        try:
+            delta = _apply_coverage_delta(
+                session_id_hash=session_id_hash,
+                store=store,
+                appended_documents=appended_documents,
+            )
+        except (SourceStoreConflict, SourceStoreError):
+            delta = None
+            _forget_coverage_aggregate(session_id_hash)
+        if delta is not None:
+            return delta
 
     for attempt in range(3):
         if attempt and memo is not None:
             # A retry exists because the previous snapshot lost a concurrent
             # source update; observe fresh tokens rather than reusing it.
             memo.observe_write(session_id_hash, store)
-        snapshot = _coverage_snapshot(session_id_hash=session_id_hash, store=store, memo=memo)
+        snapshot = _coverage_snapshot_parts(
+            session_id_hash=session_id_hash, store=store, memo=memo
+        )
         if snapshot is None:
             return None
-        (
-            doc,
-            sessions,
-            observed_at_start,
-            observed_at_end,
-            is_legacy_unpinned,
-        ) = snapshot
+        doc = snapshot.doc
+        sessions = snapshot.sessions
+        observed_at_start = snapshot.observed_at_start
+        observed_at_end = snapshot.observed_at_end
+        is_legacy_unpinned = snapshot.is_legacy_unpinned
         store.put(doc)
         # An active source revision pins the exact source document bytes.  Writing
         # materialization bookkeeping back into that transcript-session document
@@ -289,8 +507,26 @@ def update_coverage_with_tool_evidence(
             or not current_is_legacy_unpinned
             or str(session_current.get("source_hash") or "") == expected_hash
         ):
+            if current_is_legacy_unpinned:
+                _remember_coverage_aggregate(
+                    session_id_hash=session_id_hash,
+                    manifest_rev=str(persisted.get("_rev") or ""),
+                    chunks=snapshot.chunks,
+                    bundles=snapshot.bundles,
+                )
             return current_doc
     raise SourceStoreError("coverage manifest did not converge after concurrent source updates")
+
+
+@dataclass(frozen=True)
+class _CoverageSnapshot:
+    doc: dict
+    sessions: list[dict]
+    observed_at_start: str
+    observed_at_end: str
+    is_legacy_unpinned: bool
+    chunks: list[dict]
+    bundles: list[dict]
 
 
 def _coverage_snapshot(
@@ -300,6 +536,30 @@ def _coverage_snapshot(
     memo: SourceResolutionMemo | None = None,
     refresh: bool = False,
 ) -> tuple[dict, list[dict], str, str, bool] | None:
+    snapshot = _coverage_snapshot_parts(
+        session_id_hash=session_id_hash,
+        store=store,
+        memo=memo,
+        refresh=refresh,
+    )
+    if snapshot is None:
+        return None
+    return (
+        snapshot.doc,
+        snapshot.sessions,
+        snapshot.observed_at_start,
+        snapshot.observed_at_end,
+        snapshot.is_legacy_unpinned,
+    )
+
+
+def _coverage_snapshot_parts(
+    *,
+    session_id_hash: str,
+    store: CouchDBSourceStore,
+    memo: SourceResolutionMemo | None = None,
+    refresh: bool = False,
+) -> _CoverageSnapshot | None:
     legacy = resolve_legacy_source_metadata(
         session_id_hash=session_id_hash,
         store=store,
@@ -359,12 +619,14 @@ def _coverage_snapshot(
         if not resolved.manifest_id:
             raise SourceStoreError("active source revision manifest is required")
         doc["active_source_manifest_id"] = resolved.manifest_id
-    return (
-        doc,
-        sessions,
-        observed_at_start,
-        observed_at_end,
-        resolved.is_legacy_unpinned,
+    return _CoverageSnapshot(
+        doc=doc,
+        sessions=sessions,
+        observed_at_start=observed_at_start,
+        observed_at_end=observed_at_end,
+        is_legacy_unpinned=resolved.is_legacy_unpinned,
+        chunks=chunks,
+        bundles=bundles,
     )
 
 

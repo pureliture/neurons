@@ -714,3 +714,81 @@ def test_projector_failure_keeps_source_and_marks_failed() -> None:
     assert result["reason"] == "RuntimeError"
     # source docs still intact
     assert store.find_by_session(session_id_hash=_sid(), doc_type=dm.SourceDocType.CONVERSATION_CHUNK)
+
+
+def test_incremental_coverage_applies_one_appended_chunk_without_rescan(monkeypatch) -> None:
+    """A verified aggregate turns per-chunk delivery into O(1) CouchDB reads."""
+    from agent_knowledge.couchdb_source import session_memory_materializer as smm
+
+    store = InMemoryCouchDBSourceStore()
+    _seed_session(store)
+    smm._COVERAGE_AGGREGATES.clear()
+    update_coverage_with_tool_evidence(session_id_hash=_sid(), store=store)
+
+    chunk = TranscriptChunk.from_text(
+        chunk_id="chunk_99",
+        session_id_hash=_sid(),
+        provider="codex",
+        project="neurons",
+        turn_start_index=9,
+        turn_end_index=9,
+        text="late turn",
+    )
+    doc = dm.build_conversation_chunk_document(chunk=chunk)
+    store.put(doc)
+
+    def _unexpected(*args, **kwargs):
+        raise AssertionError("incremental coverage must not rescan the session")
+
+    monkeypatch.setattr(smm, "_coverage_snapshot_parts", _unexpected)
+    delta = update_coverage_with_tool_evidence(
+        session_id_hash=_sid(), store=store, appended_documents=(doc,)
+    )
+
+    assert delta is not None
+    assert delta["conversation_chunk_count"] == 3
+    persisted = store.get(dm.coverage_manifest_doc_id(_sid()))
+    assert persisted["source_hash"] == delta["source_hash"]
+    session = store.get(dm.session_doc_id(_sid()))
+    assert session["source_hash"] == delta["source_hash"]
+
+    # The appended-only hash must equal the authoritative whole-session rebuild.
+    monkeypatch.undo()
+    smm._COVERAGE_AGGREGATES.clear()
+    full = update_coverage_with_tool_evidence(session_id_hash=_sid(), store=store)
+    assert full["source_hash"] == delta["source_hash"]
+
+
+def test_incremental_coverage_falls_back_when_another_writer_moved_the_manifest() -> None:
+    from agent_knowledge.couchdb_source import session_memory_materializer as smm
+
+    store = InMemoryCouchDBSourceStore()
+    _seed_session(store)
+    smm._COVERAGE_AGGREGATES.clear()
+    update_coverage_with_tool_evidence(session_id_hash=_sid(), store=store)
+
+    # Simulate an external coverage rebuild after the aggregate was verified.
+    other = store.get(dm.coverage_manifest_doc_id(_sid()))
+    other = dict(other)
+    other.pop("_rev", None)
+    other["source_hash"] = dm.sha256_hash("external-rebuild")
+    store.put(other)
+
+    chunk = TranscriptChunk.from_text(
+        chunk_id="chunk_98",
+        session_id_hash=_sid(),
+        provider="codex",
+        project="neurons",
+        turn_start_index=8,
+        turn_end_index=8,
+        text="another turn",
+    )
+    doc = dm.build_conversation_chunk_document(chunk=chunk)
+    store.put(doc)
+
+    result = update_coverage_with_tool_evidence(
+        session_id_hash=_sid(), store=store, appended_documents=(doc,)
+    )
+    assert result["source_hash"] != dm.sha256_hash("external-rebuild")
+    assert result["conversation_chunk_count"] == 3
+    assert result["source_hash"] == store.get(dm.session_doc_id(_sid()))["source_hash"]
