@@ -298,6 +298,12 @@ def _apply_coverage_delta(
             return None
         chunks = dict(entry.chunks)
         bundles = dict(entry.bundles)
+        # The authoritative resolver can fingerprint a bodyless bundle by
+        # ``document_hash``; this aggregate only reproduces tokens built from
+        # ``content_hash``. Any such member forces the full rebuild.
+        if any(not str(row.get("content_hash") or "") for row in bundles.values()):
+            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+            return None
         for document in appended:
             record = _coverage_token_record(document)
             doc_id = str(record.get("_id") or "")
