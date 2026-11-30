@@ -792,3 +792,138 @@ def test_incremental_coverage_falls_back_when_another_writer_moved_the_manifest(
     assert result["source_hash"] != dm.sha256_hash("external-rebuild")
     assert result["conversation_chunk_count"] == 3
     assert result["source_hash"] == store.get(dm.session_doc_id(_sid()))["source_hash"]
+
+
+def test_trusted_projection_hash_defers_to_newer_concurrent_coverage() -> None:
+    """A stale trusted hash must not downgrade a newer PROJECTED state."""
+    from agent_knowledge.couchdb_source import session_memory_materializer as smm
+
+    store = InMemoryCouchDBSourceStore()
+    newer_hash = dm.sha256_hash("newer-source")
+    stale_hash = dm.sha256_hash("stale-source")
+    manifest = dm.build_coverage_manifest_document(
+        session_id_hash=_sid(),
+        provider="codex",
+        project="neurons",
+        conversation_chunk_count=2,
+        tool_evidence_bundle_count=0,
+        conversation_content_hashes=[dm.sha256_hash("a"), dm.sha256_hash("b")],
+        tool_evidence_coverage_hashes=[],
+    )
+    manifest["source_hash"] = newer_hash
+    store.put(manifest)
+    state_id = dm.projection_state_doc_id(_sid())
+    store.put(
+        dm.build_projection_state_document(
+            session_id_hash=_sid(),
+            provider="codex",
+            project="neurons",
+            projection_status=dm.ProjectionStatus.PROJECTED,
+            active_content_hash=dm.sha256_hash("newer-artifact"),
+            source_hash=newer_hash,
+            projected_source_hash=newer_hash,
+        )
+    )
+
+    def _unexpected(*args, **kwargs):
+        raise AssertionError("the persisted coverage fence should be enough")
+
+    original = smm._current_session_source_hash
+    smm._current_session_source_hash = _unexpected
+    try:
+        mark_projection_pending_if_source_changed(
+            session_id_hash=_sid(),
+            provider="codex",
+            project="neurons",
+            source_hash=stale_hash,
+            store=store,
+            source_changed=True,
+            source_hash_is_current=True,
+        )
+    finally:
+        smm._current_session_source_hash = original
+
+    state = store.get(state_id)
+    assert state["projection_status"] == dm.ProjectionStatus.PROJECTED
+    assert state["projected_source_hash"] == newer_hash
+
+
+def test_projection_cas_retry_re_resolves_the_authoritative_hash() -> None:
+    """After a concurrent write, the retry must not keep trusting the old hash."""
+
+    store = InMemoryCouchDBSourceStore()
+    authoritative = dm.sha256_hash("authoritative-source")
+    stale = dm.sha256_hash("stale-source")
+    manifest = dm.build_coverage_manifest_document(
+        session_id_hash=_sid(),
+        provider="codex",
+        project="neurons",
+        conversation_chunk_count=1,
+        tool_evidence_bundle_count=0,
+        conversation_content_hashes=[dm.sha256_hash("only")],
+        tool_evidence_coverage_hashes=[],
+    )
+    manifest["source_hash"] = stale
+    store.put(manifest)
+    state_id = dm.projection_state_doc_id(_sid())
+    older = dm.sha256_hash("older-source")
+    store.put(
+        dm.build_projection_state_document(
+            session_id_hash=_sid(),
+            provider="codex",
+            project="neurons",
+            projection_status=dm.ProjectionStatus.PENDING,
+            source_hash=older,
+        )
+    )
+
+    conflicts = {"remaining": 1}
+    original_put = store.put_if_revision
+    from agent_knowledge.couchdb_source.source_store import SourceStoreConflict
+
+    def _conflict_once(document, *, expected_rev):
+        if conflicts["remaining"]:
+            conflicts["remaining"] -= 1
+            # A concurrent delivery advanced coverage and projected it first.
+            manifest_now = dict(manifest)
+            manifest_now.pop("_rev", None)
+            manifest_now["source_hash"] = authoritative
+            store.put(manifest_now)
+            projected = store.get(state_id)
+            projected = dict(projected)
+            projected.pop("_rev", None)
+            projected.update(
+                {
+                    "projection_status": dm.ProjectionStatus.PROJECTED,
+                    "source_hash": authoritative,
+                    "projected_source_hash": authoritative,
+                }
+            )
+            store.put(projected)
+            raise SourceStoreConflict("fixture concurrent write")
+        return original_put(document, expected_rev=expected_rev)
+
+    store.put_if_revision = _conflict_once
+    from agent_knowledge.couchdb_source import session_memory_materializer as smm
+
+    original_resolver = smm._current_session_source_hash
+    smm._current_session_source_hash = (
+        lambda *, session_id_hash, store, memo=None: authoritative
+    )
+    try:
+        mark_projection_pending_if_source_changed(
+            session_id_hash=_sid(),
+            provider="codex",
+            project="neurons",
+            source_hash=stale,
+            store=store,
+            source_changed=True,
+            source_hash_is_current=True,
+        )
+    finally:
+        smm._current_session_source_hash = original_resolver
+
+    state = store.get(state_id)
+    # The retry re-resolved: the newer PROJECTED state survives, not stale PENDING.
+    assert state["projection_status"] == dm.ProjectionStatus.PROJECTED
+    assert state["projected_source_hash"] == authoritative

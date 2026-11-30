@@ -716,16 +716,26 @@ def mark_projection_pending_if_source_changed(
 
     ``source_hash_is_current`` lets a caller that just resolved the authoritative
     set (and has not written a source member since) skip a second full session
-    read. The default re-resolves because those callers write control documents
-    in between, which moves the database fence that fences the request memo.
+    read. The call is only trusted while the persisted coverage still records
+    that exact hash: a concurrent writer can advance coverage between the
+    caller's resolution and this write, and downgrading its newer projection
+    state to a stale ``PENDING`` would trigger a spurious rebuild. Any conflict
+    retry also re-resolves, because the supplied hash may be stale by then.
     """
     del source_changed
     state_id = projection_state_doc_id(session_id_hash)
+    trust_hash = bool(source_hash_is_current and source_hash)
+    if trust_hash:
+        persisted_coverage = store.get(coverage_manifest_doc_id(session_id_hash)) or {}
+        if str(persisted_coverage.get("source_hash") or "") != str(source_hash):
+            # A concurrent delivery already advanced coverage; leave its newer
+            # projection state untouched instead of overwriting it with ours.
+            return store.get(state_id) or {}
     for _attempt in range(3):
         existing = store.get(state_id)
         current_source_hash = (
             source_hash
-            if source_hash_is_current
+            if trust_hash
             else _current_session_source_hash(
                 session_id_hash=session_id_hash,
                 store=store,
@@ -776,6 +786,9 @@ def mark_projection_pending_if_source_changed(
                 expected_rev=str((existing or {}).get("_rev") or ""),
             )
         except SourceStoreConflict:
+            # A writer moved the state or the source between our read and CAS.
+            # The supplied hash can no longer be trusted, so re-resolve.
+            trust_hash = False
             continue
         return store.get(state_id) or state
     raise SourceStoreConflict("projection pending conflict retry exhausted")
