@@ -134,6 +134,7 @@ from .delivery_payload_gate import (
     PAYLOAD_OK,
     resolve_delivery_payload,
 )
+from .delivery_diagnostics import emit_delivery_exception_diagnostic
 from .delivery_executor import (
     DeliveryBackendEvidence,
     DeliveryJobView,
@@ -187,6 +188,35 @@ def _redacted_reason_code(exc: SourceContractViolation) -> str:
     if not code or any(char not in _REASON_CODE_ALLOWED for char in code):
         return "unclassified"
     return code
+
+
+def _uncertain(
+    exc: BaseException | None,
+    *,
+    stage: str,
+    reason_code: str = "",
+    message: str = "",
+) -> DeliveryOutcomeUncertain:
+    """Convert a failure to uncertain evidence and log its redaction-safe class."""
+
+    error_type = type(exc).__name__ if exc is not None else DeliveryOutcomeUncertain.__name__
+    error_module = type(exc).__module__ if exc is not None else DeliveryOutcomeUncertain.__module__
+    code = reason_code or str(getattr(exc, "reason_code", "") or "") or error_type
+    emit_delivery_exception_diagnostic(
+        phase="uncertain_conversion",
+        outcome="remote_outcome_uncertain",
+        stage=stage,
+        exception_type=error_type,
+        exception_module=error_module,
+        reason_code=code,
+    )
+    return DeliveryOutcomeUncertain(
+        message or error_type,
+        exception_type=error_type,
+        exception_module=error_module,
+        reason_code=code,
+        stage=stage,
+    )
 
 
 _PI_WIRE_FIELD = "piSourceStream"
@@ -467,7 +497,7 @@ class CouchDBDeliveryBackend:
         except _PAYLOAD_PREPARATION_ERRORS:
             return _payload_integrity_evidence(job, run="invalid_stored_payload_shape")
         except Exception as exc:
-            raise DeliveryOutcomeUncertain(exc.__class__.__name__) from exc
+            raise _uncertain(exc, stage="payload_gate_resolve") from exc
         if gate != PAYLOAD_OK:
             return DeliveryBackendEvidence(
                 idempotency_key=job.idempotency_key,
@@ -500,7 +530,7 @@ class CouchDBDeliveryBackend:
             except _PAYLOAD_PREPARATION_ERRORS:
                 return _payload_integrity_evidence(job, run="invalid_stored_payload_shape")
             except Exception as exc:
-                raise DeliveryOutcomeUncertain(exc.__class__.__name__) from exc
+                raise _uncertain(exc, stage="pi_source_import") from exc
 
             if result.status == ImportStatus.PI_SOURCE_REJECTED:
                 reason = _pi_reason_code(result.notes[0] if result.notes else "")
@@ -552,14 +582,26 @@ class CouchDBDeliveryBackend:
                     self._store.put_if_absent(raw_document)
                 confirmed = self._store.get(raw_document["_id"])
                 if confirmed is None or payload_hash(confirmed) != payload_hash(raw_document):
-                    raise DeliveryOutcomeUncertain("procedural_source_readback_mismatch")
-            except SourceStoreConflict:
+                    raise _uncertain(
+                        None,
+                        stage="procedural_source_readback",
+                        reason_code="procedural_source_readback_mismatch",
+                        message="procedural_source_readback_mismatch",
+                    )
+            except SourceStoreConflict as exc:
                 raced = self._store.get(raw_document["_id"])
                 if raced is not None and payload_hash(raced) != payload_hash(raw_document):
                     return _payload_integrity_evidence(job, run="procedural_natural_key_conflict")
-                raise DeliveryOutcomeUncertain("procedural_source_conflict")
+                raise _uncertain(
+                    exc,
+                    stage="procedural_source_conflict",
+                    reason_code="procedural_source_conflict",
+                    message="procedural_source_conflict",
+                )
+            except DeliveryOutcomeUncertain:
+                raise
             except Exception as exc:
-                raise DeliveryOutcomeUncertain(type(exc).__name__) from exc
+                raise _uncertain(exc, stage="procedural_source_write") from exc
             return DeliveryBackendEvidence(
                 idempotency_key=job.idempotency_key, payload_hash=job.payload_hash,
                 dataset_ref=f"couchdb:{getattr(self._store, 'db', 'couchdb')}",
@@ -580,9 +622,9 @@ class CouchDBDeliveryBackend:
         except CouchDBError as exc:
             # A read failure before persistence cannot prove that no prior
             # write exists, so preserve the replay/reconcile boundary.
-            raise DeliveryOutcomeUncertain(exc.__class__.__name__) from exc
+            raise _uncertain(exc, stage="natural_key_lookup") from exc
         except Exception as exc:
-            raise DeliveryOutcomeUncertain(exc.__class__.__name__) from exc
+            raise _uncertain(exc, stage="natural_key_lookup") from exc
         if existing is not None and existing.status == "payload_integrity_mismatch":
             return existing
 
@@ -1002,12 +1044,12 @@ class CouchDBDeliveryBackend:
             # Network/store errors mid-flight: the PUT may have reached CouchDB
             # before the exception.  Signal uncertain so the executor does NOT
             # record this as a clean retryable failure.
-            raise DeliveryOutcomeUncertain(exc.__class__.__name__) from exc
+            raise _uncertain(exc, stage="couchdb_delivery") from exc
         except Exception as exc:
             # SourceStoreConflict, other SourceStoreError subclasses and unknown
             # failures stay uncertain: their outcome may still depend on store
             # state that a concurrent writer or an operator repair can change.
-            raise DeliveryOutcomeUncertain(exc.__class__.__name__) from exc
+            raise _uncertain(exc, stage="couchdb_delivery") from exc
 
         self._notify_session_changed(
             session_id_hash=session_id_hash,
