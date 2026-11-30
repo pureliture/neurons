@@ -1254,6 +1254,40 @@ def test_iter_by_session_caches_fenced_pages_and_coalesces_three_readers() -> No
     assert results == [first, first, first]
     assert len(fake.find_bodies) == 3
 
+def test_iter_by_session_evicts_oldest_page_without_unpack_value_error() -> None:
+    """Cache eviction must pop the (key, entry) pair, not unpack it as three values."""
+
+    class FencedCouch(FakeCouch):
+        def __call__(self, method, url, headers, body):
+            if method == "GET" and urlparse(url).path == "/transcript_source":
+                return self._json(200, {"update_seq": "1-0001"})
+            return super().__call__(method, url, headers, body)
+
+    fake = FencedCouch()
+    store = _store(fake)
+    store.ensure_database()
+    for idx in range(couchdb_http_store.SESSION_QUERY_CACHE_MAX_ENTRIES):
+        store._session_query_cache[("prefill", idx)] = ("old", ((), ""), 1)
+    store._session_query_cache_bytes = couchdb_http_store.SESSION_QUERY_CACHE_MAX_ENTRIES
+    fake.dbs["transcript_source"]["conversation_chunk:evict"] = {
+        "_id": "conversation_chunk:evict",
+        "doc_type": dm.SourceDocType.CONVERSATION_CHUNK,
+        "session_id_hash": "s-evict",
+    }
+
+    rows = list(
+        store.iter_by_session(
+            session_id_hash="s-evict",
+            doc_type=dm.SourceDocType.CONVERSATION_CHUNK,
+            fields=["_id"],
+            page_size=2,
+        )
+    )
+
+    assert [row["_id"] for row in rows] == ["conversation_chunk:evict"]
+    assert len(store._session_query_cache) == couchdb_http_store.SESSION_QUERY_CACHE_MAX_ENTRIES
+    assert ("prefill", 0) not in store._session_query_cache
+
 def test_iter_by_session_descriptors_retries_oversized_page_with_smaller_limit():
     from contextlib import contextmanager
 
