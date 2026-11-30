@@ -117,6 +117,7 @@ from ..couchdb_source.source_revision import (
     active_source_origin_document_ids,
     activate_source_revision,
     resolve_active_source_revision,
+    resolve_legacy_source_metadata,
 )
 from ..couchdb_source.source_store import (
     CouchDBSourceStore,
@@ -839,11 +840,17 @@ class CouchDBDeliveryBackend:
                         # source, skip the rebuild and its second full legacy
                         # load. Any stale or missing manifest falls through to
                         # the unchanged reconciliation path.
-                        resolved_legacy = resolve_active_source_revision(
+                        resolved_legacy = resolve_legacy_source_metadata(
                             store=self._store,
                             session_id_hash=session_id_hash,
                             memo=memo,
                         )
+                        if resolved_legacy is None:
+                            resolved_legacy = resolve_active_source_revision(
+                                store=self._store,
+                                session_id_hash=session_id_hash,
+                                memo=memo,
+                            )
                         coverage_doc = coverage_manifest_is_current(
                             session_id_hash=session_id_hash,
                             store=self._store,

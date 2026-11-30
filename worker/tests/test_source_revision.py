@@ -13,6 +13,7 @@ from agent_knowledge.couchdb_source.source_revision import (
     build_temporal_metadata_successor_documents,
     resolve_active_source_revision,
     resolve_active_source_revision_from_snapshot,
+    resolve_legacy_source_metadata,
 )
 from agent_knowledge.couchdb_source.source_store import (
     InMemoryCouchDBSourceStore,
@@ -75,6 +76,23 @@ def _seed_session_source(store: InMemoryCouchDBSourceStore) -> tuple[dict, dict,
     for document in documents:
         store.put(document)
     return documents
+
+
+class _StreamTrackingStore(InMemoryCouchDBSourceStore):
+    """Counts full session scans; streaming reads must replace them."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.full_scans = 0
+        self.stream_scans = 0
+
+    def find_by_session(self, *args, **kwargs) -> list[dict]:
+        self.full_scans += 1
+        return super().find_by_session(*args, **kwargs)
+
+    def iter_by_session(self, *args, **kwargs):
+        self.stream_scans += 1
+        return super().iter_by_session(*args, **kwargs)
 
 
 def _current_source_copies(*documents: dict) -> list[dict]:
@@ -1308,3 +1326,73 @@ def test_hash_only_resolution_keeps_bodies_out_of_request_memo() -> None:
     ) == expected
     memo.invalidate(sid)
     assert memo.get_source_hash(sid) is None
+
+
+def test_legacy_stream_resolution_matches_full_hash_without_source_bodies() -> None:
+    store = _StreamTrackingStore()
+    sid = _session_id_hash()
+    _seed_session_source(store)
+    expected = resolve_active_source_revision(store=store, session_id_hash=sid)
+
+    store.full_scans = 0
+    store.stream_scans = 0
+    streamed = resolve_legacy_source_metadata(store=store, session_id_hash=sid)
+
+    assert streamed is not None
+    assert streamed.source_hash == expected.source_hash
+    assert streamed.is_legacy_unpinned is True
+    assert store.full_scans == 0
+    assert store.stream_scans >= 3
+    assert all("body" not in chunk for chunk in streamed.conversation_chunks)
+    assert all("body" not in bundle for bundle in streamed.tool_evidence_bundles)
+
+
+def test_legacy_stream_resolution_handles_many_chunks_without_full_scan() -> None:
+    store = _StreamTrackingStore()
+    sid = _session_id_hash()
+    store.put(_session_document())
+    for index in range(256):
+        store.put(
+            dm.build_conversation_chunk_document(
+                chunk=TranscriptChunk.from_text(
+                    chunk_id=f"revision-contract-chunk-{index:04d}",
+                    session_id_hash=sid,
+                    provider="codex",
+                    project="neurons",
+                    turn_start_index=index,
+                    turn_end_index=index + 1,
+                    text=f"public-safe source summary {index}",
+                )
+            )
+        )
+    expected = resolve_active_source_revision(store=store, session_id_hash=sid)
+
+    store.full_scans = 0
+    store.stream_scans = 0
+    streamed = resolve_legacy_source_metadata(store=store, session_id_hash=sid)
+
+    assert streamed is not None
+    assert len(streamed.conversation_chunks) == 256
+    assert streamed.source_hash == expected.source_hash
+    assert store.full_scans == 0
+    assert store.stream_scans >= 2
+
+
+def test_hash_only_resolution_uses_streaming_for_legacy_sessions() -> None:
+    from agent_knowledge.couchdb_source.source_revision import (
+        resolve_active_source_hash,
+    )
+
+    store = _StreamTrackingStore()
+    sid = _session_id_hash()
+    _seed_session_source(store)
+    expected = resolve_active_source_revision(store=store, session_id_hash=sid).source_hash
+
+    store.full_scans = 0
+    store.stream_scans = 0
+    memo = SourceResolutionMemo()
+    assert resolve_active_source_hash(store=store, session_id_hash=sid, memo=memo) == expected
+    assert store.full_scans == 0
+    assert store.stream_scans >= 3
+    assert memo.get(sid) is None
+    assert memo.get_source_hash(sid) == expected
