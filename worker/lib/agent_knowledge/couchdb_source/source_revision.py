@@ -14,6 +14,7 @@ import copy
 import json
 import re
 import time
+import threading
 from dataclasses import dataclass
 from typing import Callable, Iterable, Iterator, Mapping
 
@@ -29,6 +30,16 @@ from .source_store import (
     SourceStoreError,
 )
 
+
+# Process-wide cap on concurrent legacy session scans. A cold pod startup used to
+# fan out one scan per in-flight message (up to WORKER_CONCURRENCY), saturating
+# CouchDB for minutes and producing a 3-4 minute zero-progress window. Serialising
+# the scans through this semaphore keeps CouchDB responsive while only adding a
+# bounded queueing delay to genuinely cold sessions.
+_LEGACY_SCAN_CONCURRENCY = max(
+    1, int(os.environ.get("SOURCE_REVISION_LEGACY_SCAN_CONCURRENCY", "4"))
+)
+_LEGACY_SCAN_SEMAPHORE = threading.Semaphore(_LEGACY_SCAN_CONCURRENCY)
 
 _SOURCE_MEMBER_TYPES = frozenset(
     {
@@ -961,6 +972,20 @@ def _load_legacy_documents(
     session_id_hash: str,
     progress_callback=None,
 ) -> list[dict]:
+    with _LEGACY_SCAN_SEMAPHORE:
+        return _load_legacy_documents_impl(
+            store=store,
+            session_id_hash=session_id_hash,
+            progress_callback=progress_callback,
+        )
+
+
+def _load_legacy_documents_impl(
+    *,
+    store: CouchDBSourceStore,
+    session_id_hash: str,
+    progress_callback=None,
+) -> list[dict]:
     documents: list[dict] = []
     for doc_type in (
         dm.SourceDocType.TRANSCRIPT_SESSION,
@@ -1194,11 +1219,12 @@ def resolve_legacy_source_metadata(
         cached = memo.get_metadata(session_id_hash)
         if cached is not None:
             return cached
-    resolved = _stream_legacy_metadata_resolution(
-        store=store,
-        session_id_hash=session_id_hash,
-        progress_callback=progress_callback,
-    )
+    with _LEGACY_SCAN_SEMAPHORE:
+        resolved = _stream_legacy_metadata_resolution(
+            store=store,
+            session_id_hash=session_id_hash,
+            progress_callback=progress_callback,
+        )
     if memo is not None and (
         not fence or SourceResolutionMemo._source_change_fence(store) == fence
     ):

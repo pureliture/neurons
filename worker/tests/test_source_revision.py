@@ -1436,6 +1436,67 @@ def test_legacy_metadata_memo_reuses_only_while_fence_is_unchanged() -> None:
     assert store.stream_scans == 6
 
 
+def test_legacy_metadata_reconstruction_is_bounded(monkeypatch) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import agent_knowledge.couchdb_source.source_revision as source_revision
+
+    class EmptyStore:
+        def get(self, _document_id):
+            return None
+
+        def iter_by_session(self, **_kwargs):
+            return ()
+
+    monkeypatch.setattr(
+        source_revision, "_LEGACY_SCAN_SEMAPHORE", threading.Semaphore(2)
+    )
+    store = EmptyStore()
+    sid = _session_id_hash()
+    first_wave = threading.Event()
+    third_started = threading.Event()
+    release = threading.Event()
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+    original = source_revision._stream_legacy_metadata_resolution
+
+    def blocked_stream(**kwargs):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active >= 2:
+                first_wave.set()
+            if active >= 3:
+                third_started.set()
+        try:
+            assert release.wait(timeout=5)
+            return original(**kwargs)
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(
+        source_revision, "_stream_legacy_metadata_resolution", blocked_stream
+    )
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [
+            pool.submit(
+                resolve_legacy_source_metadata,
+                store=store,
+                session_id_hash=sid,
+            )
+            for _ in range(6)
+        ]
+        assert first_wave.wait(timeout=2)
+        assert not third_started.wait(timeout=0.1)
+        release.set()
+        assert all(future.result(timeout=5) is not None for future in futures)
+    assert peak == 2
+
+
 def test_hash_only_memo_fences_legacy_and_observes_activation() -> None:
     from agent_knowledge.couchdb_source.source_revision import (
         resolve_active_source_hash,
