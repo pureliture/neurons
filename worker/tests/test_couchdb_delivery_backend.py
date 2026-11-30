@@ -21,6 +21,7 @@ from agent_knowledge.couchdb_source.couchdb_http_store import CouchDBError
 from agent_knowledge.couchdb_source.document_model import (
     SourceDocType,
     ProjectionStatus,
+    build_coverage_manifest_document,
     build_projection_state_document,
     conversation_chunk_doc_id,
     coverage_manifest_doc_id,
@@ -1354,6 +1355,21 @@ def test_current_source_hash_skip_avoids_second_legacy_session_read(monkeypatch)
     store = InMemoryCouchDBSourceStore()
     old_source_hash = sha256_hash("old-source")
     new_source_hash = sha256_hash("new-source")
+    store.put(
+        build_coverage_manifest_document(
+            session_id_hash=SESSION_ID_HASH,
+            provider=PROVIDER,
+            project=PROJECT,
+            conversation_chunk_count=1,
+            tool_evidence_bundle_count=0,
+            conversation_content_hashes=[sha256_hash("chunk")],
+            tool_evidence_coverage_hashes=[],
+        )
+    )
+    coverage = dict(store.get(coverage_manifest_doc_id(SESSION_ID_HASH)))
+    coverage.pop("_rev", None)
+    coverage["source_hash"] = new_source_hash
+    store.put(coverage)
     store.put(
         build_projection_state_document(
             session_id_hash=SESSION_ID_HASH,
