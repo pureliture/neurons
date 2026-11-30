@@ -11,6 +11,7 @@ from pathlib import Path
 from agent_knowledge import cli
 from agent_knowledge.llm_brain_core import graph_trigger_cli
 from agent_knowledge.llm_brain_core.pi_compact import correction_cli, pilot_runner
+from agent_knowledge.public_safe_util import SafeReasonCode
 
 
 def _dump(report: dict) -> str:
@@ -169,4 +170,4 @@ def test_build_pi_runtime_forwards_pod_model_auth_names(monkeypatch):
 
 def test_pi_rpc_error_uses_allowlisted_reason():
     exc = correction_cli.PiRpcError("pi rpc prompt timed out")
-    assert correction_cli._safe_reason(exc) == "failed"
+    assert correction_cli._safe_reason(exc) == SafeReasonCode.PI_RPC_TIMEOUT.value
