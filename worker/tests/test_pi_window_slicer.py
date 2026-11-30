@@ -404,3 +404,18 @@ def test_prefix_chain_uses_sha256_encoded_producer_seed() -> None:
         f"{PI_SOURCE_PREFIX_SEED}\n0\nturn\n{records[0].raw_record_sha256}"
     )
     assert attestation.prefix_digest == compute_prefix_chain(records)[0]
+
+
+def test_large_budget_keeps_each_compaction_range_as_one_window() -> None:
+    long_turn = "x" * 6000
+    records, attestation = _stream(
+        [
+            (0, long_turn, "turn", None),
+            (1, "compact", "compaction_complete", "summary"),
+            (2, long_turn, "turn", None),
+        ]
+    )
+    small = _slice(records, attestation, budget=4096)
+    large = _slice(records, attestation, budget=1_048_576)
+    assert len(small.windows) > 2
+    assert len(large.windows) == 2
