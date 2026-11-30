@@ -1001,6 +1001,8 @@ def test_uncertain_conversion_logs_exception_class_without_message(tmp_path, cap
     assert secret not in output
     assert "SENSITIVE" not in output
     assert not {"message", "body", "selector", "payload"} & conversion[0].keys()
+    assert conversion[0]["exception_site"].startswith("couchdb_delivery_backend.py:")
+    assert secret not in conversion[0]["exception_site"]
 
 
 def test_source_store_conflict_counter_logs_class_without_conflict_text(tmp_path, capsys):
