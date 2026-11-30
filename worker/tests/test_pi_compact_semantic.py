@@ -10,7 +10,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 import pytest
-from agent_knowledge.public_safe_util import OPAQUE_ID_RE
+from agent_knowledge.public_safe_util import OPAQUE_ID_RE, SafeReasonCode
 
 from agent_knowledge.llm_brain_core.pi_compact.contract import (
     candidate_tokens,
@@ -27,6 +27,7 @@ from agent_knowledge.llm_brain_core.pi_compact.extractor import (
 from agent_knowledge.llm_brain_core.pi_compact.correction_cli import (
     DEFAULT_TTL_SECONDS,
     _needs_fact_retry,
+    _safe_reason,
 )
 from agent_knowledge.llm_brain_core.pi_compact.models import (
     SourceCursor,
@@ -487,3 +488,18 @@ def test_child_env_accepts_opencode_key_from_pod(monkeypatch: pytest.MonkeyPatch
 
 def test_lease_ttl_exceeds_rpc_timeout() -> None:
     assert DEFAULT_TTL_SECONDS > _DEFAULT_TIMEOUT_SECONDS
+
+
+def test_pi_rpc_error_reason_codes_are_stage_specific() -> None:
+    assert PiRpcError("pi rpc prompt timed out").reason_code == SafeReasonCode.PI_RPC_TIMEOUT.value
+    assert (
+        PiRpcError("pi rpc prompt command failed").reason_code
+        == SafeReasonCode.PI_RPC_DECLINED.value
+    )
+    assert (
+        PiRpcError("pi rpc output $.facts must be an array").reason_code
+        == SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+    )
+    assert _safe_reason(PiRpcError("pi rpc evidence ordinal is invalid")) == (
+        SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value
+    )

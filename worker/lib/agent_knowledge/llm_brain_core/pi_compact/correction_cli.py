@@ -213,7 +213,7 @@ class PiPipelineError(RuntimeError):
 
 def _safe_reason(exc: BaseException) -> str:
     if isinstance(exc, PiRpcError):
-        return SafeReasonCode.FAILED.value
+        return str(getattr(exc, "reason_code", SafeReasonCode.FAILED.value))
     try:
         return str(extract_safe_error_diagnostics(exc).get("reason_code") or "pi_pipeline_failed")
     except Exception:
