@@ -1,4 +1,43 @@
+import hashlib
 import re
+import threading
+from collections import OrderedDict
+
+
+_REDACTION_CACHE_MAX_ENTRIES = 64
+_REDACTION_CACHE_MAX_BYTES = 8 * 1024 * 1024
+# Redaction is a pure function of the text, and one live delivery runs the same
+# 130-180KB chunk body through the public policy several times (server redaction,
+# chunk construction, identity check, stored-document build). Re-running the
+# regex set each time dominated delivery CPU, so keep a small digest-keyed memo.
+_REDACTION_CACHE: "OrderedDict[tuple[str, bytes], str]" = OrderedDict()
+_REDACTION_CACHE_BYTES = 0
+_REDACTION_CACHE_LOCK = threading.Lock()
+
+
+def _memoized_redaction(kind: str, text: str, compute) -> str:
+    global _REDACTION_CACHE_BYTES
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+    key = (kind, digest)
+    with _REDACTION_CACHE_LOCK:
+        cached = _REDACTION_CACHE.get(key)
+        if cached is not None:
+            _REDACTION_CACHE.move_to_end(key)
+            return cached
+    result = compute()
+    size = len(result)
+    if size <= _REDACTION_CACHE_MAX_BYTES // 8:
+        with _REDACTION_CACHE_LOCK:
+            if key not in _REDACTION_CACHE:
+                _REDACTION_CACHE[key] = result
+                _REDACTION_CACHE_BYTES += size
+                while (
+                    len(_REDACTION_CACHE) > _REDACTION_CACHE_MAX_ENTRIES
+                    or _REDACTION_CACHE_BYTES > _REDACTION_CACHE_MAX_BYTES
+                ):
+                    _, evicted = _REDACTION_CACHE.popitem(last=False)
+                    _REDACTION_CACHE_BYTES -= len(evicted)
+    return result
 
 
 PRIVATE_PATH_RE = re.compile(r"/Users/[^ \n\t'\"]+/\.[^/ \n\t'\"]+/private/[^ \n\t'\"]+")
@@ -68,6 +107,12 @@ def redact_text(text: str, *, private_path_patterns=None) -> str:
 
 
 def redact_text_v2(text: str, *, private_path_patterns=None) -> str:
+    if private_path_patterns is None:
+        return _memoized_redaction("v2", text, lambda: _redact_text_v2(text))
+    return _redact_text_v2(text, private_path_patterns=private_path_patterns)
+
+
+def _redact_text_v2(text: str, *, private_path_patterns=None) -> str:
     patterns = DEFAULT_PRIVATE_PATH_PATTERNS if private_path_patterns is None else private_path_patterns
     redacted = text
     for pat in patterns:
@@ -85,6 +130,14 @@ def redact_text_v2(text: str, *, private_path_patterns=None) -> str:
 
 def redact_public_ingress_text(text: str, *, private_path_patterns=None) -> str:
     """Apply the stricter public queue denylist used by rag-ingress-queue."""
+    if private_path_patterns is None:
+        return _memoized_redaction(
+            "public", text, lambda: _redact_public_ingress_text(text)
+        )
+    return _redact_public_ingress_text(text, private_path_patterns=private_path_patterns)
+
+
+def _redact_public_ingress_text(text: str, *, private_path_patterns=None) -> str:
     redacted = redact_text_v2(text, private_path_patterns=private_path_patterns)
     redacted = LOCAL_USER_PATH_RE.sub("[redacted_path]", redacted)
     redacted = LOCAL_HOME_PATH_RE.sub("[redacted_path]", redacted)
