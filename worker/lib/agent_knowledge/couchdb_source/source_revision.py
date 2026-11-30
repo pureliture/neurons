@@ -986,29 +986,29 @@ def _load_legacy_documents_impl(
     session_id_hash: str,
     progress_callback=None,
 ) -> list[dict]:
-        documents: list[dict] = []
-        for doc_type in (
-            dm.SourceDocType.TRANSCRIPT_SESSION,
-            dm.SourceDocType.CONVERSATION_CHUNK,
-            dm.SourceDocType.TOOL_EVIDENCE_BUNDLE,
-        ):
-            base = len(documents)
+    documents: list[dict] = []
+    for doc_type in (
+        dm.SourceDocType.TRANSCRIPT_SESSION,
+        dm.SourceDocType.CONVERSATION_CHUNK,
+        dm.SourceDocType.TOOL_EVIDENCE_BUNDLE,
+    ):
+        base = len(documents)
 
-            def emit_page(done: int, _total: int, *, _base: int = base) -> None:
-                _emit_progress(progress_callback, _base + int(done), 0)
+        def emit_page(done: int, _total: int, *, _base: int = base) -> None:
+            _emit_progress(progress_callback, _base + int(done), 0)
 
-            documents.extend(
-                document
-                for document in store.find_by_session(
-                    session_id_hash=session_id_hash,
-                    doc_type=doc_type,
-                    progress_callback=emit_page,
-                )
-                if not _is_immutable_source_copy(document)
+        documents.extend(
+            document
+            for document in store.find_by_session(
+                session_id_hash=session_id_hash,
+                doc_type=doc_type,
+                progress_callback=emit_page,
             )
-            _emit_progress(progress_callback, len(documents), 0)
-        documents.sort(key=lambda document: str(document.get("_id") or ""))
-        return documents
+            if not _is_immutable_source_copy(document)
+        )
+        _emit_progress(progress_callback, len(documents), 0)
+    documents.sort(key=lambda document: str(document.get("_id") or ""))
+    return documents
 
 
 # Metadata-only legacy resolution: the delivery path needs the exact source
@@ -1219,11 +1219,12 @@ def resolve_legacy_source_metadata(
         cached = memo.get_metadata(session_id_hash)
         if cached is not None:
             return cached
-    resolved = _stream_legacy_metadata_resolution(
-        store=store,
-        session_id_hash=session_id_hash,
-        progress_callback=progress_callback,
-    )
+    with _LEGACY_SCAN_SEMAPHORE:
+        resolved = _stream_legacy_metadata_resolution(
+            store=store,
+            session_id_hash=session_id_hash,
+            progress_callback=progress_callback,
+        )
     if memo is not None and (
         not fence or SourceResolutionMemo._source_change_fence(store) == fence
     ):
