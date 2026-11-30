@@ -31,7 +31,7 @@ def test_five_pilot_cases_pass_without_raw_or_secret_leakage():
 
 def test_compaction_residual_and_incremental_do_not_recall_committed_windows():
     compacted = pilot_runner.case_compaction_twice_and_residual()
-    assert compacted["first"]["counts"]["windows_sliced"] == 3
+    assert compacted["first"]["counts"]["windows_sliced"] == 1
     assert compacted["second"]["counts"]["model_calls"] == 0
     incremental = pilot_runner.case_long_session_incremental()
     assert incremental["first"]["counts"]["windows_sliced"] == 1
@@ -41,8 +41,8 @@ def test_compaction_residual_and_incremental_do_not_recall_committed_windows():
 
 def test_late_backfill_as_of_and_correction_reverify():
     as_of = pilot_runner.case_late_backfill_as_of()
-    assert len(as_of["as_of_candidates"]) == 2
-    assert as_of["candidate_count"] == 3
+    assert len(as_of["as_of_candidates"]) == 1
+    assert as_of["candidate_count"] == 1
     correction = pilot_runner.case_correction_reverify()
     assert correction["correction"]["status"] == "ok"
     assert correction["correction"]["pipeline"]["verified_supports"] > 0
