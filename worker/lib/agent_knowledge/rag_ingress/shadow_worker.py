@@ -498,22 +498,43 @@ async def run_consume(*, nats_url: str, stream: str, subject: str, durable: str,
                 log(f"worker nak(attempt={attempts}) error={type(exc).__name__}")
                 return "nak"
 
-    while max_messages is None or processed < max_messages:
+    # Keep the window full instead of draining one batch before the next fetch.
+    # A batch that waits for ``asyncio.gather`` runs at the speed of its slowest
+    # message (a cold legacy rebuild can take ~50s while most messages take
+    # seconds), so the barrier, not the pool, capped throughput.
+    inflight: set[asyncio.Task] = set()
+    while max_messages is None or processed + len(inflight) < max_messages:
         if pressure_open is not None and not pressure_open():
             log("worker paused: target pressure not OPEN")
             await asyncio.sleep(idle_timeout)
             continue
-        try:
-            remaining = fetch_batch if max_messages is None else min(fetch_batch, max_messages - processed)
-            msgs = await sub.fetch(max(remaining, 1), timeout=idle_timeout)
-        except Exception:
+        wanted = fetch_batch - len(inflight)
+        if max_messages is not None:
+            wanted = min(wanted, max_messages - processed - len(inflight))
+        if wanted > 0 and len(inflight) < concurrency:
+            try:
+                msgs = await sub.fetch(wanted, timeout=idle_timeout)
+            except Exception:
+                msgs = ()
+            for msg in msgs:
+                inflight.add(asyncio.create_task(handle_msg(msg)))
+        if not inflight:
             if max_messages is not None:
                 break
             continue  # idle fetch timeout on a long-running live loop: keep polling
-        statuses = await asyncio.gather(*(handle_msg(msg) for msg in msgs))
-        if max_messages is not None:
-            results.extend(statuses)
-        processed += sum(1 for status in statuses if status != "nak")
+        done, inflight = await asyncio.wait(
+            inflight, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in done:
+            status = task.result()
+            if status != "nak":
+                processed += 1
+            if max_messages is not None:
+                results.append(status)
+    for task in inflight:
+        task.cancel()
+    if inflight:
+        await asyncio.gather(*inflight, return_exceptions=True)
     await nc.drain()
     return {"processed": processed, "statuses": results, "store_counts": store.counts()}
 
