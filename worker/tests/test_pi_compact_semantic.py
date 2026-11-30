@@ -21,9 +21,11 @@ from agent_knowledge.llm_brain_core.pi_compact.extractor import (
     PiRpcClient,
     PiRpcError,
     _child_env,
+    _DEFAULT_TIMEOUT_SECONDS,
     extract_window,
 )
 from agent_knowledge.llm_brain_core.pi_compact.correction_cli import (
+    DEFAULT_TTL_SECONDS,
     _needs_fact_retry,
 )
 from agent_knowledge.llm_brain_core.pi_compact.models import (
@@ -481,3 +483,7 @@ def test_child_env_accepts_opencode_key_from_pod(monkeypatch: pytest.MonkeyPatch
     env = _child_env(["OPENCODE_API_KEY"])
     assert "OPENCODE_API_KEY" in env
     assert "NEURON_LEDGER_PG_DSN" not in env
+
+
+def test_lease_ttl_exceeds_rpc_timeout() -> None:
+    assert DEFAULT_TTL_SECONDS > _DEFAULT_TIMEOUT_SECONDS

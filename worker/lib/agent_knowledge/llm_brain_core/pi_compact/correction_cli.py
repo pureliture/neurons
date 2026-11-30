@@ -43,7 +43,7 @@ PI_CORRECTION_SCHEMA_VERSION = "neuron_pi_graph_fact_correction.v1"
 DEFAULT_EXTRACTOR_VERSION = "pi-window.v1"
 DEFAULT_PROMPT_VERSION = "pi-graph.v1"
 DEFAULT_BUDGET_BYTES = 1_048_576
-DEFAULT_TTL_SECONDS = 300
+DEFAULT_TTL_SECONDS = 900
 DEFAULT_OWNER = "neurons-pi-worker"
 _OK_STATUSES = frozenset({"ok", "already_running"})
 
@@ -672,6 +672,7 @@ def run_pi_window_pipeline(
                     correction_id=correction_id,
                 )
                 counts["model_calls"] += 1
+                lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
             if _needs_fact_retry(window, result):
                 raise PiPipelineError(
                     "pi extraction returned no facts for a window with candidate tokens"
