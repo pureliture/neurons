@@ -1176,6 +1176,61 @@ def test_pi_wire_new_content_activates_successor_after_ingress(tmp_path):
     assert len(successor.conversation_chunks) == 2
 
 
+def test_run_consume_surfaces_fetch_failures_without_logging_messages(tmp_path, monkeypatch):
+    from agent_knowledge.rag_ingress import shadow_worker
+
+    store = IngestStateStore(tmp_path / "ingress.sqlite")
+    logs: list[str] = []
+
+    class FakeSubscription:
+        async def fetch(self, _count, timeout):
+            del timeout
+            raise RuntimeError("sensitive transport detail")
+
+    class FakeJetStream:
+        async def stream_info(self, _stream):
+            return object()
+
+        async def pull_subscribe(self, _subject, *, durable, stream):
+            del durable, stream
+            return FakeSubscription()
+
+    class FakeNatsConnection:
+        def jetstream(self):
+            return FakeJetStream()
+
+        async def drain(self):
+            return None
+
+    async def connect(_url):
+        return FakeNatsConnection()
+
+    monkeypatch.setitem(sys.modules, "nats", SimpleNamespace(connect=connect))
+    with pytest.raises(RuntimeError, match="worker fetch failed error=RuntimeError") as raised:
+        asyncio.run(
+            shadow_worker.run_consume(
+                nats_url="nats://fake",
+                stream="RAG_INGRESS_SHADOW",
+                subject="rag.shadow.>",
+                durable="shadow-fetch-error-test",
+                store=store,
+                backend=None,
+                deliver=False,
+                max_messages=1,
+                idle_timeout=0.01,
+                fetch_batch=1,
+                concurrency=1,
+                log=logs.append,
+            )
+        )
+    assert "sensitive transport detail" not in str(raised.value)
+    assert logs == [
+        "worker consume loop started stream=RAG_INGRESS_SHADOW "
+        "durable=shadow-fetch-error-test concurrency=1 fetch_batch=1",
+        "worker fetch failed error=RuntimeError",
+    ]
+
+
 def test_run_consume_never_fetches_more_than_it_can_start(tmp_path, monkeypatch):
     """A batch wider than the worker pool waits past ack_wait and is redelivered.
 
