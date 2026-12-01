@@ -311,6 +311,39 @@ def _is_active_chunk_duplicate(
     return True
 
 
+def _chunk_document_locator_for_payload_identity(
+    payload: Mapping[str, Any],
+) -> tuple[str, str] | None:
+    """Return the deterministic chunk lookup key without redacting/building its body.
+
+    The ingress payload stores the stable session/chunk identifiers in metadata.
+    A natural-key miss needs only these identifiers to prove that no raw chunk
+    exists; the full redaction, body hash, and document construction remain in
+    ``submit`` before any write. This avoids repeating large-body CPU work on the
+    common new-chunk path while keeping exact-document verification on hits.
+    """
+
+    package = payload.get("payload")
+    source = payload.get("source")
+    document = package.get("document") if isinstance(package, Mapping) else None
+    metadata = document.get("metadata") if isinstance(document, Mapping) else None
+    if not (
+        isinstance(package, Mapping)
+        and isinstance(source, Mapping)
+        and isinstance(document, Mapping)
+        and isinstance(metadata, Mapping)
+    ):
+        return None
+    session_id_hash = str(metadata.get("session_id_hash") or "")
+    chunk_id = str(metadata.get("chunk_id") or "")
+    if not session_id_hash or not chunk_id:
+        return None
+    try:
+        return session_id_hash, conversation_chunk_doc_id(session_id_hash, chunk_id)
+    except _PAYLOAD_PREPARATION_ERRORS:
+        return None
+
+
 def _chunk_document_for_payload_identity(payload: Mapping[str, Any]) -> dict | None:
     """Build the exact authoritative chunk identity for a stored delivery payload.
 
@@ -1135,6 +1168,22 @@ class CouchDBDeliveryBackend:
                 dataset_ref=f"couchdb:{getattr(self._store, 'db', 'couchdb')}",
                 document_ref=expected["_id"], run="raw_source_stored", status="succeeded",
             )
+        locator = _chunk_document_locator_for_payload_identity(payload)
+        prefetched_chunk = None
+        if locator is not None:
+            session_id_hash, chunk_doc_id = locator
+            pointer = self._store.get(
+                active_source_revision_pointer_doc_id(session_id_hash)
+            )
+            if pointer is None:
+                # Most ingress payloads are first deliveries. For an unpinned
+                # session, an absent deterministic chunk id proves the natural
+                # key is not already stored; do not redact/hash/build the whole
+                # body just to confirm that miss. Hits still take the original
+                # exact-document validation path below.
+                prefetched_chunk = self._store.get(chunk_doc_id)
+                if prefetched_chunk is None:
+                    return None
         expected_chunk = _chunk_document_for_payload_identity(payload)
         if expected_chunk is None:
             return None
@@ -1188,7 +1237,9 @@ class CouchDBDeliveryBackend:
                     run="active_pointer_member_missing",
                 )
         else:
-            existing_chunk = self._store.get(chunk_doc_id)
+            existing_chunk = prefetched_chunk
+            if existing_chunk is None:
+                existing_chunk = self._store.get(chunk_doc_id)
             if existing_chunk is None:
                 return None
             if not _chunk_documents_match(existing_chunk, expected_chunk):

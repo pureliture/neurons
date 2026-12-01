@@ -445,17 +445,48 @@ def test_distinct_chunk_dirties_projection_changes_source_hash_and_is_reselected
     assert [row["session_id_hash"] for row in selected] == [SESSION_ID_HASH]
 
 
-def test_find_by_natural_key_returns_none_for_missing_chunk(tmp_path):
-    """CouchDB에 chunk 문서가 없으면 find_by_natural_key는 None을 반환한다."""
+def test_find_by_natural_key_returns_none_for_missing_chunk(tmp_path, monkeypatch):
+    """A missing legacy chunk must be rejected before rebuilding its body."""
     state_db = _state_db(tmp_path)
     payload = _payload()
     _seed(state_db, payload)
     store = InMemoryCouchDBSourceStore()
     backend = _backend(state_db, store)
 
+    from agent_knowledge.rag_ingress import couchdb_delivery_backend as delivery_module
+
+    def unexpected_chunk_build(_payload):
+        pytest.fail("missing legacy chunk should not build an expected document")
+
+    monkeypatch.setattr(
+        delivery_module, "_chunk_document_for_payload_identity", unexpected_chunk_build
+    )
     result = backend.find_by_natural_key("idem_key_1", payload["contentHash"])
-    # chunk 문서가 아직 없으므로 None
     assert result is None
+
+
+def test_submit_builds_one_chunk_document_for_new_legacy_delivery(tmp_path, monkeypatch):
+    state_db = _state_db(tmp_path)
+    payload = _payload()
+    _seed(state_db, payload)
+    store = InMemoryCouchDBSourceStore()
+    backend = _backend(state_db, store)
+
+    from agent_knowledge.rag_ingress import couchdb_delivery_backend as delivery_module
+
+    original = delivery_module.build_conversation_chunk_document
+    builds = 0
+
+    def counted_build(**kwargs):
+        nonlocal builds
+        builds += 1
+        return original(**kwargs)
+
+    monkeypatch.setattr(delivery_module, "build_conversation_chunk_document", counted_build)
+    evidence = backend.submit(_job_view(state_db, "idem_key_1"))
+
+    assert evidence.status == "succeeded"
+    assert builds == 1
 
 
 def test_find_by_natural_key_returns_evidence_after_submit(tmp_path):
