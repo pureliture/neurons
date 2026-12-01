@@ -453,6 +453,10 @@ async def run_consume(*, nats_url: str, stream: str, subject: str, durable: str,
     lease_owner_base = lease_owner or _new_lease_owner()
     handler_sequence = count(1)
     semaphore = asyncio.Semaphore(concurrency)
+    log(
+        f"worker consume loop started stream={stream} durable={durable} "
+        f"concurrency={concurrency} fetch_batch={fetch_batch}"
+    )
 
     async def handle_msg(msg) -> str:
         async with semaphore:
@@ -514,8 +518,14 @@ async def run_consume(*, nats_url: str, stream: str, subject: str, durable: str,
         if wanted > 0 and len(inflight) < concurrency:
             try:
                 msgs = await sub.fetch(wanted, timeout=idle_timeout)
-            except Exception:
+            except TimeoutError:
+                # An idle pull fetch is normal; permanent fetch failures are not.
                 msgs = ()
+            except Exception as exc:
+                log(f"worker fetch failed error={type(exc).__name__}")
+                raise RuntimeError(
+                    f"worker fetch failed error={type(exc).__name__}"
+                ) from None
             for msg in msgs:
                 inflight.add(asyncio.create_task(handle_msg(msg)))
         if not inflight:
