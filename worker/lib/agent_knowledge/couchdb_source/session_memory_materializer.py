@@ -206,7 +206,7 @@ _COVERAGE_TOKEN_FIELDS = (
 # thousands of chunks. Rebuilding the whole-session coverage aggregate per
 # message is O(n) CouchDB document reads per delivery. One verified aggregate per
 # session lets each subsequent delivery apply its own appended chunk instead.
-_COVERAGE_AGGREGATE_MAX_ENTRIES = 16
+_COVERAGE_AGGREGATE_MAX_ENTRIES = 32
 _COVERAGE_AGGREGATE_TTL_SECONDS = 1800.0
 
 

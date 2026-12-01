@@ -759,6 +759,26 @@ def test_incremental_coverage_applies_one_appended_chunk_without_rescan(monkeypa
     assert full["source_hash"] == delta["source_hash"]
 
 
+def test_coverage_aggregate_cache_retains_thirty_two_sessions(monkeypatch) -> None:
+    from agent_knowledge.couchdb_source import session_memory_materializer as smm
+
+    monkeypatch.setattr(
+        smm, "_COVERAGE_AGGREGATES", type(smm._COVERAGE_AGGREGATES)()
+    )
+    for index in range(33):
+        smm._remember_coverage_aggregate(
+            session_id_hash=f"cache-session-{index}",
+            manifest_rev="1-revision",
+            chunks=(),
+            bundles=(),
+        )
+
+    assert len(smm._COVERAGE_AGGREGATES) == 32
+    assert "cache-session-0" not in smm._COVERAGE_AGGREGATES
+    assert "cache-session-1" in smm._COVERAGE_AGGREGATES
+    assert "cache-session-32" in smm._COVERAGE_AGGREGATES
+
+
 def test_incremental_coverage_falls_back_when_another_writer_moved_the_manifest() -> None:
     from agent_knowledge.couchdb_source import session_memory_materializer as smm
 
