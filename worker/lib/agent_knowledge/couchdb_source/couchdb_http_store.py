@@ -58,6 +58,7 @@ from ..transport_contract import ProxyResponse
 from .document_model import (
     SourceDocType,
     assert_hash_like,
+    sha256_hash,
 )
 from .source_store import (
     IMMUTABLE_SOURCE_REVISION_DOC_TYPES,
@@ -385,6 +386,70 @@ class CouchDBHttpSourceStore:
                 result[key] = document if isinstance(document, dict) else None
         for doc_id in unique:
             result.setdefault(doc_id, None)
+        return result
+
+    def get_db_identity(self) -> dict[str, object]:
+        """Return CouchDB database identity and update watermark without raw URL/secrets."""
+
+        status, payload = self._request("GET", f"/{self.db}")
+        if status != 200 or not isinstance(payload, dict) or "db_name" not in payload:
+            raise CouchDBError(
+                "database identity read failed",
+                status_code=status if status != 200 else None,
+            )
+        return {
+            "db_name": str(payload.get("db_name") or self.db),
+            "instance_start_time": str(payload.get("instance_start_time") or ""),
+            "update_seq": str(payload.get("update_seq") or ""),
+            "doc_count": int(payload.get("doc_count") or 0),
+            "url_fingerprint": sha256_hash(self.base_url),
+        }
+
+    def get_many_status(
+        self,
+        doc_ids: Sequence[str],
+        *,
+        page_size: int = 100,
+        max_response_bytes: int | None = 2 * 1024 * 1024,
+    ) -> dict[str, dict[str, object]]:
+        """Read present/missing/deleted(tombstone) status via bounded ``_all_docs``."""
+
+        unique = list(dict.fromkeys(str(doc_id) for doc_id in doc_ids if str(doc_id)))
+        if not unique:
+            return {}
+        effective_page = max(1, int(page_size))
+        result: dict[str, dict[str, object]] = {}
+        for start in range(0, len(unique), effective_page):
+            page = unique[start : start + effective_page]
+            status, payload = self._request(
+                "POST",
+                f"/{self.db}/_all_docs?include_docs=false",
+                json_body={"keys": page},
+                max_response_bytes=max_response_bytes,
+            )
+            if status != 200:
+                raise CouchDBError(
+                    f"POST _all_docs status check failed: HTTP {status}",
+                    status_code=status,
+                )
+            for row in payload.get("rows") or []:
+                if not isinstance(row, dict):
+                    continue
+                key = str(row.get("key") or "")
+                if not key:
+                    continue
+                if row.get("error") == "not_found":
+                    result[key] = {"status": "missing", "rev": ""}
+                    continue
+                value = row.get("value") if isinstance(row.get("value"), dict) else {}
+                if value.get("deleted"):
+                    result[key] = {"status": "deleted", "rev": str(value.get("rev") or "")}
+                elif row.get("id") == key:
+                    result[key] = {"status": "present", "rev": str(value.get("rev") or "")}
+                else:
+                    result[key] = {"status": "missing", "rev": ""}
+        for doc_id in unique:
+            result.setdefault(doc_id, {"status": "missing", "rev": ""})
         return result
 
     def get_bounded(self, doc_id: str, *, max_response_bytes: int) -> dict | None:
@@ -1435,6 +1500,28 @@ class CouchDBHttpSourceStore:
         if status == 404:
             return False
         raise CouchDBError(f"DELETE {doc_id} failed: HTTP {status}", status_code=status)
+
+    def delete_if_revision(self, doc_id: str, *, expected_rev: str) -> bool:
+        """Conditionally delete only when current ``_rev`` equals ``expected_rev``."""
+
+        if not isinstance(expected_rev, str) or not expected_rev:
+            raise SourceStoreConflict("conditional delete requires expected_rev")
+        existing = self.get(doc_id)
+        if existing is None:
+            return False
+        if str(existing.get("_rev") or "") != expected_rev:
+            raise SourceStoreConflict("conditional delete revision changed")
+        _require_active_source_revision_allows_delete(store=self, document=existing)
+        status, _ = self._request(
+            "DELETE", f"{self._doc_path(doc_id)}?rev={quote(expected_rev, safe='')}"
+        )
+        if status in (200, 202):
+            return True
+        if status == 409:
+            raise SourceStoreConflict("conditional delete revision changed")
+        if status == 404:
+            return False
+        raise CouchDBError(f"conditional DELETE {doc_id} failed: HTTP {status}", status_code=status)
 
 
 __all__ = ["CouchDBHttpSourceStore", "CouchDBError"]

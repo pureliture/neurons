@@ -23,7 +23,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol, runtime_checkable
@@ -36,6 +36,7 @@ from .document_model import (
     assert_hash_like,
     assert_no_secret_like_metadata,
     assert_source_text_clean,
+    sha256_hash,
 )
 
 
@@ -283,6 +284,18 @@ class CouchDBSourceStore(Protocol):
     ) -> Iterator[dict]: ...
 
     def delete(self, doc_id: str) -> bool: ...
+
+    def delete_if_revision(self, doc_id: str, *, expected_rev: str) -> bool: ...
+
+    def get_db_identity(self) -> dict[str, object]: ...
+
+    def get_many_status(
+        self,
+        doc_ids: Sequence[str],
+        *,
+        page_size: int = 100,
+        max_response_bytes: int | None = 2 * 1024 * 1024,
+    ) -> dict[str, dict[str, object]]: ...
 
     def read_change_sequence(self) -> str: ...
 
@@ -650,10 +663,20 @@ def merge_transcript_session_documents(
 class InMemoryCouchDBSourceStore:
     """In-memory :class:`CouchDBSourceStore` for tests and dry runs."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        db_name: str = "transcript_source",
+        instance_start_time: str = "in-memory-0",
+        base_url: str = "",
+    ) -> None:
         self._docs: dict[str, dict] = {}
         self._change_seq = 0
         self._changes_log: list[tuple[int, str, bool]] = []
+        self._db_name = str(db_name)
+        self._instance_start_time = str(instance_start_time)
+        self._base_url = str(base_url).rstrip("/")
+        self._deleted_revs: dict[str, str] = {}
 
     def _note_change(self, doc_id: str, *, deleted: bool = False) -> None:
         self._change_seq += 1
@@ -733,6 +756,7 @@ class InMemoryCouchDBSourceStore:
         stored["payload_hash"] = incoming_hash
         stored["envelope_fingerprint"] = incoming_fingerprint
         self._docs[doc_id] = stored
+        self._deleted_revs.pop(doc_id, None)
         self._note_change(doc_id)
         return StoredRevision(doc_id=doc_id, rev=rev, outcome=outcome)
 
@@ -779,6 +803,7 @@ class InMemoryCouchDBSourceStore:
         stored["payload_hash"] = incoming_hash
         stored["envelope_fingerprint"] = incoming_fingerprint
         self._docs[doc_id] = stored
+        self._deleted_revs.pop(doc_id, None)
         self._note_change(doc_id)
         return StoredRevision(doc_id=doc_id, rev=rev, outcome="accepted")
 
@@ -852,6 +877,7 @@ class InMemoryCouchDBSourceStore:
         stored["payload_hash"] = incoming_hash
         stored["envelope_fingerprint"] = incoming_fingerprint
         self._docs[doc_id] = stored
+        self._deleted_revs.pop(doc_id, None)
         self._note_change(doc_id)
         return StoredRevision(
             doc_id=doc_id,
@@ -1027,9 +1053,63 @@ class InMemoryCouchDBSourceStore:
         if existing is None:
             return False
         _require_active_source_revision_allows_delete(store=self, document=existing)
+        prev_rev = str(existing.get("_rev") or "1-0")
+        rev_num = int(prev_rev.split("-", 1)[0]) + 1 if prev_rev.split("-", 1)[0].isdigit() else 2
         self._docs.pop(doc_id)
+        self._deleted_revs[doc_id] = f"{rev_num}-deleted"
         self._note_change(doc_id, deleted=True)
         return True
+
+    def delete_if_revision(self, doc_id: str, *, expected_rev: str) -> bool:
+        """Delete only when the stored revision still matches ``expected_rev``."""
+
+        if not isinstance(expected_rev, str) or not expected_rev:
+            raise SourceStoreConflict("conditional delete requires expected_rev")
+        existing = self._docs.get(doc_id)
+        if existing is None:
+            return False
+        if str(existing.get("_rev") or "") != expected_rev:
+            raise SourceStoreConflict("conditional delete revision changed")
+        _require_active_source_revision_allows_delete(store=self, document=existing)
+        prev_rev = str(existing.get("_rev") or "1-0")
+        rev_num = int(prev_rev.split("-", 1)[0]) + 1 if prev_rev.split("-", 1)[0].isdigit() else 2
+        self._docs.pop(doc_id)
+        self._deleted_revs[doc_id] = f"{rev_num}-deleted"
+        self._note_change(doc_id, deleted=True)
+        return True
+
+    def get_db_identity(self) -> dict[str, object]:
+        """Return safe database identity metadata without secrets or raw URLs."""
+
+        return {
+            "db_name": self._db_name,
+            "instance_start_time": self._instance_start_time,
+            "update_seq": str(self._change_seq),
+            "doc_count": len(self._docs),
+            "url_fingerprint": sha256_hash(self._base_url or "in-memory"),
+        }
+
+    def get_many_status(
+        self,
+        doc_ids: Sequence[str],
+        *,
+        page_size: int = 100,
+        max_response_bytes: int | None = 2 * 1024 * 1024,
+    ) -> dict[str, dict[str, object]]:
+        """Return present/missing/deleted(tombstone) status for exact document keys."""
+
+        del page_size, max_response_bytes
+        unique = list(dict.fromkeys(str(doc_id) for doc_id in doc_ids if str(doc_id)))
+        result: dict[str, dict[str, object]] = {}
+        for doc_id in unique:
+            existing = self._docs.get(doc_id)
+            if existing is not None:
+                result[doc_id] = {"status": "present", "rev": str(existing.get("_rev") or "")}
+            elif doc_id in self._deleted_revs:
+                result[doc_id] = {"status": "deleted", "rev": self._deleted_revs[doc_id]}
+            else:
+                result[doc_id] = {"status": "missing", "rev": ""}
+        return result
 
     def all_docs(self) -> list[dict]:
         return [copy.deepcopy(doc) for doc in self._docs.values()]

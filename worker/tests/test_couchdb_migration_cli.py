@@ -207,7 +207,7 @@ def test_reconcile_fixes_stale_coverage_count(tmp_path):
         conversation_content_hashes=hashes[:1], tool_evidence_coverage_hashes=[],
         project_authority={"project": "neurons", "ambiguous": False, "eligible_for_retirement": True}))
 
-    report = reconcile_coverage(store)
+    report = reconcile_coverage(store, session_id_hashes=[sid])
     assert report["reconciled"] == 1
     cov = store.get(dm.coverage_manifest_doc_id(sid))
     assert cov["conversation_chunk_count"] == 3  # now matches actual stored chunks
