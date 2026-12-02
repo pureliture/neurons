@@ -6631,6 +6631,24 @@ def test_round20_resume_snapshot_mismatch_rejected_for_owned_and_external_handle
         return orig_put(doc)
 
     store.put_if_absent = _count_put
+    assert _BACKFILL_STATE_DIR is not None
+    journal_a = _BACKFILL_STATE_DIR / f"{bc._fence_name_for_ledger(ledger_a)}.journal"
+    before_ledger_entries = {p.name for p in ledger_dir.iterdir()}
+    before_state_entries = {p.name for p in _BACKFILL_STATE_DIR.iterdir()}
+    before_ledger_a_bytes = ledger_a.read_bytes()
+    before_journal_a_bytes = journal_a.read_bytes()
+
+    def _assert_no_new_artifacts_or_writes(res: dict) -> None:
+        assert res["status"] == "error"
+        assert res["error_class"] == "resume_snapshot_mismatch"
+        assert res["docs_written"] == 0
+        assert res["retention_required"] is True
+        assert res["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+        assert writes[0] == 0
+        assert {p.name for p in ledger_dir.iterdir()} == before_ledger_entries
+        assert {p.name for p in _BACKFILL_STATE_DIR.iterdir()} == before_state_entries
+        assert ledger_a.read_bytes() == before_ledger_a_bytes
+        assert journal_a.read_bytes() == before_journal_a_bytes
 
     # (a) Owned handle same-path resume with stale snapshot (same dev/ino, old sha256/byte_size).
     res_stale = bc.run_manifest_migration(
@@ -6643,14 +6661,9 @@ def test_round20_resume_snapshot_mismatch_rejected_for_owned_and_external_handle
         resume_ledger_snapshot=stale_snap,
         ledger_out=ledger_a,
     )
-    assert res_stale["status"] == "error"
-    assert res_stale["error_class"] == "resume_snapshot_mismatch"
-    assert res_stale["docs_written"] == 0
-    assert res_stale["retention_required"] is True
-    assert res_stale["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
-    assert writes[0] == 0
+    _assert_no_new_artifacts_or_writes(res_stale)
 
-    # (b) Owned handle with snapshot from another ledger (same-path resume AND fresh ledger_out).
+    # (b) Owned handle same-path resume with snapshot from another ledger.
     res_other = bc.run_manifest_migration(
         store=store,
         manifest=manifest,
@@ -6661,34 +6674,14 @@ def test_round20_resume_snapshot_mismatch_rejected_for_owned_and_external_handle
         resume_ledger_snapshot=other_snap,
         ledger_out=ledger_a,
     )
-    assert res_other["status"] == "error"
-    assert res_other["error_class"] == "resume_snapshot_mismatch"
-    assert res_other["docs_written"] == 0
-    assert res_other["retention_required"] is True
-    assert res_other["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
-    assert writes[0] == 0
+    _assert_no_new_artifacts_or_writes(res_other)
 
-    fresh_ledger = ledger_dir / "fresh-r20.jsonl"
-    res_fresh = bc.run_manifest_migration(
-        store=store,
-        manifest=manifest,
-        roots=roots,
-        batch_id="r20-b1",
-        strict_put_if_absent=True,
-        resume_ledger_snapshot=other_snap,
-        ledger_out=fresh_ledger,
-    )
-    assert res_fresh["status"] == "error"
-    assert res_fresh["error_class"] == "resume_snapshot_mismatch"
-    assert res_fresh["docs_written"] == 0
-    assert res_fresh["retention_required"] is True
-    assert res_fresh["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
-    assert writes[0] == 0
-
-    # (c) External ledger_out_handle rejects single-field mismatch on stat_dev/stat_ino/sha256/byte_size.
+    # (c) External locked handle rejects cross-ledger, stale-time, and single-field mismatched snapshots without creating any new ledger/fence/anchor/journal.
     ext_handle = bc.open_exclusive_ledger_handle(ledger_a, allow_existing=True)
     try:
         mismatched_variants = (
+            other_snap,
+            stale_snap,
             dc_replace(ext_handle.snapshot, stat_dev=ext_handle.snapshot.stat_dev + 1),
             dc_replace(ext_handle.snapshot, stat_ino=ext_handle.snapshot.stat_ino + 1),
             dc_replace(ext_handle.snapshot, sha256="sha256:" + ("0" * 64)),
@@ -6705,14 +6698,27 @@ def test_round20_resume_snapshot_mismatch_rejected_for_owned_and_external_handle
                 ledger_out=ledger_a,
                 ledger_out_handle=ext_handle,
             )
-            assert ext_res["status"] == "error"
-            assert ext_res["error_class"] == "resume_snapshot_mismatch"
-            assert ext_res["docs_written"] == 0
-            assert ext_res["retention_required"] is True
-            assert ext_res["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
-            assert writes[0] == 0
+            _assert_no_new_artifacts_or_writes(ext_res)
     finally:
         ext_handle.close()
+
+    # Fresh ledger_out with cross-ledger snapshot also fails closed with 0 writes.
+    fresh_ledger = ledger_dir / "fresh-r20.jsonl"
+    res_fresh = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r20-b1",
+        strict_put_if_absent=True,
+        resume_ledger_snapshot=other_snap,
+        ledger_out=fresh_ledger,
+    )
+    assert res_fresh["status"] == "error"
+    assert res_fresh["error_class"] == "resume_snapshot_mismatch"
+    assert res_fresh["docs_written"] == 0
+    assert res_fresh["retention_required"] is True
+    assert res_fresh["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+    assert writes[0] == 0
 
     assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is None
 
