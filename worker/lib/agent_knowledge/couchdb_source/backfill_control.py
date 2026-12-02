@@ -2755,7 +2755,23 @@ def _plan_item_for_manifest_entry(
         else:
             with tempfile.TemporaryDirectory() as tmp_dir:
                 os.chmod(tmp_dir, 0o700)
-                tmp_path = Path(tmp_dir) / f"verified{verified.suffix}"
+                tmp_root = Path(tmp_dir)
+                parts = list(verified.canonical_path.parts)
+                if entry.provider == "antigravity" and ".system_generated" in parts:
+                    marker = parts.index(".system_generated")
+                    if marker > 0:
+                        tmp_path = (
+                            tmp_root
+                            / parts[marker - 1]
+                            / ".system_generated"
+                            / "logs"
+                            / f"verified{verified.suffix}"
+                        )
+                    else:
+                        tmp_path = tmp_root / f"verified{verified.suffix}"
+                else:
+                    tmp_path = tmp_root / f"verified{verified.suffix}"
+                tmp_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 try:
                     os.fchmod(fd, 0o600)
