@@ -1258,8 +1258,8 @@ class CouchDBHttpSourceStore:
                     len(self._session_scan_cache) > SESSION_SCAN_CACHE_MAX_ENTRIES
                     or self._session_scan_cache_bytes > SESSION_SCAN_CACHE_MAX_BYTES
                 ):
-                    _, evicted, evicted_bytes = self._session_scan_cache.popitem(last=False)
-                    self._session_scan_cache_bytes -= evicted_bytes
+                    _, evicted_entry = self._session_scan_cache.popitem(last=False)
+                    self._session_scan_cache_bytes -= evicted_entry[2]
         return docs
 
     def find_by_session(

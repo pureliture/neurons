@@ -1520,6 +1520,29 @@ def test_find_by_session_total_byte_budget_fails_closed(monkeypatch):
     assert store._session_scan_cache == {}
 
 
+def test_find_by_session_cache_entry_budget_evicts_oldest(monkeypatch):
+    first = _session_doc()
+    second_sid = "sha256:" + "9" * 64
+    second = dm.build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=second_sid,
+            provider="codex",
+            project="neurons",
+            started_at="2026-06-17T01:00:00Z",
+        )
+    )
+    transport = _SessionScanTransport([first, second])
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984", db="transcript_source", transport=transport
+    )
+    monkeypatch.setattr(couchdb_http_store, "SESSION_SCAN_CACHE_MAX_ENTRIES", 1)
+
+    assert store.find_by_session(session_id_hash=_sid()) == [first]
+    assert store.find_by_session(session_id_hash=second_sid) == [second]
+    assert len(store._session_scan_cache) == 1
+    assert store._session_scan_cache_bytes >= 0
+
+
 def test_find_by_session_cache_byte_budget_disables_unbounded_reuse(monkeypatch):
     doc = _session_doc()
     transport = _SessionScanTransport([doc])

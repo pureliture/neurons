@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -40,6 +41,9 @@ from .backfill_control import (
     _is_same_safe_ledger_path,
     _resolve_safe_canonical_ledger_path,
     _retained_artifacts_for_ledger,
+    build_manifest_entries_from_paths,
+    build_target_manifest_payload,
+    compute_file_sha256,
     inspect_rollback_ledger_counts,
     load_session_id_hashes,
     load_target_manifest,
@@ -150,6 +154,10 @@ def enumerate_provider_files(
     if provider == "grok":
         # Session SoT is updates.jsonl per session directory (see Grok 17-sessions.md).
         return sorted(p for p in root.glob("**/updates.jsonl") if p.is_file() and not p.is_symlink())
+    if provider == "codex":
+        files = [p for p in root.glob("**/*.jsonl") if p.is_file() and not p.is_symlink()]
+        files += [p for p in root.glob("**/*.jsonl.zst") if p.is_file() and not p.is_symlink()]
+        return sorted(files)
     return sorted(p for p in root.glob("**/*.jsonl") if p.is_file() and not p.is_symlink())
 
 
@@ -226,6 +234,14 @@ def _iter_jsonl_bytes(raw_bytes: bytes, max_lines: int):
 
 
 def _iter_jsonl(path: Path, max_lines: int):
+    if path.name.lower().endswith(".jsonl.zst"):
+        from ..session_memory.transcript_parsers.providers.codex import iter_codex_records
+
+        try:
+            yield from itertools.islice(iter_codex_records(path), max_lines)
+        except (OSError, ValueError):
+            return
+        return
     try:
         with path.open(encoding="utf-8") as handle:
             for i, line in enumerate(handle):
@@ -1085,6 +1101,10 @@ def main(argv: list[str] | None = None) -> int:
         help="one Codex corrective current-source import; requires --dry-run and a private admission manifest",
     )
     parser.add_argument("--target-manifest", default="", help="Path to transcript_backfill_target_manifest.v1 JSON")
+    parser.add_argument("--build-target-manifest", default="", help="Write a pinned target manifest for exactly one --provider and exit")
+    parser.add_argument("--manifest-root-alias", default="", help="Root alias recorded in --build-target-manifest entries")
+    parser.add_argument("--manifest-source-suffix", action="append", default=None, help="Only include source files whose name ends with this suffix (repeatable)")
+    parser.add_argument("--wave", default="wave_custom", help="Wave label recorded in --build-target-manifest")
     parser.add_argument("--batch-id", default="", help="Explicit batch identifier bound to live v2 approval")
     parser.add_argument("--offset", type=int, default=None, help="Zero-based offset into ordered manifest entries")
     parser.add_argument("--batch-size", type=int, default=None, help="Maximum manifest entries to select from offset")
@@ -1308,6 +1328,94 @@ def main(argv: list[str] | None = None) -> int:
 
     roots = default_source_roots()
     roots.update(roots_override)
+
+    if args.build_target_manifest:
+        if len(requested_providers) != 1:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "build_manifest_requires_single_provider",
+                "dry_run": True,
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        provider = requested_providers[0]
+        root = roots.get(provider)
+        if root is None or not Path(root).is_dir():
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "manifest_source_root_missing",
+                "dry_run": True,
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        root_path = Path(root)
+        root_alias = args.manifest_root_alias or f"{provider}_root"
+        source_paths = enumerate_provider_files(provider, root_path)
+        if args.manifest_source_suffix:
+            suffixes = tuple(
+                suffix.lower() for suffix in args.manifest_source_suffix if suffix
+            )
+            source_paths = [
+                path
+                for path in source_paths
+                if any(path.name.lower().endswith(suffix) for suffix in suffixes)
+            ]
+        entries, excluded_count, excluded_reasons = build_manifest_entries_from_paths(
+            provider=provider,
+            root=root_path,
+            paths=source_paths,
+            root_alias=root_alias,
+            locator_builder=build_source_locator,
+        )
+        if not entries:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "manifest_has_no_valid_entries",
+                "dry_run": True,
+                "mutation_performed": False,
+                "network_used": False,
+                "excluded_file_count": excluded_count,
+                "excluded_reason_counts": excluded_reasons,
+            }, sort_keys=True))
+            return 1
+        payload = build_target_manifest_payload(
+            provider=provider,
+            wave=args.wave,
+            root_aliases=[root_alias],
+            entries=entries,
+            excluded_file_count=excluded_count,
+            excluded_reason_counts=excluded_reasons,
+        )
+        output_path = Path(args.build_target_manifest)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(
+            output_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True, indent=2)
+            handle.write("\n")
+        os.chmod(output_path, 0o600)
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "ok",
+            "provider": provider,
+            "files_found": len(source_paths),
+            "entries": len(entries),
+            "excluded_file_count": excluded_count,
+            "excluded_reason_counts": excluded_reasons,
+            "manifest_sha256": payload["manifest_sha256"],
+            "local_manifest_written": True,
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 0
 
     if (
         (args.max_errors is not None and args.max_errors < 0)

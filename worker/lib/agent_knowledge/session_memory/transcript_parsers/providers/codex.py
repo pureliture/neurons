@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+import zstandard
 
 from ....redaction import redact_text_v2
 from ...transcript_model import (
@@ -31,6 +33,103 @@ from ..evidence import _build_evidence_records, _extract_output_text
 
 
 _ADMITTED_CODEX_LOCATOR_FIELDS = frozenset({"provider", "runtime_handle", "locator_hash"})
+
+# Bounded streaming limits for historical Codex ``.jsonl.zst`` sources.  The
+# Stage 0 profile observed 4,977,000 compressed bytes / 11,195,548 decompressed
+# bytes / 4,875,993 line bytes / 6,238 records / 13.02x ratio.  These are
+# guardrails, not proof that a file is safe; any breach is fail-closed.
+CODEX_ZST_MAX_COMPRESSED_BYTES = 8 * 1024 * 1024
+CODEX_ZST_MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024
+CODEX_ZST_MAX_LINE_BYTES = 6 * 1024 * 1024
+CODEX_ZST_MAX_RECORD_COUNT = 8_000
+CODEX_ZST_MAX_COMPRESSION_RATIO = 32.0
+CODEX_ZST_RATIO_FLOOR_BYTES = 64 * 1024
+CODEX_ZST_READ_CHUNK_BYTES = 1024 * 1024
+
+
+def is_codex_zstd_path(path: Path | str) -> bool:
+    """Return True only for the Codex compressed transcript suffix."""
+
+    return Path(path).name.lower().endswith(".jsonl.zst")
+
+
+def _iter_codex_zstd_records(path: Path) -> Iterator[dict]:
+    """Yield JSONL records from one Codex ``.jsonl.zst`` file with hard bounds.
+
+    This reader deliberately does not create a decompressed temporary file and
+    never buffers the whole transcript.  Corrupt frames, oversize lines,
+    excessive record counts, and compression bombs all fail closed with a
+    ``source_parse_failed`` ValueError.
+    """
+
+    try:
+        compressed_size = path.stat().st_size
+    except OSError as exc:
+        raise ValueError("source_parse_failed: source_unavailable") from exc
+    if compressed_size > CODEX_ZST_MAX_COMPRESSED_BYTES:
+        raise ValueError("source_parse_failed: compressed_size_exceeded")
+
+    ratio_floor = max(compressed_size, CODEX_ZST_RATIO_FLOOR_BYTES)
+    decompressed_bytes = 0
+    record_count = 0
+    pending = b""
+
+    def decode_line(raw_line: bytes) -> dict:
+        nonlocal record_count
+        if len(raw_line) > CODEX_ZST_MAX_LINE_BYTES:
+            raise ValueError("source_parse_failed: line_size_exceeded")
+        line = raw_line.strip()
+        if not line:
+            return {}
+        record_count += 1
+        if record_count > CODEX_ZST_MAX_RECORD_COUNT:
+            raise ValueError("source_parse_failed: record_count_exceeded")
+        try:
+            record = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError("source_parse_failed: invalid_jsonl") from exc
+        if not isinstance(record, dict):
+            raise ValueError("source_parse_failed: non_object_record")
+        return record
+
+    try:
+        with path.open("rb") as handle:
+            decompressor = zstandard.ZstdDecompressor()
+            with decompressor.stream_reader(
+                handle, read_across_frames=True, closefd=False
+            ) as reader:
+                while chunk := reader.read(CODEX_ZST_READ_CHUNK_BYTES):
+                    decompressed_bytes += len(chunk)
+                    if decompressed_bytes > CODEX_ZST_MAX_DECOMPRESSED_BYTES:
+                        raise ValueError("source_parse_failed: decompressed_size_exceeded")
+                    if decompressed_bytes > ratio_floor * CODEX_ZST_MAX_COMPRESSION_RATIO:
+                        raise ValueError("source_parse_failed: compression_ratio_exceeded")
+                    pending += chunk
+                    if len(pending) > CODEX_ZST_MAX_LINE_BYTES and b"\n" not in pending:
+                        raise ValueError("source_parse_failed: line_size_exceeded")
+                    while (newline := pending.find(b"\n")) >= 0:
+                        raw_line, pending = pending[:newline], pending[newline + 1 :]
+                        record = decode_line(raw_line)
+                        if record:
+                            yield record
+                if pending:
+                    record = decode_line(pending)
+                    if record:
+                        yield record
+    except zstandard.ZstdError as exc:
+        raise ValueError("source_parse_failed: zstd_frame_invalid") from exc
+    except OSError as exc:
+        raise ValueError("source_parse_failed: source_unavailable") from exc
+
+
+def iter_codex_records(path: Path | str) -> Iterator[dict]:
+    """Yield Codex records from plain JSONL or bounded ``.jsonl.zst`` streams."""
+
+    source = Path(path)
+    if is_codex_zstd_path(source):
+        yield from _iter_codex_zstd_records(source)
+        return
+    yield from _load_jsonl_source(source)
 
 
 @dataclass(frozen=True)
@@ -314,7 +413,7 @@ def _parse_codex_native_jsonl(
     project: str,
     source_locator_hash: str,
 ) -> ParsedTranscript:
-    records = _load_jsonl_source(path)
+    records = iter_codex_records(path)
     turns: list[TranscriptTurn] = []
     session_id = ""
     started_at = ""
@@ -391,7 +490,7 @@ def extract_codex_tool_evidence(
     ``session_id_hash`` the conversation_chunk parser uses
     (``sha256:codex:<session_id>``).
     """
-    records = _load_jsonl_source(Path(source_path))
+    records = iter_codex_records(source_path)
     session_id = ""
     outputs_by_call: dict[str, str] = {}
     patch_success_by_call: dict[str, bool] = {}
