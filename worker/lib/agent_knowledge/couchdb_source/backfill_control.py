@@ -18,7 +18,9 @@ never appear in ledger entries or public reports emitted by this module.
 
 from __future__ import annotations
 
+import contextvars
 import errno
+import fcntl
 import hashlib
 import inspect
 import json
@@ -29,6 +31,7 @@ import stat
 import sys
 import tempfile
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,6 +74,12 @@ _STICKY_UNRESOLVED_MIGRATION_STATUSES = frozenset(
         ImportStatus.PARTIAL_WRITE_ABORTED,
     }
 )
+_EXPLICIT_CONFLICT_MIGRATION_STATUSES = frozenset(
+    {
+        "conflict",
+        ImportStatus.SOURCE_STORE_CONFLICT,
+    }
+)
 _RESUME_RETRYABLE_STATUSES_BY_MODE: dict[str, frozenset[str]] = {
     "migration": frozenset(
         {
@@ -95,6 +104,12 @@ _PRE_STATES = frozenset(
 
 class LedgerWriteError(OSError):
     """Raised when durable fsynced ledger append fails; propagates immediately."""
+
+    _abort_propagate = True
+
+
+class LedgerReplacedError(LedgerWriteError):
+    """Raised when the active ledger path or parent directory was replaced on disk."""
 
     _abort_propagate = True
 
@@ -710,8 +725,434 @@ def _parse_ledger_bytes(raw_bytes: bytes) -> list[dict[str, object]]:
     return entries
 
 
+_ACTIVE_LEDGER_HANDLES: contextvars.ContextVar[tuple["ExclusiveLedgerHandle", ...]] = (
+    contextvars.ContextVar("_active_ledger_handles", default=())
+)
+
+
+def _normalize_safe_ledger_path(path: Path | str) -> tuple[Path, Path, str]:
+    raw_text = str(path or "")
+    if not raw_text.strip():
+        raise ValueError("ledger_unreadable")
+    raw = Path(raw_text)
+    if any(part == ".." for part in raw.parts):
+        raise ValueError("ledger_symlink_rejected")
+    abs_raw = raw if raw.is_absolute() else (Path.cwd() / raw)
+    clean_parts = [part for part in abs_raw.parts if part not in ("", "/", ".")]
+    if not clean_parts:
+        raise ValueError("ledger_unreadable")
+    abs_path = Path("/", *clean_parts)
+    leaf_name = abs_path.name
+    if not leaf_name or leaf_name in (".", ".."):
+        raise ValueError("ledger_unreadable")
+    return abs_path, abs_path.parent, leaf_name
+
+
+def _ensure_and_open_parent_dir_fd(parent_path: Path) -> int:
+    """Open or create parent directories step-by-step with kernel O_NOFOLLOW."""
+
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_emlink = getattr(errno, "EMLINK", errno.ELOOP)
+    parts = [part for part in parent_path.parts if part not in ("", "/", ".")]
+    try:
+        cur_fd = os.open("/", os.O_RDONLY | o_dir)
+    except OSError as exc:
+        raise ValueError("ledger_unreadable") from exc
+    opened_fds = [cur_fd]
+    try:
+        for idx, part in enumerate(parts):
+            try:
+                next_fd = os.open(part, os.O_RDONLY | o_nofollow | o_dir, dir_fd=cur_fd)
+            except OSError as exc:
+                is_sym = exc.errno in (errno.ELOOP, o_emlink)
+                if not is_sym and exc.errno == errno.ENOTDIR:
+                    try:
+                        is_sym = stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode)
+                    except OSError:
+                        is_sym = False
+                if (
+                    is_sym
+                    and idx == 0
+                    and sys.platform == "darwin"
+                    and part in {"var", "tmp", "etc"}
+                ):
+                    try:
+                        link_target = os.readlink(part, dir_fd=cur_fd)
+                    except OSError as link_exc:
+                        raise ValueError("ledger_symlink_rejected") from link_exc
+                    if link_target != f"private/{part}":
+                        raise ValueError("ledger_symlink_rejected") from exc
+                    try:
+                        priv_fd = os.open(
+                            "private", os.O_RDONLY | o_nofollow | o_dir, dir_fd=cur_fd
+                        )
+                        opened_fds.append(priv_fd)
+                        next_fd = os.open(
+                            part, os.O_RDONLY | o_nofollow | o_dir, dir_fd=priv_fd
+                        )
+                    except OSError as inner_exc:
+                        raise ValueError("ledger_symlink_rejected") from inner_exc
+                elif is_sym:
+                    raise ValueError("ledger_symlink_rejected") from exc
+                elif exc.errno == errno.ENOENT:
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=cur_fd)
+                    except FileExistsError:
+                        pass
+                    except OSError as mk_exc:
+                        raise ValueError("ledger_unreadable") from mk_exc
+                    try:
+                        next_fd = os.open(
+                            part, os.O_RDONLY | o_nofollow | o_dir, dir_fd=cur_fd
+                        )
+                    except OSError as reopen_exc:
+                        if reopen_exc.errno in (errno.ELOOP, o_emlink):
+                            raise ValueError("ledger_symlink_rejected") from reopen_exc
+                        raise ValueError("ledger_unreadable") from reopen_exc
+                else:
+                    raise ValueError("ledger_unreadable") from exc
+            opened_fds.append(next_fd)
+            cur_fd = next_fd
+        opened_fds.pop()
+        return cur_fd
+    finally:
+        for fd in reversed(opened_fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class ExclusiveLedgerHandle:
+    """Exclusive ``flock``-held ledger descriptor reused for pre-scan and all appends."""
+
+    def __init__(
+        self,
+        *,
+        path: Path,
+        parent_path: Path,
+        leaf_name: str,
+        parent_fd: int,
+        fd: int,
+        parent_dev: int,
+        parent_ino: int,
+        stat_dev: int,
+        stat_ino: int,
+        created_new: bool,
+        snapshot: VerifiedLedgerSnapshot,
+    ) -> None:
+        self.path = path
+        self.parent_path = parent_path
+        self.leaf_name = leaf_name
+        self._parent_fd = parent_fd
+        self._fd = fd
+        self.parent_dev = parent_dev
+        self.parent_ino = parent_ino
+        self.stat_dev = stat_dev
+        self.stat_ino = stat_ino
+        self.created_new = created_new
+        self.snapshot = snapshot
+        self.bytes_written = 0
+        self._closed = False
+        self._ctx_tokens: list[contextvars.Token[tuple[ExclusiveLedgerHandle, ...]]] = []
+
+    def verify_path_identity(self) -> None:
+        if self._closed or self._fd < 0 or self._parent_fd < 0:
+            raise ValueError("ledger_out_replaced")
+        try:
+            st_fd = os.fstat(self._fd)
+        except OSError as exc:
+            raise ValueError("ledger_out_replaced") from exc
+        if (st_fd.st_dev, st_fd.st_ino) != (self.stat_dev, self.stat_ino):
+            raise ValueError("ledger_out_replaced")
+        try:
+            st_parent_leaf = os.lstat(self.leaf_name, dir_fd=self._parent_fd)
+        except OSError as exc:
+            raise ValueError("ledger_out_replaced") from exc
+        if stat.S_ISLNK(st_parent_leaf.st_mode) or (
+            st_parent_leaf.st_dev,
+            st_parent_leaf.st_ino,
+        ) != (self.stat_dev, self.stat_ino):
+            raise ValueError("ledger_out_replaced")
+
+        cur_parent_fd = _open_no_symlink_fd(
+            self.parent_path,
+            is_dir=True,
+            missing_error="ledger_out_replaced",
+            symlink_error="ledger_out_replaced",
+        )
+        try:
+            st_cur_parent = os.fstat(cur_parent_fd)
+            if (st_cur_parent.st_dev, st_cur_parent.st_ino) != (
+                self.parent_dev,
+                self.parent_ino,
+            ):
+                raise ValueError("ledger_out_replaced")
+            st_cur_leaf = os.lstat(self.leaf_name, dir_fd=cur_parent_fd)
+            if stat.S_ISLNK(st_cur_leaf.st_mode) or (
+                st_cur_leaf.st_dev,
+                st_cur_leaf.st_ino,
+            ) != (self.stat_dev, self.stat_ino):
+                raise ValueError("ledger_out_replaced")
+        except OSError as exc:
+            raise ValueError("ledger_out_replaced") from exc
+        finally:
+            try:
+                os.close(cur_parent_fd)
+            except OSError:
+                pass
+
+    def append_entry(self, record: Mapping[str, object]) -> None:
+        try:
+            self.verify_path_identity()
+        except ValueError as exc:
+            raise LedgerReplacedError("ledger_out_replaced") from exc
+        line = json.dumps(
+            dict(record),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        data = (line + "\n").encode("utf-8")
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(data):
+                step = os.write(self._fd, view[written:])
+                if step <= 0:
+                    raise OSError("short write to ledger")
+                written += step
+            os.fsync(self._fd)
+        except OSError as exc:
+            raise LedgerWriteError("ledger_append_failed") from exc
+        self.bytes_written += len(data)
+
+    def __enter__(self) -> "ExclusiveLedgerHandle":
+        current = _ACTIVE_LEDGER_HANDLES.get()
+        self._ctx_tokens.append(_ACTIVE_LEDGER_HANDLES.set((*current, self)))
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        if self._ctx_tokens:
+            _ACTIVE_LEDGER_HANDLES.reset(self._ctx_tokens.pop())
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        fd = self._fd
+        parent_fd = self._parent_fd
+        self._fd = -1
+        self._parent_fd = -1
+        try:
+            if fd >= 0 and parent_fd >= 0 and self.created_new and self.bytes_written == 0:
+                try:
+                    st_fd = os.fstat(fd)
+                    st_leaf = os.lstat(self.leaf_name, dir_fd=parent_fd)
+                    if (
+                        st_fd.st_size == 0
+                        and not stat.S_ISLNK(st_leaf.st_mode)
+                        and (st_leaf.st_dev, st_leaf.st_ino) == (self.stat_dev, self.stat_ino)
+                    ):
+                        os.unlink(self.leaf_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
+            if fd >= 0:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        finally:
+            if parent_fd >= 0:
+                try:
+                    os.close(parent_fd)
+                except OSError:
+                    pass
+
+
+def open_exclusive_ledger_handle(
+    path: Path | str,
+    *,
+    expected_snapshot: VerifiedLedgerSnapshot | None = None,
+) -> ExclusiveLedgerHandle:
+    """Open ledger once via parent ``dir_fd`` with ``O_NOFOLLOW`` + non-blocking ``flock``."""
+
+    abs_path, parent_path, leaf_name = _normalize_safe_ledger_path(path)
+    parent_fd = _ensure_and_open_parent_dir_fd(parent_path)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    o_emlink = getattr(errno, "EMLINK", errno.ELOOP)
+    fd = -1
+    created_new = False
+    handle: ExclusiveLedgerHandle | None = None
+    try:
+        parent_st = os.fstat(parent_fd)
+        try:
+            fd = os.open(
+                leaf_name,
+                os.O_RDWR | os.O_APPEND | o_nofollow,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            created_new = False
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, o_emlink):
+                raise ValueError("ledger_symlink_rejected") from exc
+            if exc.errno != errno.ENOENT:
+                raise ValueError("ledger_unreadable") from exc
+            try:
+                fd = os.open(
+                    leaf_name,
+                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_APPEND | o_nofollow,
+                    0o600,
+                    dir_fd=parent_fd,
+                )
+                created_new = True
+            except FileExistsError:
+                try:
+                    fd = os.open(
+                        leaf_name,
+                        os.O_RDWR | os.O_APPEND | o_nofollow,
+                        0o600,
+                        dir_fd=parent_fd,
+                    )
+                    created_new = False
+                except OSError as retry_exc:
+                    if retry_exc.errno in (errno.ELOOP, o_emlink):
+                        raise ValueError("ledger_symlink_rejected") from retry_exc
+                    raise ValueError("ledger_unreadable") from retry_exc
+            except OSError as create_exc:
+                if create_exc.errno in (errno.ELOOP, o_emlink):
+                    raise ValueError("ledger_symlink_rejected") from create_exc
+                raise ValueError("ledger_unreadable") from create_exc
+
+        st1 = os.fstat(fd)
+        if not stat.S_ISREG(st1.st_mode):
+            raise ValueError("ledger_unreadable")
+        os.fchmod(fd, 0o600)
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as lock_exc:
+            if isinstance(lock_exc, BlockingIOError) or lock_exc.errno in (
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+                errno.EACCES,
+            ):
+                raise ValueError("ledger_out_locked") from lock_exc
+            raise ValueError("ledger_unreadable") from lock_exc
+
+        chunks: list[bytes] = []
+        read_offset = 0
+        while True:
+            chunk = os.pread(fd, 65_536, read_offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            read_offset += len(chunk)
+        raw_bytes = b"".join(chunks)
+        st2 = os.fstat(fd)
+        if (st2.st_dev, st2.st_ino, st2.st_size) != (
+            st1.st_dev,
+            st1.st_ino,
+            st1.st_size,
+        ) or len(raw_bytes) != st1.st_size:
+            raise ValueError("ledger_out_replaced")
+
+        rows = _parse_ledger_bytes(raw_bytes)
+        digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
+        snapshot = VerifiedLedgerSnapshot(
+            raw_bytes=raw_bytes,
+            sha256=digest,
+            byte_size=len(raw_bytes),
+            stat_dev=st1.st_dev,
+            stat_ino=st1.st_ino,
+            rows=tuple(rows),
+        )
+        handle = ExclusiveLedgerHandle(
+            path=abs_path,
+            parent_path=parent_path,
+            leaf_name=leaf_name,
+            parent_fd=parent_fd,
+            fd=fd,
+            parent_dev=parent_st.st_dev,
+            parent_ino=parent_st.st_ino,
+            stat_dev=st1.st_dev,
+            stat_ino=st1.st_ino,
+            created_new=created_new,
+            snapshot=snapshot,
+        )
+        handle.verify_path_identity()
+        if expected_snapshot is not None:
+            if (st1.st_dev, st1.st_ino) != (
+                expected_snapshot.stat_dev,
+                expected_snapshot.stat_ino,
+            ) or snapshot.sha256 != expected_snapshot.sha256:
+                raise ValueError("ledger_out_replaced")
+        return handle
+    except OSError as exc:
+        if handle is not None:
+            handle.close()
+        else:
+            if fd >= 0:
+                if created_new:
+                    try:
+                        os.unlink(leaf_name, dir_fd=parent_fd)
+                    except OSError:
+                        pass
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+        raise ValueError("ledger_unreadable") from exc
+    except Exception:
+        if handle is not None:
+            handle.close()
+        else:
+            if fd >= 0:
+                if created_new:
+                    try:
+                        os.unlink(leaf_name, dir_fd=parent_fd)
+                    except OSError:
+                        pass
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.close(parent_fd)
+            except OSError:
+                pass
+        raise
+
+
 def read_verified_ledger_snapshot(path: Path | str) -> VerifiedLedgerSnapshot:
     """Open, verify, hash, and parse a ledger file once without reopening it."""
+
+    active_handles = _ACTIVE_LEDGER_HANDLES.get()
+    if active_handles:
+        abs_target, _, _ = _normalize_safe_ledger_path(path)
+        for handle in reversed(active_handles):
+            if not handle._closed and handle.path == abs_target:
+                handle.verify_path_identity()
+                return handle.snapshot
 
     ledger_path = Path(path)
     fd = _open_no_symlink_fd(
@@ -893,7 +1334,9 @@ class _LedgerSessionState:
     open_attempt_seen_doc_ids: set[str] = field(default_factory=set)
     open_attempt_pending_doc_ids: set[str] = field(default_factory=set)
     open_attempt_saw_confirmed: bool = False
+    open_attempt_saw_duplicate: bool = False
     tainted_unresolved: bool = False
+    conflict_blocked: bool = False
     seen_rollback_unresolved: bool = False
     saw_uncertain_signal: bool = False
 
@@ -904,6 +1347,7 @@ def _clear_open_write_attempt(state: _LedgerSessionState) -> None:
     state.open_attempt_seen_doc_ids.clear()
     state.open_attempt_pending_doc_ids.clear()
     state.open_attempt_saw_confirmed = False
+    state.open_attempt_saw_duplicate = False
 
 
 def _analyze_ledger_sessions(
@@ -913,14 +1357,19 @@ def _analyze_ledger_sessions(
     expected_db_fingerprint: Mapping[str, str] | None = None,
     expected_batch_id: str | None = None,
     enforce_identity: bool = False,
-) -> tuple[dict[str, _LedgerSessionState], list[str], set[str]]:
-    """Scan an entire ledger snapshot cumulatively with sticky taint semantics.
+) -> tuple[dict[str, _LedgerSessionState], list[str], list[str], set[str]]:
+    """Scan an entire ledger snapshot cumulatively with sticky taint & explicit conflicts.
 
     Any session that ever records an unclosed/abandoned ``write_intent``,
     ``write_outcome_uncertain``, ``partial_write_aborted``, diagnostic
     ``resolve_uncertain`` row, or non-allowlisted migration status remains
     permanently tainted across all subsequent rows (including retryable
     statuses or even a later ``imported_verified``).
+
+    Conversely, a ``write_confirmed_duplicate`` outcome followed by an explicit
+    ``conflict`` summary (with zero documents written) closes the attempt
+    deterministically as an explicit conflict without tainting the session as
+    uncertain.
     """
 
     states: dict[str, _LedgerSessionState] = {}
@@ -1030,8 +1479,39 @@ def _analyze_ledger_sessions(
                     st.open_attempt_batch_id = row_batch_id
                 if doc_id:
                     st.open_attempt_pending_doc_ids.discard(doc_id)
-            elif status in _RESUME_SKIP_STATUSES:
+            elif status == "write_confirmed_duplicate":
+                if st.open_write_attempt and row_batch_id != st.open_attempt_batch_id:
+                    st.tainted_unresolved = True
+                st.open_write_attempt = True
+                st.open_attempt_saw_duplicate = True
+                if not st.open_attempt_batch_id:
+                    st.open_attempt_batch_id = row_batch_id
+                if doc_id:
+                    st.open_attempt_pending_doc_ids.discard(doc_id)
+            elif status in _EXPLICIT_CONFLICT_MIGRATION_STATUSES:
                 if st.seen_rollback_unresolved:
+                    st.tainted_unresolved = True
+                if st.open_write_attempt:
+                    no_writes = not row.get("created_docs") and not row.get("updated_docs")
+                    clean_pending = (not st.open_attempt_pending_doc_ids) or (
+                        len(st.open_attempt_pending_doc_ids) == 1
+                        and str(row.get("error_class") or "") == "existing_source_document_preserved"
+                        and no_writes
+                    )
+                    clean_conflict_close = (
+                        event == "session_summary"
+                        and row_batch_id == st.open_attempt_batch_id
+                        and not st.open_attempt_saw_confirmed
+                        and clean_pending
+                    )
+                    if not clean_conflict_close:
+                        st.tainted_unresolved = True
+                    _clear_open_write_attempt(st)
+                if not st.tainted_unresolved:
+                    st.conflict_blocked = True
+                    st.saw_uncertain_signal = False
+            elif status in _RESUME_SKIP_STATUSES:
+                if st.seen_rollback_unresolved or st.conflict_blocked:
                     st.tainted_unresolved = True
                 if st.open_write_attempt:
                     clean_close = (
@@ -1063,11 +1543,13 @@ def _analyze_ledger_sessions(
                     _clear_open_write_attempt(st)
                 elif not st.tainted_unresolved:
                     st.seen_rollback_unresolved = False
+                    st.conflict_blocked = False
                     st.saw_uncertain_signal = False
             else:
                 st.seen_rollback_unresolved = True
 
     unresolved: list[str] = []
+    conflict_ids: list[str] = []
     verified_ids: set[str] = set()
     for sid, st in states.items():
         latest = st.latest_row or {}
@@ -1076,7 +1558,11 @@ def _analyze_ledger_sessions(
         latest_ok = (lmode == "migration" and lstatus in _RESUME_SKIP_STATUSES) or (
             lstatus in _RESUME_RETRYABLE_STATUSES_BY_MODE.get(lmode, ())
         )
-        if st.tainted_unresolved or st.open_write_attempt or st.seen_rollback_unresolved or not latest_ok:
+        if st.tainted_unresolved or st.open_write_attempt or st.seen_rollback_unresolved:
+            unresolved.append(sid)
+        elif st.conflict_blocked:
+            conflict_ids.append(sid)
+        elif not latest_ok:
             unresolved.append(sid)
         elif (
             lmode == "migration"
@@ -1085,21 +1571,23 @@ def _analyze_ledger_sessions(
         ):
             verified_ids.add(sid)
 
-    return states, sorted(unresolved), verified_ids
+    return states, sorted(unresolved), sorted(conflict_ids), verified_ids
 
 
 def validate_ledger_has_no_unresolved_sessions(snapshot: VerifiedLedgerSnapshot) -> None:
-    """Fail closed if an existing ledger contains any unresolved or tainted session.
+    """Fail closed if an existing ledger contains any unresolved, tainted, or conflict session.
 
     PR1 has no automatic resolution: live runs appending to an existing
     ``--ledger-out`` reject any historical ``write_intent`` (unclosed or
-    superseded), ``write_outcome_uncertain``, ``partial_write_aborted``, or
-    other non-allowlisted unresolved state before issuing writes.
+    superseded), ``write_outcome_uncertain``, ``partial_write_aborted``,
+    explicit ``conflict``, or other non-allowlisted state before issuing writes.
     """
 
-    _, unresolved, _ = _analyze_ledger_sessions(snapshot, enforce_identity=False)
+    _, unresolved, conflict_ids, _ = _analyze_ledger_sessions(snapshot, enforce_identity=False)
     if unresolved:
         raise ValueError("ledger_out_has_unresolved_sessions")
+    if conflict_ids:
+        raise ValueError("ledger_out_has_conflict_sessions")
 
 
 def select_manifest_entries(
@@ -1151,7 +1639,7 @@ def select_manifest_entries(
             if isinstance(resume_source, VerifiedLedgerSnapshot)
             else read_verified_ledger_snapshot(resume_source)
         )
-        _, unresolved, verified_ids = _analyze_ledger_sessions(
+        _, unresolved, conflict_ids, verified_ids = _analyze_ledger_sessions(
             snapshot,
             expected_manifest_sha256=manifest.manifest_sha256,
             expected_db_fingerprint=expected_db_fingerprint,
@@ -1160,6 +1648,8 @@ def select_manifest_entries(
         )
         if unresolved:
             raise ValueError("resume_blocked_unresolved_partial_or_conflict")
+        if conflict_ids:
+            raise ValueError("resume_blocked_conflict")
         remaining: list[TargetManifestEntry] = []
         for entry in entries:
             if entry.session_id_hash in verified_ids:
@@ -1990,15 +2480,18 @@ def run_manifest_migration(
     expected_batch_id: str | None = None,
     ledger_out: Path | str | None = None,
     ledger_out_snapshot: VerifiedLedgerSnapshot | None = None,
+    ledger_out_handle: ExclusiveLedgerHandle | None = None,
     locator_builder: Callable[..., SourceLocator] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, object]:
     """Execute bounded manifest-driven migration with fail-fast and durable ledger.
 
-    Live runs fail closed before any DB write if an existing ``ledger_out``
-    file contains any unresolved or sticky-tainted session; PR1 requires manual
-    recovery and a fresh ledger for such sessions.
+    Live runs acquire an exclusive ``flock`` on ``ledger_out`` via its parent
+    ``dir_fd`` with ``O_NOFOLLOW``, verify path/parent identity before writes and
+    before every append, reuse the same file descriptor throughout the run, and
+    fail closed if an existing ledger contains unresolved, tainted, or
+    conflicted sessions (PR1 requires manual recovery and a fresh ledger).
     """
 
     def _early_error(error_class: str) -> dict[str, object]:
@@ -2060,6 +2553,102 @@ def run_manifest_migration(
     except ValueError:
         return _early_error("invalid_max_writes_per_sec")
 
+    common_kwargs = dict(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id=batch_id,
+        dry_run=dry_run,
+        strict_put_if_absent=strict_put_if_absent,
+        stop_on_error=stop_on_error,
+        max_errors=max_errors,
+        max_conflicts=max_conflicts,
+        rate_limiter=rate_limiter,
+        inter_session_delay_ms=inter_session_delay_ms,
+        max_chunks_per_batch=max_chunks_per_batch,
+        max_docs=max_docs,
+        max_sessions=max_sessions,
+        abort_thresholds=abort_thresholds,
+        timeout_seconds=timeout_seconds,
+        session_allowlist=session_allowlist,
+        offset=offset,
+        batch_size=batch_size,
+        resume_from_ledger=resume_from_ledger,
+        resume_ledger_snapshot=resume_ledger_snapshot,
+        expected_batch_id=expected_batch_id,
+        ledger_out=ledger_out,
+        ledger_out_snapshot=ledger_out_snapshot,
+        locator_builder=locator_builder,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+        early_error_fn=_early_error,
+    )
+
+    if not dry_run and ledger_out:
+        if ledger_out_handle is not None:
+            try:
+                ledger_out_handle.verify_path_identity()
+            except ValueError as exc:
+                err_code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
+                return _early_error(err_code)
+            return _run_manifest_migration_body(
+                **common_kwargs,
+                active_ledger_handle=ledger_out_handle,
+            )
+        try:
+            owned_handle = open_exclusive_ledger_handle(
+                ledger_out,
+                expected_snapshot=ledger_out_snapshot,
+            )
+        except ValueError as exc:
+            err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
+            return _early_error(err_code)
+        with owned_handle:
+            return _run_manifest_migration_body(
+                **common_kwargs,
+                active_ledger_handle=owned_handle,
+            )
+
+    return _run_manifest_migration_body(
+        **common_kwargs,
+        active_ledger_handle=None,
+    )
+
+
+def _run_manifest_migration_body(
+    *,
+    store,
+    manifest: TargetManifest,
+    roots: Mapping[str, Path],
+    batch_id: str,
+    dry_run: bool,
+    strict_put_if_absent: bool,
+    stop_on_error: bool,
+    max_errors: int | None,
+    max_conflicts: int | None,
+    rate_limiter: _WriteRateLimiter,
+    inter_session_delay_ms: int | None,
+    max_chunks_per_batch: int | None,
+    max_docs: int | None,
+    max_sessions: int | None,
+    abort_thresholds: Mapping[str, object] | None,
+    timeout_seconds: float | None,
+    session_allowlist: Sequence[str] | None,
+    offset: int | None,
+    batch_size: int | None,
+    resume_from_ledger: Path | str | None,
+    resume_ledger_snapshot: VerifiedLedgerSnapshot | None,
+    expected_batch_id: str | None,
+    ledger_out: Path | str | None,
+    ledger_out_snapshot: VerifiedLedgerSnapshot | None,
+    active_ledger_handle: ExclusiveLedgerHandle | None,
+    locator_builder: Callable[..., SourceLocator] | None,
+    sleep_fn: Callable[[float], None],
+    monotonic_fn: Callable[[], float],
+    early_error_fn: Callable[[str], dict[str, object]],
+) -> dict[str, object]:
+    _early_error = early_error_fn
+
     build_locator = locator_builder or _default_locator_builder
     db_fingerprint = _db_fingerprint_from_store(store)
     effective_expected_batch_id = (
@@ -2087,12 +2676,16 @@ def run_manifest_migration(
 
     if not dry_run and ledger_out:
         try:
-            if ledger_out_snapshot is not None:
+            if active_ledger_handle is not None:
+                active_ledger_handle.verify_path_identity()
+                existing_out_snapshot = active_ledger_handle.snapshot
+            elif ledger_out_snapshot is not None:
                 existing_out_snapshot = ledger_out_snapshot
             elif (
                 effective_resume_snapshot is not None
                 and resume_from_ledger
-                and Path(ledger_out) == Path(resume_from_ledger)
+                and _normalize_safe_ledger_path(ledger_out)[0]
+                == _normalize_safe_ledger_path(resume_from_ledger)[0]
             ):
                 existing_out_snapshot = effective_resume_snapshot
             else:
@@ -2102,6 +2695,12 @@ def run_manifest_migration(
         except ValueError as exc:
             err_code = str(exc).split(":", 1)[0].strip() or "ledger_out_has_unresolved_sessions"
             return _early_error(err_code)
+
+    def _append_row(record: Mapping[str, object]) -> None:
+        if active_ledger_handle is not None:
+            active_ledger_handle.append_entry(record)
+        elif ledger_out:
+            append_ledger_entry(ledger_out, record)
 
     active_store = _DryRunStoreOverlay(store) if dry_run else store
     thresholds = dict(abort_thresholds or {})
@@ -2182,7 +2781,12 @@ def run_manifest_migration(
             )
             if ledger_out:
                 try:
-                    append_ledger_entry(ledger_out, row)
+                    _append_row(row)
+                except LedgerReplacedError:
+                    if docs_written_total == 0:
+                        return _early_error("ledger_out_replaced")
+                    stopped_reason = "ledger_out_replaced"
+                    break
                 except LedgerWriteError:
                     stopped_reason = "ledger_append_failed"
                     break
@@ -2231,7 +2835,12 @@ def run_manifest_migration(
             )
             if ledger_out:
                 try:
-                    append_ledger_entry(ledger_out, row)
+                    _append_row(row)
+                except LedgerReplacedError:
+                    if docs_written_total == 0:
+                        return _early_error("ledger_out_replaced")
+                    stopped_reason = "ledger_out_replaced"
+                    break
                 except LedgerWriteError:
                     stopped_reason = "ledger_append_failed"
                     break
@@ -2277,8 +2886,7 @@ def run_manifest_migration(
                 raise _DeadlineExceededError("timeout_seconds_exceeded")
             if ledger_out:
                 if not session_intent_emitted:
-                    append_ledger_entry(
-                        ledger_out,
+                    _append_row(
                         _ledger_entry(
                             mode="migration",
                             batch_id=batch_id,
@@ -2299,8 +2907,7 @@ def run_manifest_migration(
                         ),
                     )
                     session_intent_emitted = True
-                append_ledger_entry(
-                    ledger_out,
+                _append_row(
                     _ledger_entry(
                         mode="migration",
                         batch_id=batch_id,
@@ -2324,11 +2931,39 @@ def run_manifest_migration(
                 )
 
         def _on_put_confirmed(doc_id: str, doc_type: str, rev: str, kind: str) -> None:
+            if kind == "duplicate":
+                if ledger_out:
+                    _append_row(
+                        _ledger_entry(
+                            mode="migration",
+                            batch_id=batch_id,
+                            entry_seq=entry.entry_seq,
+                            provider=planned.provider,
+                            session_id_hash=planned.session_id_hash,
+                            source_locator_hash=planned.source_locator_hash,
+                            pre_state=entry.pre_classification,
+                            status="write_confirmed_duplicate",
+                            expected_chunk_count=planned_chunks,
+                            written_chunk_count=0,
+                            created_docs=(),
+                            updated_docs=(),
+                            source_hash=planned.source_hash,
+                            manifest_sha256=manifest.manifest_sha256,
+                            db_fingerprint=db_fingerprint,
+                            dry_run=dry_run,
+                            strict_put_if_absent=strict_put_if_absent,
+                            event="write_confirmed_duplicate",
+                            doc_id=doc_id,
+                            doc_type=doc_type,
+                            rev=rev,
+                            mutation_kind="duplicate",
+                        ),
+                    )
+                return
             session_confirmed.append((doc_id, doc_type, rev, kind))
             if ledger_out:
                 doc_entry = {"doc_id": doc_id, "doc_type": doc_type, "created_rev": rev, "mutation_kind": kind}
-                append_ledger_entry(
-                    ledger_out,
+                _append_row(
                     _ledger_entry(
                         mode="migration",
                         batch_id=batch_id,
@@ -2366,6 +3001,13 @@ def run_manifest_migration(
                 track_write_outcomes=True,
             )
             consecutive_5xx = 0
+        except LedgerReplacedError:
+            if docs_written_total == 0 and not session_confirmed:
+                return _early_error("ledger_out_replaced")
+            errors += 1
+            docs_written_total += len(session_confirmed)
+            stopped_reason = "ledger_out_replaced"
+            break
         except LedgerWriteError:
             errors += 1
             docs_written_total += len(session_confirmed)
@@ -2380,8 +3022,7 @@ def run_manifest_migration(
                 partial_aborted += 1
             if ledger_out:
                 try:
-                    append_ledger_entry(
-                        ledger_out,
+                    _append_row(
                         _ledger_entry(
                             mode="migration",
                             batch_id=batch_id,
@@ -2406,6 +3047,11 @@ def run_manifest_migration(
                             event="session_summary",
                         ),
                     )
+                except LedgerReplacedError:
+                    if docs_written_total == 0 and not session_confirmed:
+                        return _early_error("ledger_out_replaced")
+                    errors += 1
+                    stopped_reason = "ledger_out_replaced"
                 except LedgerWriteError:
                     errors += 1
                     stopped_reason = "ledger_append_failed"
@@ -2419,8 +3065,7 @@ def run_manifest_migration(
                 partial_aborted += 1
             if ledger_out:
                 try:
-                    append_ledger_entry(
-                        ledger_out,
+                    _append_row(
                         _ledger_entry(
                             mode="migration",
                             batch_id=batch_id,
@@ -2445,6 +3090,11 @@ def run_manifest_migration(
                             event="session_summary",
                         ),
                     )
+                except LedgerReplacedError:
+                    if docs_written_total == 0 and not session_confirmed:
+                        return _early_error("ledger_out_replaced")
+                    errors += 1
+                    stopped_reason = "ledger_out_replaced"
                 except LedgerWriteError:
                     errors += 1
                     stopped_reason = "ledger_append_failed"
@@ -2476,7 +3126,12 @@ def run_manifest_migration(
             )
             if ledger_out:
                 try:
-                    append_ledger_entry(ledger_out, row)
+                    _append_row(row)
+                except LedgerReplacedError:
+                    if docs_written_total == 0:
+                        return _early_error("ledger_out_replaced")
+                    stopped_reason = "ledger_out_replaced"
+                    break
                 except LedgerWriteError:
                     stopped_reason = "ledger_append_failed"
                     break
@@ -2556,9 +3211,21 @@ def run_manifest_migration(
             if result.index_project_mismatch:
                 mismatch += 1
             ledger_status = "dry_run_validated" if dry_run else "imported_verified"
+            summary_error_class = ""
         else:
             errors += 1
-            ledger_status = readback_error or result.status
+            if not readback_error and result.status == ImportStatus.SOURCE_STORE_CONFLICT:
+                ledger_status = "conflict"
+                summary_error_class = (
+                    "duplicate_race_detected"
+                    if "duplicate_race_detected" in result.notes
+                    else (result.notes[0] if result.notes else "source_store_conflict")
+                )
+            else:
+                ledger_status = readback_error or result.status
+                summary_error_class = readback_error or (
+                    result.notes[0] if result.notes else ""
+                )
             if result.status == ImportStatus.WRITE_OUTCOME_UNCERTAIN:
                 uncertain_writes += 1
                 if _notes_have_http_5xx(result.notes):
@@ -2586,14 +3253,7 @@ def run_manifest_migration(
             pre_state=entry.pre_classification,
             status=ledger_status,
             failed_stage="readback" if readback_error else result.failed_stage,
-            error_class=(
-                readback_error
-                or (
-                    result.notes[0]
-                    if result.notes and result.status != ImportStatus.IMPORTED
-                    else ""
-                )
-            ),
+            error_class=summary_error_class,
             expected_chunk_count=planned_chunks,
             written_chunk_count=written_chunk_count,
             created_docs=created_docs,
@@ -2609,7 +3269,12 @@ def run_manifest_migration(
         )
         if ledger_out:
             try:
-                append_ledger_entry(ledger_out, row)
+                _append_row(row)
+            except LedgerReplacedError:
+                if docs_written_total == 0:
+                    return _early_error("ledger_out_replaced")
+                stopped_reason = "ledger_out_replaced"
+                break
             except LedgerWriteError:
                 stopped_reason = "ledger_append_failed"
                 break
@@ -2735,6 +3400,8 @@ def _collect_rollback_ledger_state(
             continue
 
         if mode != "migration":
+            continue
+        if status == "write_confirmed_duplicate":
             continue
 
         resolved_sessions.discard(sid)
@@ -2926,7 +3593,7 @@ def run_resolve_uncertain(
         if event == "write_confirmed" or row.get("created_docs") or row.get("updated_docs"):
             has_confirmed[sid] = True
 
-    analysis_states, _, _ = _analyze_ledger_sessions(snapshot, enforce_identity=False)
+    analysis_states, _, _, _ = _analyze_ledger_sessions(snapshot, enforce_identity=False)
     targets: list[str] = []
     for sid, row in latest_by_session.items():
         mode = str(row.get("mode") or "")

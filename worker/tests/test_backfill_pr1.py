@@ -37,6 +37,7 @@ from agent_knowledge.couchdb_source.source_store import (
     CouchDBSourceStore,
     InMemoryCouchDBSourceStore,
     SourceStoreConflict,
+    StoredRevision,
 )
 from agent_knowledge.session_memory.native_memory_sync_approval import (
     TRANSCRIPT_MIGRATION_APPROVAL_SCHEMA_VERSION,
@@ -3696,3 +3697,440 @@ def test_round5_terra_get_many_status_rejects_invalid_non_empty_rev_format():
         )
         got = bc._strict_get_many_status(ok_http_store, req_ids)
         assert got == {req_ids[0]: {"status": "present", "rev": valid_rev}}
+
+
+# --- 13. Round-6 Terra 5th Review Fixes ---
+
+
+def test_round6_terra_exclusive_ledger_lock_blocks_concurrent_runs(
+    tmp_path, monkeypatch, capsys
+):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("lk1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_path = tmp_path / "locked-ledger.jsonl"
+
+    inner1 = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-lock",
+        base_url="http://127.0.0.1:15984",
+    )
+    store2 = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-lock",
+        base_url="http://127.0.0.1:15984",
+    )
+    app_concurrent = tmp_path / "app-concurrent.json"
+    concurrent_argv = [
+        "--target-manifest",
+        str(manifest_path),
+        "--source-root",
+        f"codex={roots['codex']}",
+        "--batch-id",
+        "lock-b2",
+        "--strict-put-if-absent",
+        "--ledger-out",
+        str(ledger_path),
+        "--approval",
+        str(app_concurrent),
+    ]
+    _write_v2_approval(
+        app_concurrent,
+        argv=concurrent_argv,
+        instance_start_time="inst-lock",
+        manifest_sha256=manifest.manifest_sha256,
+        batch_id="lock-b2",
+    )
+
+    observed: dict[str, object] = {}
+    orig_put_absent = inner1.put_if_absent
+
+    class _ConcurrentTriggerStore:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put_if_absent(self, document):
+            if "cli_exit" not in observed:
+                class _NeverWriteStore:
+                    def __getattr__(self, name):
+                        return getattr(store2, name)
+
+                    def put_if_absent(self, _doc):
+                        raise AssertionError("concurrent locked run must not write")
+
+                monkeypatch.setattr(
+                    cli, "build_store_from_env", lambda **_kwargs: _NeverWriteStore()
+                )
+                capsys.readouterr()
+                observed["cli_exit"] = cli.main(concurrent_argv)
+                observed["cli_out"] = json.loads(capsys.readouterr().out)
+                observed["direct_res"] = bc.run_manifest_migration(
+                    store=_NeverWriteStore(),
+                    manifest=manifest,
+                    roots=roots,
+                    batch_id="lock-b3",
+                    strict_put_if_absent=True,
+                    ledger_out=ledger_path,
+                )
+            return orig_put_absent(document)
+
+    res1 = bc.run_manifest_migration(
+        store=_ConcurrentTriggerStore(inner1),
+        manifest=manifest,
+        roots=roots,
+        batch_id="lock-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger_path,
+    )
+    monkeypatch.undo()
+
+    assert res1["status"] == "ok"
+    assert res1["imported"] == 1
+    assert observed["cli_exit"] == 2
+    cli_out = observed["cli_out"]
+    assert isinstance(cli_out, dict)
+    assert cli_out["error_class"] == "ledger_out_locked"
+    assert cli_out["mutation_performed"] is False
+    assert cli_out["network_used"] is False
+    direct_res = observed["direct_res"]
+    assert isinstance(direct_res, dict)
+    assert direct_res["status"] == "error"
+    assert direct_res["error_class"] == "ledger_out_locked"
+    assert direct_res["docs_written"] == 0
+    assert store2.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+    # After run #1 exits cleanly, lock is released and another run can open the same ledger
+    with bc.open_exclusive_ledger_handle(ledger_path) as reopened:
+        assert any(r.get("status") == "imported_verified" for r in reopened.snapshot.rows)
+
+
+def test_round6_terra_ledger_path_and_parent_replacement_detected_before_write(
+    tmp_path, monkeypatch, capsys
+):
+    # Subcase A: leaf replaced after pre-scan/lock and before DB writes -> CLI exit 2 ledger_out_replaced
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "leaf", ("rep1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    sid1 = entries[0]["session_id_hash"]
+
+    leaf_ledger = tmp_path / "leaf" / "ledger.jsonl"
+    leaf_ledger.write_text("", encoding="utf-8")
+    replacement_file = tmp_path / "leaf" / "replacement.jsonl"
+    replacement_file.write_text("", encoding="utf-8")
+
+    store_leaf = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-rep",
+        base_url="http://127.0.0.1:15984",
+    )
+    leaf_writes = [0]
+    orig_leaf_put = store_leaf.put_if_absent
+
+    def _count_leaf_put(doc):
+        leaf_writes[0] += 1
+        return orig_leaf_put(doc)
+
+    orig_leaf_ident = store_leaf.get_db_identity
+
+    def _swap_leaf_on_identity():
+        os.replace(replacement_file, leaf_ledger)
+        return orig_leaf_ident()
+
+    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
+    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
+    monkeypatch.setattr(store_leaf, "put_if_absent", _count_leaf_put)
+    monkeypatch.setattr(store_leaf, "get_db_identity", _swap_leaf_on_identity)
+    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store_leaf)
+
+    app_leaf = tmp_path / "leaf" / "app.json"
+    argv_leaf = [
+        "--target-manifest",
+        str(manifest_path),
+        "--source-root",
+        f"codex={roots['codex']}",
+        "--batch-id",
+        "rep-leaf",
+        "--strict-put-if-absent",
+        "--ledger-out",
+        str(leaf_ledger),
+        "--approval",
+        str(app_leaf),
+    ]
+    _write_v2_approval(
+        app_leaf,
+        argv=argv_leaf,
+        instance_start_time="inst-rep",
+        manifest_sha256=manifest.manifest_sha256,
+        batch_id="rep-leaf",
+    )
+    capsys.readouterr()
+    rc_leaf = cli.main(argv_leaf)
+    out_leaf = json.loads(capsys.readouterr().out)
+    monkeypatch.undo()
+    assert rc_leaf == 2
+    assert out_leaf["error_class"] == "ledger_out_replaced"
+    assert out_leaf["mutation_performed"] is False
+    assert leaf_writes[0] == 0
+    assert store_leaf.get(dm.session_doc_id(sid1)) is None
+
+    # Subcase B: parent directory swapped after pre-scan/lock -> CLI exit 2 ledger_out_replaced
+    parent_case_dir = tmp_path / "parent_case"
+    parent_case_dir.mkdir(parents=True, exist_ok=True)
+    sub_dir = parent_case_dir / "ledger_dir"
+    sub_dir.mkdir()
+    parent_ledger = sub_dir / "ledger.jsonl"
+    parent_ledger.write_text("", encoding="utf-8")
+    moved_dir = parent_case_dir / "moved_dir"
+
+    store_parent = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-par",
+        base_url="http://127.0.0.1:15984",
+    )
+    parent_writes = [0]
+
+    def _count_parent_put(doc):
+        parent_writes[0] += 1
+        return InMemoryCouchDBSourceStore.put_if_absent(store_parent, doc)
+
+    orig_parent_ident = store_parent.get_db_identity
+
+    def _swap_parent_on_identity():
+        os.rename(sub_dir, moved_dir)
+        sub_dir.mkdir()
+        (sub_dir / "ledger.jsonl").write_text("", encoding="utf-8")
+        return orig_parent_ident()
+
+    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
+    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
+    monkeypatch.setattr(store_parent, "put_if_absent", _count_parent_put)
+    monkeypatch.setattr(store_parent, "get_db_identity", _swap_parent_on_identity)
+    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store_parent)
+
+    app_parent = parent_case_dir / "app.json"
+    argv_parent = [
+        "--target-manifest",
+        str(manifest_path),
+        "--source-root",
+        f"codex={roots['codex']}",
+        "--batch-id",
+        "rep-parent",
+        "--strict-put-if-absent",
+        "--ledger-out",
+        str(parent_ledger),
+        "--approval",
+        str(app_parent),
+    ]
+    _write_v2_approval(
+        app_parent,
+        argv=argv_parent,
+        instance_start_time="inst-par",
+        manifest_sha256=manifest.manifest_sha256,
+        batch_id="rep-parent",
+    )
+    capsys.readouterr()
+    rc_parent = cli.main(argv_parent)
+    out_parent = json.loads(capsys.readouterr().out)
+    monkeypatch.undo()
+    assert rc_parent == 2
+    assert out_parent["error_class"] == "ledger_out_replaced"
+    assert out_parent["mutation_performed"] is False
+    assert parent_writes[0] == 0
+
+    # Subcase C: direct run_manifest_migration detects replacement right before 1st write via same fd
+    direct_dir = tmp_path / "direct_swap"
+    direct_dir.mkdir(parents=True, exist_ok=True)
+    direct_ledger = direct_dir / "ledger.jsonl"
+    direct_ledger.write_text("", encoding="utf-8")
+    direct_other = direct_dir / "other.jsonl"
+    direct_other.write_text("", encoding="utf-8")
+    direct_store = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-dir")
+    direct_writes = [0]
+
+    def _count_direct_put(doc):
+        direct_writes[0] += 1
+        return InMemoryCouchDBSourceStore.put_if_absent(direct_store, doc)
+
+    monkeypatch.setattr(direct_store, "put_if_absent", _count_direct_put)
+
+    def _swapping_locator_builder(provider, path, **kwargs):
+        os.replace(direct_other, direct_ledger)
+        return cli.build_source_locator(provider, path, **kwargs)
+
+    direct_swap_res = bc.run_manifest_migration(
+        store=direct_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="rep-direct",
+        strict_put_if_absent=True,
+        ledger_out=direct_ledger,
+        locator_builder=_swapping_locator_builder,
+    )
+    monkeypatch.undo()
+    assert direct_swap_res["status"] == "error"
+    assert direct_swap_res["error_class"] == "ledger_out_replaced"
+    assert direct_swap_res["docs_written"] == 0
+    assert direct_writes[0] == 0
+
+    # Subcase D: single os.open on leaf when --resume-from-ledger == --ledger-out (same fd reused)
+    m2_path, m2_roots, _ = _build_codex_manifest(tmp_path / "single_fd", ("sf1", "sf2"))
+    m2 = bc.load_target_manifest(m2_path)
+    single_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-sf",
+        base_url="http://127.0.0.1:15984",
+    )
+    single_ledger = tmp_path / "single_fd" / "single-open.jsonl"
+    first_sf = bc.run_manifest_migration(
+        store=single_store,
+        manifest=m2,
+        roots=m2_roots,
+        batch_id="sf-b1",
+        offset=0,
+        batch_size=1,
+        strict_put_if_absent=True,
+        ledger_out=single_ledger,
+    )
+    assert first_sf["status"] == "ok" and first_sf["imported"] == 1
+
+    leaf_opens = [0]
+    real_os_open = os.open
+
+    def _spy_os_open(path_arg, flags, *args, **kwargs):
+        if Path(path_arg).name == "single-open.jsonl":
+            leaf_opens[0] += 1
+        return real_os_open(path_arg, flags, *args, **kwargs)
+
+    app_sf = tmp_path / "single_fd" / "app-sf.json"
+    sf_argv = [
+        "--target-manifest",
+        str(m2_path),
+        "--source-root",
+        f"codex={m2_roots['codex']}",
+        "--batch-id",
+        "sf-b1",
+        "--strict-put-if-absent",
+        "--resume-from-ledger",
+        str(single_ledger),
+        "--ledger-out",
+        str(single_ledger),
+        "--approval",
+        str(app_sf),
+    ]
+    _write_v2_approval(
+        app_sf,
+        argv=sf_argv,
+        instance_start_time="inst-sf",
+        manifest_sha256=m2.manifest_sha256,
+        batch_id="sf-b1",
+    )
+    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
+    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
+    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: single_store)
+    monkeypatch.setattr(bc.os, "open", _spy_os_open)
+    capsys.readouterr()
+    rc_sf = cli.main(sf_argv)
+    out_sf = json.loads(capsys.readouterr().out)
+    monkeypatch.undo()
+    assert rc_sf == 0
+    assert leaf_opens[0] == 1
+    assert out_sf["skipped_already_imported"] == 1
+    assert out_sf["imported"] == 1
+
+
+def test_round6_terra_put_if_absent_duplicate_race_confirmed_and_classified_as_conflict(
+    tmp_path,
+):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("dup1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    sid1 = entries[0]["session_id_hash"]
+    doc1 = dm.session_doc_id(sid1)
+
+    inner = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-dup",
+    )
+
+    class _DuplicateRaceStore:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put_if_absent(self, document):
+            return StoredRevision(
+                doc_id=str(document["_id"]),
+                rev="1-raced0001",
+                outcome="duplicate",
+            )
+
+    dup_ledger = tmp_path / "dup-race.jsonl"
+    res = bc.run_manifest_migration(
+        store=_DuplicateRaceStore(inner),
+        manifest=manifest,
+        roots=roots,
+        batch_id="dup-b1",
+        max_conflicts=1,
+        strict_put_if_absent=True,
+        ledger_out=dup_ledger,
+    )
+    assert res["status"] == "error"
+    assert res["conflicts"] == 1
+    assert res["uncertain_writes"] == 0
+    assert res["partial_write_aborted"] == 0
+    assert res["docs_written"] == 0
+    assert res["stopped_reason"] == "conflict_threshold_reached"
+
+    rows = bc.load_ledger_entries(dup_ledger)
+    dup_rows = [r for r in rows if r.get("event") == "write_confirmed_duplicate"]
+    assert len(dup_rows) == 1
+    assert dup_rows[0]["status"] == "write_confirmed_duplicate"
+    assert dup_rows[0]["mutation_kind"] == "duplicate"
+    assert dup_rows[0]["doc_id"] == doc1
+    assert dup_rows[0]["rev"] == "1-raced0001"
+    assert dup_rows[0]["created_docs"] == []
+    assert dup_rows[0]["updated_docs"] == []
+
+    summaries = [r for r in rows if r.get("event") == "session_summary"]
+    assert len(summaries) == 1
+    assert summaries[0]["status"] == "conflict"
+    assert summaries[0]["error_class"] == "duplicate_race_detected"
+    assert summaries[0]["created_docs"] == []
+    assert summaries[0]["updated_docs"] == []
+
+    snap = bc.read_verified_ledger_snapshot(dup_ledger)
+    states, unresolved, conflict_ids, _verified = bc._analyze_ledger_sessions(
+        snap, enforce_identity=False
+    )
+    st = states[sid1]
+    assert st.tainted_unresolved is False
+    assert st.open_write_attempt is False
+    assert st.saw_uncertain_signal is False
+    assert st.conflict_blocked is True
+    assert unresolved == []
+    assert conflict_ids == [sid1]
+
+    # Not treated as uncertain by resolve-uncertain diagnostic
+    diag = bc.run_resolve_uncertain(
+        store=inner,
+        ledger_path=dup_ledger,
+        ledger_out=dup_ledger,
+        batch_id="dup-b1",
+    )
+    assert diag["sessions_inspected"] == 0
+
+    # Resume classifies this deterministically as explicit conflict, not uncertain
+    with pytest.raises(ValueError, match="^resume_blocked_conflict$"):
+        bc.select_manifest_entries(
+            manifest,
+            resume_ledger_path=dup_ledger,
+            expected_db_fingerprint=bc._db_fingerprint_from_store(inner),
+            expected_batch_id="dup-b1",
+        )
+
+    # Dry-run rollback never treats confirmed duplicate as a created document to delete
+    rb_dry = bc.run_rollback_ledger(store=inner, ledger_path=dup_ledger, dry_run=True)
+    assert rb_dry["status"] == "ok"
+    assert rb_dry["would_delete_docs"] == 0

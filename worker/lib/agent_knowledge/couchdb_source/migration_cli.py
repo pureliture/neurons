@@ -40,6 +40,7 @@ from .backfill_control import (
     inspect_rollback_ledger_counts,
     load_session_id_hashes,
     load_target_manifest,
+    open_exclusive_ledger_handle,
     read_optional_verified_ledger_snapshot,
     read_verified_ledger_snapshot,
     run_classify_targets,
@@ -1657,183 +1658,223 @@ def main(argv: list[str] | None = None) -> int:
                 }, sort_keys=True))
                 return 2
 
-        resume_snapshot = None
-        if args.resume_from_ledger:
+        ledger_handle = None
+        ledger_ctx_entered = False
+        if not args.dry_run and args.ledger_out:
             try:
-                resume_snapshot = read_verified_ledger_snapshot(args.resume_from_ledger)
+                ledger_handle = open_exclusive_ledger_handle(args.ledger_out)
+                ledger_handle.__enter__()
+                ledger_ctx_entered = True
             except (OSError, ValueError) as exc:
+                if ledger_handle is not None and not ledger_ctx_entered:
+                    ledger_handle.close()
                 print(json.dumps({
                     "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                     "status": "error",
-                    "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
-                    "dry_run": bool(args.dry_run),
+                    "error_class": str(exc).split(":", 1)[0].strip() or "ledger_unreadable",
+                    "dry_run": False,
                     "mutation_performed": False,
                     "network_used": False,
                 }, sort_keys=True))
                 return 2
 
         try:
-            selected_entries, _selection_meta = select_manifest_entries(
-                target_manifest,
-                session_allowlist=session_allowlist or None,
-                offset=args.offset,
-                batch_size=args.batch_size,
-                resume_ledger_snapshot=resume_snapshot,
-                expected_batch_id=(args.batch_id or None),
-            )
-        except ValueError as exc:
-            print(json.dumps({
-                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
-                "status": "error",
-                "error_class": str(exc).split(":", 1)[0].strip() or "manifest_selection_invalid",
-                "dry_run": bool(args.dry_run),
-                "mutation_performed": False,
-                "network_used": False,
-            }, sort_keys=True))
-            return 2
+            resume_snapshot = None
+            if args.resume_from_ledger:
+                try:
+                    resume_snapshot = read_verified_ledger_snapshot(args.resume_from_ledger)
+                except (OSError, ValueError) as exc:
+                    print(json.dumps({
+                        "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                        "status": "error",
+                        "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
+                        "dry_run": bool(args.dry_run),
+                        "mutation_performed": False,
+                        "network_used": False,
+                    }, sort_keys=True))
+                    return 2
 
-        ledger_out_snapshot = None
-        if not args.dry_run and args.ledger_out:
             try:
-                if (
-                    resume_snapshot is not None
-                    and args.resume_from_ledger
-                    and Path(args.ledger_out) == Path(args.resume_from_ledger)
-                ):
-                    ledger_out_snapshot = resume_snapshot
-                else:
-                    ledger_out_snapshot = read_optional_verified_ledger_snapshot(args.ledger_out)
-                if ledger_out_snapshot is not None:
-                    validate_ledger_has_no_unresolved_sessions(ledger_out_snapshot)
-            except (OSError, ValueError) as exc:
+                selected_entries, _selection_meta = select_manifest_entries(
+                    target_manifest,
+                    session_allowlist=session_allowlist or None,
+                    offset=args.offset,
+                    batch_size=args.batch_size,
+                    resume_ledger_snapshot=resume_snapshot,
+                    expected_batch_id=(args.batch_id or None),
+                )
+            except ValueError as exc:
                 print(json.dumps({
                     "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                     "status": "error",
-                    "error_class": str(exc).split(":", 1)[0].strip() or "ledger_out_has_unresolved_sessions",
-                    "dry_run": False,
+                    "error_class": str(exc).split(":", 1)[0].strip() or "manifest_selection_invalid",
+                    "dry_run": bool(args.dry_run),
                     "mutation_performed": False,
                     "network_used": False,
                 }, sort_keys=True))
                 return 2
 
-        approval_payload: dict = {}
-        if not args.dry_run:
-            approval_err, approval_payload = _live_v2_approval_error(
-                args.approval,
-                operation=MIGRATION_CLI_OPERATION,
-                effective_argv=effective_argv,
-                target_manifest_sha256=target_manifest.manifest_sha256,
-                batch_id=args.batch_id,
-                requested_sessions=len(selected_entries),
-                requested_writes_per_sec=args.max_writes_per_sec,
-            )
-            if approval_err is not None:
-                print(json.dumps(approval_err, sort_keys=True))
-                return 1
-            store = build_store_from_env(
-                ensure_db=False,
-                request_timeout_seconds=args.request_timeout_sec,
-            )
-            db_identity = store.get_db_identity()
-            approval_err, approval_payload = _live_v2_approval_error(
-                args.approval,
-                operation=MIGRATION_CLI_OPERATION,
-                effective_argv=effective_argv,
-                target_manifest_sha256=target_manifest.manifest_sha256,
-                batch_id=args.batch_id,
-                couchdb_instance_start_time=str(db_identity.get("instance_start_time") or ""),
-                requested_sessions=len(selected_entries),
-                requested_writes_per_sec=args.max_writes_per_sec,
-            )
-            if approval_err is not None:
-                print(json.dumps(approval_err, sort_keys=True))
-                return 1
-            approved_batch_id = str(
-                ((approval_payload or {}).get("target") or {}).get("batch_id") or args.batch_id
-            )
-            approved_limits = (approval_payload or {}).get("limits") or {}
-            if resume_snapshot is not None:
+            ledger_out_snapshot = None
+            if not args.dry_run and args.ledger_out:
                 try:
-                    selected_entries, _ = select_manifest_entries(
-                        target_manifest,
-                        session_allowlist=session_allowlist or None,
-                        offset=args.offset,
-                        batch_size=args.batch_size,
-                        resume_ledger_snapshot=resume_snapshot,
-                        expected_db_fingerprint={
-                            "db_name": str(db_identity.get("db_name") or ""),
-                            "url_fingerprint": str(db_identity.get("url_fingerprint") or ""),
-                            "instance_start_time": str(db_identity.get("instance_start_time") or ""),
-                        },
-                        expected_batch_id=approved_batch_id,
+                    ledger_out_snapshot = (
+                        ledger_handle.snapshot
+                        if ledger_handle is not None
+                        else read_optional_verified_ledger_snapshot(args.ledger_out)
                     )
-                except ValueError as exc:
+                    if ledger_out_snapshot is not None:
+                        validate_ledger_has_no_unresolved_sessions(ledger_out_snapshot)
+                except (OSError, ValueError) as exc:
                     print(json.dumps({
                         "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                         "status": "error",
-                        "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
+                        "error_class": str(exc).split(":", 1)[0].strip() or "ledger_out_has_unresolved_sessions",
                         "dry_run": False,
                         "mutation_performed": False,
                         "network_used": False,
                     }, sort_keys=True))
                     return 2
-            if (
-                approved_limits.get("max_sessions") is not None
-                and len(selected_entries) > int(approved_limits["max_sessions"])
-            ):
-                print(json.dumps({
-                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
-                    "error": "approval_rejected",
-                    "reason": "requested sessions exceed approved limits.max_sessions",
-                    "dry_run": False,
-                    "mutation_performed": False,
-                    "network_used": False,
-                }, sort_keys=True))
-                return 1
-        else:
-            store = InMemoryCouchDBSourceStore()
-            approved_batch_id = args.batch_id
 
-        limits = (approval_payload or {}).get("limits") or {}
-        thresholds = (approval_payload or {}).get("abort_thresholds") or {}
-        effective_rate = _effective_write_rate(args.max_writes_per_sec, limits)
-        has_max_errors_limit = args.max_errors is not None or (
-            not args.dry_run and "max_errors" in thresholds
-        )
-        effective_stop_on_error = (
-            True
-            if args.stop_on_error
-            else (False if has_max_errors_limit else (not args.dry_run))
-        )
-        report = run_manifest_migration(
-            store=store,
-            manifest=target_manifest,
-            roots=roots,
-            batch_id=approved_batch_id if not args.dry_run else args.batch_id,
-            dry_run=args.dry_run,
-            strict_put_if_absent=args.strict_put_if_absent,
-            stop_on_error=effective_stop_on_error,
-            max_errors=args.max_errors,
-            max_conflicts=args.max_conflicts,
-            max_writes_per_sec=effective_rate,
-            inter_session_delay_ms=args.inter_session_delay_ms,
-            max_chunks_per_batch=args.max_chunks_per_batch,
-            max_docs=limits.get("max_docs"),
-            max_sessions=limits.get("max_sessions"),
-            abort_thresholds=thresholds or None,
-            timeout_seconds=(approval_payload or {}).get("timeout_seconds"),
-            session_allowlist=session_allowlist or None,
-            offset=args.offset,
-            batch_size=args.batch_size,
-            resume_from_ledger=None,
-            resume_ledger_snapshot=resume_snapshot,
-            expected_batch_id=(approved_batch_id if not args.dry_run else (args.batch_id or None)),
-            ledger_out=args.ledger_out or None,
-            ledger_out_snapshot=ledger_out_snapshot,
-            locator_builder=build_source_locator,
-        )
-        print(json.dumps(report, sort_keys=True))
-        return 0 if report["status"] == "ok" else 1
+            approval_payload: dict = {}
+            if not args.dry_run:
+                approval_err, approval_payload = _live_v2_approval_error(
+                    args.approval,
+                    operation=MIGRATION_CLI_OPERATION,
+                    effective_argv=effective_argv,
+                    target_manifest_sha256=target_manifest.manifest_sha256,
+                    batch_id=args.batch_id,
+                    requested_sessions=len(selected_entries),
+                    requested_writes_per_sec=args.max_writes_per_sec,
+                )
+                if approval_err is not None:
+                    print(json.dumps(approval_err, sort_keys=True))
+                    return 1
+                store = build_store_from_env(
+                    ensure_db=False,
+                    request_timeout_seconds=args.request_timeout_sec,
+                )
+                db_identity = store.get_db_identity()
+                approval_err, approval_payload = _live_v2_approval_error(
+                    args.approval,
+                    operation=MIGRATION_CLI_OPERATION,
+                    effective_argv=effective_argv,
+                    target_manifest_sha256=target_manifest.manifest_sha256,
+                    batch_id=args.batch_id,
+                    couchdb_instance_start_time=str(db_identity.get("instance_start_time") or ""),
+                    requested_sessions=len(selected_entries),
+                    requested_writes_per_sec=args.max_writes_per_sec,
+                )
+                if approval_err is not None:
+                    print(json.dumps(approval_err, sort_keys=True))
+                    return 1
+                approved_batch_id = str(
+                    ((approval_payload or {}).get("target") or {}).get("batch_id") or args.batch_id
+                )
+                approved_limits = (approval_payload or {}).get("limits") or {}
+                if resume_snapshot is not None:
+                    try:
+                        selected_entries, _ = select_manifest_entries(
+                            target_manifest,
+                            session_allowlist=session_allowlist or None,
+                            offset=args.offset,
+                            batch_size=args.batch_size,
+                            resume_ledger_snapshot=resume_snapshot,
+                            expected_db_fingerprint={
+                                "db_name": str(db_identity.get("db_name") or ""),
+                                "url_fingerprint": str(db_identity.get("url_fingerprint") or ""),
+                                "instance_start_time": str(db_identity.get("instance_start_time") or ""),
+                            },
+                            expected_batch_id=approved_batch_id,
+                        )
+                    except ValueError as exc:
+                        print(json.dumps({
+                            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                            "status": "error",
+                            "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
+                            "dry_run": False,
+                            "mutation_performed": False,
+                            "network_used": False,
+                        }, sort_keys=True))
+                        return 2
+                if (
+                    approved_limits.get("max_sessions") is not None
+                    and len(selected_entries) > int(approved_limits["max_sessions"])
+                ):
+                    print(json.dumps({
+                        "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                        "error": "approval_rejected",
+                        "reason": "requested sessions exceed approved limits.max_sessions",
+                        "dry_run": False,
+                        "mutation_performed": False,
+                        "network_used": False,
+                    }, sort_keys=True))
+                    return 1
+            else:
+                store = InMemoryCouchDBSourceStore()
+                approved_batch_id = args.batch_id
+
+            if ledger_handle is not None:
+                try:
+                    ledger_handle.verify_path_identity()
+                except ValueError as exc:
+                    print(json.dumps({
+                        "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                        "status": "error",
+                        "error_class": str(exc).split(":", 1)[0].strip() or "ledger_out_replaced",
+                        "dry_run": False,
+                        "mutation_performed": False,
+                        "network_used": False,
+                    }, sort_keys=True))
+                    return 2
+
+            limits = (approval_payload or {}).get("limits") or {}
+            thresholds = (approval_payload or {}).get("abort_thresholds") or {}
+            effective_rate = _effective_write_rate(args.max_writes_per_sec, limits)
+            has_max_errors_limit = args.max_errors is not None or (
+                not args.dry_run and "max_errors" in thresholds
+            )
+            effective_stop_on_error = (
+                True
+                if args.stop_on_error
+                else (False if has_max_errors_limit else (not args.dry_run))
+            )
+            report = run_manifest_migration(
+                store=store,
+                manifest=target_manifest,
+                roots=roots,
+                batch_id=approved_batch_id if not args.dry_run else args.batch_id,
+                dry_run=args.dry_run,
+                strict_put_if_absent=args.strict_put_if_absent,
+                stop_on_error=effective_stop_on_error,
+                max_errors=args.max_errors,
+                max_conflicts=args.max_conflicts,
+                max_writes_per_sec=effective_rate,
+                inter_session_delay_ms=args.inter_session_delay_ms,
+                max_chunks_per_batch=args.max_chunks_per_batch,
+                max_docs=limits.get("max_docs"),
+                max_sessions=limits.get("max_sessions"),
+                abort_thresholds=thresholds or None,
+                timeout_seconds=(approval_payload or {}).get("timeout_seconds"),
+                session_allowlist=session_allowlist or None,
+                offset=args.offset,
+                batch_size=args.batch_size,
+                resume_from_ledger=None,
+                resume_ledger_snapshot=resume_snapshot,
+                expected_batch_id=(approved_batch_id if not args.dry_run else (args.batch_id or None)),
+                ledger_out=args.ledger_out or None,
+                ledger_out_snapshot=ledger_out_snapshot,
+                ledger_out_handle=ledger_handle,
+                locator_builder=build_source_locator,
+            )
+            print(json.dumps(report, sort_keys=True))
+            if report["status"] == "ok":
+                return 0
+            if report.get("error_class") in {"ledger_out_locked", "ledger_out_replaced"} or report.get("stopped_reason") in {"ledger_out_locked", "ledger_out_replaced"}:
+                return 2
+            return 1
+        finally:
+            if ledger_ctx_entered and ledger_handle is not None:
+                ledger_handle.__exit__(None, None, None)
 
     approval_error = _live_approval_error(args.approval, dry_run=args.dry_run, effective_argv=effective_argv)
     if approval_error is not None:

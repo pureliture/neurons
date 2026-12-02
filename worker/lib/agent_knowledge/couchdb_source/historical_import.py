@@ -311,6 +311,10 @@ def _mutation_kind_for(write_op: str, stored_outcome: str) -> str:
     return "updated"
 
 
+class _DuplicateSourceConflict(SourceStoreConflict):
+    """Raised in strict new-only mode when ``put_if_absent`` observes an existing duplicate."""
+
+
 class _WriteTrackingStoreProxy:
     """Wrap ``store`` to track pre-PUT attempts, confirmed revs, and callbacks."""
 
@@ -329,6 +333,7 @@ class _WriteTrackingStoreProxy:
         self.attempted_doc_ids: list[str] = []
         self.written_revisions: list[tuple[str, str, str]] = []
         self.written_records: list[tuple[str, str, str, str]] = []
+        self.duplicate_records: list[tuple[str, str, str]] = []
 
     def __getattr__(self, name: str):
         return getattr(self._base, name)
@@ -348,7 +353,11 @@ class _WriteTrackingStoreProxy:
         stored = fn()
         outcome = str(getattr(stored, "outcome", "") or "")
         rev = str(getattr(stored, "rev", "") or "")
-        if outcome != "duplicate":
+        if outcome == "duplicate":
+            self.duplicate_records.append((doc_id, doc_type, rev))
+            if self._on_write_confirmed is not None:
+                self._on_write_confirmed(doc_id, doc_type, rev, "duplicate")
+        else:
             mutation_kind = _mutation_kind_for(write_op, outcome)
             self.write_confirmed = True
             self.written_revisions.append((doc_id, doc_type, rev))
@@ -568,7 +577,9 @@ def import_historical_source(
             # recovery contract: the explicit successor below is mandatory
             # before success is reported.
             if strict_put_if_absent or active_predecessor is not None:
-                tracked_store.put_if_absent(document)
+                stored_doc = tracked_store.put_if_absent(document)
+                if strict_put_if_absent and getattr(stored_doc, "outcome", "") == "duplicate":
+                    raise _DuplicateSourceConflict("existing_identical_source_document_duplicate")
             else:
                 tracked_store.put(document)
             active_predecessor = active_predecessor or _active_revision_after_write(
@@ -603,7 +614,9 @@ def import_historical_source(
 
         current_stage = "coverage"
         if strict_put_if_absent:
-            tracked_store.put_if_absent(coverage_doc)
+            stored_cov = tracked_store.put_if_absent(coverage_doc)
+            if getattr(stored_cov, "outcome", "") == "duplicate":
+                raise _DuplicateSourceConflict("existing_identical_source_document_duplicate")
         else:
             tracked_store.put(coverage_doc)
 
@@ -648,6 +661,11 @@ def import_historical_source(
                         "partial_state_requires_classification_or_rollback",
                     )
                 )
+            conflict_notes = (
+                ("existing_source_document_preserved", "duplicate_race_detected")
+                if isinstance(exc, _DuplicateSourceConflict)
+                else ("existing_source_document_preserved",)
+            )
             return ImportResult(
                 provider=provider,
                 status=ImportStatus.SOURCE_STORE_CONFLICT,
@@ -656,7 +674,7 @@ def import_historical_source(
                 project_source=resolution.source,
                 project_ambiguous=resolution.ambiguous,
                 index_project_mismatch=resolution.index_mismatch,
-                notes=("existing_source_document_preserved",),
+                notes=conflict_notes,
                 write_started=False,
                 failed_stage=current_stage,
                 written_revisions=(),
