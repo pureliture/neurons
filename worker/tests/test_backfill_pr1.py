@@ -4948,3 +4948,274 @@ def test_round10_fence_dir_creation_fsync_failure_per_layer(tmp_path, monkeypatc
         assert res["docs_written"] == 0
         assert writes[0] == 0
         assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+
+def _replace_fence_file(ledger: Path) -> None:
+    fence = _BACKFILL_STATE_DIR / bc._fence_name_for_ledger(ledger)
+    try:
+        fence.unlink()
+    except FileNotFoundError:
+        pass
+    fence.write_text("replaced", encoding="utf-8")
+    os.chmod(fence, 0o600)
+
+
+def test_round11_retry_after_mkdir_fsync_failure_succeeds(tmp_path, monkeypatch):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "retry", ("retry1",))
+    os.chmod(tmp_path / "retry", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    home = tmp_path / "retry-home"
+    home.mkdir()
+    os.chmod(home, 0o700)
+    ledger_dir = tmp_path / "retry" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    real_fsync = os.fsync
+
+    def _make_store():
+        return InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-retry",
+            base_url="http://127.0.0.1:15984",
+        )
+
+    dir_fsync_calls = [0]
+
+    def _fail_second_dir_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            dir_fsync_calls[0] += 1
+            if dir_fsync_calls[0] == 2:
+                raise OSError("synthetic existing-chain fsync failure")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(bc.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
+        m.setattr(bc.os, "fsync", _fail_second_dir_fsync)
+        first = bc.run_manifest_migration(
+            store=_make_store(),
+            manifest=manifest,
+            roots=roots,
+            batch_id="retry-b1",
+            strict_put_if_absent=True,
+            ledger_out=ledger,
+        )
+    assert first["status"] == "error"
+    assert first["error_class"] == "ledger_fence_dir_durability_failed"
+    assert first["docs_written"] == 0
+
+    with monkeypatch.context() as m:
+        m.setattr(bc.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
+        second = bc.run_manifest_migration(
+            store=_make_store(),
+            manifest=manifest,
+            roots=roots,
+            batch_id="retry-b2",
+            strict_put_if_absent=True,
+            ledger_out=ledger,
+        )
+    assert second["status"] == "ok"
+    assert second["imported"] == 1
+    assert not (home / ".local" / "state" / "neuron-backfill" / bc._fence_name_for_ledger(ledger)).exists()
+
+
+def test_round11_existing_chain_parent_fsync_failure_aborts(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "exfs", ("exfs1",))
+    os.chmod(tmp_path / "exfs", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    home = tmp_path / "exfs-home"
+    home.mkdir()
+    os.chmod(home, 0o700)
+    (home / ".local").mkdir()
+    os.chmod(home / ".local", 0o700)
+    (home / ".local" / "state").mkdir()
+    os.chmod(home / ".local" / "state", 0o700)
+    chain_root = home / ".local" / "state" / "neuron-backfill"
+    chain_root.mkdir()
+    os.chmod(chain_root, 0o700)
+    ledger_dir = tmp_path / "exfs" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-exfs",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    real_fsync = os.fsync
+
+    def _fail_first_dir_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("synthetic existing chain fsync failure")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(bc.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
+        m.setattr(bc.os, "fsync", _fail_first_dir_fsync)
+        res = bc.run_manifest_migration(
+            store=store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="exfs-b1",
+            strict_put_if_absent=True,
+            ledger_out=ledger,
+        )
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_fence_dir_durability_failed"
+    assert res["docs_written"] == 0
+    assert writes[0] == 0
+    assert not (chain_root / bc._fence_name_for_ledger(ledger)).exists()
+
+
+def test_round11_fence_file_replaced_before_put_is_zero_writes(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "fpre", ("fpre1",))
+    os.chmod(tmp_path / "fpre", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "fpre" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-fpre",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    original_append = bc.ExclusiveLedgerHandle.append_entry
+    swapped = {"done": False}
+
+    def _append_then_replace(self, record):
+        original_append(self, record)
+        if record.get("event") == "write_intent" and not swapped["done"]:
+            _replace_fence_file(ledger)
+            swapped["done"] = True
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _append_then_replace)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="fpre-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert swapped["done"] is True
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_fence_file_replaced"
+    assert res["docs_written"] == 0
+    assert writes[0] == 0
+    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+
+def test_round11_fence_file_replaced_after_put_records_uncertain(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "fpost", ("fpost1",))
+    os.chmod(tmp_path / "fpost", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "fpost" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-fpost",
+        base_url="http://127.0.0.1:15984",
+    )
+    original_append = bc.ExclusiveLedgerHandle.append_entry
+    swapped = {"done": False}
+
+    def _append_then_replace(self, record):
+        original_append(self, record)
+        if record.get("status") == "write_confirmed" and not swapped["done"]:
+            _replace_fence_file(ledger)
+            swapped["done"] = True
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _append_then_replace)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="fpost-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert swapped["done"] is True
+    assert res["status"] == "error"
+    assert res["stopped_reason"] == "write_outcome_uncertain"
+    assert res["uncertain_writes"] == 1
+    assert res["docs_written"] == 1
+    assert res["imported"] == 0
+    anchor = ledger_dir / f".{ledger.name}.anchor"
+    rows = bc.load_ledger_entries(anchor)
+    assert rows[-1]["status"] == "write_outcome_uncertain"
+    assert rows[-1]["error_class"] == "ledger_fence_file_replaced_after_write"
+    assert rows[-1]["doc_id"] == dm.session_doc_id(entries[0]["session_id_hash"])
+
+
+def test_round11_fence_file_and_ledger_parent_replacement_after_put_is_uncertain(
+    tmp_path, monkeypatch
+):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "combo", ("combo1",))
+    os.chmod(tmp_path / "combo", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "combo" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    moved_dir = tmp_path / "combo" / "ledgerdir.moved"
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-combo",
+        base_url="http://127.0.0.1:15984",
+    )
+    original_append = bc.ExclusiveLedgerHandle.append_entry
+    swapped = {"done": False}
+
+    def _append_then_replace_both(self, record):
+        original_append(self, record)
+        if record.get("status") == "write_confirmed" and not swapped["done"]:
+            _replace_fence_file(ledger)
+            os.rename(ledger_dir, moved_dir)
+            ledger_dir.mkdir()
+            os.chmod(ledger_dir, 0o700)
+            swapped["done"] = True
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _append_then_replace_both)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="combo-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert swapped["done"] is True
+    assert res["status"] == "error"
+    assert res["stopped_reason"] == "write_outcome_uncertain"
+    assert res["uncertain_writes"] == 1
+    assert res["imported"] == 0
+    anchor = moved_dir / f".{ledger.name}.anchor"
+    rows = bc.load_ledger_entries(anchor)
+    assert rows[-1]["status"] == "write_outcome_uncertain"
+    assert rows[-1]["error_class"] in {
+        "ledger_out_replaced_after_write",
+        "ledger_fence_file_replaced_after_write",
+    }
+    assert rows[-1]["doc_id"] == dm.session_doc_id(entries[0]["session_id_hash"])
