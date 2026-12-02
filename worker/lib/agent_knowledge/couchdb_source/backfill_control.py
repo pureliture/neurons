@@ -822,6 +822,32 @@ def _is_same_safe_ledger_path(
     return canonical_resume == canonical_out
 
 
+def _verify_existing_safe_ledger_file(path: Path | str) -> None:
+    _, parent_path, leaf_name = _normalize_safe_ledger_path(path)
+    parent_fd = _open_no_symlink_fd(
+        parent_path,
+        is_dir=True,
+        missing_error="resume_snapshot_requires_existing_ledger",
+        symlink_error="ledger_symlink_rejected",
+    )
+    try:
+        try:
+            st_leaf = os.lstat(leaf_name, dir_fd=parent_fd)
+        except FileNotFoundError as exc:
+            raise ValueError("resume_snapshot_requires_existing_ledger") from exc
+        except OSError as exc:
+            raise ValueError("ledger_unreadable") from exc
+        if stat.S_ISLNK(st_leaf.st_mode):
+            raise ValueError("ledger_symlink_rejected")
+        if not stat.S_ISREG(st_leaf.st_mode):
+            raise ValueError("ledger_unreadable")
+    finally:
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
+
+
 def _ensure_and_open_parent_dir_fd(
     parent_path: Path,
 ) -> int:
@@ -3401,11 +3427,22 @@ def run_manifest_migration(
                 active_ledger_handle=ledger_out_handle,
             )
             return _finalize(ledger_out_handle, result)
+        if resume_ledger_snapshot is not None:
+            try:
+                _verify_existing_safe_ledger_file(effective_ledger_out)
+            except ValueError as exc:
+                err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
+                early = _early_error(err_code)
+                retained = _retained_artifacts_for_ledger(effective_ledger_out)
+                if retained:
+                    early["retention_required"] = True
+                    early["retained_artifacts"] = retained
+                return early
         try:
             owned_handle = open_exclusive_ledger_handle(
                 effective_ledger_out,
                 expected_snapshot=ledger_out_snapshot,
-                allow_existing=resume_same_path,
+                allow_existing=(resume_same_path or resume_ledger_snapshot is not None),
             )
         except ValueError as exc:
             err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"

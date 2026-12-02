@@ -6702,23 +6702,45 @@ def test_round20_resume_snapshot_mismatch_rejected_for_owned_and_external_handle
     finally:
         ext_handle.close()
 
-    # Fresh ledger_out with cross-ledger snapshot also fails closed with 0 writes.
+    # Fresh nonexistent ledger_out + external resume_ledger_snapshot fails BEFORE creating any artifacts.
     fresh_ledger = ledger_dir / "fresh-r20.jsonl"
-    res_fresh = bc.run_manifest_migration(
+    fresh_nested = root_dir / "missing_dir" / "fresh-nested.jsonl"
+    for nonexistent_out in (fresh_ledger, fresh_nested):
+        res_fresh = bc.run_manifest_migration(
+            store=store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="r20-b1",
+            strict_put_if_absent=True,
+            resume_ledger_snapshot=other_snap,
+            ledger_out=nonexistent_out,
+        )
+        assert res_fresh["status"] == "error"
+        assert res_fresh["error_class"] == "resume_snapshot_requires_existing_ledger"
+        assert res_fresh["docs_written"] == 0
+        assert res_fresh["retention_required"] is False
+        assert res_fresh["retained_artifacts"] == []
+        assert writes[0] == 0
+        assert not nonexistent_out.exists()
+        assert not (nonexistent_out.parent / f".{nonexistent_out.name}.anchor").exists()
+        fresh_fence_name = bc._fence_name_for_ledger(nonexistent_out)
+        assert not (_BACKFILL_STATE_DIR / fresh_fence_name).exists()
+        assert not (_BACKFILL_STATE_DIR / f"{fresh_fence_name}.journal").exists()
+    assert not fresh_nested.parent.exists()
+    assert {p.name for p in ledger_dir.iterdir()} == before_ledger_entries
+    assert {p.name for p in _BACKFILL_STATE_DIR.iterdir()} == before_state_entries
+
+    # Existing ledger_out without resume_from_ledger + mismatched snapshot still rejects as resume_snapshot_mismatch.
+    res_existing_no_flag = bc.run_manifest_migration(
         store=store,
         manifest=manifest,
         roots=roots,
         batch_id="r20-b1",
         strict_put_if_absent=True,
         resume_ledger_snapshot=other_snap,
-        ledger_out=fresh_ledger,
+        ledger_out=ledger_a,
     )
-    assert res_fresh["status"] == "error"
-    assert res_fresh["error_class"] == "resume_snapshot_mismatch"
-    assert res_fresh["docs_written"] == 0
-    assert res_fresh["retention_required"] is True
-    assert res_fresh["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
-    assert writes[0] == 0
+    _assert_no_new_artifacts_or_writes(res_existing_no_flag)
 
     assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is None
 
