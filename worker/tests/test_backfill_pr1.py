@@ -855,11 +855,22 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
     assert first_batch["status"] == "ok"
     assert first_batch["imported"] == 2
 
+    with pytest.raises(ValueError, match="resume_ledger_batch_id_mismatch"):
+        bc.run_manifest_migration(
+            store=store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="batch-2",
+            resume_from_ledger=mig_ledger,
+            strict_put_if_absent=True,
+            ledger_out=mig_ledger,
+        )
+
     second_batch = bc.run_manifest_migration(
         store=store,
         manifest=manifest,
         roots=roots,
-        batch_id="batch-2",
+        batch_id="batch-1",
         resume_from_ledger=mig_ledger,
         strict_put_if_absent=True,
         ledger_out=mig_ledger,
@@ -2157,7 +2168,7 @@ def test_cli_rollback_approval_limit_wrong_db_resume_tombstone_gen_and_http_ref_
         "--source-root",
         f"codex={roots['codex']}",
         "--batch-id",
-        "c1-b2",
+        "c1-b1",
         "--strict-put-if-absent",
         "--resume-from-ledger",
         str(mig_ledger),
@@ -2171,7 +2182,7 @@ def test_cli_rollback_approval_limit_wrong_db_resume_tombstone_gen_and_http_ref_
         argv=res_argv,
         instance_start_time="inst-other",
         manifest_sha256=manifest.manifest_sha256,
-        batch_id="c1-b2",
+        batch_id="c1-b1",
     )
     assert cli.main(res_argv) == 2
 
@@ -2305,6 +2316,9 @@ def test_round3_terra_live_rollback_disabled_and_single_snapshot_dry_run(
     assert dry_out["ledger_target_docs"] == 6
     assert dry_out["would_delete_docs"] == 0  # offline InMemoryStore is empty -> already missing
     assert dry_out["docs_already_missing"] == 6
+    assert dry_out["store_mode"] == "offline_empty_in_memory"
+    assert dry_out["live_db_inspected"] is False
+    assert "empty_in_memory_store" in dry_out["missing_status_note"]
     assert dry_out["mutation_performed"] is False
 
     # Passing pre-captured snapshot directly does zero filesystem re-opens & validates sha256 mismatch
@@ -2642,7 +2656,8 @@ def test_round3_omp_rate_cap_resolve_uncertain_root_aliases_and_plan_oserror(
         def delete_if_revision(self, *args, **kwargs):
             raise AssertionError("DB delete forbidden in --resolve-uncertain")
 
-    # (a) 1st PUT timed out BEFORE reaching DB -> DB has 0 docs -> resolved_uncertain_absent unblocks resume
+    # (a) 1st PUT timed out BEFORE reaching DB -> diagnostic records uncertain_absent_observed
+    # AND NEVER unblocks resume (delayed PUT may still be in flight).
     inner_absent = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-u")
 
     class _FailBeforeCommitStore:
@@ -2674,18 +2689,20 @@ def test_round3_omp_rate_cap_resolve_uncertain_root_aliases_and_plan_oserror(
     rc_abs = cli.main(["--resolve-uncertain", "--ledger-out", str(u_abs_ledger)])
     res_abs = json.loads(capsys.readouterr().out)
     assert rc_abs == 0
-    assert res_abs["sessions_resolved_absent"] == 1
-    assert res_abs["sessions_blocked_present"] == 0
+    assert res_abs["diagnostic_only"] is True
+    assert res_abs["unblocks_resume"] is False
+    assert res_abs["sessions_absent_observed"] == 1
+    assert res_abs["sessions_present_blocked"] == 0
     assert res_abs["mutation_performed"] is False
-    assert bc.load_ledger_entries(u_abs_ledger)[-1]["status"] == "resolved_uncertain_absent"
-    sel_unblocked, _ = bc.select_manifest_entries(
-        manifest,
-        resume_ledger_path=u_abs_ledger,
-        expected_db_fingerprint=bc._db_fingerprint_from_store(inner_absent),
-    )
-    assert len(sel_unblocked) == 2
+    assert bc.load_ledger_entries(u_abs_ledger)[-1]["status"] == "uncertain_absent_observed"
+    with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
+        bc.select_manifest_entries(
+            manifest,
+            resume_ledger_path=u_abs_ledger,
+            expected_db_fingerprint=bc._db_fingerprint_from_store(inner_absent),
+        )
 
-    # (b) 1st PUT committed THEN dropped response -> DB has doc -> blocked_uncertain_present keeps blocking
+    # (b) 1st PUT committed THEN dropped response -> DB has doc -> uncertain_present_blocked keeps blocking
     inner_present = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-p")
 
     class _CommitThenDropStore:
@@ -2716,8 +2733,10 @@ def test_round3_omp_rate_cap_resolve_uncertain_root_aliases_and_plan_oserror(
     res_pres = json.loads(capsys.readouterr().out)
     monkeypatch.undo()
     assert rc_pres == 1
-    assert res_pres["sessions_blocked_present"] == 1
-    assert bc.load_ledger_entries(u_pres_ledger)[-1]["status"] == "blocked_uncertain_present"
+    assert res_pres["diagnostic_only"] is True
+    assert res_pres["unblocks_resume"] is False
+    assert res_pres["sessions_present_blocked"] == 1
+    assert bc.load_ledger_entries(u_pres_ledger)[-1]["status"] == "uncertain_present_blocked"
     with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
         bc.select_manifest_entries(
             manifest,
@@ -2769,3 +2788,349 @@ def test_round3_omp_rate_cap_resolve_uncertain_root_aliases_and_plan_oserror(
     assert oserr_rows[0]["error_class"] == "plan_os_error:OSError"
     with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
         bc.select_manifest_entries(manifest, resume_ledger_path=oserr_ledger)
+
+
+# --- 11. Round-4 Terra 3rd Review Fixes ---
+
+
+def test_round4_terra_resolve_uncertain_diagnostic_only_and_delayed_put(tmp_path):
+    # Delayed PUT: client timed out BEFORE PUT reached DB, operator runs --resolve-uncertain
+    # observing missing, THEN delayed PUT lands later -> resume must NEVER be unblocked!
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("delay1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    store = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-delay")
+    delayed_docs: list[dict] = []
+
+    class _DelayedPutStore:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put_if_absent(self, document):
+            delayed_docs.append(dict(document))
+            raise CouchDBError("client timeout while PUT still in flight on server", status_code=504)
+
+    ledger = tmp_path / "delayed-ledger.jsonl"
+    res = bc.run_manifest_migration(
+        store=_DelayedPutStore(store),
+        manifest=manifest,
+        roots=roots,
+        batch_id="delay-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert res["stopped_reason"] == "write_outcome_uncertain"
+
+    # Point-in-time check before delayed PUT finishes -> uncertain_absent_observed (still BLOCKED)
+    diag1 = bc.run_resolve_uncertain(
+        store=store,
+        ledger_path=ledger,
+        ledger_out=ledger,
+        batch_id="delay-b1",
+    )
+    assert diag1["diagnostic_only"] is True
+    assert diag1["unblocks_resume"] is False
+    assert diag1["sessions_absent_observed"] == 1
+    assert bc.load_ledger_entries(ledger)[-1]["status"] == "uncertain_absent_observed"
+    with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
+        bc.select_manifest_entries(
+            manifest,
+            resume_ledger_path=ledger,
+            expected_db_fingerprint=bc._db_fingerprint_from_store(store),
+            expected_batch_id="delay-b1",
+        )
+
+    # Delayed PUT commits asynchronously to CouchDB
+    assert len(delayed_docs) == 1
+    store.put_if_absent(delayed_docs[0])
+
+    # Subsequent diagnostic inspection observes present -> uncertain_present_blocked
+    diag2 = bc.run_resolve_uncertain(
+        store=store,
+        ledger_path=ledger,
+        ledger_out=ledger,
+        batch_id="delay-b1",
+    )
+    assert diag2["status"] == "error"
+    assert diag2["sessions_present_blocked"] == 1
+    assert bc.load_ledger_entries(ledger)[-1]["status"] == "uncertain_present_blocked"
+    with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
+        bc.select_manifest_entries(
+            manifest,
+            resume_ledger_path=ledger,
+            expected_db_fingerprint=bc._db_fingerprint_from_store(store),
+            expected_batch_id="delay-b1",
+        )
+
+    # Even a legacy/crafted resolved_uncertain_absent row cannot unblock resume
+    legacy_ledger = tmp_path / "legacy-crafted.jsonl"
+    bc.append_ledger_entry(
+        legacy_ledger,
+        bc._ledger_entry(
+            mode="resolve_uncertain",
+            batch_id="delay-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=entries[0]["session_id_hash"],
+            status="resolved_uncertain_absent",
+            manifest_sha256=manifest.manifest_sha256,
+            db_fingerprint=bc._db_fingerprint_from_store(store),
+        ),
+    )
+    with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
+        bc.select_manifest_entries(manifest, resume_ledger_path=legacy_ledger)
+
+
+def test_round4_terra_strict_all_docs_validation_in_store_classify_and_resolve(tmp_path):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("strict1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    sid = entries[0]["session_id_hash"]
+    req_ids = [
+        dm.session_doc_id(sid),
+        dm.coverage_manifest_doc_id(sid),
+        dm.active_source_revision_pointer_doc_id(sid),
+        dm.projection_state_doc_id(sid),
+    ]
+
+    bad_payloads = [
+        "not_a_dict",
+        {"rows": "not_a_list"},
+        {"rows": ["bad_row"]},
+        {"rows": [{"key": "", "error": "not_found"}]},
+        {"rows": [{"key": req_ids[0], "error": "not_found"}]},  # omits remaining requested keys
+        {
+            "rows": [
+                {"key": req_ids[0], "error": "not_found"},
+                {"key": req_ids[0], "error": "not_found"},
+                {"key": req_ids[1], "error": "not_found"},
+                {"key": req_ids[2], "error": "not_found"},
+                {"key": req_ids[3], "error": "not_found"},
+            ]
+        },  # duplicate key
+        {
+            "rows": [
+                *[{"key": k, "error": "not_found"} for k in req_ids],
+                {"key": "unexpected:key", "error": "not_found"},
+            ]
+        },  # unexpected key
+        {"rows": [{"key": k, "error": "forbidden"} for k in req_ids]},  # non-not_found error
+        {
+            "rows": [
+                {"id": "wrong_id", "key": req_ids[0], "value": {"rev": "1-a"}},
+                *[{"key": k, "error": "not_found"} for k in req_ids[1:]],
+            ]
+        },  # id != key
+        {
+            "rows": [
+                {"id": req_ids[0], "key": req_ids[0], "value": {"rev": ""}},
+                *[{"key": k, "error": "not_found"} for k in req_ids[1:]],
+            ]
+        },  # empty rev
+        {
+            "rows": [
+                {"id": req_ids[0], "key": req_ids[0], "value": {"rev": "1-a", "deleted": "yes"}},
+                *[{"key": k, "error": "not_found"} for k in req_ids[1:]],
+            ]
+        },  # non-bool deleted
+    ]
+
+    for bad_payload in bad_payloads:
+        def _bad_transport(method, url, _headers, _body, **_kwargs):
+            parsed = urlparse(url)
+            parts = [p for p in parsed.path.split("/") if p]
+            if method == "GET" and len(parts) == 1:
+                return _FakeHttpResponse(
+                    200,
+                    json.dumps({"db_name": "transcript_source", "instance_start_time": "t1", "update_seq": "1", "doc_count": 0}).encode(),
+                    {"content-type": "application/json"},
+                )
+            if method == "POST" and parts[1:] == ["_all_docs"]:
+                return _FakeHttpResponse(
+                    200,
+                    json.dumps(bad_payload).encode(),
+                    {"content-type": "application/json"},
+                )
+            return _FakeHttpResponse(500, b"{}", {"content-type": "application/json"})
+
+        http_store = CouchDBHttpSourceStore(
+            base_url="http://couch.test:5984",
+            db="transcript_source",
+            transport=_bad_transport,
+        )
+        with pytest.raises(CouchDBError):
+            http_store.get_many_status(req_ids)
+
+    # Both classify and resolve-uncertain fail closed on omitted _all_docs keys
+    def _omitted_all_docs_transport(method, url, _headers, body, **_kwargs):
+        parsed = urlparse(url)
+        parts = [p for p in parsed.path.split("/") if p]
+        if method == "GET" and len(parts) == 1:
+            return _FakeHttpResponse(
+                200,
+                json.dumps({"db_name": "transcript_source", "instance_start_time": "t1", "update_seq": "1", "doc_count": 0}).encode(),
+                {"content-type": "application/json"},
+            )
+        if method == "POST" and parts[1:] == ["_all_docs"]:
+            keys = json.loads(body.decode("utf-8")).get("keys") or []
+            return _FakeHttpResponse(
+                200,
+                json.dumps({"rows": [{"key": keys[0], "error": "not_found"}] if len(keys) > 1 else []}).encode(),
+                {"content-type": "application/json"},
+            )
+        return _FakeHttpResponse(500, b"{}", {"content-type": "application/json"})
+
+    bad_http_store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=_omitted_all_docs_transport,
+    )
+    with pytest.raises(CouchDBError):
+        bc.run_classify_targets(store=bad_http_store, manifest=manifest, roots=roots)
+
+    u_ledger = tmp_path / "strict-u.jsonl"
+    bc.append_ledger_entry(
+        u_ledger,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="s-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid,
+            status="write_intent",
+            attempted_doc_ids=[dm.session_doc_id(sid)],
+            manifest_sha256=manifest.manifest_sha256,
+            db_fingerprint=bc._db_fingerprint_from_store(bad_http_store),
+            event="session_write_intent",
+        ),
+    )
+    diag_err = bc.run_resolve_uncertain(store=bad_http_store, ledger_path=u_ledger, ledger_out=u_ledger)
+    assert diag_err["status"] == "error"
+    assert diag_err["errors"] == 1
+    assert diag_err["sessions_absent_observed"] == 0
+    assert not any(r.get("status") == "uncertain_absent_observed" for r in bc.load_ledger_entries(u_ledger))
+
+
+def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
+    tmp_path, monkeypatch, capsys
+):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("rbs1", "rbs2", "rbs3"))
+    manifest = bc.load_target_manifest(manifest_path)
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r4",
+        base_url="http://127.0.0.1:15984",
+    )
+    ledger_path = tmp_path / "rbs-ledger.jsonl"
+    bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="batch-alpha",
+        offset=0,
+        batch_size=2,
+        strict_put_if_absent=True,
+        ledger_out=ledger_path,
+    )
+
+    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store)
+    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
+    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
+
+    # 1. Batch mismatch rejected on CLI resume AND direct selection (other batch rows cannot influence selection)
+    wrong_batch_app = tmp_path / "wrong-batch-app.json"
+    wrong_batch_argv = [
+        "--target-manifest",
+        str(manifest_path),
+        "--source-root",
+        f"codex={roots['codex']}",
+        "--batch-id",
+        "batch-beta",
+        "--strict-put-if-absent",
+        "--resume-from-ledger",
+        str(ledger_path),
+        "--ledger-out",
+        str(ledger_path),
+        "--approval",
+        str(wrong_batch_app),
+    ]
+    _write_v2_approval(
+        wrong_batch_app,
+        argv=wrong_batch_argv,
+        instance_start_time="inst-r4",
+        manifest_sha256=manifest.manifest_sha256,
+        batch_id="batch-beta",
+        max_sessions=3,
+    )
+    capsys.readouterr()
+    assert cli.main(wrong_batch_argv) == 2
+    assert json.loads(capsys.readouterr().out)["error_class"] == "resume_ledger_batch_id_mismatch"
+    assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is None
+
+    # 2. Direct execution boundary enforces max_sessions
+    over_sess = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="batch-alpha",
+        offset=0,
+        batch_size=2,
+        max_sessions=1,
+        strict_put_if_absent=True,
+        ledger_out=tmp_path / "over-sess.jsonl",
+    )
+    assert over_sess["error_class"] == "max_sessions_exceeded"
+    assert over_sess["docs_written"] == 0
+
+    # 3. Single resume snapshot in CLI: ledger file rewritten to empty right after 1st open ->
+    # CLI uses ONLY that single initial snapshot (max_sessions=1 holds; imports only rbs3).
+    app_ok = tmp_path / "ok-batch-app.json"
+    ok_argv = [
+        "--target-manifest",
+        str(manifest_path),
+        "--source-root",
+        f"codex={roots['codex']}",
+        "--batch-id",
+        "batch-alpha",
+        "--strict-put-if-absent",
+        "--resume-from-ledger",
+        str(ledger_path),
+        "--ledger-out",
+        str(ledger_path),
+        "--approval",
+        str(app_ok),
+    ]
+    _write_v2_approval(
+        app_ok,
+        argv=ok_argv,
+        instance_start_time="inst-r4",
+        manifest_sha256=manifest.manifest_sha256,
+        batch_id="batch-alpha",
+        max_sessions=1,
+    )
+
+    resume_opens = [0]
+    orig_snap = bc.read_verified_ledger_snapshot
+
+    def _spy_resume_snap(path):
+        snap = orig_snap(path)
+        if Path(path) == ledger_path:
+            resume_opens[0] += 1
+            # Swap on disk after 1st open: without single snapshot, re-reading would see 0 skipped -> 3 sessions > max_sessions=1!
+            ledger_path.write_text("", encoding="utf-8")
+        return snap
+
+    monkeypatch.setattr(cli, "read_verified_ledger_snapshot", _spy_resume_snap)
+    monkeypatch.setattr(bc, "read_verified_ledger_snapshot", _spy_resume_snap)
+    capsys.readouterr()
+    ok_exit = cli.main(ok_argv)
+    ok_out = json.loads(capsys.readouterr().out)
+    monkeypatch.undo()
+
+    assert ok_exit == 0
+    assert resume_opens[0] == 1
+    assert ok_out["skipped_already_imported"] == 2
+    assert ok_out["selected"] == 1
+    assert ok_out["imported"] == 1
+    assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is not None

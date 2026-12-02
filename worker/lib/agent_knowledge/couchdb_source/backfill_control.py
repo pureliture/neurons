@@ -67,7 +67,6 @@ _RESUME_RETRYABLE_STATUSES_BY_MODE: dict[str, frozenset[str]] = {
         }
     ),
     "rollback": frozenset({"resolved_by_rollback"}),
-    "resolve_uncertain": frozenset({"resolved_uncertain_absent"}),
 }
 _PRE_STATES = frozenset(
     {
@@ -819,6 +818,36 @@ def _normalized_db_fingerprint(raw: object) -> dict[str, str]:
     }
 
 
+def _strict_get_many_status(store, doc_ids: Sequence[str]) -> dict[str, dict[str, object]]:
+    """Call ``store.get_many_status`` and fail closed on omitted, extra, or malformed entries."""
+
+    unique = list(dict.fromkeys(str(doc_id) for doc_id in doc_ids if str(doc_id)))
+    if not unique:
+        return {}
+    status_reader = getattr(store, "get_many_status", None)
+    if not callable(status_reader):
+        raise CouchDBError("store does not provide strict get_many_status")
+    status_map = status_reader(unique)
+    if not isinstance(status_map, Mapping):
+        raise CouchDBError("get_many_status returned non-mapping response")
+    expected_keys = set(unique)
+    if set(status_map.keys()) != expected_keys:
+        raise CouchDBError("get_many_status returned incomplete or unexpected key set")
+    validated: dict[str, dict[str, object]] = {}
+    for doc_id in unique:
+        info = status_map.get(doc_id)
+        if not isinstance(info, Mapping):
+            raise CouchDBError("get_many_status entry is not a mapping")
+        doc_status = info.get("status")
+        if doc_status not in {"present", "missing", "deleted"}:
+            raise CouchDBError("get_many_status entry has invalid status")
+        rev = info.get("rev", "")
+        if doc_status in {"present", "deleted"} and (not isinstance(rev, str) or not rev):
+            raise CouchDBError("get_many_status present/deleted entry missing valid rev")
+        validated[doc_id] = {"status": doc_status, "rev": rev if isinstance(rev, str) else ""}
+    return validated
+
+
 def select_manifest_entries(
     manifest: TargetManifest,
     *,
@@ -826,6 +855,7 @@ def select_manifest_entries(
     offset: int | None = None,
     batch_size: int | None = None,
     resume_ledger_path: Path | str | None = None,
+    resume_ledger_snapshot: VerifiedLedgerSnapshot | None = None,
     expected_db_fingerprint: Mapping[str, str] | None = None,
     expected_batch_id: str | None = None,
 ) -> tuple[list[TargetManifestEntry], dict[str, int]]:
@@ -849,10 +879,20 @@ def select_manifest_entries(
             entries = entries[start : start + int(batch_size)]
 
     skipped_already_imported = 0
-    if resume_ledger_path:
+    resume_source: VerifiedLedgerSnapshot | Path | str | None = (
+        resume_ledger_snapshot
+        if resume_ledger_snapshot is not None
+        else (resume_ledger_path if resume_ledger_path else None)
+    )
+    if resume_source is not None:
+        snapshot = (
+            resume_source
+            if isinstance(resume_source, VerifiedLedgerSnapshot)
+            else read_verified_ledger_snapshot(resume_source)
+        )
         latest_by_session: dict[str, dict] = {}
         norm_expected_db = _normalized_db_fingerprint(expected_db_fingerprint)
-        for row in load_ledger_entries(resume_ledger_path):
+        for row in snapshot.rows:
             if str(row.get("schema_version") or "") != LEDGER_SCHEMA_VERSION:
                 raise ValueError("resume_ledger_schema_mismatch")
             mode = str(row.get("mode") or "")
@@ -878,6 +918,9 @@ def select_manifest_entries(
                     latest_by_session[sid] = row
                 continue
             if mode == "rollback":
+                row_batch_id = str(row.get("batch_id") or "")
+                if expected_batch_id is not None and row_batch_id != expected_batch_id:
+                    raise ValueError("resume_ledger_batch_id_mismatch")
                 row_db = _normalized_db_fingerprint(row.get("db_fingerprint"))
                 if norm_expected_db and row_db and row_db != norm_expected_db:
                     raise ValueError("resume_ledger_db_mismatch")
@@ -889,6 +932,9 @@ def select_manifest_entries(
                 row_manifest = str(row.get("manifest_sha256") or "")
                 if row_manifest and row_manifest != manifest.manifest_sha256:
                     raise ValueError("resume_ledger_manifest_mismatch")
+                row_batch_id = str(row.get("batch_id") or "")
+                if expected_batch_id is not None and row_batch_id != expected_batch_id:
+                    raise ValueError("resume_ledger_batch_id_mismatch")
                 row_db = _normalized_db_fingerprint(row.get("db_fingerprint"))
                 if norm_expected_db and row_db != norm_expected_db:
                     raise ValueError("resume_ledger_db_mismatch")
@@ -914,6 +960,7 @@ def select_manifest_entries(
             for sid, row in latest_by_session.items()
             if str(row.get("mode") or "") == "migration"
             and str(row.get("status") or "") in _RESUME_SKIP_STATUSES
+            and (expected_batch_id is None or str(row.get("batch_id") or "") == expected_batch_id)
         }
         remaining: list[TargetManifestEntry] = []
         for entry in entries:
@@ -1358,7 +1405,9 @@ def _classify_one_session(
     proj_doc_id = projection_state_doc_id(sid)
     expected_chunk_ids = list(planned.expected_chunk_doc_ids)
 
-    status_map = store.get_many_status([s_doc_id, m_doc_id, ptr_doc_id, proj_doc_id, *expected_chunk_ids])
+    status_map = _strict_get_many_status(
+        store, [s_doc_id, m_doc_id, ptr_doc_id, proj_doc_id, *expected_chunk_ids]
+    )
     if any(info.get("status") == "deleted" for info in status_map.values()):
         return "TOMBSTONE_PRESENT", "tombstone_detected"
 
@@ -1732,12 +1781,15 @@ def run_manifest_migration(
     inter_session_delay_ms: int | None = None,
     max_chunks_per_batch: int | None = None,
     max_docs: int | None = None,
+    max_sessions: int | None = None,
     abort_thresholds: Mapping[str, object] | None = None,
     timeout_seconds: float | None = None,
     session_allowlist: Sequence[str] | None = None,
     offset: int | None = None,
     batch_size: int | None = None,
     resume_from_ledger: Path | str | None = None,
+    resume_ledger_snapshot: VerifiedLedgerSnapshot | None = None,
+    expected_batch_id: str | None = None,
     ledger_out: Path | str | None = None,
     locator_builder: Callable[..., SourceLocator] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -1784,6 +1836,10 @@ def run_manifest_migration(
         isinstance(max_docs, bool) or not isinstance(max_docs, int) or max_docs < 1
     ):
         return _early_error("invalid_max_docs")
+    if max_sessions is not None and (
+        isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions < 1
+    ):
+        return _early_error("invalid_max_sessions")
     if max_chunks_per_batch is not None and (
         isinstance(max_chunks_per_batch, bool)
         or not isinstance(max_chunks_per_batch, int)
@@ -1802,14 +1858,23 @@ def run_manifest_migration(
 
     build_locator = locator_builder or _default_locator_builder
     db_fingerprint = _db_fingerprint_from_store(store)
+    effective_expected_batch_id = (
+        expected_batch_id
+        if expected_batch_id is not None
+        else (batch_id if (not dry_run and str(batch_id or "").strip()) else None)
+    )
     selected, selection_meta = select_manifest_entries(
         manifest,
         session_allowlist=session_allowlist,
         offset=offset,
         batch_size=batch_size,
-        resume_ledger_path=resume_from_ledger,
+        resume_ledger_path=(None if resume_ledger_snapshot is not None else resume_from_ledger),
+        resume_ledger_snapshot=resume_ledger_snapshot,
         expected_db_fingerprint=(db_fingerprint if (not dry_run and db_fingerprint) else None),
+        expected_batch_id=effective_expected_batch_id,
     )
+    if max_sessions is not None and len(selected) > int(max_sessions):
+        return _early_error("max_sessions_exceeded")
 
     active_store = _DryRunStoreOverlay(store) if dry_run else store
     thresholds = dict(abort_thresholds or {})
@@ -1848,6 +1913,9 @@ def run_manifest_migration(
     session_results: list[dict[str, object]] = []
 
     for index, entry in enumerate(selected):
+        if max_sessions is not None and index >= int(max_sessions):
+            stopped_reason = "max_sessions_reached"
+            break
         if effective_deadline is not None and monotonic_fn() >= effective_deadline:
             stopped_reason = "timeout_seconds_exceeded"
             break
@@ -2220,11 +2288,11 @@ def run_manifest_migration(
 
         readback_error = ""
         if result.status == ImportStatus.IMPORTED and result.written_revisions:
-            status_reader = getattr(active_store, "get_many_status", None)
-            if callable(status_reader):
+            if callable(getattr(active_store, "get_many_status", None)):
                 try:
-                    readback = status_reader(
-                        [doc_id for doc_id, _, _ in result.written_revisions]
+                    readback = _strict_get_many_status(
+                        active_store,
+                        [doc_id for doc_id, _, _ in result.written_revisions],
                     )
                     for doc_id, _doc_type, created_rev in result.written_revisions:
                         info = readback.get(doc_id) or {}
@@ -2524,13 +2592,13 @@ def run_resolve_uncertain(
     batch_id: str = "",
     dry_run: bool = False,
 ) -> dict[str, object]:
-    """Read-only DB check resolving dangling ``write_intent``/uncertain ledger rows.
+    """Diagnostic-only read-only DB inspection for ``write_intent``/uncertain rows.
 
-    Never writes to CouchDB. Uses ``store.get_many_status`` over attempted
-    document IDs: if every attempted doc is ``missing`` and no ``write_confirmed``
-    was recorded for that attempt, appends ``resolved_uncertain_absent`` to
-    ``ledger_out`` so resume can retry; otherwise appends
-    ``blocked_uncertain_present`` requiring manual recovery.
+    Never writes to CouchDB and never unblocks ``--resume-from-ledger``. Even
+    when ``get_many_status`` strictly observes all attempted document IDs as
+    ``missing``, a delayed server PUT may still be in flight, so the ledger
+    records diagnostic-only ``uncertain_absent_observed`` (or
+    ``uncertain_present_blocked``) requiring explicit manual recovery.
     """
 
     snapshot = (
@@ -2545,12 +2613,14 @@ def run_resolve_uncertain(
             "status": "error",
             "error_class": error_class,
             "dry_run": dry_run,
+            "diagnostic_only": True,
+            "unblocks_resume": False,
             "mutation_performed": False,
             "ledger_mutated": False,
             "ledger_sha256": snapshot.sha256,
             "sessions_inspected": 0,
-            "sessions_resolved_absent": 0,
-            "sessions_blocked_present": 0,
+            "sessions_absent_observed": 0,
+            "sessions_present_blocked": 0,
             "errors": 1,
         }
 
@@ -2601,10 +2671,6 @@ def run_resolve_uncertain(
             has_confirmed.pop(sid, None)
             attempted_ids.pop(sid, None)
             continue
-        if mode == "resolve_uncertain" and status == "resolved_uncertain_absent":
-            has_confirmed.pop(sid, None)
-            attempted_ids.pop(sid, None)
-            continue
         if mode != "migration":
             continue
 
@@ -2629,7 +2695,15 @@ def run_resolve_uncertain(
         if (
             mode == "migration"
             and status in {"write_intent", ImportStatus.WRITE_OUTCOME_UNCERTAIN}
-        ) or (mode == "resolve_uncertain" and status == "blocked_uncertain_present"):
+        ) or (
+            mode == "resolve_uncertain"
+            and status
+            in {
+                "uncertain_absent_observed",
+                "uncertain_present_blocked",
+                "blocked_uncertain_present",
+            }
+        ):
             targets.append(sid)
     targets.sort()
 
@@ -2641,8 +2715,8 @@ def run_resolve_uncertain(
                 return _resolve_early_error("resolve_uncertain_db_mismatch")
 
     sessions_inspected = 0
-    sessions_resolved_absent = 0
-    sessions_blocked_present = 0
+    sessions_absent_observed = 0
+    sessions_present_blocked = 0
     errors = 0
     ledger_mutated = False
     stopped_reason = ""
@@ -2655,24 +2729,24 @@ def run_resolve_uncertain(
         non_missing_ids: list[str] = []
         if not confirmed and doc_ids:
             try:
-                status_map = store.get_many_status(doc_ids)
+                status_map = _strict_get_many_status(store, doc_ids)
             except CouchDBError as exc:
                 errors += 1
-                sessions_blocked_present += 1
+                sessions_present_blocked += 1
                 stopped_reason = (
                     f"couchdb_http_{exc.status_code}" if exc.status_code else "couchdb_error"
                 )
                 break
             non_missing_ids = [
-                did for did in doc_ids if (status_map.get(did) or {}).get("status") != "missing"
+                did for did in doc_ids if status_map[did]["status"] != "missing"
             ]
 
         all_absent = (not confirmed) and bool(doc_ids) and not non_missing_ids
-        out_status = "resolved_uncertain_absent" if all_absent else "blocked_uncertain_present"
+        out_status = "uncertain_absent_observed" if all_absent else "uncertain_present_blocked"
         if all_absent:
-            sessions_resolved_absent += 1
+            sessions_absent_observed += 1
         else:
-            sessions_blocked_present += 1
+            sessions_present_blocked += 1
 
         effective_batch_id = batch_id or str(meta.get("batch_id") or "") or "resolve_uncertain"
         row_fp = meta.get("db_fingerprint") if isinstance(meta.get("db_fingerprint"), Mapping) else {}
@@ -2684,13 +2758,17 @@ def run_resolve_uncertain(
             provider=str(meta.get("provider") or ""),
             session_id_hash=sid,
             status=out_status,
-            error_class="" if all_absent else "uncertain_write_present_requires_manual_recovery",
+            error_class=(
+                "uncertain_absent_observed_manual_recovery_required"
+                if all_absent
+                else "uncertain_write_present_requires_manual_recovery"
+            ),
             attempted_doc_ids=doc_ids,
             remaining_doc_ids=non_missing_ids,
             manifest_sha256=str(meta.get("manifest_sha256") or ""),
             db_fingerprint=out_fp,
             dry_run=dry_run,
-            event="resolve_uncertain_summary",
+            event="resolve_uncertain_diagnostic",
         )
         if ledger_out and not dry_run:
             try:
@@ -2703,15 +2781,17 @@ def run_resolve_uncertain(
 
     return {
         "schema_version": "transcript_migration_resolve_uncertain.v1",
-        "status": "ok" if sessions_blocked_present == 0 and errors == 0 and not stopped_reason else "error",
+        "status": "ok" if sessions_present_blocked == 0 and errors == 0 and not stopped_reason else "error",
         "stopped_reason": stopped_reason,
         "dry_run": dry_run,
+        "diagnostic_only": True,
+        "unblocks_resume": False,
         "mutation_performed": False,
         "ledger_mutated": ledger_mutated,
         "ledger_sha256": snapshot.sha256,
         "sessions_inspected": sessions_inspected,
-        "sessions_resolved_absent": sessions_resolved_absent,
-        "sessions_blocked_present": sessions_blocked_present,
+        "sessions_absent_observed": sessions_absent_observed,
+        "sessions_present_blocked": sessions_present_blocked,
         "errors": errors,
     }
 
@@ -2723,6 +2803,7 @@ def run_rollback_ledger(
     ledger_snapshot: VerifiedLedgerSnapshot | None = None,
     expected_ledger_sha256: str | None = None,
     dry_run: bool = False,
+    store_mode: str = "caller_store",
     ledger_out: Path | str | None = None,
     batch_id: str = "",
     concurrent_writer_control: Mapping[str, object] | None = None,
@@ -2747,6 +2828,11 @@ def run_rollback_ledger(
         sleep_fn,
         monotonic_fn,
     )
+    missing_note = (
+        "dry_run_uses_empty_in_memory_store_missing_does_not_reflect_live_db"
+        if store_mode == "offline_empty_in_memory"
+        else ""
+    )
 
     def _rollback_early_error(
         error_class: str,
@@ -2761,6 +2847,9 @@ def run_rollback_ledger(
             "error_class": error_class,
             "stopped_reason": error_class,
             "dry_run": dry_run,
+            "store_mode": store_mode,
+            "live_db_inspected": False,
+            "missing_status_note": missing_note,
             "mutation_performed": False,
             "ledger_sha256": ledger_sha256,
             "ledger_byte_size": ledger_byte_size,
@@ -2849,25 +2938,25 @@ def run_rollback_ledger(
             continue
 
         ordered_docs = sorted(doc_map.values(), key=_rollback_sort_key)
-        status_map = store.get_many_status([d["doc_id"] for d in ordered_docs])
+        status_map = _strict_get_many_status(store, [d["doc_id"] for d in ordered_docs])
         rev_mismatch = False
         existing_to_delete: list[dict[str, str]] = []
         for doc_spec in ordered_docs:
             doc_id = doc_spec["doc_id"]
-            info = status_map.get(doc_id, {})
-            status = info.get("status")
+            info = status_map[doc_id]
+            status = info["status"]
             if status == "missing":
                 docs_already_missing += 1
                 continue
             if status == "deleted":
                 c_gen = _rev_generation(doc_spec["created_rev"])
-                d_gen = _rev_generation(str(info.get("rev") or ""))
+                d_gen = _rev_generation(str(info["rev"]))
                 if doc_id in prior_deleted_ids or (c_gen is not None and d_gen == c_gen + 1):
                     docs_already_deleted += 1
                     continue
                 rev_mismatch = True
                 break
-            if status != "present" or str(info.get("rev") or "") != doc_spec["created_rev"]:
+            if status != "present" or str(info["rev"]) != doc_spec["created_rev"]:
                 rev_mismatch = True
                 break
             existing_to_delete.append(doc_spec)
@@ -2887,6 +2976,9 @@ def run_rollback_ledger(
         "status": "ok" if sessions_blocked == 0 else "error",
         "stopped_reason": "",
         "dry_run": True,
+        "store_mode": store_mode,
+        "live_db_inspected": False,
+        "missing_status_note": missing_note,
         "mutation_performed": False,
         "ledger_sha256": snapshot.sha256,
         "ledger_byte_size": snapshot.byte_size,

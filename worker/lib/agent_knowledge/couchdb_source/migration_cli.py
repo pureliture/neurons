@@ -48,7 +48,7 @@ from .backfill_control import (
     run_validate_only,
     select_manifest_entries,
 )
-from .couchdb_http_store import CouchDBHttpSourceStore
+from .couchdb_http_store import CouchDBError, CouchDBHttpSourceStore
 from .current_source_supersession import (
     CURRENT_SOURCE_IMPORTED,
     activate_admitted_codex_current_source,
@@ -1096,14 +1096,18 @@ def main(argv: list[str] | None = None) -> int:
         "--rollback-ledger",
         default="",
         help=(
-            "Dry-run verification and planning for ledger rollback (requires --dry-run in PR1; "
+            "Offline dry-run verification/planning for ledger rollback (requires --dry-run in PR1; "
+            "uses an empty in-memory store so missing counts do not reflect live DB state; "
             "live deletion is disabled and deferred to a separate maintenance PR/runbook)"
         ),
     )
     parser.add_argument(
         "--resolve-uncertain",
         action="store_true",
-        help="Read-only DB check resolving dangling write_intent/uncertain ledger entries locally",
+        help=(
+            "Diagnostic-only read-only DB inspection for write_intent/uncertain ledger entries "
+            "(never writes to DB and never unblocks --resume-from-ledger)"
+        ),
     )
     parser.add_argument("--max-writes-per-sec", type=float, default=None, help="Write-rate cap (> 0) across sequential writes")
     parser.add_argument("--inter-session-delay-ms", type=int, default=None, help="Fixed sleep delay (ms) between sessions")
@@ -1442,16 +1446,27 @@ def main(argv: list[str] | None = None) -> int:
                 "network_used": False,
             }, sort_keys=True))
             return 2
-        report = run_classify_targets(
-            store=store,
-            manifest=target_manifest,
-            roots=roots,
-            session_allowlist=session_allowlist or None,
-            offset=args.offset,
-            batch_size=args.batch_size,
-            ledger_out=args.ledger_out or None,
-            locator_builder=build_source_locator,
-        )
+        try:
+            report = run_classify_targets(
+                store=store,
+                manifest=target_manifest,
+                roots=roots,
+                session_allowlist=session_allowlist or None,
+                offset=args.offset,
+                batch_size=args.batch_size,
+                ledger_out=args.ledger_out or None,
+                locator_builder=build_source_locator,
+            )
+        except CouchDBError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": f"couchdb_http_{exc.status_code}" if exc.status_code else "couchdb_error",
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": not args.dry_run,
+            }, sort_keys=True))
+            return 1
         print(json.dumps(report, sort_keys=True))
         return 0 if report["status"] == "ok" else 1
 
@@ -1510,6 +1525,7 @@ def main(argv: list[str] | None = None) -> int:
                 ledger_snapshot=ledger_snapshot,
                 expected_ledger_sha256=ledger_snapshot.sha256,
                 dry_run=True,
+                store_mode="offline_empty_in_memory",
                 max_sessions=rb_limits.get("max_sessions"),
                 max_docs=rb_limits.get("max_docs"),
             )
@@ -1592,26 +1608,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report.get("status") == "ok" else 1
 
     if target_manifest is not None:
-        try:
-            selected_entries, _selection_meta = select_manifest_entries(
-                target_manifest,
-                session_allowlist=session_allowlist or None,
-                offset=args.offset,
-                batch_size=args.batch_size,
-                resume_ledger_path=args.resume_from_ledger or None,
-            )
-        except ValueError as exc:
-            print(json.dumps({
-                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
-                "status": "error",
-                "error_class": str(exc).split(":", 1)[0].strip() or "manifest_selection_invalid",
-                "dry_run": bool(args.dry_run),
-                "mutation_performed": False,
-                "network_used": False,
-            }, sort_keys=True))
-            return 2
-
-        approval_payload: dict = {}
         if not args.dry_run:
             if not args.strict_put_if_absent:
                 print(json.dumps({
@@ -1643,6 +1639,44 @@ def main(argv: list[str] | None = None) -> int:
                     "network_used": False,
                 }, sort_keys=True))
                 return 2
+
+        resume_snapshot = None
+        if args.resume_from_ledger:
+            try:
+                resume_snapshot = read_verified_ledger_snapshot(args.resume_from_ledger)
+            except (OSError, ValueError) as exc:
+                print(json.dumps({
+                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                    "status": "error",
+                    "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
+                    "dry_run": bool(args.dry_run),
+                    "mutation_performed": False,
+                    "network_used": False,
+                }, sort_keys=True))
+                return 2
+
+        try:
+            selected_entries, _selection_meta = select_manifest_entries(
+                target_manifest,
+                session_allowlist=session_allowlist or None,
+                offset=args.offset,
+                batch_size=args.batch_size,
+                resume_ledger_snapshot=resume_snapshot,
+                expected_batch_id=(args.batch_id or None),
+            )
+        except ValueError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": str(exc).split(":", 1)[0].strip() or "manifest_selection_invalid",
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+
+        approval_payload: dict = {}
+        if not args.dry_run:
             approval_err, approval_payload = _live_v2_approval_error(
                 args.approval,
                 operation=MIGRATION_CLI_OPERATION,
@@ -1673,19 +1707,24 @@ def main(argv: list[str] | None = None) -> int:
             if approval_err is not None:
                 print(json.dumps(approval_err, sort_keys=True))
                 return 1
-            if args.resume_from_ledger:
+            approved_batch_id = str(
+                ((approval_payload or {}).get("target") or {}).get("batch_id") or args.batch_id
+            )
+            approved_limits = (approval_payload or {}).get("limits") or {}
+            if resume_snapshot is not None:
                 try:
-                    select_manifest_entries(
+                    selected_entries, _ = select_manifest_entries(
                         target_manifest,
                         session_allowlist=session_allowlist or None,
                         offset=args.offset,
                         batch_size=args.batch_size,
-                        resume_ledger_path=args.resume_from_ledger,
+                        resume_ledger_snapshot=resume_snapshot,
                         expected_db_fingerprint={
                             "db_name": str(db_identity.get("db_name") or ""),
                             "url_fingerprint": str(db_identity.get("url_fingerprint") or ""),
                             "instance_start_time": str(db_identity.get("instance_start_time") or ""),
                         },
+                        expected_batch_id=approved_batch_id,
                     )
                 except ValueError as exc:
                     print(json.dumps({
@@ -1697,8 +1736,22 @@ def main(argv: list[str] | None = None) -> int:
                         "network_used": False,
                     }, sort_keys=True))
                     return 2
+            if (
+                approved_limits.get("max_sessions") is not None
+                and len(selected_entries) > int(approved_limits["max_sessions"])
+            ):
+                print(json.dumps({
+                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                    "error": "approval_rejected",
+                    "reason": "requested sessions exceed approved limits.max_sessions",
+                    "dry_run": False,
+                    "mutation_performed": False,
+                    "network_used": False,
+                }, sort_keys=True))
+                return 1
         else:
             store = InMemoryCouchDBSourceStore()
+            approved_batch_id = args.batch_id
 
         limits = (approval_payload or {}).get("limits") or {}
         thresholds = (approval_payload or {}).get("abort_thresholds") or {}
@@ -1715,7 +1768,7 @@ def main(argv: list[str] | None = None) -> int:
             store=store,
             manifest=target_manifest,
             roots=roots,
-            batch_id=args.batch_id,
+            batch_id=approved_batch_id if not args.dry_run else args.batch_id,
             dry_run=args.dry_run,
             strict_put_if_absent=args.strict_put_if_absent,
             stop_on_error=effective_stop_on_error,
@@ -1725,12 +1778,15 @@ def main(argv: list[str] | None = None) -> int:
             inter_session_delay_ms=args.inter_session_delay_ms,
             max_chunks_per_batch=args.max_chunks_per_batch,
             max_docs=limits.get("max_docs"),
+            max_sessions=limits.get("max_sessions"),
             abort_thresholds=thresholds or None,
             timeout_seconds=(approval_payload or {}).get("timeout_seconds"),
             session_allowlist=session_allowlist or None,
             offset=args.offset,
             batch_size=args.batch_size,
-            resume_from_ledger=args.resume_from_ledger or None,
+            resume_from_ledger=None,
+            resume_ledger_snapshot=resume_snapshot,
+            expected_batch_id=(approved_batch_id if not args.dry_run else (args.batch_id or None)),
             ledger_out=args.ledger_out or None,
             locator_builder=build_source_locator,
         )

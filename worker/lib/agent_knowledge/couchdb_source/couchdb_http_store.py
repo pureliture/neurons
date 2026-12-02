@@ -413,7 +413,11 @@ class CouchDBHttpSourceStore:
         page_size: int = 100,
         max_response_bytes: int | None = 2 * 1024 * 1024,
     ) -> dict[str, dict[str, object]]:
-        """Read present/missing/deleted(tombstone) status via bounded ``_all_docs``."""
+        """Read present/missing/deleted(tombstone) status via bounded ``_all_docs``.
+
+        Fails closed with :class:`CouchDBError` if ``_all_docs`` omits requested
+        keys, returns duplicate/unexpected keys, or emits malformed rows.
+        """
 
         unique = list(dict.fromkeys(str(doc_id) for doc_id in doc_ids if str(doc_id)))
         if not unique:
@@ -422,6 +426,7 @@ class CouchDBHttpSourceStore:
         result: dict[str, dict[str, object]] = {}
         for start in range(0, len(unique), effective_page):
             page = unique[start : start + effective_page]
+            page_set = set(page)
             status, payload = self._request(
                 "POST",
                 f"/{self.db}/_all_docs?include_docs=false",
@@ -433,24 +438,48 @@ class CouchDBHttpSourceStore:
                     f"POST _all_docs status check failed: HTTP {status}",
                     status_code=status,
                 )
-            for row in payload.get("rows") or []:
+            if not isinstance(payload, dict):
+                raise CouchDBError("POST _all_docs returned non-object payload")
+            rows = payload.get("rows")
+            if not isinstance(rows, list):
+                raise CouchDBError("POST _all_docs missing rows list")
+            seen_in_page: set[str] = set()
+            for row in rows:
                 if not isinstance(row, dict):
-                    continue
-                key = str(row.get("key") or "")
-                if not key:
-                    continue
-                if row.get("error") == "not_found":
+                    raise CouchDBError("POST _all_docs row is not an object")
+                key = row.get("key")
+                if not isinstance(key, str) or not key:
+                    raise CouchDBError("POST _all_docs row missing valid string key")
+                if key not in page_set:
+                    raise CouchDBError("POST _all_docs returned unexpected key")
+                if key in seen_in_page:
+                    raise CouchDBError("POST _all_docs returned duplicate key")
+                seen_in_page.add(key)
+                if "error" in row:
+                    if (
+                        row.get("error") != "not_found"
+                        or row.get("id") is not None
+                        or row.get("value") is not None
+                    ):
+                        raise CouchDBError("POST _all_docs row returned unexpected error")
                     result[key] = {"status": "missing", "rev": ""}
                     continue
-                value = row.get("value") if isinstance(row.get("value"), dict) else {}
-                if value.get("deleted"):
-                    result[key] = {"status": "deleted", "rev": str(value.get("rev") or "")}
-                elif row.get("id") == key:
-                    result[key] = {"status": "present", "rev": str(value.get("rev") or "")}
-                else:
-                    result[key] = {"status": "missing", "rev": ""}
-        for doc_id in unique:
-            result.setdefault(doc_id, {"status": "missing", "rev": ""})
+                if row.get("id") != key:
+                    raise CouchDBError("POST _all_docs row id mismatch")
+                value = row.get("value")
+                if not isinstance(value, dict):
+                    raise CouchDBError("POST _all_docs row missing value object")
+                rev = value.get("rev")
+                if not isinstance(rev, str) or not rev:
+                    raise CouchDBError("POST _all_docs row missing valid rev")
+                if "deleted" in value and not isinstance(value.get("deleted"), bool):
+                    raise CouchDBError("POST _all_docs row invalid deleted flag")
+                result[key] = {
+                    "status": "deleted" if value.get("deleted") is True else "present",
+                    "rev": rev,
+                }
+            if seen_in_page != page_set:
+                raise CouchDBError("POST _all_docs response omitted requested keys")
         return result
 
     def get_bounded(self, doc_id: str, *, max_response_bytes: int) -> dict | None:
