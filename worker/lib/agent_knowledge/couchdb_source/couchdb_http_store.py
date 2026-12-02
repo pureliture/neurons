@@ -23,6 +23,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -98,6 +99,7 @@ def basic_auth_header(*, user: str, password: str) -> str:
 
 
 DEFAULT_COUCHDB_DB = "transcript_source"
+COUCHDB_REV_RE = re.compile(r"^\d+-[0-9A-Za-z]+$", re.ASCII)
 
 
 class CouchDBResponseTooLarge(CouchDBError):
@@ -470,8 +472,8 @@ class CouchDBHttpSourceStore:
                 if not isinstance(value, dict):
                     raise CouchDBError("POST _all_docs row missing value object")
                 rev = value.get("rev")
-                if not isinstance(rev, str) or not rev:
-                    raise CouchDBError("POST _all_docs row missing valid rev")
+                if not isinstance(rev, str) or COUCHDB_REV_RE.fullmatch(rev) is None:
+                    raise CouchDBError("POST _all_docs row missing valid CouchDB rev")
                 if "deleted" in value and not isinstance(value.get("deleted"), bool):
                     raise CouchDBError("POST _all_docs row invalid deleted flag")
                 result[key] = {

@@ -3134,3 +3134,565 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
     assert ok_out["selected"] == 1
     assert ok_out["imported"] == 1
     assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is not None
+
+
+# --- 12. Round-5 Terra 4th Review Fixes ---
+
+
+def test_round5_terra_sticky_unresolved_ledger_cannot_be_masked_by_later_rows(tmp_path):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("r5s1", "r5s2"))
+    manifest = bc.load_target_manifest(manifest_path)
+    sid1 = entries[0]["session_id_hash"]
+    sid2 = entries[1]["session_id_hash"]
+    doc1 = dm.session_doc_id(sid1)
+
+    # 1a. write_intent followed by retryable statuses (skipped_timeout_before_write,
+    # skipped_max_docs_before_write, precheck_blocked) stays permanently blocked
+    for masking_status in (
+        "skipped_timeout_before_write",
+        "skipped_max_docs_before_write",
+        "precheck_blocked",
+    ):
+        store_1a = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-r5")
+        fp_1a = bc._db_fingerprint_from_store(store_1a)
+        ledger_1a = tmp_path / f"mask-{masking_status}.jsonl"
+        bc.append_ledger_entry(
+            ledger_1a,
+            bc._ledger_entry(
+                mode="migration",
+                batch_id="b-mask",
+                entry_seq=1,
+                provider="codex",
+                session_id_hash=sid1,
+                status="write_intent",
+                attempted_doc_ids=[doc1],
+                manifest_sha256=manifest.manifest_sha256,
+                db_fingerprint=fp_1a,
+                event="session_write_intent",
+            ),
+        )
+        bc.append_ledger_entry(
+            ledger_1a,
+            bc._ledger_entry(
+                mode="migration",
+                batch_id="b-mask",
+                entry_seq=1,
+                provider="codex",
+                session_id_hash=sid1,
+                status="write_intent",
+                attempted_doc_ids=[doc1],
+                doc_id=doc1,
+                doc_type=dm.SourceDocType.TRANSCRIPT_SESSION,
+                manifest_sha256=manifest.manifest_sha256,
+                db_fingerprint=fp_1a,
+                event="write_intent",
+            ),
+        )
+        bc.append_ledger_entry(
+            ledger_1a,
+            bc._ledger_entry(
+                mode="migration",
+                batch_id="b-mask",
+                entry_seq=1,
+                provider="codex",
+                session_id_hash=sid1,
+                status=masking_status,
+                manifest_sha256=manifest.manifest_sha256,
+                db_fingerprint=fp_1a,
+                event="session_summary",
+            ),
+        )
+        with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
+            bc.select_manifest_entries(
+                manifest,
+                resume_ledger_path=ledger_1a,
+                expected_db_fingerprint=fp_1a,
+                expected_batch_id="b-mask",
+            )
+        if masking_status == "skipped_timeout_before_write":
+            diag = bc.run_resolve_uncertain(
+                store=store_1a,
+                ledger_path=ledger_1a,
+                ledger_out=ledger_1a,
+                batch_id="b-mask",
+            )
+            assert diag["sessions_inspected"] == 1
+            assert diag["sessions_absent_observed"] == 1
+
+    # 1b. Real WRITE_OUTCOME_UNCERTAIN followed by skipped_timeout_before_write,
+    # imported_verified, or resolved_by_rollback still stays blocked (sticky taint)
+    inner_u = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-u")
+
+    class _DropPutStore:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put_if_absent(self, _doc):
+            raise CouchDBError("gateway timeout", status_code=504)
+
+    fp_u = bc._db_fingerprint_from_store(inner_u)
+    u_ledger = tmp_path / "u-sticky.jsonl"
+    u_res = bc.run_manifest_migration(
+        store=_DropPutStore(inner_u),
+        manifest=manifest,
+        roots=roots,
+        batch_id="u-b1",
+        strict_put_if_absent=True,
+        ledger_out=u_ledger,
+    )
+    assert u_res["stopped_reason"] == "write_outcome_uncertain"
+
+    for trailing_mode, trailing_status in (
+        ("migration", "skipped_timeout_before_write"),
+        ("migration", "imported_verified"),
+        ("rollback", "resolved_by_rollback"),
+    ):
+        cand_ledger = tmp_path / f"u-trail-{trailing_status}.jsonl"
+        cand_ledger.write_text(u_ledger.read_text(encoding="utf-8"), encoding="utf-8")
+        bc.append_ledger_entry(
+            cand_ledger,
+            bc._ledger_entry(
+                mode=trailing_mode,
+                batch_id="u-b1",
+                entry_seq=1,
+                provider="codex",
+                session_id_hash=sid1,
+                status=trailing_status,
+                manifest_sha256=manifest.manifest_sha256,
+                db_fingerprint=fp_u,
+                event="session_summary" if trailing_mode == "migration" else "rollback_session_summary",
+            ),
+        )
+        with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
+            bc.select_manifest_entries(
+                manifest,
+                resume_ledger_path=cand_ledger,
+                expected_db_fingerprint=fp_u,
+                expected_batch_id="u-b1",
+            )
+
+    # 1c. PARTIAL_WRITE_ABORTED followed by skipped_timeout_before_write or imported_verified stays blocked
+    for pwa_trailing in ("skipped_timeout_before_write", "imported_verified"):
+        pwa_ledger = tmp_path / f"pwa-trail-{pwa_trailing}.jsonl"
+        bc.append_ledger_entry(
+            pwa_ledger,
+            bc._ledger_entry(
+                mode="migration",
+                batch_id="pwa-b1",
+                entry_seq=1,
+                provider="codex",
+                session_id_hash=sid2,
+                status=ImportStatus.PARTIAL_WRITE_ABORTED,
+                manifest_sha256=manifest.manifest_sha256,
+                db_fingerprint=fp_u,
+                event="session_summary",
+            ),
+        )
+        bc.append_ledger_entry(
+            pwa_ledger,
+            bc._ledger_entry(
+                mode="migration",
+                batch_id="pwa-b1",
+                entry_seq=1,
+                provider="codex",
+                session_id_hash=sid2,
+                status=pwa_trailing,
+                manifest_sha256=manifest.manifest_sha256,
+                db_fingerprint=fp_u,
+                event="session_summary",
+            ),
+        )
+        with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
+            bc.select_manifest_entries(
+                manifest,
+                resume_ledger_path=pwa_ledger,
+                expected_db_fingerprint=fp_u,
+                expected_batch_id="pwa-b1",
+            )
+
+    # 1d. Abandoned write_intent followed by a full second clean attempt still stays blocked
+    crashed_then_ok = tmp_path / "crashed-then-ok.jsonl"
+    bc.append_ledger_entry(
+        crashed_then_ok,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="crash-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid1,
+            status="write_intent",
+            manifest_sha256=manifest.manifest_sha256,
+            db_fingerprint=fp_u,
+            event="session_write_intent",
+        ),
+    )
+    bc.append_ledger_entry(
+        crashed_then_ok,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="crash-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid1,
+            status="write_intent",
+            doc_id=doc1,
+            doc_type=dm.SourceDocType.TRANSCRIPT_SESSION,
+            manifest_sha256=manifest.manifest_sha256,
+            db_fingerprint=fp_u,
+            event="write_intent",
+        ),
+    )
+    bc.append_ledger_entry(
+        crashed_then_ok,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="crash-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid1,
+            status="write_intent",
+            manifest_sha256=manifest.manifest_sha256,
+            db_fingerprint=fp_u,
+            event="session_write_intent",
+        ),
+    )
+    bc.append_ledger_entry(
+        crashed_then_ok,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="crash-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid1,
+            status="write_confirmed",
+            doc_id=doc1,
+            doc_type=dm.SourceDocType.TRANSCRIPT_SESSION,
+            rev="1-done01",
+            mutation_kind="created",
+            manifest_sha256=manifest.manifest_sha256,
+            db_fingerprint=fp_u,
+            event="write_confirmed",
+        ),
+    )
+    bc.append_ledger_entry(
+        crashed_then_ok,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="crash-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid1,
+            status="imported_verified",
+            manifest_sha256=manifest.manifest_sha256,
+            db_fingerprint=fp_u,
+            event="session_summary",
+        ),
+    )
+    with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
+        bc.select_manifest_entries(
+            manifest,
+            resume_ledger_path=crashed_then_ok,
+            expected_db_fingerprint=fp_u,
+            expected_batch_id="crash-b1",
+        )
+
+    # 1e. Pre-write timeout (no PUT attempted) emits zero write_intent rows and resumes cleanly
+    dl_now = [0.0]
+
+    def _dl_mono():
+        dl_now[0] += 0.4
+        return dl_now[0]
+
+    pre_dl_ledger = tmp_path / "pre-dl.jsonl"
+    pre_dl_store = InMemoryCouchDBSourceStore()
+    pre_dl = bc.run_manifest_migration(
+        store=pre_dl_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="pre-dl",
+        timeout_seconds=0.5,
+        strict_put_if_absent=True,
+        ledger_out=pre_dl_ledger,
+        monotonic_fn=_dl_mono,
+    )
+    assert pre_dl["stopped_reason"] == "timeout_seconds_exceeded"
+    assert pre_dl["docs_written"] == 0
+    pre_dl_rows = bc.load_ledger_entries(pre_dl_ledger)
+    assert not any(r.get("status") == "write_intent" for r in pre_dl_rows)
+    assert any(r.get("status") == "skipped_timeout_before_write" for r in pre_dl_rows)
+    resumed_pre, _ = bc.select_manifest_entries(
+        manifest,
+        resume_ledger_path=pre_dl_ledger,
+        expected_db_fingerprint=bc._db_fingerprint_from_store(pre_dl_store),
+        expected_batch_id="pre-dl",
+    )
+    assert len(resumed_pre) == 2
+
+
+def test_round5_terra_live_append_prescans_existing_ledger_out_fail_closed(
+    tmp_path, monkeypatch, capsys
+):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("lps1", "lps2"))
+    manifest = bc.load_target_manifest(manifest_path)
+    sid1 = entries[0]["session_id_hash"]
+    doc1 = dm.session_doc_id(sid1)
+
+    for variant in ("direct_uncertain", "masked_write_intent"):
+        store = InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-lps",
+            base_url="http://127.0.0.1:15984",
+        )
+        put_calls = [0]
+        orig_put_absent = store.put_if_absent
+
+        def _counting_put_absent(document):
+            put_calls[0] += 1
+            return orig_put_absent(document)
+
+        store.put_if_absent = _counting_put_absent  # type: ignore[method-assign]
+        fp = bc._db_fingerprint_from_store(store)
+        existing_ledger = tmp_path / f"existing-{variant}.jsonl"
+        if variant == "direct_uncertain":
+            bc.append_ledger_entry(
+                existing_ledger,
+                bc._ledger_entry(
+                    mode="migration",
+                    batch_id="old-batch",
+                    entry_seq=1,
+                    provider="codex",
+                    session_id_hash=sid1,
+                    status=ImportStatus.WRITE_OUTCOME_UNCERTAIN,
+                    manifest_sha256=manifest.manifest_sha256,
+                    db_fingerprint=fp,
+                    event="session_summary",
+                ),
+            )
+        else:
+            bc.append_ledger_entry(
+                existing_ledger,
+                bc._ledger_entry(
+                    mode="migration",
+                    batch_id="old-batch",
+                    entry_seq=1,
+                    provider="codex",
+                    session_id_hash=sid1,
+                    status="write_intent",
+                    doc_id=doc1,
+                    doc_type=dm.SourceDocType.TRANSCRIPT_SESSION,
+                    manifest_sha256=manifest.manifest_sha256,
+                    db_fingerprint=fp,
+                    event="write_intent",
+                ),
+            )
+            bc.append_ledger_entry(
+                existing_ledger,
+                bc._ledger_entry(
+                    mode="migration",
+                    batch_id="old-batch",
+                    entry_seq=1,
+                    provider="codex",
+                    session_id_hash=sid1,
+                    status="skipped_timeout_before_write",
+                    manifest_sha256=manifest.manifest_sha256,
+                    db_fingerprint=fp,
+                    event="session_summary",
+                ),
+            )
+
+        # Direct run_manifest_migration WITHOUT resume_from_ledger fails closed with 0 writes
+        direct_res = bc.run_manifest_migration(
+            store=store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="brand-new-batch",
+            strict_put_if_absent=True,
+            ledger_out=existing_ledger,
+        )
+        assert direct_res["status"] == "error"
+        assert direct_res["error_class"] == "ledger_out_has_unresolved_sessions"
+        assert direct_res["docs_written"] == 0
+        assert direct_res["mutation_performed"] is False
+        assert put_calls[0] == 0
+
+        # Live CLI WITHOUT --resume-from-ledger fails closed (exit 2, 0 DB writes, no network/approval call)
+        monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("should fail closed before store")))
+        app_path = tmp_path / f"app-{variant}.json"
+        live_argv = [
+            "--target-manifest",
+            str(manifest_path),
+            "--source-root",
+            f"codex={roots['codex']}",
+            "--batch-id",
+            "brand-new-batch",
+            "--strict-put-if-absent",
+            "--ledger-out",
+            str(existing_ledger),
+            "--approval",
+            str(app_path),
+        ]
+        _write_v2_approval(
+            app_path,
+            argv=live_argv,
+            instance_start_time="inst-lps",
+            manifest_sha256=manifest.manifest_sha256,
+            batch_id="brand-new-batch",
+        )
+        capsys.readouterr()
+        exit_code = cli.main(live_argv)
+        out = json.loads(capsys.readouterr().out)
+        monkeypatch.undo()
+        assert exit_code == 2
+        assert out["error_class"] == "ledger_out_has_unresolved_sessions"
+        assert out["mutation_performed"] is False
+        assert out["network_used"] is False
+        assert put_calls[0] == 0
+
+    # Corrupt JSON or symlink existing ledger_out also fails closed with 0 writes
+    corrupt_ledger = tmp_path / "corrupt-out.jsonl"
+    corrupt_ledger.write_text("{not-json\n", encoding="utf-8")
+    corrupt_store = InMemoryCouchDBSourceStore()
+    corrupt_res = bc.run_manifest_migration(
+        store=corrupt_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="corrupt-b",
+        strict_put_if_absent=True,
+        ledger_out=corrupt_ledger,
+    )
+    assert corrupt_res["error_class"] == "ledger_invalid_json"
+    assert corrupt_res["docs_written"] == 0
+
+    clean_target = tmp_path / "clean-target.jsonl"
+    clean_target.write_text("", encoding="utf-8")
+    sym_ledger = tmp_path / "sym-out.jsonl"
+    os.symlink(clean_target, sym_ledger)
+    sym_res = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(),
+        manifest=manifest,
+        roots=roots,
+        batch_id="sym-b",
+        strict_put_if_absent=True,
+        ledger_out=sym_ledger,
+    )
+    assert sym_res["error_class"] == "ledger_symlink_rejected"
+    assert sym_res["docs_written"] == 0
+
+    # Clean existing ledger_out (session 1 cleanly imported_verified) allows live append for session 2
+    clean_store = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-clean")
+    clean_ledger = tmp_path / "clean-append.jsonl"
+    first_ok = bc.run_manifest_migration(
+        store=clean_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="clean-b1",
+        offset=0,
+        batch_size=1,
+        strict_put_if_absent=True,
+        ledger_out=clean_ledger,
+    )
+    assert first_ok["status"] == "ok" and first_ok["imported"] == 1
+    second_ok = bc.run_manifest_migration(
+        store=clean_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="clean-b2",
+        offset=1,
+        batch_size=1,
+        strict_put_if_absent=True,
+        ledger_out=clean_ledger,
+    )
+    assert second_ok["status"] == "ok" and second_ok["imported"] == 1
+
+
+def test_round5_terra_get_many_status_rejects_invalid_non_empty_rev_format():
+    req_ids = ["transcript_session:r5check"]
+    invalid_revs = (
+        "not-a-rev",
+        "abc",
+        "1-",
+        "-abc",
+        "1-bad_rev",
+        "1-a-b",
+        "1-abc\n",
+        " 1-abc",
+        "\u0661-abc",
+    )
+
+    for bad_rev in invalid_revs:
+        for deleted_flag in (False, True):
+            value_obj = {"rev": bad_rev, "deleted": True} if deleted_flag else {"rev": bad_rev}
+            bad_payload = {"rows": [{"id": req_ids[0], "key": req_ids[0], "value": value_obj}]}
+
+            def _bad_rev_transport(method, url, _headers, _body, **_kwargs):
+                parsed = urlparse(url)
+                parts = [p for p in parsed.path.split("/") if p]
+                if method == "GET" and len(parts) == 1:
+                    return _FakeHttpResponse(
+                        200,
+                        json.dumps({"db_name": "transcript_source", "instance_start_time": "t1", "update_seq": "1", "doc_count": 0}).encode(),
+                        {"content-type": "application/json"},
+                    )
+                if method == "POST" and parts[1:] == ["_all_docs"]:
+                    return _FakeHttpResponse(
+                        200,
+                        json.dumps(bad_payload).encode(),
+                        {"content-type": "application/json"},
+                    )
+                return _FakeHttpResponse(500, b"{}", {"content-type": "application/json"})
+
+            http_store = CouchDBHttpSourceStore(
+                base_url="http://couch.test:5984",
+                db="transcript_source",
+                transport=_bad_rev_transport,
+            )
+            with pytest.raises(CouchDBError):
+                http_store.get_many_status(req_ids)
+
+            class _BadDictStatusStore:
+                def get_many_status(self, doc_ids, **_kwargs):
+                    return {
+                        doc_ids[0]: {
+                            "status": "deleted" if deleted_flag else "present",
+                            "rev": bad_rev,
+                        }
+                    }
+
+            with pytest.raises(CouchDBError):
+                bc._strict_get_many_status(_BadDictStatusStore(), req_ids)
+
+    class _MissingWithRevStore:
+        def get_many_status(self, doc_ids, **_kwargs):
+            return {doc_ids[0]: {"status": "missing", "rev": "1-unexpected"}}
+
+    with pytest.raises(CouchDBError):
+        bc._strict_get_many_status(_MissingWithRevStore(), req_ids)
+
+    for valid_rev in ("1-a", "2-abc123XYZ", "12-deleted0001"):
+        def _good_rev_transport(method, url, _headers, _body, **_kwargs):
+            parsed = urlparse(url)
+            parts = [p for p in parsed.path.split("/") if p]
+            if method == "GET" and len(parts) == 1:
+                return _FakeHttpResponse(
+                    200,
+                    json.dumps({"db_name": "transcript_source", "instance_start_time": "t1", "update_seq": "1", "doc_count": 0}).encode(),
+                    {"content-type": "application/json"},
+                )
+            if method == "POST" and parts[1:] == ["_all_docs"]:
+                return _FakeHttpResponse(
+                    200,
+                    json.dumps({"rows": [{"id": req_ids[0], "key": req_ids[0], "value": {"rev": valid_rev}}]}).encode(),
+                    {"content-type": "application/json"},
+                )
+            return _FakeHttpResponse(500, b"{}", {"content-type": "application/json"})
+
+        ok_http_store = CouchDBHttpSourceStore(
+            base_url="http://couch.test:5984",
+            db="transcript_source",
+            transport=_good_rev_transport,
+        )
+        got = bc._strict_get_many_status(ok_http_store, req_ids)
+        assert got == {req_ids[0]: {"status": "present", "rev": valid_rev}}

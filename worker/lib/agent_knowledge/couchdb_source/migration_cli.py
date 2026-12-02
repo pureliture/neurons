@@ -40,6 +40,7 @@ from .backfill_control import (
     inspect_rollback_ledger_counts,
     load_session_id_hashes,
     load_target_manifest,
+    read_optional_verified_ledger_snapshot,
     read_verified_ledger_snapshot,
     run_classify_targets,
     run_manifest_migration,
@@ -47,6 +48,7 @@ from .backfill_control import (
     run_rollback_ledger,
     run_validate_only,
     select_manifest_entries,
+    validate_ledger_has_no_unresolved_sessions,
 )
 from .couchdb_http_store import CouchDBError, CouchDBHttpSourceStore
 from .current_source_supersession import (
@@ -1085,12 +1087,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=None, help="Maximum manifest entries to select from offset")
     parser.add_argument("--session-list", default="", help="Path to JSON array or newline-delimited sha256:<hex> allowlist")
     parser.add_argument("--session-id-hash", action="append", default=None, help="Explicit sha256:<hex> session allowlist; repeatable")
-    parser.add_argument("--resume-from-ledger", default="", help="Skip imported_verified sessions from prior ledger (fail-closed on partial/conflict)")
+    parser.add_argument(
+        "--resume-from-ledger",
+        default="",
+        help=(
+            "Skip imported_verified sessions from prior ledger (fail-closed on any historical "
+            "unresolved write_intent, write_outcome_uncertain, or partial_write_aborted; "
+            "PR1 has no automatic resolution and requires manual recovery plus a fresh ledger)"
+        ),
+    )
     parser.add_argument("--validate-only", action="store_true", help="Write-free parse/chunk/redaction/locator validation")
     parser.add_argument("--stop-on-error", action="store_true", help="Stop immediately on the first session error")
     parser.add_argument("--max-errors", type=int, default=None, help="Maximum errors before stopping")
     parser.add_argument("--max-conflicts", type=int, default=None, help="Maximum conflicts before stopping")
-    parser.add_argument("--ledger-out", default="", help="Path to append 0600 JSONL execution ledger")
+    parser.add_argument(
+        "--ledger-out",
+        default="",
+        help=(
+            "Path to append 0600 JSONL execution ledger (live runs fail closed if existing "
+            "ledger contains any unresolved or uncertain session)"
+        ),
+    )
     parser.add_argument("--classify-targets", action="store_true", help="Read-only CouchDB pre-classification for --target-manifest")
     parser.add_argument(
         "--rollback-ledger",
@@ -1675,6 +1692,30 @@ def main(argv: list[str] | None = None) -> int:
             }, sort_keys=True))
             return 2
 
+        ledger_out_snapshot = None
+        if not args.dry_run and args.ledger_out:
+            try:
+                if (
+                    resume_snapshot is not None
+                    and args.resume_from_ledger
+                    and Path(args.ledger_out) == Path(args.resume_from_ledger)
+                ):
+                    ledger_out_snapshot = resume_snapshot
+                else:
+                    ledger_out_snapshot = read_optional_verified_ledger_snapshot(args.ledger_out)
+                if ledger_out_snapshot is not None:
+                    validate_ledger_has_no_unresolved_sessions(ledger_out_snapshot)
+            except (OSError, ValueError) as exc:
+                print(json.dumps({
+                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                    "status": "error",
+                    "error_class": str(exc).split(":", 1)[0].strip() or "ledger_out_has_unresolved_sessions",
+                    "dry_run": False,
+                    "mutation_performed": False,
+                    "network_used": False,
+                }, sort_keys=True))
+                return 2
+
         approval_payload: dict = {}
         if not args.dry_run:
             approval_err, approval_payload = _live_v2_approval_error(
@@ -1788,6 +1829,7 @@ def main(argv: list[str] | None = None) -> int:
             resume_ledger_snapshot=resume_snapshot,
             expected_batch_id=(approved_batch_id if not args.dry_run else (args.batch_id or None)),
             ledger_out=args.ledger_out or None,
+            ledger_out_snapshot=ledger_out_snapshot,
             locator_builder=build_source_locator,
         )
         print(json.dumps(report, sort_keys=True))
