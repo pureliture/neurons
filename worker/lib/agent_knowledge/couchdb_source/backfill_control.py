@@ -14,6 +14,11 @@ recovery plus a fresh ledger.
 
 Raw transcript bodies, raw session IDs, secrets, and host absolute paths must
 never appear in ledger entries or public reports emitted by this module.
+
+The per-ledger cleanup journal under the fence root is append-only and fsynced.
+It is never rotated automatically: archive or remove it manually only after a
+``cleanup_done`` last record and with no in-flight run. Exceeding 4 MiB or any
+malformed record fails closed.
 """
 
 from __future__ import annotations
@@ -63,6 +68,10 @@ from .historical_import import (
 TARGET_MANIFEST_SCHEMA_VERSION = "transcript_backfill_target_manifest.v1"
 LEDGER_SCHEMA_VERSION = "transcript_migration_ledger.v1"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_JOURNAL_MAX_BYTES = 4 * 1024 * 1024
+_JOURNAL_STATES = frozenset(
+    {"run_started", "cleanup_started", "cleanup_committing", "cleanup_done"}
+)
 _PR1_SUPPORTED_FORMATS = frozenset({"jsonl", "json"})
 _PR1_SUPPORTED_COMPRESSIONS = frozenset({"none"})
 # Explicit allowlists for --resume-from-ledger: unknown statuses, readback/HTTP
@@ -1282,6 +1291,14 @@ def _journal_record(state: str) -> dict[str, object]:
 
 
 def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
+    """Parse the append-only cleanup journal strictly.
+
+    The journal must stay under 4 MiB. There is no automatic rotation or
+    repair: operators must archive/remove it manually only after confirming a
+    clean ``cleanup_done`` state and no in-flight run. Any partial, blank,
+    non-object, unknown-state, or malformed record fails closed as
+    ``ledger_journal_corrupt``.
+    """
     try:
         fd = os.open(
             journal_name,
@@ -1291,7 +1308,7 @@ def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
     except FileNotFoundError:
         return None
     except OSError as exc:
-        raise ValueError("ledger_journal_invalid") from exc
+        raise ValueError("ledger_journal_corrupt") from exc
     try:
         chunks: list[bytes] = []
         total = 0
@@ -1300,11 +1317,11 @@ def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
             if not chunk:
                 break
             total += len(chunk)
-            if total > 4 * 1024 * 1024:
-                raise ValueError("ledger_journal_invalid")
+            if total > _JOURNAL_MAX_BYTES:
+                raise ValueError("ledger_journal_too_large")
             chunks.append(chunk)
     except OSError as exc:
-        raise ValueError("ledger_journal_invalid") from exc
+        raise ValueError("ledger_journal_corrupt") from exc
     finally:
         try:
             os.close(fd)
@@ -1313,21 +1330,28 @@ def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
     try:
         text = b"".join(chunks).decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise ValueError("ledger_journal_invalid") from exc
+        raise ValueError("ledger_journal_corrupt") from exc
     last_state: str | None = None
     for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped:
-            continue
+        if not line.strip():
+            raise ValueError("ledger_journal_corrupt")
         try:
-            record = json.loads(stripped)
+            record = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise ValueError("ledger_journal_invalid") from exc
+            raise ValueError("ledger_journal_corrupt") from exc
         if not isinstance(record, dict):
-            raise ValueError("ledger_journal_invalid")
+            raise ValueError("ledger_journal_corrupt")
         state = record.get("state")
-        if state in {"run_started", "cleanup_started", "cleanup_done"}:
-            last_state = str(state)
+        if state not in _JOURNAL_STATES:
+            raise ValueError("ledger_journal_corrupt")
+        if not isinstance(record.get("recorded_at_utc"), str) or not record.get(
+            "recorded_at_utc"
+        ):
+            raise ValueError("ledger_journal_corrupt")
+        pid = record.get("pid")
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            raise ValueError("ledger_journal_corrupt")
+        last_state = str(state)
     return last_state
 
 
@@ -1354,7 +1378,6 @@ def _append_journal_record(
             )
             + "\n"
         ).encode("utf-8")
-        start_offset = os.fstat(fd).st_size
         view = memoryview(data)
         written = 0
         while written < len(data):
@@ -1364,11 +1387,6 @@ def _append_journal_record(
             written += step
         os.fsync(fd)
     except OSError as exc:
-        try:
-            os.ftruncate(fd, start_offset)
-            os.fsync(fd)
-        except (OSError, UnboundLocalError):
-            pass
         raise ValueError("ledger_journal_append_failed") from exc
     finally:
         try:
@@ -1488,12 +1506,12 @@ def open_exclusive_ledger_handle(
         fence_root_fd = fence_fds[-1]
         try:
             last_journal_state = _read_journal_state(fence_root_fd, journal_name)
-        except ValueError as exc:
+        except ValueError:
             _close_fence_fds(fence_fds)
             fence_fds = ()
             fence_paths = ()
-            raise ValueError("ledger_cleanup_pending") from exc
-        if last_journal_state == "cleanup_started":
+            raise
+        if last_journal_state in {"cleanup_started", "cleanup_committing"}:
             _close_fence_fds(fence_fds)
             fence_fds = ()
             fence_paths = ()

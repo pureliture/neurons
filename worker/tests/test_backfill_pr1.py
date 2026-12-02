@@ -5454,35 +5454,21 @@ def test_round14_cleanup_done_fsync_failure_blocks_rerun(tmp_path, monkeypatch):
     fence_name = bc._fence_name_for_ledger(ledger)
     journal_path = _BACKFILL_STATE_DIR / f"{fence_name}.journal"
     real_append = bc._append_journal_record
-    real_fsync = os.fsync
-    active = {"done": False}
 
-    def _append_done(root_fd, name, state):
+    def _append_partial_done(root_fd, name, state):
         if state == "cleanup_done":
-            active["done"] = True
-            try:
-                return real_append(root_fd, name, state)
-            finally:
-                active["done"] = False
+            with journal_path.open("ab") as handle:
+                handle.write(b'{"state":"cleanup_')
+                handle.flush()
+            raise ValueError("ledger_journal_append_failed")
         return real_append(root_fd, name, state)
 
-    def _fail_journal_fsync(fd):
-        if active["done"]:
-            try:
-                jst = os.stat(journal_path)
-            except FileNotFoundError:
-                jst = None
-            st = os.fstat(fd)
-            if jst is not None and (st.st_dev, st.st_ino) == (
-                jst.st_dev,
-                jst.st_ino,
-            ):
-                raise OSError("synthetic cleanup_done fsync failure")
-        return real_fsync(fd)
+    def _forbid_truncate(_fd, _length):
+        raise AssertionError("ftruncate recovery must not be used")
 
     with monkeypatch.context() as m:
-        m.setattr(bc, "_append_journal_record", _append_done)
-        m.setattr(bc.os, "fsync", _fail_journal_fsync)
+        m.setattr(bc, "_append_journal_record", _append_partial_done)
+        m.setattr(bc.os, "ftruncate", _forbid_truncate)
         res = bc.run_manifest_migration(
             store=InMemoryCouchDBSourceStore(
                 db_name="transcript_source",
@@ -5497,7 +5483,7 @@ def test_round14_cleanup_done_fsync_failure_blocks_rerun(tmp_path, monkeypatch):
         )
     assert res["status"] == "error"
     assert res["error_class"] == "ledger_journal_append_failed"
-    assert _journal_last_state(ledger) == "cleanup_started"
+    assert not journal_path.read_text(encoding="utf-8").endswith("\n")
 
     rerun = bc.run_manifest_migration(
         store=InMemoryCouchDBSourceStore(
@@ -5511,7 +5497,7 @@ def test_round14_cleanup_done_fsync_failure_blocks_rerun(tmp_path, monkeypatch):
         strict_put_if_absent=True,
         ledger_out=ledger,
     )
-    assert rerun["error_class"] == "ledger_cleanup_pending"
+    assert rerun["error_class"] == "ledger_journal_corrupt"
     assert rerun["docs_written"] == 0
 
 
@@ -5604,3 +5590,76 @@ def test_round14_journal_creation_dir_fsync_failure_aborts_before_writes(
     assert res["docs_written"] == 0
     assert writes[0] == 0
     assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+
+def _ensure_fence_root_dirs() -> None:
+    home = Path(bc.pwd.getpwuid(os.geteuid()).pw_dir)
+    for path in (home / ".local", home / ".local" / "state", _BACKFILL_STATE_DIR):
+        path.mkdir(exist_ok=True)
+        os.chmod(path, 0o700)
+
+
+@pytest.mark.parametrize(
+    "payload,expected_code",
+    [
+        (
+            b'{"state":"run_started","recorded_at_utc":"2026-01-01T00:00:00Z","pid":1}\n'
+            b'{"state":"cleanup_',
+            "ledger_journal_corrupt",
+        ),
+        (
+            b'{"state":"run_started","recorded_at_utc":"2026-01-01T00:00:00Z","pid":1}\n'
+            b"\n",
+            "ledger_journal_corrupt",
+        ),
+        (
+            b'{"state":"bogus","recorded_at_utc":"2026-01-01T00:00:00Z","pid":1}\n',
+            "ledger_journal_corrupt",
+        ),
+        (
+            b'{"state":"run_started","pid":1}\n',
+            "ledger_journal_corrupt",
+        ),
+        (b"x" * (4 * 1024 * 1024 + 1), "ledger_journal_too_large"),
+    ],
+)
+def test_round15_journal_strict_parser_fails_closed(
+    tmp_path, monkeypatch, payload, expected_code
+):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "j15", ("j15",))
+    os.chmod(tmp_path / "j15", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "j15" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    _ensure_fence_root_dirs()
+    journal = _BACKFILL_STATE_DIR / f"{bc._fence_name_for_ledger(ledger)}.journal"
+    journal.write_bytes(payload)
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-j15",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="j15-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert res["status"] == "error"
+    assert res["error_class"] == expected_code
+    assert res["docs_written"] == 0
+    assert writes[0] == 0
+    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+    assert journal.read_bytes() == payload
