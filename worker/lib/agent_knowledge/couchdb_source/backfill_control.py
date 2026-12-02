@@ -848,6 +848,7 @@ class ExclusiveLedgerHandle:
         snapshot: VerifiedLedgerSnapshot,
         anchor_name: str,
         fence_fds: tuple[int, ...],
+        fence_paths: tuple[Path, ...],
         fence_name: str,
     ) -> None:
         self.path = path
@@ -856,6 +857,7 @@ class ExclusiveLedgerHandle:
         self.anchor_name = anchor_name
         self._anchor_present = True
         self._fence_fds = fence_fds
+        self._fence_paths = fence_paths
         self.fence_name = fence_name
         self._fence_present = True
         self._parent_fd = parent_fd
@@ -897,6 +899,8 @@ class ExclusiveLedgerHandle:
             st_anchor.st_ino,
         ) != (self.stat_dev, self.stat_ino):
             raise ValueError("ledger_out_replaced")
+
+        _validate_fence_chain(self._fence_paths, self._fence_fds)
 
         cur_parent_fd = _open_no_symlink_fd(
             self.parent_path,
@@ -950,7 +954,8 @@ class ExclusiveLedgerHandle:
         try:
             self.verify_path_identity()
         except ValueError as exc:
-            raise LedgerReplacedError("ledger_out_replaced") from exc
+            code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
+            raise LedgerReplacedError(code) from exc
         self._write_record_bytes(record)
 
     def append_entry_unverified(self, record: Mapping[str, object]) -> None:
@@ -1114,12 +1119,19 @@ def _open_fence_root_chain(fence_root: Path) -> tuple[tuple[int, ...], tuple[Pat
             try:
                 fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=fds[-1])
             except FileNotFoundError:
+                created_dir = False
                 try:
                     os.mkdir(part, mode=0o700, dir_fd=fds[-1])
+                    created_dir = True
                 except FileExistsError:
                     pass
                 except OSError as exc:
                     raise ValueError("ledger_fence_dir_unavailable") from exc
+                if created_dir:
+                    try:
+                        os.fsync(fds[-1])
+                    except OSError as exc:
+                        raise ValueError("ledger_fence_dir_durability_failed") from exc
                 try:
                     fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=fds[-1])
                 except OSError as exc:
@@ -1371,6 +1383,7 @@ def open_exclusive_ledger_handle(
             snapshot=snapshot,
             anchor_name=anchor_name,
             fence_fds=fence_fds,
+            fence_paths=fence_paths,
             fence_name=fence_name,
         )
         handle.verify_path_identity()
@@ -3183,7 +3196,8 @@ def _run_manifest_migration_body(
                 try:
                     active_ledger_handle.verify_path_identity()
                 except ValueError as exc:
-                    raise LedgerReplacedError("ledger_out_replaced") from exc
+                    code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
+                    raise LedgerReplacedError(code) from exc
 
         def _on_put_confirmed(doc_id: str, doc_type: str, rev: str, kind: str) -> None:
             if kind == "duplicate":
@@ -3247,6 +3261,7 @@ def _run_manifest_migration_body(
                     if active_ledger_handle is not None:
                         active_ledger_handle.verify_path_identity()
                 except (LedgerReplacedError, ValueError) as exc:
+                    replace_code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
                     if active_ledger_handle is not None:
                         active_ledger_handle.append_entry_unverified(
                             _ledger_entry(
@@ -3258,7 +3273,11 @@ def _run_manifest_migration_body(
                                 source_locator_hash=planned.source_locator_hash,
                                 pre_state=entry.pre_classification,
                                 status=ImportStatus.WRITE_OUTCOME_UNCERTAIN,
-                                error_class="ledger_out_replaced_after_write",
+                                error_class=(
+                                    "ledger_out_replaced_after_write"
+                                    if replace_code == "ledger_out_replaced"
+                                    else f"{replace_code}_after_write"
+                                ),
                                 expected_chunk_count=planned_chunks,
                                 written_chunk_count=1
                                 if doc_type == SourceDocType.CONVERSATION_CHUNK
@@ -3299,12 +3318,13 @@ def _run_manifest_migration_body(
             docs_written_total += len(session_confirmed)
             stopped_reason = "write_outcome_uncertain"
             break
-        except LedgerReplacedError:
+        except LedgerReplacedError as exc:
+            replace_code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
             if docs_written_total == 0 and not session_confirmed:
-                return _early_error("ledger_out_replaced")
+                return _early_error(replace_code)
             errors += 1
             docs_written_total += len(session_confirmed)
-            stopped_reason = "ledger_out_replaced"
+            stopped_reason = replace_code
             break
         except LedgerWriteError:
             errors += 1

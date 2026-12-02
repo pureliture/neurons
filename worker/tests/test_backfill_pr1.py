@@ -4787,3 +4787,164 @@ def test_round9_fence_dir_replacement_is_detected(tmp_path, monkeypatch):
     assert res["docs_written"] == 0
     assert writes[0] == 0
     assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+
+def _swap_fence_root_once(swapped: dict[str, bool]) -> None:
+    root = _BACKFILL_STATE_DIR
+    if swapped["done"] or root is None:
+        return
+    moved = root.with_name(root.name + ".moved")
+    os.rename(root, moved)
+    root.mkdir(mode=0o700)
+    os.chmod(root, 0o700)
+    swapped["done"] = True
+
+
+def test_round10_fence_chain_replaced_before_put_is_zero_writes(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "pre10", ("pre10",))
+    os.chmod(tmp_path / "pre10", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "pre10" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-pre10",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    original_append = bc.ExclusiveLedgerHandle.append_entry
+    swapped = {"done": False}
+
+    def _append_then_swap(self, record):
+        original_append(self, record)
+        if record.get("event") == "write_intent":
+            _swap_fence_root_once(swapped)
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _append_then_swap)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="pre10-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert swapped["done"] is True
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_fence_dir_replaced"
+    assert res["docs_written"] == 0
+    assert writes[0] == 0
+    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+
+def test_round10_fence_chain_replaced_after_put_records_uncertain(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "post10", ("post10",))
+    os.chmod(tmp_path / "post10", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    sid = entries[0]["session_id_hash"]
+    ledger_dir = tmp_path / "post10" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-post10",
+        base_url="http://127.0.0.1:15984",
+    )
+    original_append = bc.ExclusiveLedgerHandle.append_entry
+    swapped = {"done": False}
+
+    def _append_then_swap(self, record):
+        original_append(self, record)
+        if record.get("status") == "write_confirmed":
+            _swap_fence_root_once(swapped)
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _append_then_swap)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="post10-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert swapped["done"] is True
+    assert res["status"] == "error"
+    assert res["stopped_reason"] == "write_outcome_uncertain"
+    assert res["uncertain_writes"] == 1
+    assert res["docs_written"] == 1
+    assert res["imported"] == 0
+    anchor = ledger_dir / f".{ledger.name}.anchor"
+    rows = bc.load_ledger_entries(anchor)
+    assert rows[-1]["status"] == "write_outcome_uncertain"
+    assert rows[-1]["error_class"] == "ledger_fence_dir_replaced_after_write"
+    assert rows[-1]["doc_id"] == dm.session_doc_id(sid)
+
+
+def test_round10_fence_dir_creation_fsync_failure_per_layer(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "fsd", ("fsd1",))
+    os.chmod(tmp_path / "fsd", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    real_fsync = os.fsync
+
+    for fail_on in (1, 2, 3):
+        home = tmp_path / f"home-{fail_on}"
+        home.mkdir()
+        os.chmod(home, 0o700)
+        ledger_dir = tmp_path / f"ledgerdir-{fail_on}"
+        ledger_dir.mkdir()
+        os.chmod(ledger_dir, 0o700)
+        ledger = ledger_dir / "ledger.jsonl"
+        store = InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-fsd",
+            base_url="http://127.0.0.1:15984",
+        )
+        writes = [0]
+        orig_put = store.put_if_absent
+
+        def _count_put(doc):
+            writes[0] += 1
+            return orig_put(doc)
+
+        store.put_if_absent = _count_put
+        dir_fsync_calls = [0]
+
+        def _fail_layer_fsync(fd, _fail_on=fail_on, _count=dir_fsync_calls):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                _count[0] += 1
+                if _count[0] == _fail_on:
+                    raise OSError("synthetic fence dir fsync failure")
+            return real_fsync(fd)
+
+        with monkeypatch.context() as m:
+            m.setattr(
+                bc.pwd,
+                "getpwuid",
+                lambda _uid, _home=home: SimpleNamespace(pw_dir=str(_home)),
+            )
+            m.setattr(bc.os, "fsync", _fail_layer_fsync)
+            res = bc.run_manifest_migration(
+                store=store,
+                manifest=manifest,
+                roots=roots,
+                batch_id=f"fsd-b{fail_on}",
+                strict_put_if_absent=True,
+                ledger_out=ledger,
+            )
+        assert res["status"] == "error"
+        assert res["error_class"] == "ledger_fence_dir_durability_failed"
+        assert res["docs_written"] == 0
+        assert writes[0] == 0
+        assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
