@@ -1072,12 +1072,13 @@ class ExclusiveLedgerHandle:
             raise ValueError("ledger_journal_unavailable")
         if state != "run_completed":
             raise ValueError("ledger_journal_corrupt")
-        cur_state, cur_run_id = _read_journal_state(
-            self._fence_fds[-1], self.journal_name
-        )
-        if cur_state == "run_completed":
+        journal_entries = _read_journal_state(self._fence_fds[-1], self.journal_name)
+        journal_states = tuple(st for st, _ in journal_entries)
+        if journal_states == ("run_started", "run_completed"):
             raise ValueError("ledger_already_completed")
-        if cur_state != "run_started" or cur_run_id != self.run_id:
+        if journal_states != ("run_started",) or any(
+            rid != self.run_id for _, rid in journal_entries
+        ):
             raise ValueError("ledger_journal_corrupt")
         _append_journal_record(
             self._fence_fds[-1], self.journal_name, "run_completed", self.run_id
@@ -1255,8 +1256,8 @@ def _journal_record(state: str, run_id: str) -> dict[str, object]:
     }
 
 
-def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, str | None]:
-    """Parse the append-only run journal strictly.
+def _read_journal_state(root_fd: int, journal_name: str) -> tuple[tuple[str, str], ...]:
+    """Parse the append-only run journal strictly and return the full sequence.
 
     The journal must stay under 4 MiB. There is no automatic rotation or
     repair; retained artifacts are archived manually by the operator. Any
@@ -1271,7 +1272,7 @@ def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, st
             dir_fd=root_fd,
         )
     except FileNotFoundError:
-        return None, None
+        return ()
     except OSError as exc:
         raise ValueError("ledger_journal_corrupt") from exc
     try:
@@ -1332,13 +1333,13 @@ def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, st
         entries.append((str(state), run_id))
     if not entries:
         raise ValueError("ledger_journal_corrupt")
-    states = [st for st, _ in entries]
-    run_ids = [rid for _, rid in entries]
-    if len(set(run_ids)) != 1:
+    states = tuple(st for st, _ in entries)
+    run_ids = {rid for _, rid in entries}
+    if len(run_ids) != 1:
         raise ValueError("ledger_journal_corrupt")
-    if states not in (["run_started"], ["run_started", "run_completed"]):
+    if states not in (("run_started",), ("run_started", "run_completed")):
         raise ValueError("ledger_journal_corrupt")
-    return states[-1], run_ids[0]
+    return tuple(entries)
 
 
 def _append_journal_record(
@@ -1575,27 +1576,26 @@ def open_exclusive_ledger_handle(
         fence_root_fd = fence_fds[-1]
 
         try:
-            last_journal_state, journal_run_id = _read_journal_state(
-                fence_root_fd, journal_name
-            )
+            journal_entries = _read_journal_state(fence_root_fd, journal_name)
         except ValueError:
             _close_fence_fds(fence_fds)
             fence_fds = ()
             fence_paths = ()
             raise
+        journal_states = tuple(st for st, _ in journal_entries)
 
         if allow_existing:
-            if last_journal_state is None:
+            if not journal_entries:
                 _close_fence_fds(fence_fds)
                 fence_fds = ()
                 fence_paths = ()
                 raise ValueError("ledger_retention_missing")
-            if last_journal_state == "run_completed":
+            if journal_states == ("run_started", "run_completed"):
                 _close_fence_fds(fence_fds)
                 fence_fds = ()
                 fence_paths = ()
                 raise ValueError("ledger_already_completed")
-            if last_journal_state != "run_started":
+            if journal_states != ("run_started",):
                 _close_fence_fds(fence_fds)
                 fence_fds = ()
                 fence_paths = ()
@@ -1655,11 +1655,11 @@ def open_exclusive_ledger_handle(
                 or fence_meta["anchor_dev"] != st_anchor.st_dev
                 or fence_meta["anchor_ino"] != st_anchor.st_ino
                 or (st_anchor.st_dev, st_anchor.st_ino) != (st1.st_dev, st1.st_ino)
-                or journal_run_id != run_id
+                or any(rid != run_id for _, rid in journal_entries)
             ):
                 raise ValueError("ledger_resume_identity_mismatch")
         else:
-            if last_journal_state is not None:
+            if journal_entries:
                 _close_fence_fds(fence_fds)
                 fence_fds = ()
                 fence_paths = ()

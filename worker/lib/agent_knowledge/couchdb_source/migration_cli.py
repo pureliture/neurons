@@ -43,7 +43,6 @@ from .backfill_control import (
     load_session_id_hashes,
     load_target_manifest,
     open_exclusive_ledger_handle,
-    read_optional_verified_ledger_snapshot,
     read_verified_ledger_snapshot,
     run_classify_targets,
     run_manifest_migration,
@@ -1746,14 +1745,11 @@ def main(argv: list[str] | None = None) -> int:
 
             ledger_out_snapshot = None
             if not args.dry_run and args.ledger_out:
+                if ledger_handle is None:
+                    raise ValueError("ledger_unreadable")
                 try:
-                    ledger_out_snapshot = (
-                        ledger_handle.snapshot
-                        if ledger_handle is not None
-                        else read_optional_verified_ledger_snapshot(args.ledger_out)
-                    )
-                    if ledger_out_snapshot is not None:
-                        validate_ledger_has_no_unresolved_sessions(ledger_out_snapshot)
+                    ledger_out_snapshot = ledger_handle.snapshot
+                    validate_ledger_has_no_unresolved_sessions(ledger_out_snapshot)
                 except (OSError, ValueError) as exc:
                     print(json.dumps(_with_live_retention({
                         "schema_version": MIGRATION_CLI_SCHEMA_VERSION,

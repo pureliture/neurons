@@ -5987,6 +5987,14 @@ def test_round18_journal_strict_state_transitions_reject_post_completed_duplicat
         + _jline("run_completed", real_run_id),
         # Terminal state without initial run_started.
         _jline("run_completed", real_run_id),
+        # Arbitrary JSON state row after run_completed.
+        _jline("run_started", real_run_id)
+        + _jline("run_completed", real_run_id)
+        + _jline("arbitrary", real_run_id),
+        # Arbitrary raw text row after run_completed.
+        _jline("run_started", real_run_id)
+        + _jline("run_completed", real_run_id)
+        + "arbitrary-row\n",
         # Empty existing journal.
         "",
     ]
@@ -6036,43 +6044,51 @@ def test_round18_journal_strict_state_transitions_reject_post_completed_duplicat
     )
     assert step1["errors"] == 0
     assert step1["imported"] == 1
-    assert [
-        json.loads(ln)["state"]
-        for ln in multi_journal.read_text(encoding="utf-8").splitlines()
-    ] == ["run_started"]
-
-    step2 = bc.run_manifest_migration(
-        store=multi_store,
-        manifest=multi_manifest,
-        roots=multi_roots,
-        batch_id="r18m-b1",
-        max_chunks_per_batch=1,
-        strict_put_if_absent=True,
-        resume_from_ledger=multi_ledger,
-        ledger_out=multi_ledger,
+    multi_fence_meta = json.loads(
+        (_BACKFILL_STATE_DIR / bc._fence_name_for_ledger(multi_ledger)).read_text(
+            encoding="utf-8"
+        )
     )
-    assert step2["errors"] == 0
-    assert step2["imported"] == 1
-    assert [
-        json.loads(ln)["state"]
-        for ln in multi_journal.read_text(encoding="utf-8").splitlines()
-    ] == ["run_started"]
+    multi_run_id = multi_fence_meta["run_id"]
+    dir_fd = os.open(_BACKFILL_STATE_DIR, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        assert bc._read_journal_state(dir_fd, multi_journal.name) == (
+            ("run_started", multi_run_id),
+        )
 
-    step3 = bc.run_manifest_migration(
-        store=multi_store,
-        manifest=multi_manifest,
-        roots=multi_roots,
-        batch_id="r18m-b1",
-        strict_put_if_absent=True,
-        resume_from_ledger=multi_ledger,
-        ledger_out=multi_ledger,
-    )
-    assert step3["status"] == "ok"
-    assert step3["imported"] == 1
-    assert [
-        json.loads(ln)["state"]
-        for ln in multi_journal.read_text(encoding="utf-8").splitlines()
-    ] == ["run_started", "run_completed"]
+        step2 = bc.run_manifest_migration(
+            store=multi_store,
+            manifest=multi_manifest,
+            roots=multi_roots,
+            batch_id="r18m-b1",
+            max_chunks_per_batch=1,
+            strict_put_if_absent=True,
+            resume_from_ledger=multi_ledger,
+            ledger_out=multi_ledger,
+        )
+        assert step2["errors"] == 0
+        assert step2["imported"] == 1
+        assert bc._read_journal_state(dir_fd, multi_journal.name) == (
+            ("run_started", multi_run_id),
+        )
+
+        step3 = bc.run_manifest_migration(
+            store=multi_store,
+            manifest=multi_manifest,
+            roots=multi_roots,
+            batch_id="r18m-b1",
+            strict_put_if_absent=True,
+            resume_from_ledger=multi_ledger,
+            ledger_out=multi_ledger,
+        )
+        assert step3["status"] == "ok"
+        assert step3["imported"] == 1
+        assert bc._read_journal_state(dir_fd, multi_journal.name) == (
+            ("run_started", multi_run_id),
+            ("run_completed", multi_run_id),
+        )
+    finally:
+        os.close(dir_fd)
 
     step4 = bc.run_manifest_migration(
         store=multi_store,
