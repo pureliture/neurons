@@ -30,13 +30,14 @@ import json
 import math
 import os
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import unquote
 
 from .backfill_control import (
+    _retained_artifacts_for_ledger,
     inspect_rollback_ledger_counts,
     load_session_id_hashes,
     load_target_manifest,
@@ -1668,6 +1669,15 @@ def main(argv: list[str] | None = None) -> int:
                 }, sort_keys=True))
                 return 2
 
+        def _with_live_retention(payload: Mapping[str, object]) -> dict[str, object]:
+            out = dict(payload)
+            if not args.dry_run and args.ledger_out:
+                retained = _retained_artifacts_for_ledger(args.ledger_out)
+                out["cleanup_required"] = False
+                out["retention_required"] = bool(retained)
+                out["retained_artifacts"] = retained
+            return out
+
         ledger_handle = None
         ledger_ctx_entered = False
         if not args.dry_run and args.ledger_out:
@@ -1683,14 +1693,14 @@ def main(argv: list[str] | None = None) -> int:
             except (OSError, ValueError) as exc:
                 if ledger_handle is not None and not ledger_ctx_entered:
                     ledger_handle.close()
-                print(json.dumps({
+                print(json.dumps(_with_live_retention({
                     "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                     "status": "error",
                     "error_class": str(exc).split(":", 1)[0].strip() or "ledger_unreadable",
                     "dry_run": False,
                     "mutation_performed": False,
                     "network_used": False,
-                }, sort_keys=True))
+                }), sort_keys=True))
                 return 2
 
         try:
@@ -1699,14 +1709,14 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     resume_snapshot = read_verified_ledger_snapshot(args.resume_from_ledger)
                 except (OSError, ValueError) as exc:
-                    print(json.dumps({
+                    print(json.dumps(_with_live_retention({
                         "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                         "status": "error",
                         "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
                         "dry_run": bool(args.dry_run),
                         "mutation_performed": False,
                         "network_used": False,
-                    }, sort_keys=True))
+                    }), sort_keys=True))
                     return 2
 
             try:
@@ -1719,14 +1729,14 @@ def main(argv: list[str] | None = None) -> int:
                     expected_batch_id=(args.batch_id or None),
                 )
             except ValueError as exc:
-                print(json.dumps({
+                print(json.dumps(_with_live_retention({
                     "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                     "status": "error",
                     "error_class": str(exc).split(":", 1)[0].strip() or "manifest_selection_invalid",
                     "dry_run": bool(args.dry_run),
                     "mutation_performed": False,
                     "network_used": False,
-                }, sort_keys=True))
+                }), sort_keys=True))
                 return 2
 
             ledger_out_snapshot = None
@@ -1740,14 +1750,14 @@ def main(argv: list[str] | None = None) -> int:
                     if ledger_out_snapshot is not None:
                         validate_ledger_has_no_unresolved_sessions(ledger_out_snapshot)
                 except (OSError, ValueError) as exc:
-                    print(json.dumps({
+                    print(json.dumps(_with_live_retention({
                         "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                         "status": "error",
                         "error_class": str(exc).split(":", 1)[0].strip() or "ledger_out_has_unresolved_sessions",
                         "dry_run": False,
                         "mutation_performed": False,
                         "network_used": False,
-                    }, sort_keys=True))
+                    }), sort_keys=True))
                     return 2
 
             approval_payload: dict = {}
@@ -1762,7 +1772,7 @@ def main(argv: list[str] | None = None) -> int:
                     requested_writes_per_sec=args.max_writes_per_sec,
                 )
                 if approval_err is not None:
-                    print(json.dumps(approval_err, sort_keys=True))
+                    print(json.dumps(_with_live_retention(approval_err), sort_keys=True))
                     return 1
                 store = build_store_from_env(
                     ensure_db=False,
@@ -1780,7 +1790,7 @@ def main(argv: list[str] | None = None) -> int:
                     requested_writes_per_sec=args.max_writes_per_sec,
                 )
                 if approval_err is not None:
-                    print(json.dumps(approval_err, sort_keys=True))
+                    print(json.dumps(_with_live_retention(approval_err), sort_keys=True))
                     return 1
                 approved_batch_id = str(
                     ((approval_payload or {}).get("target") or {}).get("batch_id") or args.batch_id
@@ -1802,27 +1812,27 @@ def main(argv: list[str] | None = None) -> int:
                             expected_batch_id=approved_batch_id,
                         )
                     except ValueError as exc:
-                        print(json.dumps({
+                        print(json.dumps(_with_live_retention({
                             "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                             "status": "error",
                             "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
                             "dry_run": False,
                             "mutation_performed": False,
                             "network_used": False,
-                        }, sort_keys=True))
+                        }), sort_keys=True))
                         return 2
                 if (
                     approved_limits.get("max_sessions") is not None
                     and len(selected_entries) > int(approved_limits["max_sessions"])
                 ):
-                    print(json.dumps({
+                    print(json.dumps(_with_live_retention({
                         "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                         "error": "approval_rejected",
                         "reason": "requested sessions exceed approved limits.max_sessions",
                         "dry_run": False,
                         "mutation_performed": False,
                         "network_used": False,
-                    }, sort_keys=True))
+                    }), sort_keys=True))
                     return 1
             else:
                 store = InMemoryCouchDBSourceStore()
@@ -1832,14 +1842,14 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     ledger_handle.verify_path_identity()
                 except ValueError as exc:
-                    print(json.dumps({
+                    print(json.dumps(_with_live_retention({
                         "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                         "status": "error",
                         "error_class": str(exc).split(":", 1)[0].strip() or "ledger_out_replaced",
                         "dry_run": False,
                         "mutation_performed": False,
                         "network_used": False,
-                    }, sort_keys=True))
+                    }), sort_keys=True))
                     return 2
 
             limits = (approval_payload or {}).get("limits") or {}

@@ -73,6 +73,23 @@ _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _JOURNAL_MAX_BYTES = 4 * 1024 * 1024
 _JOURNAL_STATES = frozenset({"run_started", "run_completed"})
 _FENCE_SCHEMA_VERSION = "transcript_migration_fence.v2"
+_FENCE_MAX_BYTES = 65_536
+_FENCE_REQUIRED_KEYS = frozenset(
+    {
+        "schema_version",
+        "run_id",
+        "ledger_path_sha256",
+        "canonical_ledger_path_hash",
+        "ledger_dev",
+        "ledger_ino",
+        "parent_dev",
+        "parent_ino",
+        "anchor_dev",
+        "anchor_ino",
+        "created_at_utc",
+        "pid",
+    }
+)
 _PR1_SUPPORTED_FORMATS = frozenset({"jsonl", "json"})
 _PR1_SUPPORTED_COMPRESSIONS = frozenset({"none"})
 # Explicit allowlists for --resume-from-ledger: unknown statuses, readback/HTTP
@@ -1185,7 +1202,7 @@ def _journal_record(state: str, run_id: str) -> dict[str, object]:
     }
 
 
-def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, str | None]:
+def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, frozenset[str]]:
     """Parse the append-only run journal strictly.
 
     The journal must stay under 4 MiB. There is no automatic rotation or
@@ -1200,7 +1217,7 @@ def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, st
             dir_fd=root_fd,
         )
     except FileNotFoundError:
-        return None, None
+        return None, frozenset()
     except OSError as exc:
         raise ValueError("ledger_journal_corrupt") from exc
     try:
@@ -1228,7 +1245,7 @@ def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, st
     if text and not text.endswith("\n"):
         raise ValueError("ledger_journal_corrupt")
     last_state: str | None = None
-    last_run_id: str | None = None
+    run_ids: set[str] = set()
     for line in text.splitlines():
         if not line.strip():
             raise ValueError("ledger_journal_corrupt")
@@ -1252,8 +1269,8 @@ def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, st
         if isinstance(pid, bool) or not isinstance(pid, int):
             raise ValueError("ledger_journal_corrupt")
         last_state = str(state)
-        last_run_id = run_id
-    return last_state, last_run_id
+        run_ids.add(run_id)
+    return last_state, frozenset(run_ids)
 
 
 def _append_journal_record(
@@ -1303,10 +1320,16 @@ def _append_journal_record(
 
 def _read_fence_metadata(fd: int) -> dict[str, object]:
     try:
-        raw = os.pread(fd, 65_536, 0)
+        st = os.fstat(fd)
     except OSError as exc:
         raise ValueError("ledger_resume_identity_mismatch") from exc
-    if not raw:
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _FENCE_MAX_BYTES:
+        raise ValueError("ledger_resume_identity_mismatch")
+    try:
+        raw = os.pread(fd, _FENCE_MAX_BYTES + 1, 0)
+    except OSError as exc:
+        raise ValueError("ledger_resume_identity_mismatch") from exc
+    if len(raw) != st.st_size or not raw or len(raw) > _FENCE_MAX_BYTES:
         raise ValueError("ledger_resume_identity_mismatch")
     try:
         metadata = json.loads(raw.decode("utf-8"))
@@ -1314,6 +1337,49 @@ def _read_fence_metadata(fd: int) -> dict[str, object]:
         raise ValueError("ledger_resume_identity_mismatch") from exc
     if not isinstance(metadata, dict):
         raise ValueError("ledger_resume_identity_mismatch")
+    if frozenset(metadata.keys()) != _FENCE_REQUIRED_KEYS:
+        raise ValueError("ledger_resume_identity_mismatch")
+    if metadata["schema_version"] != _FENCE_SCHEMA_VERSION:
+        raise ValueError("ledger_resume_identity_mismatch")
+    run_id = metadata["run_id"]
+    if (
+        not isinstance(run_id, str)
+        or not run_id
+        or len(run_id) > 128
+        or any(ch.isspace() for ch in run_id)
+    ):
+        raise ValueError("ledger_resume_identity_mismatch")
+    path_sha = metadata["ledger_path_sha256"]
+    if (
+        not isinstance(path_sha, str)
+        or len(path_sha) != 64
+        or any(ch not in "0123456789abcdef" for ch in path_sha)
+    ):
+        raise ValueError("ledger_resume_identity_mismatch")
+    canon_hash = metadata["canonical_ledger_path_hash"]
+    if not isinstance(canon_hash, str) or canon_hash != f"sha256:{path_sha}":
+        raise ValueError("ledger_resume_identity_mismatch")
+    created_at = metadata["created_at_utc"]
+    if not isinstance(created_at, str):
+        raise ValueError("ledger_resume_identity_mismatch")
+    try:
+        datetime.strptime(created_at, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise ValueError("ledger_resume_identity_mismatch") from exc
+    pid = metadata["pid"]
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise ValueError("ledger_resume_identity_mismatch")
+    for field_name in (
+        "ledger_dev",
+        "ledger_ino",
+        "parent_dev",
+        "parent_ino",
+        "anchor_dev",
+        "anchor_ino",
+    ):
+        val = metadata[field_name]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError("ledger_resume_identity_mismatch")
     return metadata
 
 
@@ -1326,6 +1392,7 @@ def _retained_artifacts_for_ledger(ledger_out: Path | str) -> list[str]:
     if os.path.lexists(abs_path):
         artifacts.append("ledger")
     fence_name = ""
+    root: Path | None = None
     try:
         fence_name = _fence_name_for_ledger(abs_path)
         root = _backfill_fence_root()
@@ -1335,7 +1402,7 @@ def _retained_artifacts_for_ledger(ledger_out: Path | str) -> list[str]:
         pass
     if os.path.lexists(parent_path / f".{leaf_name}.anchor"):
         artifacts.append("anchor")
-    if fence_name:
+    if fence_name and root is not None:
         try:
             if os.path.lexists(root / f"{fence_name}.journal"):
                 artifacts.append("journal")
@@ -1440,7 +1507,7 @@ def open_exclusive_ledger_handle(
         fence_root_fd = fence_fds[-1]
 
         try:
-            last_journal_state, last_journal_run_id = _read_journal_state(
+            last_journal_state, journal_run_ids = _read_journal_state(
                 fence_root_fd, journal_name
             )
         except ValueError:
@@ -1486,10 +1553,12 @@ def open_exclusive_ledger_handle(
                 st_fence_path = os.lstat(fence_name, dir_fd=fence_root_fd)
             except OSError as exc:
                 raise ValueError("ledger_fence_replaced") from exc
-            if stat.S_ISLNK(st_fence_path.st_mode) or (
-                st_fence_path.st_dev,
-                st_fence_path.st_ino,
-            ) != (st_fence_fd.st_dev, st_fence_fd.st_ino):
+            if (
+                not stat.S_ISREG(st_fence_fd.st_mode)
+                or stat.S_ISLNK(st_fence_path.st_mode)
+                or (st_fence_path.st_dev, st_fence_path.st_ino)
+                != (st_fence_fd.st_dev, st_fence_fd.st_ino)
+            ):
                 raise ValueError("ledger_fence_replaced")
             try:
                 st_anchor = os.lstat(anchor_name, dir_fd=parent_fd)
@@ -1497,39 +1566,28 @@ def open_exclusive_ledger_handle(
                 raise ValueError("ledger_anchor_missing") from exc
             except OSError as exc:
                 raise ValueError("ledger_anchor_replaced") from exc
-            if stat.S_ISLNK(st_anchor.st_mode) or (
-                st_anchor.st_dev,
-                st_anchor.st_ino,
-            ) != (st1.st_dev, st1.st_ino):
+            if stat.S_ISLNK(st_anchor.st_mode) or not stat.S_ISREG(st_anchor.st_mode):
                 raise ValueError("ledger_anchor_replaced")
             try:
                 fence_meta = _read_fence_metadata(fence_fd)
             except ValueError as exc:
                 raise ValueError("ledger_resume_identity_mismatch") from exc
             parent_now = os.fstat(parent_fd)
-            canonical_hash = hashlib.sha256(
+            canonical_hex = hashlib.sha256(
                 str(_canonical_ledger_path(abs_path)).encode("utf-8")
             ).hexdigest()
-
-            def _meta_int(name: str) -> int | None:
-                value = fence_meta.get(name)
-                if isinstance(value, bool) or not isinstance(value, int):
-                    return None
-                return value
-
-            run_id = fence_meta.get("run_id")
+            run_id = str(fence_meta["run_id"])
             if (
-                fence_meta.get("schema_version") != _FENCE_SCHEMA_VERSION
-                or not isinstance(run_id, str)
-                or not run_id
-                or fence_meta.get("ledger_path_sha256") != canonical_hash
-                or _meta_int("ledger_dev") != st1.st_dev
-                or _meta_int("ledger_ino") != st1.st_ino
-                or _meta_int("parent_dev") != parent_now.st_dev
-                or _meta_int("parent_ino") != parent_now.st_ino
-                or _meta_int("anchor_dev") != st_anchor.st_dev
-                or _meta_int("anchor_ino") != st_anchor.st_ino
-                or last_journal_run_id != run_id
+                fence_meta["ledger_path_sha256"] != canonical_hex
+                or fence_meta["canonical_ledger_path_hash"] != f"sha256:{canonical_hex}"
+                or fence_meta["ledger_dev"] != st1.st_dev
+                or fence_meta["ledger_ino"] != st1.st_ino
+                or fence_meta["parent_dev"] != parent_now.st_dev
+                or fence_meta["parent_ino"] != parent_now.st_ino
+                or fence_meta["anchor_dev"] != st_anchor.st_dev
+                or fence_meta["anchor_ino"] != st_anchor.st_ino
+                or (st_anchor.st_dev, st_anchor.st_ino) != (st1.st_dev, st1.st_ino)
+                or journal_run_ids != frozenset({run_id})
             ):
                 raise ValueError("ledger_resume_identity_mismatch")
         else:
@@ -1594,13 +1652,15 @@ def open_exclusive_ledger_handle(
                     raise ValueError("ledger_fence_exists") from exc
                 raise ValueError("ledger_fence_create_failed") from exc
             try:
+                canonical_hex = hashlib.sha256(
+                    str(_canonical_ledger_path(abs_path)).encode("utf-8")
+                ).hexdigest()
                 metadata = json.dumps(
                     {
                         "schema_version": _FENCE_SCHEMA_VERSION,
                         "run_id": run_id,
-                        "ledger_path_sha256": hashlib.sha256(
-                            str(_canonical_ledger_path(abs_path)).encode("utf-8")
-                        ).hexdigest(),
+                        "ledger_path_sha256": canonical_hex,
+                        "canonical_ledger_path_hash": f"sha256:{canonical_hex}",
                         "ledger_dev": st1.st_dev,
                         "ledger_ino": st1.st_ino,
                         "parent_dev": parent_st.st_dev,

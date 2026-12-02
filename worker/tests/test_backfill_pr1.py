@@ -5375,6 +5375,8 @@ def test_round16_fence_v2_run_id_resume_identity_and_early_retained_artifacts(tm
     st_parent = os.stat(ledger_dir)
     st_anchor = os.lstat(anchor)
     assert fence_meta["schema_version"] == bc._FENCE_SCHEMA_VERSION
+    assert fence_meta["canonical_ledger_path_hash"] == f"sha256:{fence_meta['ledger_path_sha256']}"
+    assert isinstance(fence_meta["created_at_utc"], str) and fence_meta["created_at_utc"].endswith("Z")
     assert isinstance(fence_meta["run_id"], str) and len(fence_meta["run_id"]) >= 16
     assert fence_meta["ledger_dev"] == st_ledger.st_dev
     assert fence_meta["ledger_ino"] == st_ledger.st_ino
@@ -5387,7 +5389,7 @@ def test_round16_fence_v2_run_id_resume_identity_and_early_retained_artifacts(tm
     ledger.unlink()
     ledger.write_text("", encoding="utf-8")
     os.chmod(ledger, 0o600)
-    with pytest.raises(ValueError, match="ledger_anchor_replaced"):
+    with pytest.raises(ValueError, match="ledger_resume_identity_mismatch"):
         bc.open_exclusive_ledger_handle(ledger, allow_existing=True)
 
     anchor.unlink()
@@ -5412,3 +5414,493 @@ def test_round16_fence_v2_run_id_resume_identity_and_early_retained_artifacts(tm
     assert isinstance(early_res.get("retained_artifacts"), list)
     assert isinstance(ok.get("retained_artifacts"), list)
     assert len(ok["retained_artifacts"]) >= 1
+
+
+
+def test_round17_resume_rejects_parent_rename_recreated_dir_empty_ledger_and_new_anchor(
+    tmp_path,
+):
+    root_dir = tmp_path / "r17parent"
+    manifest_path, roots, entries = _build_codex_manifest(root_dir, ("r17p1",))
+    os.chmod(root_dir, 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = root_dir / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r17parent",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    clock = [0.0]
+
+    def _mono():
+        clock[0] += 1.0
+        return clock[0]
+
+    first = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17p-b1",
+        strict_put_if_absent=True,
+        timeout_seconds=0.05,
+        ledger_out=ledger,
+        monotonic_fn=_mono,
+    )
+    assert first["status"] == "error"
+    assert first["docs_written"] == 0
+    assert writes[0] == 0
+    assert first["retention_required"] is True
+    assert first["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+
+    renamed_dir = root_dir / "ledgerdir_old"
+    ledger_dir.rename(renamed_dir)
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger.write_text("", encoding="utf-8")
+    os.chmod(ledger, 0o600)
+    os.link(ledger, ledger_dir / f".{ledger.name}.anchor")
+
+    resumed = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17p-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger,
+        ledger_out=ledger,
+    )
+    assert resumed["status"] == "error"
+    assert resumed["error_class"] == "ledger_resume_identity_mismatch"
+    assert resumed["docs_written"] == 0
+    assert writes[0] == 0
+    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+
+def test_round17_resume_rejects_ledger_swap_single_and_forged_anchor_zero_writes(tmp_path):
+    root_dir = tmp_path / "r17swap"
+    manifest_path, roots, entries = _build_codex_manifest(root_dir, ("r17s1",))
+    os.chmod(root_dir, 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = root_dir / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    anchor = ledger_dir / f".{ledger.name}.anchor"
+
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r17swap",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    clock = [0.0]
+
+    def _mono():
+        clock[0] += 1.0
+        return clock[0]
+
+    first = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17s-b1",
+        strict_put_if_absent=True,
+        timeout_seconds=0.05,
+        ledger_out=ledger,
+        monotonic_fn=_mono,
+    )
+    assert first["status"] == "error"
+    assert writes[0] == 0
+
+    # (a) Swap ledger.jsonl only while original .anchor remains untouched.
+    ledger.unlink()
+    ledger.write_text("", encoding="utf-8")
+    os.chmod(ledger, 0o600)
+    single_swap = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17s-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger,
+        ledger_out=ledger,
+    )
+    assert single_swap["status"] == "error"
+    assert single_swap["error_class"] == "ledger_resume_identity_mismatch"
+    assert single_swap["docs_written"] == 0
+    assert writes[0] == 0
+
+    # (b) Forged .anchor hardlinked to the swapped ledger also fails identity mismatch.
+    anchor.unlink()
+    os.link(ledger, anchor)
+    forged_anchor = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17s-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger,
+        ledger_out=ledger,
+    )
+    assert forged_anchor["status"] == "error"
+    assert forged_anchor["error_class"] == "ledger_resume_identity_mismatch"
+    assert forged_anchor["docs_written"] == 0
+    assert writes[0] == 0
+
+    # (c) Symlink .anchor is rejected specifically as ledger_anchor_replaced.
+    anchor.unlink()
+    anchor.symlink_to(ledger)
+    sym_anchor = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17s-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger,
+        ledger_out=ledger,
+    )
+    assert sym_anchor["status"] == "error"
+    assert sym_anchor["error_class"] == "ledger_anchor_replaced"
+    assert sym_anchor["docs_written"] == 0
+    assert writes[0] == 0
+    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+
+def test_round17_resume_rejects_journal_run_id_tampering_and_corrupt_fence_metadata(
+    tmp_path,
+):
+    root_dir = tmp_path / "r17tamper"
+    manifest_path, roots, entries = _build_codex_manifest(root_dir, ("r17t1",))
+    os.chmod(root_dir, 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = root_dir / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r17tamper",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    clock = [0.0]
+
+    def _mono():
+        clock[0] += 1.0
+        return clock[0]
+
+    first = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17t-b1",
+        strict_put_if_absent=True,
+        timeout_seconds=0.05,
+        ledger_out=ledger,
+        monotonic_fn=_mono,
+    )
+    assert first["status"] == "error"
+    assert writes[0] == 0
+
+    assert _BACKFILL_STATE_DIR is not None
+    fence_name = bc._fence_name_for_ledger(ledger)
+    fence_path = _BACKFILL_STATE_DIR / fence_name
+    journal_path = _BACKFILL_STATE_DIR / f"{fence_name}.journal"
+    orig_fence_text = fence_path.read_text(encoding="utf-8")
+    fence_meta = json.loads(orig_fence_text)
+    orig_journal_bytes = journal_path.read_bytes()
+
+    # (a) Single-line journal run_id tampering fails closed with 0 writes.
+    tampered_line = (
+        json.dumps(
+            {
+                "state": "run_started",
+                "run_id": "tampered-run-id",
+                "recorded_at_utc": "2026-01-01T00:00:00Z",
+                "pid": 1,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    journal_path.write_text(tampered_line, encoding="utf-8")
+    res_single = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17t-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger,
+        ledger_out=ledger,
+    )
+    assert res_single["status"] == "error"
+    assert res_single["error_class"] == "ledger_resume_identity_mismatch"
+    assert res_single["docs_written"] == 0
+    assert writes[0] == 0
+
+    # (b) Multi-line journal with tampered earlier line and matching last line still fails closed.
+    genuine_line = (
+        json.dumps(
+            {
+                "state": "run_started",
+                "run_id": fence_meta["run_id"],
+                "recorded_at_utc": "2026-01-01T00:00:01Z",
+                "pid": 1,
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    journal_path.write_text(tampered_line + genuine_line, encoding="utf-8")
+    res_multi = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17t-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger,
+        ledger_out=ledger,
+    )
+    assert res_multi["status"] == "error"
+    assert res_multi["error_class"] == "ledger_resume_identity_mismatch"
+    assert res_multi["docs_written"] == 0
+    assert writes[0] == 0
+
+    # (c) Restore valid journal and verify strict fence metadata parser rejects malformed payloads.
+    journal_path.write_bytes(orig_journal_bytes)
+    bad_extra = dict(fence_meta, unexpected="extra")
+    bad_missing = {k: v for k, v in fence_meta.items() if k != "canonical_ledger_path_hash"}
+    bad_utc = dict(fence_meta, created_at_utc="not-a-utc-timestamp")
+    bad_pid = dict(fence_meta, pid=True)
+    bad_hash = dict(fence_meta, canonical_ledger_path_hash="sha256:" + ("0" * 64))
+
+    for bad_payload in (
+        json.dumps(bad_extra).encode("utf-8"),
+        json.dumps(bad_missing).encode("utf-8"),
+        json.dumps(bad_utc).encode("utf-8"),
+        json.dumps(bad_pid).encode("utf-8"),
+        json.dumps(bad_hash).encode("utf-8"),
+        b'{"schema_version":',
+    ):
+        fence_path.write_bytes(bad_payload)
+        res_fence = bc.run_manifest_migration(
+            store=store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="r17t-b1",
+            strict_put_if_absent=True,
+            resume_from_ledger=ledger,
+            ledger_out=ledger,
+        )
+        assert res_fence["status"] == "error"
+        assert res_fence["error_class"] == "ledger_resume_identity_mismatch"
+        assert res_fence["docs_written"] == 0
+        assert writes[0] == 0
+
+    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+
+def test_round17_startup_failure_reports_retention_required_and_actual_artifacts(
+    tmp_path, monkeypatch, capsys
+):
+    real_fsync = os.fsync
+
+    def _run_fsync_failure_case(name: str, when_fn):
+        case_root = tmp_path / name
+        manifest_path, roots, _entries = _build_codex_manifest(case_root, (name,))
+        os.chmod(case_root, 0o700)
+        manifest = bc.load_target_manifest(manifest_path)
+        case_home = case_root / "home"
+        case_home.mkdir()
+        os.chmod(case_home, 0o700)
+        ledger_dir = case_root / "ledgerdir"
+        ledger_dir.mkdir()
+        os.chmod(ledger_dir, 0o700)
+        ledger = ledger_dir / "ledger.jsonl"
+        anchor = ledger_dir / f".{ledger.name}.anchor"
+        state_dir = case_home / ".local" / "state" / "neuron-backfill"
+        fence = state_dir / bc._fence_name_for_ledger(ledger)
+        journal = state_dir / f"{bc._fence_name_for_ledger(ledger)}.journal"
+        store = InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time=f"inst-{name}",
+            base_url="http://127.0.0.1:15984",
+        )
+        writes = [0]
+        orig_put = store.put_if_absent
+
+        def _count_put(doc):
+            writes[0] += 1
+            return orig_put(doc)
+
+        store.put_if_absent = _count_put
+
+        def _fail_dir_fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and when_fn(ledger, anchor, fence, journal):
+                raise OSError(f"synthetic fsync failure for {name}")
+            return real_fsync(fd)
+
+        with monkeypatch.context() as m:
+            m.setattr(bc.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(case_home)))
+            m.setattr(bc.os, "fsync", _fail_dir_fsync)
+            res = bc.run_manifest_migration(
+                store=store,
+                manifest=manifest,
+                roots=roots,
+                batch_id=f"{name}-b1",
+                strict_put_if_absent=True,
+                ledger_out=ledger,
+            )
+        return res, writes[0]
+
+    # (a) Fail after ledger created only
+    res_a, writes_a = _run_fsync_failure_case(
+        "only_ledger",
+        lambda ledger, anchor, fence, journal: ledger.exists() and not anchor.exists(),
+    )
+    assert res_a["error_class"] == "ledger_fence_dir_durability_failed"
+    assert res_a["retention_required"] is True
+    assert res_a["retained_artifacts"] == ["ledger"]
+    assert writes_a == 0
+
+    # (b) Fail after ledger + anchor created
+    res_b, writes_b = _run_fsync_failure_case(
+        "ledger_anchor",
+        lambda ledger, anchor, fence, journal: anchor.exists() and not fence.exists(),
+    )
+    assert res_b["error_class"] == "ledger_anchor_durability_failed"
+    assert res_b["retention_required"] is True
+    assert res_b["retained_artifacts"] == ["ledger", "anchor"]
+    assert writes_b == 0
+
+    # (c) Fail after ledger + anchor + fence created
+    res_c, writes_c = _run_fsync_failure_case(
+        "ledger_fence_anchor",
+        lambda ledger, anchor, fence, journal: fence.exists() and not journal.exists(),
+    )
+    assert res_c["error_class"] == "ledger_fence_durability_failed"
+    assert res_c["retention_required"] is True
+    assert res_c["retained_artifacts"] == ["ledger", "fence", "anchor"]
+    assert writes_c == 0
+
+    # (d) Fail after all 4 artifacts created
+    res_d, writes_d = _run_fsync_failure_case(
+        "all_four",
+        lambda ledger, anchor, fence, journal: journal.exists(),
+    )
+    assert res_d["error_class"] == "ledger_journal_dir_durability_failed"
+    assert res_d["retention_required"] is True
+    assert res_d["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+    assert writes_d == 0
+
+    # (e) Early failure before any artifact is created reports retention_required=False
+    none_root = tmp_path / "r17none"
+    none_manifest_path, none_roots, _ = _build_codex_manifest(none_root, ("r17none",))
+    os.chmod(none_root, 0o700)
+    none_manifest = bc.load_target_manifest(none_manifest_path)
+    insecure_dir = none_root / "insecure0755"
+    insecure_dir.mkdir()
+    os.chmod(insecure_dir, 0o755)
+    none_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r17none",
+        base_url="http://127.0.0.1:15984",
+    )
+    res_e = bc.run_manifest_migration(
+        store=none_store,
+        manifest=none_manifest,
+        roots=none_roots,
+        batch_id="r17none-b1",
+        strict_put_if_absent=True,
+        ledger_out=insecure_dir / "ledger.jsonl",
+    )
+    assert res_e["error_class"] == "ledger_dir_insecure"
+    assert res_e["retention_required"] is False
+    assert res_e["retained_artifacts"] == []
+
+    # (f) CLI startup failure paths report cleanup_required=False, retention_required=True, and actual artifacts
+    cli_root = tmp_path / "r17cli"
+    cli_manifest_path, cli_roots, _ = _build_codex_manifest(cli_root, ("r17cli1",))
+    os.chmod(cli_root, 0o700)
+    cli_dir = cli_root / "ledgerdir"
+    cli_dir.mkdir()
+    os.chmod(cli_dir, 0o700)
+    cli_ledger = cli_dir / "ledger.jsonl"
+    missing_approval = cli_root / "missing-approval.json"
+    capsys.readouterr()
+
+    rc1 = cli.main(
+        [
+            "--target-manifest",
+            str(cli_manifest_path),
+            "--source-root",
+            f"codex={cli_roots['codex']}",
+            "--batch-id",
+            "r17cli-b1",
+            "--strict-put-if-absent",
+            "--ledger-out",
+            str(cli_ledger),
+            "--approval",
+            str(missing_approval),
+        ]
+    )
+    assert rc1 == 1
+    out1 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out1["cleanup_required"] is False
+    assert out1["retention_required"] is True
+    assert out1["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+
+    cli_ledger.unlink()
+    cli_ledger.write_text("", encoding="utf-8")
+    os.chmod(cli_ledger, 0o600)
+    rc2 = cli.main(
+        [
+            "--target-manifest",
+            str(cli_manifest_path),
+            "--source-root",
+            f"codex={cli_roots['codex']}",
+            "--batch-id",
+            "r17cli-b1",
+            "--strict-put-if-absent",
+            "--resume-from-ledger",
+            str(cli_ledger),
+            "--ledger-out",
+            str(cli_ledger),
+            "--approval",
+            str(missing_approval),
+        ]
+    )
+    assert rc2 == 2
+    out2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out2["status"] == "error"
+    assert out2["error_class"] == "ledger_resume_identity_mismatch"
+    assert out2["cleanup_required"] is False
+    assert out2["retention_required"] is True
+    assert out2["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
