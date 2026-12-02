@@ -90,8 +90,8 @@ _FENCE_REQUIRED_KEYS = frozenset(
         "pid",
     }
 )
-_PR1_SUPPORTED_FORMATS = frozenset({"jsonl", "json"})
-_PR1_SUPPORTED_COMPRESSIONS = frozenset({"none"})
+_PR1_SUPPORTED_FORMATS = frozenset({"jsonl", "json", "jsonl_zst"})
+_PR1_SUPPORTED_COMPRESSIONS = frozenset({"none", "zstd"})
 # Explicit allowlists for --resume-from-ledger: unknown statuses, readback/HTTP
 # error variants, and historical unresolved write_intent / uncertain / partial
 # states fail closed across the entire ledger (PR1 has no automatic resolution).
@@ -290,6 +290,119 @@ def build_target_manifest_payload(
     }
 
 
+def build_manifest_entries_from_paths(
+    *,
+    provider: str,
+    root: Path,
+    paths: Sequence[Path],
+    root_alias: str,
+    locator_builder: Callable[..., SourceLocator] | None = None,
+) -> tuple[list[dict[str, object]], int, dict[str, int]]:
+    """Build pinned manifest entries by planning each source without writes.
+
+    Returns ``(entries, excluded_count, excluded_reason_counts)``.  A source
+    that cannot be parsed is excluded instead of guessed; the caller must report
+    the exclusion counts and keep the original files untouched.
+    """
+
+    build_locator = locator_builder or _default_locator_builder
+    root_path = Path(root).resolve()
+    entries: list[dict[str, object]] = []
+    excluded_reasons: dict[str, int] = {}
+    seen_session_hashes: set[str] = set()
+    entry_seq = 0
+
+    for path in paths:
+        source_path = Path(path)
+        try:
+            resolved = source_path.resolve()
+            if not resolved.is_relative_to(root_path):
+                raise ValueError("source_outside_root")
+            locator = build_locator(provider, source_path)
+            planned = plan_historical_source(locator=locator)
+        except Exception as exc:  # noqa: BLE001 - classify, never leak source detail
+            reason = (
+                str(exc).split(":", 1)[0].strip()
+                if isinstance(exc, ValueError)
+                else type(exc).__name__
+            )
+            reason = reason or "source_plan_failed"
+            excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
+            continue
+
+        if isinstance(planned, ImportResult):
+            reason = planned.notes[0] if planned.notes else planned.status
+            excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
+            continue
+        if planned.session_id_hash in seen_session_hashes:
+            excluded_reasons["duplicate_session_id_hash"] = (
+                excluded_reasons.get("duplicate_session_id_hash", 0) + 1
+            )
+            continue
+        seen_session_hashes.add(planned.session_id_hash)
+
+        try:
+            stat = source_path.stat()
+            relative_path = str(source_path.relative_to(Path(root)))
+            raw_sha256 = compute_file_sha256(source_path)
+        except (OSError, ValueError) as exc:
+            reason = type(exc).__name__ if not isinstance(exc, ValueError) else str(exc)
+            excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
+            continue
+
+        name = source_path.name.lower()
+        if name.endswith(".jsonl.zst"):
+            fmt, compression = "jsonl_zst", "zstd"
+        elif source_path.suffix.lower() == ".json":
+            fmt, compression = "json", "none"
+        else:
+            fmt, compression = "jsonl", "none"
+
+        entry_seq += 1
+        resolution = planned.resolution
+        project = str(getattr(resolution, "project", ""))
+        project_authority_source = str(getattr(resolution, "source", ""))
+        project_ambiguous = bool(getattr(resolution, "ambiguous", False))
+        entries.append(
+            {
+                "entry_seq": entry_seq,
+                "provider": provider,
+                "session_id_hash": planned.session_id_hash,
+                "source_files": [
+                    {
+                        "root_alias": root_alias,
+                        "relative_path": relative_path,
+                        "format": fmt,
+                        "compression": compression,
+                        "byte_size": stat.st_size,
+                        "mtime_ns": stat.st_mtime_ns,
+                        "raw_sha256": raw_sha256,
+                        "shard_order": None,
+                    }
+                ],
+                "canonical_locator_hash": planned.source_locator_hash,
+                "project": project,
+                "project_authority_source": project_authority_source,
+                "project_ambiguous": project_ambiguous,
+                "expected_doc_families": {
+                    "session_doc_id": session_doc_id(planned.session_id_hash),
+                    "coverage_manifest_doc_id": coverage_manifest_doc_id(
+                        planned.session_id_hash
+                    ),
+                    "expected_chunk_count": len(planned.chunk_docs),
+                    "expected_chunk_doc_ids_digest": sha256_hash(
+                        "\n".join(sorted(planned.expected_chunk_doc_ids))
+                    ),
+                    "expected_source_hash": planned.source_hash,
+                    "expected_tool_evidence_bundle_count": 0,
+                },
+                "pre_classification": "UNCLASSIFIED",
+            }
+        )
+
+    return entries, sum(excluded_reasons.values()), excluded_reasons
+
+
 def _require_sha256(value: object, context: str) -> str:
     if not isinstance(value, str) or _SHA256_RE.fullmatch(value) is None:
         raise ValueError(f"target_manifest_invalid: {context}")
@@ -395,6 +508,8 @@ def load_target_manifest(path: Path | str) -> TargetManifest:
             comp = str(raw_file.get("compression") or "none").strip().lower()
             if fmt not in _PR1_SUPPORTED_FORMATS or comp not in _PR1_SUPPORTED_COMPRESSIONS:
                 raise ValueError("target_manifest_invalid: unsupported_pr1_format")
+            if (fmt == "jsonl_zst") != (comp == "zstd"):
+                raise ValueError("target_manifest_invalid: format_compression_mismatch")
             byte_size = _require_non_bool_int(raw_file.get("byte_size"), "invalid_byte_size", minimum=0)
             mtime_ns = _require_non_bool_int(raw_file.get("mtime_ns", 0), "invalid_mtime_ns", minimum=0)
             raw_sha256 = _require_sha256(raw_file.get("raw_sha256"), "raw_sha256")
@@ -683,7 +798,11 @@ def read_verified_manifest_source(
         stat_ino=st1.st_ino,
         byte_size=st1.st_size,
         raw_sha256=source_spec.raw_sha256,
-        suffix=candidate.suffix.lower() or f".{source_spec.format}",
+        suffix=(
+            ".jsonl.zst"
+            if source_spec.format == "jsonl_zst"
+            else (candidate.suffix.lower() or f".{source_spec.format}")
+        ),
     )
 
 
@@ -4901,6 +5020,7 @@ __all__ = [
     "VerifiedLedgerSnapshot",
     "VerifiedManifestSource",
     "append_ledger_entry",
+    "build_manifest_entries_from_paths",
     "build_target_manifest_payload",
     "compute_file_sha256",
     "compute_target_manifest_sha256",

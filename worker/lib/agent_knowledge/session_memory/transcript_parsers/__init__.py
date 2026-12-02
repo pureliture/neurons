@@ -12,7 +12,12 @@ from pathlib import Path
 from ..transcript_model import canonicalize_provider
 from .providers.antigravity import extract_antigravity_tool_evidence, _parse_antigravity_native_jsonl
 from .providers.claude import extract_claude_tool_evidence, _parse_claude_native_jsonl
-from .providers.codex import extract_codex_tool_evidence, _parse_codex_native_jsonl
+from .providers.codex import (
+    extract_codex_tool_evidence,
+    is_codex_zstd_path,
+    iter_codex_records,
+    _parse_codex_native_jsonl,
+)
 from .common import (
     GROK_PARSER_VERSION,
     PARSER_VERSION,
@@ -57,7 +62,10 @@ def parse_transcript_source(
         raise ValueError(f"unsupported provider: {provider}")
     path = Path(source_path)
     native = _NATIVE_PARSERS.get(provider)
-    if native is not None and path.suffix.lower() == ".jsonl":
+    if native is not None and (
+        path.suffix.lower() == ".jsonl"
+        or (provider == "codex" and is_codex_zstd_path(path))
+    ):
         return native(path, project=project, source_locator_hash=source_locator_hash)
     payload = _load_json_source(path)
     if canonicalize_provider(payload.get("provider")) != provider:
@@ -90,6 +98,7 @@ __all__ = [
     "parse_transcript_source",
     "extract_tool_evidence",
     "extract_codex_tool_evidence",
+    "iter_codex_records",
     "extract_claude_tool_evidence",
     "extract_gemini_tool_evidence",
     "extract_antigravity_tool_evidence",
