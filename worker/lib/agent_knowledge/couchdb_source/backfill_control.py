@@ -72,6 +72,7 @@ LEDGER_SCHEMA_VERSION = "transcript_migration_ledger.v1"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _JOURNAL_MAX_BYTES = 4 * 1024 * 1024
 _JOURNAL_STATES = frozenset({"run_started", "run_completed"})
+_FENCE_SCHEMA_VERSION = "transcript_migration_fence.v2"
 _PR1_SUPPORTED_FORMATS = frozenset({"jsonl", "json"})
 _PR1_SUPPORTED_COMPRESSIONS = frozenset({"none"})
 # Explicit allowlists for --resume-from-ledger: unknown statuses, readback/HTTP
@@ -863,6 +864,7 @@ class ExclusiveLedgerHandle:
         fence_name: str,
         fence_fd: int,
         journal_name: str,
+        run_id: str,
     ) -> None:
         self.path = path
         self.parent_path = parent_path
@@ -874,6 +876,7 @@ class ExclusiveLedgerHandle:
         self.fence_name = fence_name
         self._fence_fd = fence_fd
         self.journal_name = journal_name
+        self.run_id = run_id
         self._fence_present = True
         self._parent_fd = parent_fd
         self._fd = fd
@@ -941,6 +944,8 @@ class ExclusiveLedgerHandle:
                 self.parent_ino,
             ):
                 raise ValueError("ledger_out_replaced")
+            if st_cur_parent.st_uid != os.geteuid() or (stat.S_IMODE(st_cur_parent.st_mode) & 0o077) != 0:
+                raise ValueError("ledger_dir_insecure")
             st_cur_leaf = os.lstat(self.leaf_name, dir_fd=cur_parent_fd)
             if stat.S_ISLNK(st_cur_leaf.st_mode) or (
                 st_cur_leaf.st_dev,
@@ -1006,7 +1011,7 @@ class ExclusiveLedgerHandle:
 
         if not self._fence_fds:
             raise ValueError("ledger_journal_unavailable")
-        _append_journal_record(self._fence_fds[-1], self.journal_name, state)
+        _append_journal_record(self._fence_fds[-1], self.journal_name, state, self.run_id)
 
     def close(self) -> None:
         if self._closed:
@@ -1171,15 +1176,16 @@ def _journal_name_for_fence(fence_name: str) -> str:
     return f"{fence_name}.journal"
 
 
-def _journal_record(state: str) -> dict[str, object]:
+def _journal_record(state: str, run_id: str) -> dict[str, object]:
     return {
         "state": state,
+        "run_id": run_id,
         "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "pid": os.getpid(),
     }
 
 
-def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
+def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, str | None]:
     """Parse the append-only run journal strictly.
 
     The journal must stay under 4 MiB. There is no automatic rotation or
@@ -1194,7 +1200,7 @@ def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
             dir_fd=root_fd,
         )
     except FileNotFoundError:
-        return None
+        return None, None
     except OSError as exc:
         raise ValueError("ledger_journal_corrupt") from exc
     try:
@@ -1222,6 +1228,7 @@ def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
     if text and not text.endswith("\n"):
         raise ValueError("ledger_journal_corrupt")
     last_state: str | None = None
+    last_run_id: str | None = None
     for line in text.splitlines():
         if not line.strip():
             raise ValueError("ledger_journal_corrupt")
@@ -1234,6 +1241,9 @@ def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
         state = record.get("state")
         if not isinstance(state, str) or state not in _JOURNAL_STATES:
             raise ValueError("ledger_journal_corrupt")
+        run_id = record.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            raise ValueError("ledger_journal_corrupt")
         if not isinstance(record.get("recorded_at_utc"), str) or not record.get(
             "recorded_at_utc"
         ):
@@ -1242,11 +1252,12 @@ def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
         if isinstance(pid, bool) or not isinstance(pid, int):
             raise ValueError("ledger_journal_corrupt")
         last_state = str(state)
-    return last_state
+        last_run_id = run_id
+    return last_state, last_run_id
 
 
 def _append_journal_record(
-    root_fd: int, journal_name: str, state: str
+    root_fd: int, journal_name: str, state: str, run_id: str
 ) -> None:
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     created = False
@@ -1261,7 +1272,7 @@ def _append_journal_record(
     try:
         data = (
             json.dumps(
-                _journal_record(state),
+                _journal_record(state, run_id),
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=True,
@@ -1288,6 +1299,49 @@ def _append_journal_record(
             os.fsync(root_fd)
         except OSError as exc:
             raise ValueError("ledger_journal_dir_durability_failed") from exc
+
+
+def _read_fence_metadata(fd: int) -> dict[str, object]:
+    try:
+        raw = os.pread(fd, 65_536, 0)
+    except OSError as exc:
+        raise ValueError("ledger_resume_identity_mismatch") from exc
+    if not raw:
+        raise ValueError("ledger_resume_identity_mismatch")
+    try:
+        metadata = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("ledger_resume_identity_mismatch") from exc
+    if not isinstance(metadata, dict):
+        raise ValueError("ledger_resume_identity_mismatch")
+    return metadata
+
+
+def _retained_artifacts_for_ledger(ledger_out: Path | str) -> list[str]:
+    artifacts: list[str] = []
+    try:
+        abs_path, parent_path, leaf_name = _normalize_safe_ledger_path(ledger_out)
+    except (ValueError, OSError):
+        return artifacts
+    if os.path.lexists(abs_path):
+        artifacts.append("ledger")
+    fence_name = ""
+    try:
+        fence_name = _fence_name_for_ledger(abs_path)
+        root = _backfill_fence_root()
+        if os.path.lexists(root / fence_name):
+            artifacts.append("fence")
+    except (ValueError, OSError):
+        pass
+    if os.path.lexists(parent_path / f".{leaf_name}.anchor"):
+        artifacts.append("anchor")
+    if fence_name:
+        try:
+            if os.path.lexists(root / f"{fence_name}.journal"):
+                artifacts.append("journal")
+        except (ValueError, OSError):
+            pass
+    return artifacts
 
 
 def open_exclusive_ledger_handle(
@@ -1386,7 +1440,9 @@ def open_exclusive_ledger_handle(
         fence_root_fd = fence_fds[-1]
 
         try:
-            last_journal_state = _read_journal_state(fence_root_fd, journal_name)
+            last_journal_state, last_journal_run_id = _read_journal_state(
+                fence_root_fd, journal_name
+            )
         except ValueError:
             _close_fence_fds(fence_fds)
             fence_fds = ()
@@ -1446,6 +1502,36 @@ def open_exclusive_ledger_handle(
                 st_anchor.st_ino,
             ) != (st1.st_dev, st1.st_ino):
                 raise ValueError("ledger_anchor_replaced")
+            try:
+                fence_meta = _read_fence_metadata(fence_fd)
+            except ValueError as exc:
+                raise ValueError("ledger_resume_identity_mismatch") from exc
+            parent_now = os.fstat(parent_fd)
+            canonical_hash = hashlib.sha256(
+                str(_canonical_ledger_path(abs_path)).encode("utf-8")
+            ).hexdigest()
+
+            def _meta_int(name: str) -> int | None:
+                value = fence_meta.get(name)
+                if isinstance(value, bool) or not isinstance(value, int):
+                    return None
+                return value
+
+            run_id = fence_meta.get("run_id")
+            if (
+                fence_meta.get("schema_version") != _FENCE_SCHEMA_VERSION
+                or not isinstance(run_id, str)
+                or not run_id
+                or fence_meta.get("ledger_path_sha256") != canonical_hash
+                or _meta_int("ledger_dev") != st1.st_dev
+                or _meta_int("ledger_ino") != st1.st_ino
+                or _meta_int("parent_dev") != parent_now.st_dev
+                or _meta_int("parent_ino") != parent_now.st_ino
+                or _meta_int("anchor_dev") != st_anchor.st_dev
+                or _meta_int("anchor_ino") != st_anchor.st_ino
+                or last_journal_run_id != run_id
+            ):
+                raise ValueError("ledger_resume_identity_mismatch")
         else:
             if last_journal_state is not None:
                 _close_fence_fds(fence_fds)
@@ -1453,58 +1539,20 @@ def open_exclusive_ledger_handle(
                 fence_paths = ()
                 raise ValueError("ledger_retention_exists")
             try:
-                fence_fd = os.open(
-                    fence_name,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                    dir_fd=fence_root_fd,
-                )
+                os.lstat(fence_name, dir_fd=fence_root_fd)
+            except FileNotFoundError:
+                pass
             except OSError as exc:
                 _close_fence_fds(fence_fds)
                 fence_fds = ()
                 fence_paths = ()
-                if exc.errno == errno.EEXIST:
-                    raise ValueError("ledger_fence_exists") from exc
                 raise ValueError("ledger_fence_create_failed") from exc
-            try:
-                metadata = json.dumps(
-                    {
-                        "schema_version": "transcript_migration_fence.v1",
-                        "ledger_path_sha256": hashlib.sha256(
-                            str(_canonical_ledger_path(abs_path)).encode("utf-8")
-                        ).hexdigest(),
-                        "created_at_utc": datetime.now(timezone.utc).strftime(
-                            "%Y-%m-%dT%H:%M:%SZ"
-                        ),
-                        "pid": os.getpid(),
-                        "parent_dev": parent_st.st_dev,
-                        "parent_ino": parent_st.st_ino,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=True,
-                ).encode("utf-8")
-                view = memoryview(metadata)
-                written = 0
-                while written < len(metadata):
-                    step = os.write(fence_fd, view[written:])
-                    if step <= 0:
-                        raise OSError("short write to fence")
-                    written += step
-                os.fsync(fence_fd)
-            except OSError as exc:
-                try:
-                    os.close(fence_fd)
-                except OSError:
-                    pass
-                fence_fd = -1
-                raise ValueError("ledger_fence_create_failed") from exc
-            _validate_fence_chain(fence_paths, fence_fds)
-            try:
-                os.fsync(fence_root_fd)
-            except OSError as exc:
-                raise ValueError("ledger_fence_durability_failed") from exc
-
+            else:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                raise ValueError("ledger_fence_exists")
+            run_id = os.urandom(16).hex()
             try:
                 os.link(
                     leaf_name,
@@ -1531,7 +1579,65 @@ def open_exclusive_ledger_handle(
             except OSError as exc:
                 raise ValueError("ledger_anchor_durability_failed") from exc
 
-        _append_journal_record(fence_root_fd, journal_name, "run_started")
+            try:
+                fence_fd = os.open(
+                    fence_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=fence_root_fd,
+                )
+            except OSError as exc:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                if exc.errno == errno.EEXIST:
+                    raise ValueError("ledger_fence_exists") from exc
+                raise ValueError("ledger_fence_create_failed") from exc
+            try:
+                metadata = json.dumps(
+                    {
+                        "schema_version": _FENCE_SCHEMA_VERSION,
+                        "run_id": run_id,
+                        "ledger_path_sha256": hashlib.sha256(
+                            str(_canonical_ledger_path(abs_path)).encode("utf-8")
+                        ).hexdigest(),
+                        "ledger_dev": st1.st_dev,
+                        "ledger_ino": st1.st_ino,
+                        "parent_dev": parent_st.st_dev,
+                        "parent_ino": parent_st.st_ino,
+                        "anchor_dev": st_anchor.st_dev,
+                        "anchor_ino": st_anchor.st_ino,
+                        "created_at_utc": datetime.now(timezone.utc).strftime(
+                            "%Y-%m-%dT%H:%M:%SZ"
+                        ),
+                        "pid": os.getpid(),
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ).encode("utf-8")
+                view = memoryview(metadata)
+                written = 0
+                while written < len(metadata):
+                    step = os.write(fence_fd, view[written:])
+                    if step <= 0:
+                        raise OSError("short write to fence")
+                    written += step
+                os.fsync(fence_fd)
+            except OSError as exc:
+                try:
+                    os.close(fence_fd)
+                except OSError:
+                    pass
+                fence_fd = -1
+                raise ValueError("ledger_fence_create_failed") from exc
+            _validate_fence_chain(fence_paths, fence_fds)
+            try:
+                os.fsync(fence_root_fd)
+            except OSError as exc:
+                raise ValueError("ledger_fence_durability_failed") from exc
+
+        _append_journal_record(fence_root_fd, journal_name, "run_started", run_id)
 
         rows = _parse_ledger_bytes(raw_bytes)
         digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
@@ -1561,6 +1667,7 @@ def open_exclusive_ledger_handle(
             fence_name=fence_name,
             fence_fd=fence_fd,
             journal_name=journal_name,
+            run_id=run_id,
         )
         handle.verify_path_identity()
         if expected_snapshot is not None:
@@ -1718,8 +1825,20 @@ def append_ledger_entry(path: Path | str, record: Mapping[str, object]) -> None:
         )
     except OSError as exc:
         raise LedgerWriteError("ledger_append_failed") from exc
+    locked = False
     try:
         os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            if isinstance(exc, BlockingIOError) or exc.errno in (
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+                errno.EACCES,
+            ):
+                raise LedgerWriteError("ledger_out_locked") from exc
+            raise
         line = json.dumps(
             dict(record),
             sort_keys=True,
@@ -1728,11 +1847,36 @@ def append_ledger_entry(path: Path | str, record: Mapping[str, object]) -> None:
         )
         with os.fdopen(fd, "a", encoding="utf-8") as handle:
             fd = -1
-            handle.write(line + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+            try:
+                handle.write(line + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            finally:
+                if locked:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    locked = False
+    except LedgerWriteError:
+        if fd >= 0:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
     except OSError as exc:
         if fd >= 0:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             try:
                 os.close(fd)
             except OSError:
@@ -1740,6 +1884,11 @@ def append_ledger_entry(path: Path | str, record: Mapping[str, object]) -> None:
         raise LedgerWriteError("ledger_append_failed") from exc
     except Exception:
         if fd >= 0:
+            if locked:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             try:
                 os.close(fd)
             except OSError:
@@ -3044,7 +3193,12 @@ def run_manifest_migration(
                 ledger_out_handle.verify_path_identity()
             except ValueError as exc:
                 err_code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
-                return _early_error(err_code)
+                early = _early_error(err_code)
+                retained = _retained_artifacts_for_ledger(ledger_out)
+                if retained:
+                    early["retention_required"] = True
+                    early["retained_artifacts"] = retained
+                return early
             result = _run_manifest_migration_body(
                 **common_kwargs,
                 active_ledger_handle=ledger_out_handle,
@@ -3058,7 +3212,12 @@ def run_manifest_migration(
             )
         except ValueError as exc:
             err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
-            return _early_error(err_code)
+            early = _early_error(err_code)
+            retained = _retained_artifacts_for_ledger(ledger_out)
+            if retained:
+                early["retention_required"] = True
+                early["retained_artifacts"] = retained
+            return early
         with owned_handle:
             result = _run_manifest_migration_body(
                 **common_kwargs,
@@ -3248,8 +3407,8 @@ def _run_manifest_migration_body(
                         return _early_error("ledger_out_replaced")
                     stopped_reason = "ledger_out_replaced"
                     break
-                except LedgerWriteError:
-                    stopped_reason = "ledger_append_failed"
+                except LedgerWriteError as exc:
+                    stopped_reason = "ledger_out_locked" if "ledger_out_locked" in str(exc) else "ledger_append_failed"
                     break
             session_results.append(row)
             if stop_on_error or (
@@ -3302,8 +3461,8 @@ def _run_manifest_migration_body(
                         return _early_error("ledger_out_replaced")
                     stopped_reason = "ledger_out_replaced"
                     break
-                except LedgerWriteError:
-                    stopped_reason = "ledger_append_failed"
+                except LedgerWriteError as exc:
+                    stopped_reason = "ledger_out_locked" if "ledger_out_locked" in str(exc) else "ledger_append_failed"
                     break
             session_results.append(row)
             if leak_blocked >= 1:
@@ -3333,6 +3492,45 @@ def _run_manifest_migration_body(
         ]
         session_confirmed: list[tuple[str, str, str, str]] = []
         session_intent_emitted = False
+
+        def _record_uncertain_after_replace(
+            *,
+            failed_stage: str,
+            error_class: str,
+            event: str,
+            extra: Mapping[str, object] | None = None,
+        ) -> None:
+            if not (ledger_out and active_ledger_handle is not None):
+                return
+            row_kwargs: dict[str, object] = {
+                "mode": "migration",
+                "batch_id": batch_id,
+                "entry_seq": entry.entry_seq,
+                "provider": planned.provider,
+                "session_id_hash": planned.session_id_hash,
+                "source_locator_hash": planned.source_locator_hash,
+                "pre_state": entry.pre_classification,
+                "status": ImportStatus.WRITE_OUTCOME_UNCERTAIN,
+                "failed_stage": failed_stage,
+                "error_class": error_class,
+                "expected_chunk_count": planned_chunks,
+                "written_chunk_count": len(session_confirmed),
+                "created_docs": tuple(
+                    d_id for d_id, _, _, k in session_confirmed if k == "created"
+                ),
+                "updated_docs": tuple(
+                    d_id for d_id, _, _, k in session_confirmed if k == "updated"
+                ),
+                "source_hash": planned.source_hash,
+                "manifest_sha256": manifest.manifest_sha256,
+                "db_fingerprint": db_fingerprint,
+                "dry_run": dry_run,
+                "strict_put_if_absent": strict_put_if_absent,
+                "event": event,
+            }
+            if extra:
+                row_kwargs.update(extra)
+            active_ledger_handle.append_entry_unverified(_ledger_entry(**row_kwargs))
 
         def _before_put(doc_id: str, doc_type: str, _write_op: str) -> None:
             nonlocal session_intent_emitted
@@ -3400,32 +3598,52 @@ def _run_manifest_migration_body(
         def _on_put_confirmed(doc_id: str, doc_type: str, rev: str, kind: str) -> None:
             if kind == "duplicate":
                 if ledger_out:
-                    _append_row(
-                        _ledger_entry(
-                            mode="migration",
-                            batch_id=batch_id,
-                            entry_seq=entry.entry_seq,
-                            provider=planned.provider,
-                            session_id_hash=planned.session_id_hash,
-                            source_locator_hash=planned.source_locator_hash,
-                            pre_state=entry.pre_classification,
-                            status="write_confirmed_duplicate",
-                            expected_chunk_count=planned_chunks,
-                            written_chunk_count=0,
-                            created_docs=(),
-                            updated_docs=(),
-                            source_hash=planned.source_hash,
-                            manifest_sha256=manifest.manifest_sha256,
-                            db_fingerprint=db_fingerprint,
-                            dry_run=dry_run,
-                            strict_put_if_absent=strict_put_if_absent,
-                            event="write_confirmed_duplicate",
-                            doc_id=doc_id,
-                            doc_type=doc_type,
-                            rev=rev,
-                            mutation_kind="duplicate",
-                        ),
+                    dup_row = _ledger_entry(
+                        mode="migration",
+                        batch_id=batch_id,
+                        entry_seq=entry.entry_seq,
+                        provider=planned.provider,
+                        session_id_hash=planned.session_id_hash,
+                        source_locator_hash=planned.source_locator_hash,
+                        pre_state=entry.pre_classification,
+                        status="write_confirmed_duplicate",
+                        expected_chunk_count=planned_chunks,
+                        written_chunk_count=0,
+                        created_docs=(),
+                        updated_docs=(),
+                        source_hash=planned.source_hash,
+                        manifest_sha256=manifest.manifest_sha256,
+                        db_fingerprint=db_fingerprint,
+                        dry_run=dry_run,
+                        strict_put_if_absent=strict_put_if_absent,
+                        event="write_confirmed_duplicate",
+                        doc_id=doc_id,
+                        doc_type=doc_type,
+                        rev=rev,
+                        mutation_kind="duplicate",
                     )
+                    try:
+                        _append_row(dup_row)
+                        if active_ledger_handle is not None:
+                            active_ledger_handle.verify_path_identity()
+                    except (LedgerReplacedError, ValueError) as exc:
+                        replace_code = (
+                            str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
+                        )
+                        if session_confirmed:
+                            _record_uncertain_after_replace(
+                                failed_stage="store",
+                                error_class=replace_code,
+                                event="write_replaced_after_write",
+                                extra={
+                                    "doc_id": doc_id,
+                                    "doc_type": doc_type,
+                                    "rev": rev,
+                                    "mutation_kind": kind,
+                                },
+                            )
+                            raise _LedgerReplacedAfterWrite(replace_code) from exc
+                        raise LedgerReplacedError(replace_code) from exc
                 return
             session_confirmed.append((doc_id, doc_type, rev, kind))
             if ledger_out:
@@ -3518,16 +3736,26 @@ def _run_manifest_migration_body(
             break
         except LedgerReplacedError as exc:
             replace_code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
-            if docs_written_total == 0 and not session_confirmed:
+            if session_confirmed:
+                _record_uncertain_after_replace(
+                    failed_stage="store",
+                    error_class=replace_code,
+                    event="write_replaced_after_partial_write",
+                )
+                errors += 1
+                uncertain_writes += 1
+                docs_written_total += len(session_confirmed)
+                stopped_reason = "write_outcome_uncertain"
+                break
+            if docs_written_total == 0:
                 return _early_error(replace_code)
             errors += 1
-            docs_written_total += len(session_confirmed)
             stopped_reason = replace_code
             break
-        except LedgerWriteError:
+        except LedgerWriteError as exc:
             errors += 1
             docs_written_total += len(session_confirmed)
-            stopped_reason = "ledger_append_failed"
+            stopped_reason = "ledger_out_locked" if "ledger_out_locked" in str(exc) else "ledger_append_failed"
             break
         except _MaxDocsExceededError:
             duration_ms = (monotonic_fn() - session_start) * 1000.0
@@ -3568,9 +3796,13 @@ def _run_manifest_migration_body(
                         return _early_error("ledger_out_replaced")
                     errors += 1
                     stopped_reason = "ledger_out_replaced"
-                except LedgerWriteError:
+                except LedgerWriteError as exc:
                     errors += 1
-                    stopped_reason = "ledger_append_failed"
+                    stopped_reason = (
+                        "ledger_out_locked"
+                        if "ledger_out_locked" in str(exc)
+                        else "ledger_append_failed"
+                    )
             break
         except _DeadlineExceededError:
             duration_ms = (monotonic_fn() - session_start) * 1000.0
@@ -3611,9 +3843,13 @@ def _run_manifest_migration_body(
                         return _early_error("ledger_out_replaced")
                     errors += 1
                     stopped_reason = "ledger_out_replaced"
-                except LedgerWriteError:
+                except LedgerWriteError as exc:
                     errors += 1
-                    stopped_reason = "ledger_append_failed"
+                    stopped_reason = (
+                        "ledger_out_locked"
+                        if "ledger_out_locked" in str(exc)
+                        else "ledger_append_failed"
+                    )
             break
         except CouchDBError as exc:
             duration_ms = (monotonic_fn() - session_start) * 1000.0
@@ -3648,8 +3884,12 @@ def _run_manifest_migration_body(
                         return _early_error("ledger_out_replaced")
                     stopped_reason = "ledger_out_replaced"
                     break
-                except LedgerWriteError:
-                    stopped_reason = "ledger_append_failed"
+                except LedgerWriteError as exc:
+                    stopped_reason = (
+                        "ledger_out_locked"
+                        if "ledger_out_locked" in str(exc)
+                        else "ledger_append_failed"
+                    )
                     break
             session_results.append(row)
             if consecutive_5xx >= 3 or http_5xx >= max(1, effective_max_http_5xx):
@@ -3719,13 +3959,8 @@ def _run_manifest_migration_body(
                         else "readback_couchdb_error"
                     )
 
-        if result.status == ImportStatus.IMPORTED and not readback_error:
-            chunks_written_total += planned_chunks
-            imported += 1
-            if result.project_ambiguous:
-                ambiguous += 1
-            if result.index_project_mismatch:
-                mismatch += 1
+        imported_session_ok = result.status == ImportStatus.IMPORTED and not readback_error
+        if imported_session_ok:
             ledger_status = "dry_run_validated" if dry_run else "imported_verified"
             summary_error_class = ""
         else:
@@ -3786,14 +4021,41 @@ def _run_manifest_migration_body(
         if ledger_out:
             try:
                 _append_row(row)
-            except LedgerReplacedError:
+            except LedgerReplacedError as exc:
+                replace_code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
+                if session_confirmed:
+                    _record_uncertain_after_replace(
+                        failed_stage="ledger_summary",
+                        error_class=replace_code,
+                        event="session_summary_after_ledger_replace",
+                    )
+                    if imported_session_ok:
+                        errors += 1
+                    uncertain_writes += 1
+                    stopped_reason = "write_outcome_uncertain"
+                    break
                 if docs_written_total == 0:
-                    return _early_error("ledger_out_replaced")
-                stopped_reason = "ledger_out_replaced"
+                    return _early_error(replace_code)
+                if imported_session_ok:
+                    errors += 1
+                stopped_reason = replace_code
                 break
-            except LedgerWriteError:
-                stopped_reason = "ledger_append_failed"
+            except LedgerWriteError as exc:
+                if imported_session_ok:
+                    errors += 1
+                stopped_reason = (
+                    "ledger_out_locked"
+                    if "ledger_out_locked" in str(exc)
+                    else "ledger_append_failed"
+                )
                 break
+        if imported_session_ok:
+            chunks_written_total += planned_chunks
+            imported += 1
+            if result.project_ambiguous:
+                ambiguous += 1
+            if result.index_project_mismatch:
+                mismatch += 1
         session_results.append(row)
 
         if leak_blocked >= 1:

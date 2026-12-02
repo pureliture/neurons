@@ -1126,7 +1126,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help=(
             "Diagnostic-only read-only DB inspection for write_intent/uncertain ledger entries "
-            "(never writes to DB and never unblocks --resume-from-ledger)"
+            "(never mutates the ledger, never writes to DB, and never unblocks --resume-from-ledger)"
         ),
     )
     parser.add_argument("--max-writes-per-sec", type=float, default=None, help="Write-rate cap (> 0) across sequential writes")
@@ -1367,7 +1367,7 @@ def main(argv: list[str] | None = None) -> int:
                 "network_used": False,
             }, sort_keys=True))
             return 2
-        if not args.ledger_out:
+        if not args.ledger_out and not args.resume_from_ledger:
             print(json.dumps({
                 "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                 "status": "error",
@@ -1884,7 +1884,18 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(report, sort_keys=True))
             if report["status"] == "ok":
                 return 0
-            if report.get("error_class") in {"ledger_out_locked", "ledger_out_replaced"} or report.get("stopped_reason") in {"ledger_out_locked", "ledger_out_replaced"}:
+            fatal_ledger_errors = {
+                "ledger_out_locked",
+                "ledger_out_replaced",
+                "ledger_dir_insecure",
+                "ledger_fence_dir_replaced",
+                "ledger_fence_file_replaced",
+                "ledger_resume_identity_mismatch",
+            }
+            if (
+                report.get("error_class") in fatal_ledger_errors
+                or report.get("stopped_reason") in fatal_ledger_errors
+            ):
                 return 2
             return 1
         finally:

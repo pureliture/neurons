@@ -4931,12 +4931,15 @@ def test_retention_model_resume_after_failure_and_fresh_ledger(tmp_path):
 
 def _mark_journal_incomplete(ledger: Path) -> None:
     fence = bc._fence_name_for_ledger(ledger)
+    fence_path = _BACKFILL_STATE_DIR / fence
+    fence_meta = json.loads(fence_path.read_text(encoding="utf-8"))
     path = _BACKFILL_STATE_DIR / f"{fence}.journal"
     with path.open("a", encoding="utf-8") as handle:
         handle.write(
             json.dumps(
                 {
                     "state": "run_started",
+                    "run_id": fence_meta["run_id"],
                     "recorded_at_utc": "2026-01-01T00:00:00Z",
                     "pid": 1,
                 }
@@ -5083,3 +5086,329 @@ def test_round15_journal_strict_parser_fails_closed(
     assert writes[0] == 0
     assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
     assert journal.read_bytes() == payload
+
+
+
+def test_round16_concurrent_resolve_uncertain_readonly_and_live_flock_blocking(tmp_path):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "conc", ("conc1",))
+    os.chmod(tmp_path / "conc", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "conc" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    anchor = ledger_dir / f".{ledger.name}.anchor"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-conc",
+        base_url="http://127.0.0.1:15984",
+    )
+
+    class _FailPutStore:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put_if_absent(self, document):
+            raise CouchDBError("synthetic network drop", status_code=503)
+
+    first = bc.run_manifest_migration(
+        store=_FailPutStore(store),
+        manifest=manifest,
+        roots=roots,
+        batch_id="conc-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert first["status"] == "error"
+    assert first["docs_written"] == 0
+    _mark_journal_incomplete(ledger)
+
+    handle = bc.open_exclusive_ledger_handle(ledger, allow_existing=True)
+    try:
+        before_ledger = ledger.read_bytes()
+        before_anchor = anchor.read_bytes()
+        diag = bc.run_resolve_uncertain(
+            store=store,
+            ledger_path=ledger,
+            batch_id="conc-b1",
+        )
+        assert diag["ledger_mutated"] is False
+        assert diag["sessions_inspected"] == 1
+        assert ledger.read_bytes() == before_ledger
+        assert anchor.read_bytes() == before_anchor
+
+        with pytest.raises(bc.LedgerWriteError, match="ledger_out_locked"):
+            bc.append_ledger_entry(ledger, {"status": "tamper"})
+
+        locked_res = bc.run_manifest_migration(
+            store=store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="conc-b1",
+            strict_put_if_absent=True,
+            resume_from_ledger=ledger,
+            ledger_out=ledger,
+        )
+        assert locked_res["status"] == "error"
+        assert locked_res["error_class"] == "ledger_out_locked"
+        assert locked_res["docs_written"] == 0
+        assert ledger.read_bytes() == before_ledger
+    finally:
+        handle.close()
+
+
+def test_round16_post_put_swap_before_session_summary_records_uncertain_not_imported(
+    tmp_path,
+    monkeypatch,
+):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "sumswap", ("sum1",))
+    os.chmod(tmp_path / "sumswap", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "sumswap" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-sum",
+        base_url="http://127.0.0.1:15984",
+    )
+    original_append = bc.ExclusiveLedgerHandle.append_entry
+    swapped = {"done": False}
+
+    def _swap_before_summary(self, record):
+        if record.get("event") == "session_summary" and not swapped["done"]:
+            ledger.unlink()
+            ledger.write_text("", encoding="utf-8")
+            swapped["done"] = True
+        return original_append(self, record)
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _swap_before_summary)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="sum-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert swapped["done"] is True
+    assert res["status"] == "error"
+    assert res["stopped_reason"] == "write_outcome_uncertain"
+    assert res["uncertain_writes"] == 1
+    assert res["imported"] == 0
+    assert res["errors"] == 1
+    assert res["docs_written"] >= 1
+    anchor = ledger_dir / f".{ledger.name}.anchor"
+    rows = bc.load_ledger_entries(anchor)
+    assert rows[-1]["status"] == "write_outcome_uncertain"
+    assert rows[-1]["event"] == "session_summary_after_ledger_replace"
+    assert rows[-1]["error_class"] == "ledger_out_replaced"
+
+    # Duplicate PUT race after an earlier created PUT must also record write_outcome_uncertain on replace.
+    dup_root = tmp_path / "dupswap"
+    dup_manifest_path, dup_roots, _dup_entries = _build_codex_manifest(dup_root, ("dupswap1",))
+    os.chmod(dup_root, 0o700)
+    dup_manifest = bc.load_target_manifest(dup_manifest_path)
+    dup_dir = dup_root / "ledgerdir"
+    dup_dir.mkdir()
+    os.chmod(dup_dir, 0o700)
+    dup_ledger = dup_dir / "ledger.jsonl"
+    inner_dup_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-dupswap",
+        base_url="http://127.0.0.1:15984",
+    )
+
+    class _SecondPutDuplicateStore:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+            self.calls = 0
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put_if_absent(self, document):
+            self.calls += 1
+            if self.calls == 1:
+                return self._wrapped.put_if_absent(document)
+            return StoredRevision(
+                doc_id=str(document["_id"]),
+                rev="1-dup001",
+                outcome="duplicate",
+            )
+
+    dup_swapped = {"done": False}
+
+    def _swap_on_duplicate(self, record):
+        if record.get("event") == "write_confirmed_duplicate" and not dup_swapped["done"]:
+            dup_ledger.unlink()
+            dup_ledger.write_text("", encoding="utf-8")
+            dup_swapped["done"] = True
+        return original_append(self, record)
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _swap_on_duplicate)
+    dup_res = bc.run_manifest_migration(
+        store=_SecondPutDuplicateStore(inner_dup_store),
+        manifest=dup_manifest,
+        roots=dup_roots,
+        batch_id="dupswap-b1",
+        max_conflicts=1,
+        strict_put_if_absent=True,
+        ledger_out=dup_ledger,
+    )
+    monkeypatch.undo()
+    assert dup_swapped["done"] is True
+    assert dup_res["status"] == "error"
+    assert dup_res["stopped_reason"] == "write_outcome_uncertain"
+    assert dup_res["uncertain_writes"] == 1
+    assert dup_res["imported"] == 0
+    assert dup_res["docs_written"] == 1
+    dup_anchor = dup_dir / f".{dup_ledger.name}.anchor"
+    dup_rows = bc.load_ledger_entries(dup_anchor)
+    assert dup_rows[-1]["status"] == "write_outcome_uncertain"
+    assert dup_rows[-1]["error_class"] == "ledger_out_replaced"
+
+
+def test_round16_mid_run_parent_chmod_rejected_as_ledger_dir_insecure(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "midchmod", ("midchmod1",))
+    os.chmod(tmp_path / "midchmod", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "midchmod" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-midchmod",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    original_append = bc.ExclusiveLedgerHandle.append_entry
+    changed = {"done": False}
+
+    def _chmod_after_intent(self, record):
+        original_append(self, record)
+        if record.get("event") == "write_intent" and not changed["done"]:
+            os.chmod(ledger_dir, 0o755)
+            changed["done"] = True
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _chmod_after_intent)
+    try:
+        res = bc.run_manifest_migration(
+            store=store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="midchmod-b1",
+            strict_put_if_absent=True,
+            ledger_out=ledger,
+        )
+    finally:
+        os.chmod(ledger_dir, 0o700)
+    monkeypatch.undo()
+    assert changed["done"] is True
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_dir_insecure"
+    assert res["docs_written"] == 0
+    assert writes[0] == 0
+    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
+
+
+def test_round16_fence_v2_run_id_resume_identity_and_early_retained_artifacts(tmp_path):
+    # (a) Pre-existing fence blocks open_exclusive_ledger_handle before creating an orphan .anchor.
+    _ensure_fence_root_dirs()
+    pre_root = tmp_path / "prefence"
+    pre_root.mkdir()
+    os.chmod(pre_root, 0o700)
+    pre_dir = pre_root / "ledgerdir"
+    pre_dir.mkdir()
+    os.chmod(pre_dir, 0o700)
+    pre_ledger = pre_dir / "ledger.jsonl"
+    pre_anchor = pre_dir / f".{pre_ledger.name}.anchor"
+    assert _BACKFILL_STATE_DIR is not None
+    pre_fence = _BACKFILL_STATE_DIR / bc._fence_name_for_ledger(pre_ledger)
+    pre_fence.write_text('{"schema_version":"stale"}\n', encoding="utf-8")
+    os.chmod(pre_fence, 0o600)
+    with pytest.raises(ValueError, match="ledger_fence_exists"):
+        bc.open_exclusive_ledger_handle(pre_ledger)
+    assert not pre_anchor.exists()
+
+    # (b) Normal run records fence-v2 metadata + run_id, and inode replacement on resume fails closed.
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "fv2", ("fv2-1",))
+    os.chmod(tmp_path / "fv2", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "fv2" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    anchor = ledger_dir / f".{ledger.name}.anchor"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-fv2",
+        base_url="http://127.0.0.1:15984",
+    )
+    ok = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="fv2-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert ok["status"] == "ok"
+    assert ok["imported"] == 1
+
+    fence_path = _BACKFILL_STATE_DIR / bc._fence_name_for_ledger(ledger)
+    fence_meta = json.loads(fence_path.read_text(encoding="utf-8"))
+    st_ledger = os.lstat(ledger)
+    st_parent = os.stat(ledger_dir)
+    st_anchor = os.lstat(anchor)
+    assert fence_meta["schema_version"] == bc._FENCE_SCHEMA_VERSION
+    assert isinstance(fence_meta["run_id"], str) and len(fence_meta["run_id"]) >= 16
+    assert fence_meta["ledger_dev"] == st_ledger.st_dev
+    assert fence_meta["ledger_ino"] == st_ledger.st_ino
+    assert fence_meta["parent_dev"] == st_parent.st_dev
+    assert fence_meta["parent_ino"] == st_parent.st_ino
+    assert fence_meta["anchor_dev"] == st_anchor.st_dev
+    assert fence_meta["anchor_ino"] == st_anchor.st_ino
+
+    _mark_journal_incomplete(ledger)
+    ledger.unlink()
+    ledger.write_text("", encoding="utf-8")
+    os.chmod(ledger, 0o600)
+    with pytest.raises(ValueError, match="ledger_anchor_replaced"):
+        bc.open_exclusive_ledger_handle(ledger, allow_existing=True)
+
+    anchor.unlink()
+    os.link(ledger, anchor)
+    with pytest.raises(ValueError, match="ledger_resume_identity_mismatch"):
+        bc.open_exclusive_ledger_handle(ledger, allow_existing=True)
+
+    # (c) Early error report still includes retained_artifacts metadata.
+    bad_dir = tmp_path / "fv2" / "bad0755"
+    bad_dir.mkdir()
+    os.chmod(bad_dir, 0o755)
+    early_res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="fv2-early",
+        strict_put_if_absent=True,
+        ledger_out=bad_dir / "ledger.jsonl",
+    )
+    assert early_res["status"] == "error"
+    assert early_res["error_class"] == "ledger_dir_insecure"
+    assert isinstance(early_res.get("retained_artifacts"), list)
+    assert isinstance(ok.get("retained_artifacts"), list)
+    assert len(ok["retained_artifacts"]) >= 1
