@@ -23,6 +23,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -58,6 +59,7 @@ from ..transport_contract import ProxyResponse
 from .document_model import (
     SourceDocType,
     assert_hash_like,
+    sha256_hash,
 )
 from .source_store import (
     IMMUTABLE_SOURCE_REVISION_DOC_TYPES,
@@ -67,6 +69,7 @@ from .source_store import (
     StoredRevision,
     _classify_document_idempotency,
     _document_envelope_fingerprint,
+    _downstream_references_exist,
     _is_immutable_source_document,
     _is_revision_scoped_source_copy,
     _require_active_source_revision_allows_delete,
@@ -96,6 +99,7 @@ def basic_auth_header(*, user: str, password: str) -> str:
 
 
 DEFAULT_COUCHDB_DB = "transcript_source"
+COUCHDB_REV_RE = re.compile(r"^\d+-[0-9A-Za-z]+$", re.ASCII)
 
 
 class CouchDBResponseTooLarge(CouchDBError):
@@ -385,6 +389,99 @@ class CouchDBHttpSourceStore:
                 result[key] = document if isinstance(document, dict) else None
         for doc_id in unique:
             result.setdefault(doc_id, None)
+        return result
+
+    def get_db_identity(self) -> dict[str, object]:
+        """Return CouchDB database identity and update watermark without raw URL/secrets."""
+
+        status, payload = self._request("GET", f"/{self.db}")
+        if status != 200 or not isinstance(payload, dict) or "db_name" not in payload:
+            raise CouchDBError(
+                "database identity read failed",
+                status_code=status if status != 200 else None,
+            )
+        return {
+            "db_name": str(payload.get("db_name") or self.db),
+            "instance_start_time": str(payload.get("instance_start_time") or ""),
+            "update_seq": str(payload.get("update_seq") or ""),
+            "doc_count": int(payload.get("doc_count") or 0),
+            "url_fingerprint": sha256_hash(self.base_url),
+        }
+
+    def get_many_status(
+        self,
+        doc_ids: Sequence[str],
+        *,
+        page_size: int = 100,
+        max_response_bytes: int | None = 2 * 1024 * 1024,
+    ) -> dict[str, dict[str, object]]:
+        """Read present/missing/deleted(tombstone) status via bounded ``_all_docs``.
+
+        Fails closed with :class:`CouchDBError` if ``_all_docs`` omits requested
+        keys, returns duplicate/unexpected keys, or emits malformed rows.
+        """
+
+        unique = list(dict.fromkeys(str(doc_id) for doc_id in doc_ids if str(doc_id)))
+        if not unique:
+            return {}
+        effective_page = max(1, int(page_size))
+        result: dict[str, dict[str, object]] = {}
+        for start in range(0, len(unique), effective_page):
+            page = unique[start : start + effective_page]
+            page_set = set(page)
+            status, payload = self._request(
+                "POST",
+                f"/{self.db}/_all_docs?include_docs=false",
+                json_body={"keys": page},
+                max_response_bytes=max_response_bytes,
+            )
+            if status != 200:
+                raise CouchDBError(
+                    f"POST _all_docs status check failed: HTTP {status}",
+                    status_code=status,
+                )
+            if not isinstance(payload, dict):
+                raise CouchDBError("POST _all_docs returned non-object payload")
+            rows = payload.get("rows")
+            if not isinstance(rows, list):
+                raise CouchDBError("POST _all_docs missing rows list")
+            seen_in_page: set[str] = set()
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise CouchDBError("POST _all_docs row is not an object")
+                key = row.get("key")
+                if not isinstance(key, str) or not key:
+                    raise CouchDBError("POST _all_docs row missing valid string key")
+                if key not in page_set:
+                    raise CouchDBError("POST _all_docs returned unexpected key")
+                if key in seen_in_page:
+                    raise CouchDBError("POST _all_docs returned duplicate key")
+                seen_in_page.add(key)
+                if "error" in row:
+                    if (
+                        row.get("error") != "not_found"
+                        or row.get("id") is not None
+                        or row.get("value") is not None
+                    ):
+                        raise CouchDBError("POST _all_docs row returned unexpected error")
+                    result[key] = {"status": "missing", "rev": ""}
+                    continue
+                if row.get("id") != key:
+                    raise CouchDBError("POST _all_docs row id mismatch")
+                value = row.get("value")
+                if not isinstance(value, dict):
+                    raise CouchDBError("POST _all_docs row missing value object")
+                rev = value.get("rev")
+                if not isinstance(rev, str) or COUCHDB_REV_RE.fullmatch(rev) is None:
+                    raise CouchDBError("POST _all_docs row missing valid CouchDB rev")
+                if "deleted" in value and not isinstance(value.get("deleted"), bool):
+                    raise CouchDBError("POST _all_docs row invalid deleted flag")
+                result[key] = {
+                    "status": "deleted" if value.get("deleted") is True else "present",
+                    "rev": rev,
+                }
+            if seen_in_page != page_set:
+                raise CouchDBError("POST _all_docs response omitted requested keys")
         return result
 
     def get_bounded(self, doc_id: str, *, max_response_bytes: int) -> dict | None:
@@ -1435,6 +1532,38 @@ class CouchDBHttpSourceStore:
         if status == 404:
             return False
         raise CouchDBError(f"DELETE {doc_id} failed: HTTP {status}", status_code=status)
+
+    def delete_if_revision(
+        self,
+        doc_id: str,
+        *,
+        expected_rev: str,
+        require_no_downstream_refs: bool = False,
+    ) -> bool:
+        """Conditionally delete only when current ``_rev`` equals ``expected_rev``."""
+
+        if not isinstance(expected_rev, str) or not expected_rev:
+            raise SourceStoreConflict("conditional delete requires expected_rev")
+        existing = self.get(doc_id)
+        if existing is None:
+            return False
+        if str(existing.get("_rev") or "") != expected_rev:
+            raise SourceStoreConflict("conditional delete revision changed")
+        if require_no_downstream_refs:
+            sid = str(existing.get("session_id_hash") or "")
+            if sid and _downstream_references_exist(store=self, session_id_hash=sid):
+                raise SourceStoreConflict("conditional delete blocked by downstream reference")
+        _require_active_source_revision_allows_delete(store=self, document=existing)
+        status, _ = self._request(
+            "DELETE", f"{self._doc_path(doc_id)}?rev={quote(expected_rev, safe='')}"
+        )
+        if status in (200, 202):
+            return True
+        if status == 409:
+            raise SourceStoreConflict("conditional delete revision changed")
+        if status == 404:
+            return False
+        raise CouchDBError(f"conditional DELETE {doc_id} failed: HTTP {status}", status_code=status)
 
 
 __all__ = ["CouchDBHttpSourceStore", "CouchDBError"]
