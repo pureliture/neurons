@@ -2687,6 +2687,7 @@ def test_round3_omp_rate_cap_resolve_uncertain_root_aliases_and_plan_oserror(
         cli, "build_store_from_env", lambda **_kwargs: _WriteRefusingReadOnlyStore(inner_absent)
     )
     capsys.readouterr()
+    u_abs_before = u_abs_ledger.read_bytes()
     rc_abs = cli.main(["--resolve-uncertain", "--ledger-out", str(u_abs_ledger)])
     res_abs = json.loads(capsys.readouterr().out)
     assert rc_abs == 0
@@ -2695,7 +2696,8 @@ def test_round3_omp_rate_cap_resolve_uncertain_root_aliases_and_plan_oserror(
     assert res_abs["sessions_absent_observed"] == 1
     assert res_abs["sessions_present_blocked"] == 0
     assert res_abs["mutation_performed"] is False
-    assert bc.load_ledger_entries(u_abs_ledger)[-1]["status"] == "uncertain_absent_observed"
+    assert res_abs["ledger_mutated"] is False
+    assert u_abs_ledger.read_bytes() == u_abs_before
     with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
         bc.select_manifest_entries(
             manifest,
@@ -2730,6 +2732,7 @@ def test_round3_omp_rate_cap_resolve_uncertain_root_aliases_and_plan_oserror(
         cli, "build_store_from_env", lambda **_kwargs: _WriteRefusingReadOnlyStore(inner_present)
     )
     capsys.readouterr()
+    u_pres_before = u_pres_ledger.read_bytes()
     rc_pres = cli.main(["--resolve-uncertain", "--ledger-out", str(u_pres_ledger)])
     res_pres = json.loads(capsys.readouterr().out)
     monkeypatch.undo()
@@ -2737,7 +2740,8 @@ def test_round3_omp_rate_cap_resolve_uncertain_root_aliases_and_plan_oserror(
     assert res_pres["diagnostic_only"] is True
     assert res_pres["unblocks_resume"] is False
     assert res_pres["sessions_present_blocked"] == 1
-    assert bc.load_ledger_entries(u_pres_ledger)[-1]["status"] == "uncertain_present_blocked"
+    assert res_pres["ledger_mutated"] is False
+    assert u_pres_ledger.read_bytes() == u_pres_before
     with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
         bc.select_manifest_entries(
             manifest,
@@ -2824,17 +2828,18 @@ def test_round4_terra_resolve_uncertain_diagnostic_only_and_delayed_put(tmp_path
     )
     assert res["stopped_reason"] == "write_outcome_uncertain"
 
-    # Point-in-time check before delayed PUT finishes -> uncertain_absent_observed (still BLOCKED)
+    # Point-in-time check before delayed PUT finishes -> absent observed (still BLOCKED, output-only)
+    ledger_before_diag = ledger.read_bytes()
     diag1 = bc.run_resolve_uncertain(
         store=store,
         ledger_path=ledger,
-        ledger_out=ledger,
         batch_id="delay-b1",
     )
     assert diag1["diagnostic_only"] is True
     assert diag1["unblocks_resume"] is False
     assert diag1["sessions_absent_observed"] == 1
-    assert bc.load_ledger_entries(ledger)[-1]["status"] == "uncertain_absent_observed"
+    assert ledger.read_bytes() == ledger_before_diag
+    assert diag1["ledger_mutated"] is False
     with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
         bc.select_manifest_entries(
             manifest,
@@ -2847,16 +2852,16 @@ def test_round4_terra_resolve_uncertain_diagnostic_only_and_delayed_put(tmp_path
     assert len(delayed_docs) == 1
     store.put_if_absent(delayed_docs[0])
 
-    # Subsequent diagnostic inspection observes present -> uncertain_present_blocked
+    # Subsequent diagnostic inspection observes present -> present blocked (output-only)
     diag2 = bc.run_resolve_uncertain(
         store=store,
         ledger_path=ledger,
-        ledger_out=ledger,
         batch_id="delay-b1",
     )
     assert diag2["status"] == "error"
     assert diag2["sessions_present_blocked"] == 1
-    assert bc.load_ledger_entries(ledger)[-1]["status"] == "uncertain_present_blocked"
+    assert ledger.read_bytes() == ledger_before_diag
+    assert diag2["ledger_mutated"] is False
     with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
         bc.select_manifest_entries(
             manifest,
@@ -3006,7 +3011,7 @@ def test_round4_terra_strict_all_docs_validation_in_store_classify_and_resolve(t
             event="session_write_intent",
         ),
     )
-    diag_err = bc.run_resolve_uncertain(store=bad_http_store, ledger_path=u_ledger, ledger_out=u_ledger)
+    diag_err = bc.run_resolve_uncertain(store=bad_http_store, ledger_path=u_ledger)
     assert diag_err["status"] == "error"
     assert diag_err["errors"] == 1
     assert diag_err["sessions_absent_observed"] == 0
@@ -3214,7 +3219,6 @@ def test_round5_terra_sticky_unresolved_ledger_cannot_be_masked_by_later_rows(tm
             diag = bc.run_resolve_uncertain(
                 store=store_1a,
                 ledger_path=ledger_1a,
-                ledger_out=ledger_1a,
                 batch_id="b-mask",
             )
             assert diag["sessions_inspected"] == 1
@@ -3811,6 +3815,7 @@ def test_round6_terra_ledger_path_and_parent_replacement_detected_before_write(
 ):
     # Subcase A: leaf replaced after pre-scan/lock and before DB writes -> CLI exit 2 ledger_out_replaced
     manifest_path, roots, entries = _build_codex_manifest(tmp_path / "leaf", ("rep1",))
+    os.chmod(tmp_path / "leaf", 0o700)
     manifest = bc.load_target_manifest(manifest_path)
     sid1 = entries[0]["session_id_hash"]
 
@@ -3877,8 +3882,10 @@ def test_round6_terra_ledger_path_and_parent_replacement_detected_before_write(
     # Subcase B: parent directory swapped after pre-scan/lock -> CLI exit 2 ledger_out_replaced
     parent_case_dir = tmp_path / "parent_case"
     parent_case_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(parent_case_dir, 0o700)
     sub_dir = parent_case_dir / "ledger_dir"
     sub_dir.mkdir()
+    os.chmod(sub_dir, 0o700)
     parent_ledger = sub_dir / "ledger.jsonl"
     parent_ledger.write_text("", encoding="utf-8")
     moved_dir = parent_case_dir / "moved_dir"
@@ -3941,6 +3948,7 @@ def test_round6_terra_ledger_path_and_parent_replacement_detected_before_write(
     # Subcase C: direct run_manifest_migration detects replacement right before 1st write via same fd
     direct_dir = tmp_path / "direct_swap"
     direct_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(direct_dir, 0o700)
     direct_ledger = direct_dir / "ledger.jsonl"
     direct_ledger.write_text("", encoding="utf-8")
     direct_other = direct_dir / "other.jsonl"
@@ -3975,6 +3983,7 @@ def test_round6_terra_ledger_path_and_parent_replacement_detected_before_write(
 
     # Subcase D: single os.open on leaf when --resume-from-ledger == --ledger-out (same fd reused)
     m2_path, m2_roots, _ = _build_codex_manifest(tmp_path / "single_fd", ("sf1", "sf2"))
+    os.chmod(tmp_path / "single_fd", 0o700)
     m2 = bc.load_target_manifest(m2_path)
     single_store = InMemoryCouchDBSourceStore(
         db_name="transcript_source",
@@ -4116,7 +4125,6 @@ def test_round6_terra_put_if_absent_duplicate_race_confirmed_and_classified_as_c
     diag = bc.run_resolve_uncertain(
         store=inner,
         ledger_path=dup_ledger,
-        ledger_out=dup_ledger,
         batch_id="dup-b1",
     )
     assert diag["sessions_inspected"] == 0
@@ -4134,3 +4142,190 @@ def test_round6_terra_put_if_absent_duplicate_race_confirmed_and_classified_as_c
     rb_dry = bc.run_rollback_ledger(store=inner, ledger_path=dup_ledger, dry_run=True)
     assert rb_dry["status"] == "ok"
     assert rb_dry["would_delete_docs"] == 0
+
+
+# --- 14. Round-7 Terra 6th Review Fixes ---
+
+
+def test_round7_pre_put_swap_is_zero_writes(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "pre", ("pre1",))
+    os.chmod(tmp_path / "pre", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    sid = entries[0]["session_id_hash"]
+    ledger = tmp_path / "pre" / "ledger.jsonl"
+    swap_source = tmp_path / "pre" / "swap.jsonl"
+    swap_source.write_text("", encoding="utf-8")
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-pre",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+    monkeypatch.setattr(store, "put_if_absent", lambda doc: (writes.__setitem__(0, writes[0] + 1), orig_put(doc))[1])
+
+    orig_append = bc.ExclusiveLedgerHandle.append_entry
+    swapped = {"done": False}
+
+    def _append_then_swap(self, record):
+        orig_append(self, record)
+        if record.get("event") == "write_intent" and not swapped["done"]:
+            os.replace(swap_source, ledger)
+            swapped["done"] = True
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _append_then_swap)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="pre-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert swapped["done"] is True
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_out_replaced"
+    assert res["docs_written"] == 0
+    assert writes[0] == 0
+    assert store.get(dm.session_doc_id(sid)) is None
+
+
+def test_round7_post_put_swap_records_uncertain_on_original_fd(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "post", ("post1",))
+    os.chmod(tmp_path / "post", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    sid = entries[0]["session_id_hash"]
+    ledger = tmp_path / "post" / "ledger.jsonl"
+    original_copy = tmp_path / "post" / "ledger.old.jsonl"
+    replacement = tmp_path / "post" / "ledger.new.jsonl"
+    replacement.write_text("", encoding="utf-8")
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-post",
+        base_url="http://127.0.0.1:15984",
+    )
+    orig_append = bc.ExclusiveLedgerHandle.append_entry
+    swapped = {"done": False}
+
+    def _append_then_swap_after_confirmed(self, record):
+        orig_append(self, record)
+        if record.get("status") == "write_confirmed" and not swapped["done"]:
+            os.rename(ledger, original_copy)
+            os.replace(replacement, ledger)
+            swapped["done"] = True
+
+    monkeypatch.setattr(bc.ExclusiveLedgerHandle, "append_entry", _append_then_swap_after_confirmed)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="post-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert swapped["done"] is True
+    assert res["status"] == "error"
+    assert res["stopped_reason"] == "write_outcome_uncertain"
+    assert res["docs_written"] == 1
+    assert res["imported"] == 0
+    original_rows = bc.load_ledger_entries(original_copy)
+    assert original_rows[-1]["status"] == "write_outcome_uncertain"
+    assert original_rows[-1]["event"] == "write_confirmed_after_ledger_replace"
+    assert original_rows[-1]["doc_id"] == dm.session_doc_id(sid)
+    assert not any(
+        row.get("status") == "write_outcome_uncertain"
+        for row in bc.load_ledger_entries(ledger)
+    )
+
+
+def test_round7_ledger_parent_dir_security_rejects_insecure_and_foreign_owner(
+    tmp_path, monkeypatch
+):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "sec", ("sec1",))
+    os.chmod(tmp_path / "sec", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+
+    insecure_dir = tmp_path / "sec" / "insecure"
+    insecure_dir.mkdir()
+    os.chmod(insecure_dir, 0o755)
+    insecure_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-sec",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = insecure_store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    monkeypatch.setattr(insecure_store, "put_if_absent", _count_put)
+    res_insecure = bc.run_manifest_migration(
+        store=insecure_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="sec-b1",
+        strict_put_if_absent=True,
+        ledger_out=insecure_dir / "ledger.jsonl",
+    )
+    assert res_insecure["status"] == "error"
+    assert res_insecure["error_class"] == "ledger_dir_insecure"
+    assert res_insecure["docs_written"] == 0
+    assert writes[0] == 0
+
+    owner_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-sec",
+        base_url="http://127.0.0.1:15984",
+    )
+    with monkeypatch.context() as m:
+        foreign_euid = os.geteuid() + 1
+        m.setattr(bc.os, "geteuid", lambda: foreign_euid)
+        res_owner = bc.run_manifest_migration(
+            store=owner_store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="sec-b2",
+            strict_put_if_absent=True,
+            ledger_out=tmp_path / "sec" / "owner-ledger.jsonl",
+        )
+    assert res_owner["status"] == "error"
+    assert res_owner["error_class"] == "ledger_dir_insecure"
+    assert res_owner["docs_written"] == 0
+    assert owner_store.get(dm.session_doc_id(_entries[0]["session_id_hash"])) is None
+
+
+def test_round7_resolve_uncertain_is_output_only(tmp_path):
+    manifest_path, _roots, entries = _build_codex_manifest(tmp_path / "diag", ("diag1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    sid = entries[0]["session_id_hash"]
+    ledger = tmp_path / "diag" / "diagnostic-ledger.jsonl"
+    bc.append_ledger_entry(
+        ledger,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="diag-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid,
+            status="write_intent",
+            attempted_doc_ids=[dm.session_doc_id(sid)],
+            manifest_sha256=manifest.manifest_sha256,
+            event="session_write_intent",
+        ),
+    )
+    before = ledger.read_bytes()
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-diag",
+        base_url="http://127.0.0.1:15984",
+    )
+    report = bc.run_resolve_uncertain(store=store, ledger_path=ledger, batch_id="diag-b1")
+    assert report["diagnostic_only"] is True
+    assert report["ledger_mutated"] is False
+    assert report["mutation_performed"] is False
+    assert report["sessions_absent_observed"] == 1
+    assert ledger.read_bytes() == before

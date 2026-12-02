@@ -1389,7 +1389,6 @@ def main(argv: list[str] | None = None) -> int:
             report = run_resolve_uncertain(
                 store=store,
                 ledger_path=source_ledger,
-                ledger_out=args.ledger_out,
                 batch_id=args.batch_id,
                 dry_run=args.dry_run,
             )

@@ -114,6 +114,10 @@ class LedgerReplacedError(LedgerWriteError):
     _abort_propagate = True
 
 
+class _LedgerReplacedAfterWrite(LedgerReplacedError):
+    """Raised after a successful PUT when the ledger was replaced; outcome is uncertain."""
+
+
 class _DeadlineExceededError(RuntimeError):
     """Raised before/during write hooks when execution deadline has expired."""
 
@@ -903,11 +907,7 @@ class ExclusiveLedgerHandle:
             except OSError:
                 pass
 
-    def append_entry(self, record: Mapping[str, object]) -> None:
-        try:
-            self.verify_path_identity()
-        except ValueError as exc:
-            raise LedgerReplacedError("ledger_out_replaced") from exc
+    def _write_record_bytes(self, record: Mapping[str, object]) -> None:
         line = json.dumps(
             dict(record),
             sort_keys=True,
@@ -927,6 +927,20 @@ class ExclusiveLedgerHandle:
         except OSError as exc:
             raise LedgerWriteError("ledger_append_failed") from exc
         self.bytes_written += len(data)
+
+    def append_entry(self, record: Mapping[str, object]) -> None:
+        try:
+            self.verify_path_identity()
+        except ValueError as exc:
+            raise LedgerReplacedError("ledger_out_replaced") from exc
+        self._write_record_bytes(record)
+
+    def append_entry_unverified(self, record: Mapping[str, object]) -> None:
+        """Append to the originally opened file descriptor after path replacement."""
+
+        if self._closed or self._fd < 0:
+            raise LedgerWriteError("ledger_append_failed")
+        self._write_record_bytes(record)
 
     def __enter__(self) -> "ExclusiveLedgerHandle":
         current = _ACTIVE_LEDGER_HANDLES.get()
@@ -992,6 +1006,8 @@ def open_exclusive_ledger_handle(
     handle: ExclusiveLedgerHandle | None = None
     try:
         parent_st = os.fstat(parent_fd)
+        if parent_st.st_uid != os.geteuid() or (stat.S_IMODE(parent_st.st_mode) & 0o077) != 0:
+            raise ValueError("ledger_dir_insecure")
         try:
             fd = os.open(
                 leaf_name,
@@ -2929,6 +2945,11 @@ def _run_manifest_migration_body(
                         doc_type=doc_type,
                     ),
                 )
+            if active_ledger_handle is not None:
+                try:
+                    active_ledger_handle.verify_path_identity()
+                except ValueError as exc:
+                    raise LedgerReplacedError("ledger_out_replaced") from exc
 
         def _on_put_confirmed(doc_id: str, doc_type: str, rev: str, kind: str) -> None:
             if kind == "duplicate":
@@ -2963,32 +2984,69 @@ def _run_manifest_migration_body(
             session_confirmed.append((doc_id, doc_type, rev, kind))
             if ledger_out:
                 doc_entry = {"doc_id": doc_id, "doc_type": doc_type, "created_rev": rev, "mutation_kind": kind}
-                _append_row(
-                    _ledger_entry(
-                        mode="migration",
-                        batch_id=batch_id,
-                        entry_seq=entry.entry_seq,
-                        provider=planned.provider,
-                        session_id_hash=planned.session_id_hash,
-                        source_locator_hash=planned.source_locator_hash,
-                        pre_state=entry.pre_classification,
-                        status="write_confirmed",
-                        expected_chunk_count=planned_chunks,
-                        written_chunk_count=1 if doc_type == SourceDocType.CONVERSATION_CHUNK else 0,
-                        created_docs=[doc_entry] if kind == "created" else (),
-                        updated_docs=[doc_entry] if kind != "created" else (),
-                        source_hash=planned.source_hash,
-                        manifest_sha256=manifest.manifest_sha256,
-                        db_fingerprint=db_fingerprint,
-                        dry_run=dry_run,
-                        strict_put_if_absent=strict_put_if_absent,
-                        event="write_confirmed",
-                        doc_id=doc_id,
-                        doc_type=doc_type,
-                        rev=rev,
-                        mutation_kind=kind,
-                    ),
+                confirmed_row = _ledger_entry(
+                    mode="migration",
+                    batch_id=batch_id,
+                    entry_seq=entry.entry_seq,
+                    provider=planned.provider,
+                    session_id_hash=planned.session_id_hash,
+                    source_locator_hash=planned.source_locator_hash,
+                    pre_state=entry.pre_classification,
+                    status="write_confirmed",
+                    expected_chunk_count=planned_chunks,
+                    written_chunk_count=1 if doc_type == SourceDocType.CONVERSATION_CHUNK else 0,
+                    created_docs=[doc_entry] if kind == "created" else (),
+                    updated_docs=[doc_entry] if kind != "created" else (),
+                    source_hash=planned.source_hash,
+                    manifest_sha256=manifest.manifest_sha256,
+                    db_fingerprint=db_fingerprint,
+                    dry_run=dry_run,
+                    strict_put_if_absent=strict_put_if_absent,
+                    event="write_confirmed",
+                    doc_id=doc_id,
+                    doc_type=doc_type,
+                    rev=rev,
+                    mutation_kind=kind,
                 )
+                try:
+                    _append_row(confirmed_row)
+                    if active_ledger_handle is not None:
+                        active_ledger_handle.verify_path_identity()
+                except (LedgerReplacedError, ValueError) as exc:
+                    if active_ledger_handle is not None:
+                        active_ledger_handle.append_entry_unverified(
+                            _ledger_entry(
+                                mode="migration",
+                                batch_id=batch_id,
+                                entry_seq=entry.entry_seq,
+                                provider=planned.provider,
+                                session_id_hash=planned.session_id_hash,
+                                source_locator_hash=planned.source_locator_hash,
+                                pre_state=entry.pre_classification,
+                                status=ImportStatus.WRITE_OUTCOME_UNCERTAIN,
+                                error_class="ledger_out_replaced_after_write",
+                                expected_chunk_count=planned_chunks,
+                                written_chunk_count=1
+                                if doc_type == SourceDocType.CONVERSATION_CHUNK
+                                else 0,
+                                created_docs=[doc_entry] if kind == "created" else (),
+                                updated_docs=[doc_entry] if kind != "created" else (),
+                                attempted_doc_ids=[doc_id] if doc_id else (),
+                                source_hash=planned.source_hash,
+                                manifest_sha256=manifest.manifest_sha256,
+                                db_fingerprint=db_fingerprint,
+                                dry_run=dry_run,
+                                strict_put_if_absent=strict_put_if_absent,
+                                event="write_confirmed_after_ledger_replace",
+                                doc_id=doc_id,
+                                doc_type=doc_type,
+                                rev=rev,
+                                mutation_kind=kind,
+                            )
+                        )
+                    raise _LedgerReplacedAfterWrite(
+                        "ledger_out_replaced_after_write"
+                    ) from exc
 
         try:
             result = import_historical_source(
@@ -3001,6 +3059,11 @@ def _run_manifest_migration_body(
                 track_write_outcomes=True,
             )
             consecutive_5xx = 0
+        except _LedgerReplacedAfterWrite:
+            errors += 1
+            docs_written_total += len(session_confirmed)
+            stopped_reason = "write_outcome_uncertain"
+            break
         except LedgerReplacedError:
             if docs_written_total == 0 and not session_confirmed:
                 return _early_error("ledger_out_replaced")
@@ -3493,17 +3556,15 @@ def run_resolve_uncertain(
     store,
     ledger_path: Path | str | None = None,
     ledger_snapshot: VerifiedLedgerSnapshot | None = None,
-    ledger_out: Path | str | None = None,
     batch_id: str = "",
     dry_run: bool = False,
 ) -> dict[str, object]:
-    """Diagnostic-only read-only DB inspection for ``write_intent``/uncertain rows.
+    """Diagnostic-only, output-only DB inspection for ``write_intent``/uncertain rows.
 
-    Never writes to CouchDB and never unblocks ``--resume-from-ledger``. Even
-    when ``get_many_status`` strictly observes all attempted document IDs as
-    ``missing``, a delayed server PUT may still be in flight, so the ledger
-    records diagnostic-only ``uncertain_absent_observed`` (or
-    ``uncertain_present_blocked``) requiring explicit manual recovery.
+    Never writes to CouchDB and never mutates the ledger. Even when
+    ``get_many_status`` strictly observes all attempted document IDs as
+    ``missing``, a delayed server PUT may still be in flight, so the report
+    stays diagnostic-only and requires explicit manual recovery.
     """
 
     snapshot = (
@@ -3528,9 +3589,6 @@ def run_resolve_uncertain(
             "sessions_present_blocked": 0,
             "errors": 1,
         }
-
-    if not dry_run and not ledger_out:
-        return _resolve_early_error("ledger_out_required_for_live")
 
     latest_by_session: dict[str, dict[str, object]] = {}
     has_confirmed: dict[str, bool] = {}
@@ -3634,12 +3692,10 @@ def run_resolve_uncertain(
     sessions_absent_observed = 0
     sessions_present_blocked = 0
     errors = 0
-    ledger_mutated = False
     stopped_reason = ""
 
     for sid in targets:
         sessions_inspected += 1
-        meta = session_meta.get(sid) or {}
         doc_ids = sorted(attempted_ids.get(sid) or ())
         confirmed = bool(has_confirmed.get(sid))
         non_missing_ids: list[str] = []
@@ -3658,42 +3714,10 @@ def run_resolve_uncertain(
             ]
 
         all_absent = (not confirmed) and bool(doc_ids) and not non_missing_ids
-        out_status = "uncertain_absent_observed" if all_absent else "uncertain_present_blocked"
         if all_absent:
             sessions_absent_observed += 1
         else:
             sessions_present_blocked += 1
-
-        effective_batch_id = batch_id or str(meta.get("batch_id") or "") or "resolve_uncertain"
-        row_fp = meta.get("db_fingerprint") if isinstance(meta.get("db_fingerprint"), Mapping) else {}
-        out_fp = store_fp if any(store_fp.values()) else dict(row_fp)
-        out_row = _ledger_entry(
-            mode="resolve_uncertain",
-            batch_id=effective_batch_id,
-            entry_seq=int(meta.get("entry_seq") or 0),
-            provider=str(meta.get("provider") or ""),
-            session_id_hash=sid,
-            status=out_status,
-            error_class=(
-                "uncertain_absent_observed_manual_recovery_required"
-                if all_absent
-                else "uncertain_write_present_requires_manual_recovery"
-            ),
-            attempted_doc_ids=doc_ids,
-            remaining_doc_ids=non_missing_ids,
-            manifest_sha256=str(meta.get("manifest_sha256") or ""),
-            db_fingerprint=out_fp,
-            dry_run=dry_run,
-            event="resolve_uncertain_diagnostic",
-        )
-        if ledger_out and not dry_run:
-            try:
-                append_ledger_entry(ledger_out, out_row)
-                ledger_mutated = True
-            except LedgerWriteError:
-                errors += 1
-                stopped_reason = "ledger_append_failed"
-                break
 
     return {
         "schema_version": "transcript_migration_resolve_uncertain.v1",
@@ -3703,7 +3727,7 @@ def run_resolve_uncertain(
         "diagnostic_only": True,
         "unblocks_resume": False,
         "mutation_performed": False,
-        "ledger_mutated": ledger_mutated,
+        "ledger_mutated": False,
         "ledger_sha256": snapshot.sha256,
         "sessions_inspected": sessions_inspected,
         "sessions_absent_observed": sessions_absent_observed,
