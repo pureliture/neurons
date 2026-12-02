@@ -2725,6 +2725,53 @@ def _invoke_locator_builder(
     )
 
 
+def _verified_temp_path(
+    tmp_root: Path,
+    *,
+    provider: str,
+    canonical_path: Path,
+    suffix: str,
+) -> Path:
+    """Return the temp file path inside ``tmp_root`` for verified-bytes planning.
+
+    Antigravity derives its session identity from the path segment immediately
+    preceding ``.system_generated``. Recreate that minimal shape inside
+    ``tmp_root`` so parsing operates strictly on verified bytes without
+    re-reading the original source path.
+    """
+
+    flat_path = tmp_root / f"verified{suffix}"
+    if canonicalize_provider(provider) != "antigravity":
+        return flat_path
+    parts = list(canonical_path.parts)
+    if ".system_generated" not in parts:
+        return flat_path
+    marker = parts.index(".system_generated")
+    if marker <= 0:
+        return flat_path
+    session_segment = parts[marker - 1]
+    if (
+        not session_segment
+        or session_segment in {".", "..", "/", "\\"}
+        or "/" in session_segment
+        or "\\" in session_segment
+        or "\x00" in session_segment
+        or Path(session_segment).is_absolute()
+        or Path(session_segment).parts != (session_segment,)
+    ):
+        return flat_path
+    candidate = (
+        tmp_root
+        / session_segment
+        / ".system_generated"
+        / "logs"
+        / f"verified{suffix}"
+    )
+    if not candidate.resolve(strict=False).is_relative_to(tmp_root.resolve()):
+        return flat_path
+    return candidate
+
+
 def _plan_item_for_manifest_entry(
     entry: TargetManifestEntry,
     roots: Mapping[str, Path],
@@ -2755,7 +2802,19 @@ def _plan_item_for_manifest_entry(
         else:
             with tempfile.TemporaryDirectory() as tmp_dir:
                 os.chmod(tmp_dir, 0o700)
-                tmp_path = Path(tmp_dir) / f"verified{verified.suffix}"
+                tmp_root = Path(tmp_dir)
+                tmp_path = _verified_temp_path(
+                    tmp_root,
+                    provider=entry.provider,
+                    canonical_path=verified.canonical_path,
+                    suffix=verified.suffix,
+                )
+                if tmp_path.parent != tmp_root:
+                    current_dir = tmp_root
+                    for segment in tmp_path.parent.relative_to(tmp_root).parts:
+                        current_dir = current_dir / segment
+                        current_dir.mkdir(mode=0o700, exist_ok=True)
+                        os.chmod(current_dir, 0o700)
                 fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 try:
                     os.fchmod(fd, 0o600)
