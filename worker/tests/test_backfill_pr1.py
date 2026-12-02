@@ -5523,7 +5523,7 @@ def test_round14_clean_completion_allows_next_run(tmp_path):
     )
     assert first["status"] == "ok"
     assert first["imported"] == 1
-    assert _journal_last_state(ledger) == "cleanup_done"
+    assert _journal_last_state(ledger) == "cleanup_finalized"
 
     second = bc.run_manifest_migration(
         store=InMemoryCouchDBSourceStore(
@@ -5540,7 +5540,7 @@ def test_round14_clean_completion_allows_next_run(tmp_path):
     )
     assert second["status"] == "ok"
     assert second["skipped_already_imported"] == 1
-    assert _journal_last_state(ledger) == "cleanup_done"
+    assert _journal_last_state(ledger) == "cleanup_finalized"
 
 
 def test_round14_journal_creation_dir_fsync_failure_aborts_before_writes(
@@ -5833,6 +5833,107 @@ def test_round16_anchor_removal_failure_blocks_rerun(tmp_path, monkeypatch):
         manifest=manifest,
         roots=roots,
         batch_id="r16c-b2",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert rerun["error_class"] == "ledger_cleanup_incomplete"
+    assert rerun["docs_written"] == 0
+
+
+def test_round17_anchor_parent_fsync_failure_blocks_rerun(tmp_path, monkeypatch):
+    manifest, roots, _entries, ledger_dir, ledger = _round16_setup(tmp_path, "r17a")
+    anchor_name = f".{ledger.name}.anchor"
+    real_unlink = os.unlink
+    real_fsync = os.fsync
+    unlinked = {"anchor": False}
+
+    def _record_unlink(path, *args, **kwargs):
+        if str(path) == anchor_name:
+            unlinked["anchor"] = True
+        return real_unlink(path, *args, **kwargs)
+
+    def _fail_parent_fsync(fd):
+        st = os.fstat(fd)
+        if unlinked["anchor"] and stat.S_ISDIR(st.st_mode):
+            pst = os.stat(ledger_dir)
+            if (st.st_dev, st.st_ino) == (pst.st_dev, pst.st_ino):
+                raise OSError("synthetic ledger-parent fsync failure")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(bc.os, "unlink", _record_unlink)
+        m.setattr(bc.os, "fsync", _fail_parent_fsync)
+        res = bc.run_manifest_migration(
+            store=_round16_store(),
+            manifest=manifest,
+            roots=roots,
+            batch_id="r17a-b1",
+            strict_put_if_absent=True,
+            ledger_out=ledger,
+        )
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_anchor_cleanup_failed"
+    assert _journal_last_state(ledger) == "cleanup_done"
+
+    rerun = bc.run_manifest_migration(
+        store=_round16_store(),
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17a-b2",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert rerun["error_class"] == "ledger_cleanup_incomplete"
+    assert rerun["docs_written"] == 0
+
+
+def test_round17_cleanup_finalized_failure_blocks_rerun(tmp_path, monkeypatch):
+    manifest, roots, _entries, ledger_dir, ledger = _round16_setup(tmp_path, "r17b")
+    fence_name = bc._fence_name_for_ledger(ledger)
+    journal_path = _BACKFILL_STATE_DIR / f"{fence_name}.journal"
+    real_append = bc._append_journal_record
+    real_fsync = os.fsync
+    active = {"finalized": False}
+
+    def _append_finalized(root_fd, name, state):
+        if state == "cleanup_finalized":
+            active["finalized"] = True
+            try:
+                return real_append(root_fd, name, state)
+            finally:
+                active["finalized"] = False
+        return real_append(root_fd, name, state)
+
+    def _fail_finalized_fsync(fd):
+        if active["finalized"]:
+            st = os.fstat(fd)
+            jst = os.stat(journal_path)
+            if (st.st_dev, st.st_ino) == (jst.st_dev, jst.st_ino):
+                raise OSError("synthetic cleanup_finalized fsync failure")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(bc, "_append_journal_record", _append_finalized)
+        m.setattr(bc.os, "fsync", _fail_finalized_fsync)
+        res = bc.run_manifest_migration(
+            store=_round16_store(),
+            manifest=manifest,
+            roots=roots,
+            batch_id="r17b-b1",
+            strict_put_if_absent=True,
+            ledger_out=ledger,
+        )
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_journal_append_failed"
+    assert _journal_last_state(ledger) == "cleanup_done"
+    assert not (_BACKFILL_STATE_DIR / fence_name).exists()
+    assert not (ledger_dir / f".{ledger.name}.anchor").exists()
+
+    rerun = bc.run_manifest_migration(
+        store=_round16_store(),
+        manifest=manifest,
+        roots=roots,
+        batch_id="r17b-b2",
         strict_put_if_absent=True,
         ledger_out=ledger,
     )

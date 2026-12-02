@@ -16,9 +16,12 @@ Raw transcript bodies, raw session IDs, secrets, and host absolute paths must
 never appear in ledger entries or public reports emitted by this module.
 
 The per-ledger cleanup journal under the fence root is append-only and fsynced.
-It is never rotated automatically: archive or remove it manually only after a
-``cleanup_done`` last record and with no in-flight run. Exceeding 4 MiB or any
-malformed record fails closed.
+It records run_started, cleanup_started, cleanup_done, and cleanup_finalized.
+Only a durable cleanup_finalized last record permits a new run; cleanup_done
+means the final marker deletions were not durably confirmed. It is never
+rotated automatically: archive or remove it manually only after a
+``cleanup_finalized`` last record and with no in-flight run. Exceeding 4 MiB or
+any malformed record fails closed.
 """
 
 from __future__ import annotations
@@ -70,7 +73,13 @@ LEDGER_SCHEMA_VERSION = "transcript_migration_ledger.v1"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _JOURNAL_MAX_BYTES = 4 * 1024 * 1024
 _JOURNAL_STATES = frozenset(
-    {"run_started", "cleanup_started", "cleanup_committing", "cleanup_done"}
+    {
+        "run_started",
+        "cleanup_started",
+        "cleanup_committing",
+        "cleanup_done",
+        "cleanup_finalized",
+    }
 )
 _PR1_SUPPORTED_FORMATS = frozenset({"jsonl", "json"})
 _PR1_SUPPORTED_COMPRESSIONS = frozenset({"none"})
@@ -1096,6 +1105,15 @@ class ExclusiveLedgerHandle:
             raise ValueError("ledger_anchor_cleanup_failed") from exc
         self._anchor_present = False
 
+        try:
+            _append_journal_record(root_fd, journal_name, "cleanup_finalized")
+        except ValueError:
+            try:
+                _append_journal_record(root_fd, journal_name, "cleanup_done")
+            except ValueError:
+                pass
+            raise
+
         if self._fence_fd >= 0:
             try:
                 os.close(self._fence_fd)
@@ -1507,15 +1525,6 @@ def open_exclusive_ledger_handle(
         fence_fds, fence_paths = _open_fence_root_chain(fence_root)
         fence_root_fd = fence_fds[-1]
 
-        def _exists_in_dir(name: str, dir_fd: int) -> bool:
-            try:
-                os.lstat(name, dir_fd=dir_fd)
-                return True
-            except FileNotFoundError:
-                return False
-            except OSError:
-                return True
-
         try:
             last_journal_state = _read_journal_state(fence_root_fd, journal_name)
         except ValueError:
@@ -1529,13 +1538,10 @@ def open_exclusive_ledger_handle(
             fence_paths = ()
             raise ValueError("ledger_cleanup_pending")
         if last_journal_state == "cleanup_done":
-            if _exists_in_dir(fence_name, fence_root_fd) or _exists_in_dir(
-                anchor_name, parent_fd
-            ):
-                _close_fence_fds(fence_fds)
-                fence_fds = ()
-                fence_paths = ()
-                raise ValueError("ledger_cleanup_incomplete")
+            _close_fence_fds(fence_fds)
+            fence_fds = ()
+            fence_paths = ()
+            raise ValueError("ledger_cleanup_incomplete")
         try:
             fence_fd = os.open(
                 fence_name,
