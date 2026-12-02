@@ -294,12 +294,20 @@ def validate_transcript_migration_approval(
     concurrency = _require_int(limits.get("concurrency"), "limits.concurrency", minimum=1)
     if concurrency != 1:
         raise ApprovalError("limits.concurrency must equal 1")
-    if requested_sessions is not None and requested_sessions > max_sessions:
-        raise ApprovalError("requested sessions exceed approved limits.max_sessions")
-    if requested_max_docs is not None and requested_max_docs > max_docs:
-        raise ApprovalError("requested max_docs exceeds approved limits.max_docs")
-    if requested_writes_per_sec is not None and requested_writes_per_sec > max_writes_per_sec:
-        raise ApprovalError("requested max_writes_per_sec exceeds approved limits.max_writes_per_sec")
+    if requested_sessions is not None:
+        req_sessions = _require_int(requested_sessions, "requested sessions", minimum=0)
+        if req_sessions > max_sessions:
+            raise ApprovalError("requested sessions exceed approved limits.max_sessions")
+    if requested_max_docs is not None:
+        req_max_docs = _require_int(requested_max_docs, "requested max_docs", minimum=0)
+        if req_max_docs > max_docs:
+            raise ApprovalError("requested max_docs exceeds approved limits.max_docs")
+    if requested_writes_per_sec is not None:
+        req_rate = _require_positive_finite(
+            requested_writes_per_sec, "requested max_writes_per_sec"
+        )
+        if req_rate > max_writes_per_sec:
+            raise ApprovalError("requested max_writes_per_sec exceeds approved limits.max_writes_per_sec")
 
     thresholds = payload.get("abort_thresholds")
     if not isinstance(thresholds, dict):

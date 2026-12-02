@@ -1,8 +1,10 @@
-"""Controlled backfill planning, pre-classification, execution, and CAS rollback.
+"""Controlled backfill planning, pre-classification, and dry-run rollback verification.
 
 Supports target-freeze manifests (``transcript_backfill_target_manifest.v1``),
 write-free validation, read-only CouchDB pre-classification, ledger-tracked
-resumption, numeric abort gates, and conditional revision-checked rollback.
+resumption, numeric abort gates, read-only uncertain-intent resolution, and
+single-snapshot dry-run rollback planning/verification. Live deletion is
+intentionally disabled in PR1 (deferred to a dedicated maintenance PR/runbook).
 
 Raw transcript bodies, raw session IDs, secrets, and host absolute paths must
 never appear in ledger entries or public reports emitted by this module.
@@ -14,9 +16,11 @@ import errno
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, replace
@@ -51,24 +55,20 @@ LEDGER_SCHEMA_VERSION = "transcript_migration_ledger.v1"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _PR1_SUPPORTED_FORMATS = frozenset({"jsonl", "json"})
 _PR1_SUPPORTED_COMPRESSIONS = frozenset({"none"})
-_RESUME_BLOCKING_STATUSES = frozenset(
-    {
-        "write_intent",
-        "write_confirmed",
-        ImportStatus.PARTIAL_WRITE_ABORTED,
-        ImportStatus.WRITE_OUTCOME_UNCERTAIN,
-        ImportStatus.SOURCE_STORE_CONFLICT,
-        ImportStatus.ACTIVE_SOURCE_REVISION_BLOCKED,
-        ImportStatus.ACTIVE_SOURCE_REVISION_UNCERTAIN,
-        ImportStatus.LEAK_BLOCKED,
-        ImportStatus.SOURCE_UNAVAILABLE,
-        "readback_verification_failed",
-        "partial_rollback",
-        "rollback_intent",
-        "rollback_blocked",
-        "error",
-    }
-)
+# Explicit allowlists for --resume-from-ledger: unknown statuses or readback/HTTP
+# error variants fail closed unless explicitly listed per mode.
+_RESUME_SKIP_STATUSES = frozenset({"imported_verified"})
+_RESUME_RETRYABLE_STATUSES_BY_MODE: dict[str, frozenset[str]] = {
+    "migration": frozenset(
+        {
+            "precheck_blocked",
+            "skipped_timeout_before_write",
+            "skipped_max_docs_before_write",
+        }
+    ),
+    "rollback": frozenset({"resolved_by_rollback"}),
+    "resolve_uncertain": frozenset({"resolved_uncertain_absent"}),
+}
 _PRE_STATES = frozenset(
     {
         "NEW",
@@ -93,6 +93,12 @@ class _DeadlineExceededError(RuntimeError):
     _deadline_exceeded = True
 
 
+class _MaxDocsExceededError(RuntimeError):
+    """Raised before a PUT when shared ``max_docs`` budget would be exceeded."""
+
+    _budget_exceeded = True
+
+
 @dataclass(frozen=True)
 class VerifiedManifestSource:
     """In-memory bytes verified from one symlink-free descriptor open."""
@@ -104,6 +110,18 @@ class VerifiedManifestSource:
     byte_size: int
     raw_sha256: str
     suffix: str
+
+
+@dataclass(frozen=True)
+class VerifiedLedgerSnapshot:
+    """Immutable snapshot of a ledger file verified from one descriptor open."""
+
+    raw_bytes: bytes
+    sha256: str
+    byte_size: int
+    stat_dev: int
+    stat_ino: int
+    rows: tuple[dict[str, object], ...]
 
 
 @dataclass(frozen=True)
@@ -182,11 +200,13 @@ def build_target_manifest_payload(
     """Build a schema-valid target manifest dict with full-header ``manifest_sha256``."""
 
     ordered_entries = list(entries)
-    normalized_aliases = (
-        [str(alias).strip() for alias in root_aliases.keys()]
-        if isinstance(root_aliases, Mapping)
-        else [str(alias).strip() for alias in root_aliases]
-    )
+    if isinstance(root_aliases, Mapping):
+        raw_aliases = list(root_aliases.keys())
+    else:
+        raw_aliases = list(root_aliases)
+    if not raw_aliases or not all(isinstance(alias, str) and bool(alias.strip()) for alias in raw_aliases):
+        raise ValueError("target_manifest_invalid: invalid_root_aliases")
+    normalized_aliases = [alias.strip() for alias in raw_aliases]
     total_source_files = sum(
         len(entry.get("source_files") or ())
         for entry in ordered_entries
@@ -409,52 +429,150 @@ def load_target_manifest(path: Path | str) -> TargetManifest:
     )
 
 
-def _open_verified_source_fd(root_path: Path, relative_path: str) -> int:
-    """Walk components under ``root_path`` with O_NOFOLLOW to defeat symlink escapes."""
+def _open_no_symlink_fd(
+    target_path: Path,
+    *,
+    is_dir: bool,
+    missing_error: str,
+    symlink_error: str,
+    start_fd: int | None = None,
+) -> int:
+    """Walk path components using kernel O_NOFOLLOW without is_symlink()/resolve()."""
 
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    parts = Path(relative_path).parts
-    if not parts or any(part in ("", ".", "..") for part in parts):
-        raise ValueError("manifest_source_unavailable")
-    if root_path.is_symlink():
-        raise ValueError("manifest_source_symlink_rejected")
-    dir_fds: list[int] = []
-    try:
+    o_emlink = getattr(errno, "EMLINK", -1)
+
+    if start_fd is None:
+        raw_parts = target_path.parts
+        if target_path.is_absolute():
+            anchor = "/"
+            parts = raw_parts[1:]
+            anchored_at_root = True
+        else:
+            anchor = "."
+            parts = raw_parts
+            anchored_at_root = False
         try:
-            cur_fd = os.open(root_path, os.O_RDONLY | o_dir)
+            cur_fd = os.open(anchor, os.O_RDONLY | o_dir)
         except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise ValueError("manifest_source_symlink_rejected") from exc
-            raise ValueError("manifest_source_root_missing") from exc
-        dir_fds.append(cur_fd)
-        for part in parts[:-1]:
-            try:
-                next_fd = os.open(part, os.O_RDONLY | o_nofollow | o_dir, dir_fd=cur_fd)
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
-                    raise ValueError("manifest_source_symlink_rejected") from exc
-                if exc.errno == errno.ENOTDIR:
-                    try:
-                        if stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode):
-                            raise ValueError("manifest_source_symlink_rejected") from exc
-                    except OSError:
-                        pass
-                raise ValueError("manifest_source_unavailable") from exc
-            dir_fds.append(next_fd)
-            cur_fd = next_fd
-        try:
-            return os.open(parts[-1], os.O_RDONLY | o_nofollow, dir_fd=cur_fd)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
-                raise ValueError("manifest_source_symlink_rejected") from exc
-            raise ValueError("manifest_source_unavailable") from exc
-    finally:
-        for fd in reversed(dir_fds):
+            raise ValueError(missing_error) from exc
+        opened_fds = [cur_fd]
+    else:
+        if target_path.is_absolute():
+            raise ValueError(missing_error)
+        parts = target_path.parts
+        cur_fd = start_fd
+        anchored_at_root = False
+        opened_fds = []
+
+    def _close_opened() -> None:
+        for fd in reversed(opened_fds):
             try:
                 os.close(fd)
             except OSError:
                 pass
+
+    clean_parts: list[str] = []
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            _close_opened()
+            raise ValueError(symlink_error)
+        clean_parts.append(part)
+
+    if not clean_parts:
+        if is_dir:
+            if start_fd is None:
+                return cur_fd
+            return os.dup(cur_fd)
+        _close_opened()
+        raise ValueError(missing_error)
+
+    dir_parts = clean_parts if is_dir else clean_parts[:-1]
+    try:
+        for idx, part in enumerate(dir_parts):
+            try:
+                next_fd = os.open(part, os.O_RDONLY | o_nofollow | o_dir, dir_fd=cur_fd)
+            except OSError as exc:
+                is_sym = exc.errno in (errno.ELOOP, o_emlink)
+                if not is_sym and exc.errno == errno.ENOTDIR:
+                    try:
+                        is_sym = stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode)
+                    except OSError:
+                        is_sym = False
+                if (
+                    is_sym
+                    and idx == 0
+                    and anchored_at_root
+                    and sys.platform == "darwin"
+                    and part in {"var", "tmp", "etc"}
+                ):
+                    try:
+                        link_target = os.readlink(part, dir_fd=cur_fd)
+                    except OSError as link_exc:
+                        raise ValueError(symlink_error) from link_exc
+                    if link_target != f"private/{part}":
+                        raise ValueError(symlink_error) from exc
+                    try:
+                        priv_fd = os.open(
+                            "private", os.O_RDONLY | o_nofollow | o_dir, dir_fd=cur_fd
+                        )
+                        opened_fds.append(priv_fd)
+                        next_fd = os.open(
+                            part, os.O_RDONLY | o_nofollow | o_dir, dir_fd=priv_fd
+                        )
+                    except OSError as inner_exc:
+                        raise ValueError(symlink_error) from inner_exc
+                elif is_sym:
+                    raise ValueError(symlink_error) from exc
+                else:
+                    raise ValueError(missing_error) from exc
+            opened_fds.append(next_fd)
+            cur_fd = next_fd
+
+        if is_dir:
+            opened_fds.pop()  # Transfer ownership of leaf directory fd to caller.
+            return cur_fd
+
+        leaf = clean_parts[-1]
+        try:
+            return os.open(leaf, os.O_RDONLY | o_nofollow, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, o_emlink):
+                raise ValueError(symlink_error) from exc
+            raise ValueError(missing_error) from exc
+    finally:
+        _close_opened()
+
+
+def _open_verified_source_fd(root_path: Path, relative_path: str) -> int:
+    """Open ``root_path`` and ``relative_path`` step-by-step with kernel O_NOFOLLOW."""
+
+    rel = Path(relative_path)
+    parts = rel.parts
+    if rel.is_absolute() or not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError("manifest_source_unavailable")
+    root_fd = _open_no_symlink_fd(
+        root_path,
+        is_dir=True,
+        missing_error="manifest_source_root_missing",
+        symlink_error="manifest_source_symlink_rejected",
+    )
+    try:
+        return _open_no_symlink_fd(
+            rel,
+            is_dir=False,
+            missing_error="manifest_source_unavailable",
+            symlink_error="manifest_source_symlink_rejected",
+            start_fd=root_fd,
+        )
+    finally:
+        try:
+            os.close(root_fd)
+        except OSError:
+            pass
 
 
 def read_verified_manifest_source(
@@ -467,11 +585,6 @@ def read_verified_manifest_source(
     if source_spec.root_alias not in roots:
         raise ValueError("manifest_source_root_missing")
     root_path = Path(roots[source_spec.root_alias])
-    if root_path.is_symlink():
-        raise ValueError("manifest_source_symlink_rejected")
-    if not root_path.is_dir():
-        raise ValueError("manifest_source_root_missing")
-    resolved_root = root_path.resolve()
     candidate = root_path / source_spec.relative_path
 
     fd = _open_verified_source_fd(root_path, source_spec.relative_path)
@@ -504,9 +617,6 @@ def read_verified_manifest_source(
 
     if "sha256:" + hashlib.sha256(raw_bytes).hexdigest() != source_spec.raw_sha256:
         raise ValueError("manifest_source_fingerprint_mismatch")
-    resolved_candidate = candidate.resolve()
-    if not resolved_candidate.is_relative_to(resolved_root):
-        raise ValueError("manifest_source_symlink_rejected")
     return VerifiedManifestSource(
         canonical_path=candidate,
         raw_bytes=raw_bytes,
@@ -568,15 +678,12 @@ def load_session_id_hashes(
     return tuple(deduped)
 
 
-def load_ledger_entries(path: Path | str) -> list[dict]:
-    """Read JSONL execution ledger entries."""
-
-    ledger_path = Path(path)
+def _parse_ledger_bytes(raw_bytes: bytes) -> list[dict[str, object]]:
     try:
-        lines = ledger_path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError) as exc:
+        lines = raw_bytes.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
         raise ValueError("ledger_unreadable") from exc
-    entries: list[dict] = []
+    entries: list[dict[str, object]] = []
     for line in lines:
         text = line.strip()
         if not text:
@@ -589,6 +696,60 @@ def load_ledger_entries(path: Path | str) -> list[dict]:
             raise ValueError("ledger_invalid_entry")
         entries.append(item)
     return entries
+
+
+def read_verified_ledger_snapshot(path: Path | str) -> VerifiedLedgerSnapshot:
+    """Open, verify, hash, and parse a ledger file once without reopening it."""
+
+    ledger_path = Path(path)
+    fd = _open_no_symlink_fd(
+        ledger_path,
+        is_dir=False,
+        missing_error="ledger_unreadable",
+        symlink_error="ledger_symlink_rejected",
+    )
+    try:
+        st1 = os.fstat(fd)
+        if not stat.S_ISREG(st1.st_mode):
+            raise ValueError("ledger_unreadable")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65_536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+        st2 = os.fstat(fd)
+        if (st2.st_dev, st2.st_ino, st2.st_size) != (st1.st_dev, st1.st_ino, st1.st_size) or len(
+            raw_bytes
+        ) != st1.st_size:
+            raise ValueError("ledger_toctou_changed")
+    except OSError as exc:
+        raise ValueError("ledger_unreadable") from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    rows = _parse_ledger_bytes(raw_bytes)
+    digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
+    return VerifiedLedgerSnapshot(
+        raw_bytes=raw_bytes,
+        sha256=digest,
+        byte_size=len(raw_bytes),
+        stat_dev=st1.st_dev,
+        stat_ino=st1.st_ino,
+        rows=tuple(rows),
+    )
+
+
+def load_ledger_entries(source: Path | str | VerifiedLedgerSnapshot) -> list[dict]:
+    """Read JSONL execution ledger entries from a path or pre-verified snapshot."""
+
+    if isinstance(source, VerifiedLedgerSnapshot):
+        return [dict(row) for row in source.rows]
+    return [dict(row) for row in read_verified_ledger_snapshot(source).rows]
 
 
 def append_ledger_entry(path: Path | str, record: Mapping[str, object]) -> None:
@@ -724,20 +885,35 @@ def select_manifest_entries(
                 if sid:
                     latest_by_session[sid] = row
                 continue
+            if mode == "resolve_uncertain":
+                row_manifest = str(row.get("manifest_sha256") or "")
+                if row_manifest and row_manifest != manifest.manifest_sha256:
+                    raise ValueError("resume_ledger_manifest_mismatch")
+                row_db = _normalized_db_fingerprint(row.get("db_fingerprint"))
+                if norm_expected_db and row_db != norm_expected_db:
+                    raise ValueError("resume_ledger_db_mismatch")
+                sid = str(row.get("session_id_hash") or "")
+                if sid:
+                    latest_by_session[sid] = row
+                continue
             raise ValueError("resume_ledger_unknown_mode")
 
-        unresolved = [
-            sid
-            for sid, row in latest_by_session.items()
-            if str(row.get("status") or "") in _RESUME_BLOCKING_STATUSES
-        ]
+        unresolved = []
+        for sid, row in latest_by_session.items():
+            row_mode = str(row.get("mode") or "")
+            row_status = str(row.get("status") or "")
+            if row_mode == "migration" and row_status in _RESUME_SKIP_STATUSES:
+                continue
+            if row_status in _RESUME_RETRYABLE_STATUSES_BY_MODE.get(row_mode, ()):
+                continue
+            unresolved.append(sid)
         if unresolved:
             raise ValueError("resume_blocked_unresolved_partial_or_conflict")
         verified_ids = {
             sid
             for sid, row in latest_by_session.items()
             if str(row.get("mode") or "") == "migration"
-            and str(row.get("status") or "") == "imported_verified"
+            and str(row.get("status") or "") in _RESUME_SKIP_STATUSES
         }
         remaining: list[TargetManifestEntry] = []
         for entry in entries:
@@ -924,6 +1100,8 @@ def _plan_item_for_manifest_entry(
         verified = read_verified_manifest_source(entry, roots)
     except ValueError as exc:
         return None, None, str(exc)
+    except OSError as exc:
+        return None, None, f"plan_os_error:{type(exc).__name__}"
 
     locator: SourceLocator | None = None
     canonical_hash = build_source_locator_hash(str(verified.canonical_path))
@@ -958,8 +1136,13 @@ def _plan_item_for_manifest_entry(
                     canonical_path=verified.canonical_path,
                 )
                 planned = plan_historical_source(locator=locator)
-    except ValueError as exc:
-        error_code = str(exc).split(":", 1)[0].strip() or "source_parse_failed"
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        if isinstance(exc, UnicodeDecodeError):
+            error_code = "source_decode_failed"
+        elif isinstance(exc, OSError):
+            error_code = f"plan_os_error:{type(exc).__name__}"
+        else:
+            error_code = str(exc).split(":", 1)[0].strip() or "source_parse_failed"
         fallback_locator = SourceLocator(
             provider=entry.provider,
             source_path="",
@@ -1071,6 +1254,8 @@ def run_validate_only(
                     error_class = planned.notes[0] if planned.notes else planned.status
             except ValueError as exc:
                 error_class = str(exc).split(":", 1)[0].strip() or "source_parse_failed"
+            except OSError as exc:
+                error_class = f"plan_os_error:{type(exc).__name__}"
 
         if isinstance(planned, ImportResult) and planned.status == ImportStatus.LEAK_BLOCKED:
             leak_blocked += 1
@@ -1500,11 +1685,17 @@ class _WriteRateLimiter:
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._interval = (
-            1.0 / float(max_writes_per_sec)
-            if max_writes_per_sec is not None and float(max_writes_per_sec) > 0
-            else 0.0
-        )
+        if max_writes_per_sec is None:
+            self._interval = 0.0
+        else:
+            if isinstance(max_writes_per_sec, bool) or not isinstance(
+                max_writes_per_sec, (int, float)
+            ):
+                raise ValueError("invalid_max_writes_per_sec")
+            rate = float(max_writes_per_sec)
+            if not math.isfinite(rate) or rate <= 0:
+                raise ValueError("invalid_max_writes_per_sec")
+            self._interval = 1.0 / rate
         self._sleep_fn = sleep_fn
         self._monotonic_fn = monotonic_fn
         self._next_allowed: float | None = None
@@ -1589,6 +1780,26 @@ def run_manifest_migration(
         if not str(batch_id or "").strip():
             return _early_error("batch_id_required")
 
+    if max_docs is not None and (
+        isinstance(max_docs, bool) or not isinstance(max_docs, int) or max_docs < 1
+    ):
+        return _early_error("invalid_max_docs")
+    if max_chunks_per_batch is not None and (
+        isinstance(max_chunks_per_batch, bool)
+        or not isinstance(max_chunks_per_batch, int)
+        or max_chunks_per_batch < 0
+    ):
+        return _early_error("invalid_max_chunks_per_batch")
+
+    try:
+        rate_limiter = _WriteRateLimiter(
+            max_writes_per_sec,
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
+        )
+    except ValueError:
+        return _early_error("invalid_max_writes_per_sec")
+
     build_locator = locator_builder or _default_locator_builder
     db_fingerprint = _db_fingerprint_from_store(store)
     selected, selection_meta = select_manifest_entries(
@@ -1619,11 +1830,6 @@ def run_manifest_migration(
     )
     if effective_deadline is not None and not dry_run and hasattr(active_store, "deadline_monotonic"):
         active_store.deadline_monotonic = effective_deadline
-    rate_limiter = _WriteRateLimiter(
-        max_writes_per_sec,
-        sleep_fn=sleep_fn,
-        monotonic_fn=monotonic_fn,
-    )
 
     imported = 0
     conflicts = 0
@@ -1653,7 +1859,8 @@ def run_manifest_migration(
                 break
 
         session_start = monotonic_fn()
-        if entry.pre_classification not in {"NEW", "UNCLASSIFIED"}:
+        allowed_pre = {"NEW"} if not dry_run else {"NEW", "UNCLASSIFIED"}
+        if entry.pre_classification not in allowed_pre:
             duration_ms = (monotonic_fn() - session_start) * 1000.0
             durations_ms.append(duration_ms)
             errors += 1
@@ -1668,7 +1875,7 @@ def run_manifest_migration(
                 session_id_hash=entry.session_id_hash,
                 source_locator_hash=entry.canonical_locator_hash,
                 pre_state=entry.pre_classification,
-                status="error",
+                status="precheck_blocked",
                 failed_stage="precheck",
                 error_class=err_code,
                 duration_ms=duration_ms,
@@ -1702,9 +1909,9 @@ def run_manifest_migration(
             if isinstance(planned, ImportResult) and planned.status == ImportStatus.LEAK_BLOCKED:
                 leak_blocked += 1
             status_val = (
-                planned.status
-                if isinstance(planned, ImportResult)
-                else (plan_error or "plan_failed")
+                ImportStatus.LEAK_BLOCKED
+                if isinstance(planned, ImportResult) and planned.status == ImportStatus.LEAK_BLOCKED
+                else "error"
             )
             row = _ledger_entry(
                 mode="migration",
@@ -1718,7 +1925,7 @@ def run_manifest_migration(
                     else entry.canonical_locator_hash
                 ),
                 status=status_val,
-                failed_stage="precheck",
+                failed_stage="plan",
                 error_class=plan_error or status_val,
                 duration_ms=duration_ms,
                 manifest_sha256=manifest.manifest_sha256,
@@ -1790,6 +1997,10 @@ def run_manifest_migration(
         session_confirmed: list[tuple[str, str, str, str]] = []
 
         def _before_put(doc_id: str, doc_type: str, _write_op: str) -> None:
+            if max_docs is not None and (docs_written_total + len(session_confirmed) + 1) > int(
+                max_docs
+            ):
+                raise _MaxDocsExceededError("max_docs_reached")
             if effective_deadline is not None and monotonic_fn() >= effective_deadline:
                 raise _DeadlineExceededError("timeout_seconds_exceeded")
             rate_limiter.acquire()
@@ -1867,6 +2078,38 @@ def run_manifest_migration(
             errors += 1
             docs_written_total += len(session_confirmed)
             stopped_reason = "ledger_append_failed"
+            break
+        except _MaxDocsExceededError:
+            duration_ms = (monotonic_fn() - session_start) * 1000.0
+            durations_ms.append(duration_ms)
+            stopped_reason = "max_docs_reached"
+            if ledger_out:
+                try:
+                    append_ledger_entry(
+                        ledger_out,
+                        _ledger_entry(
+                            mode="migration",
+                            batch_id=batch_id,
+                            entry_seq=entry.entry_seq,
+                            provider=planned.provider,
+                            session_id_hash=planned.session_id_hash,
+                            source_locator_hash=planned.source_locator_hash,
+                            pre_state=entry.pre_classification,
+                            status="skipped_max_docs_before_write",
+                            error_class="max_docs_reached",
+                            expected_chunk_count=planned_chunks,
+                            source_hash=planned.source_hash,
+                            duration_ms=duration_ms,
+                            manifest_sha256=manifest.manifest_sha256,
+                            db_fingerprint=db_fingerprint,
+                            dry_run=dry_run,
+                            strict_put_if_absent=strict_put_if_absent,
+                            event="session_summary",
+                        ),
+                    )
+                except LedgerWriteError:
+                    errors += 1
+                    stopped_reason = "ledger_append_failed"
             break
         except _DeadlineExceededError:
             duration_ms = (monotonic_fn() - session_start) * 1000.0
@@ -2073,7 +2316,11 @@ def run_manifest_migration(
             stopped_reason = "write_outcome_uncertain"
             break
         if partial_aborted >= 1:
-            stopped_reason = "partial_write_aborted"
+            stopped_reason = (
+                "max_docs_reached"
+                if "max_docs_budget_exceeded_after_write" in result.notes
+                else "partial_write_aborted"
+            )
             break
         if readback_error:
             stopped_reason = "readback_verification_failed"
@@ -2140,8 +2387,10 @@ def _rollback_sort_key(doc_entry: Mapping[str, object]) -> tuple[int, str]:
     return (order, str(doc_entry.get("doc_id") or ""))
 
 
-def _collect_rollback_ledger_state(ledger_path: Path | str) -> dict[str, object]:
-    rows = load_ledger_entries(ledger_path)
+def _collect_rollback_ledger_state(
+    ledger_source: Path | str | VerifiedLedgerSnapshot,
+) -> dict[str, object]:
+    rows = load_ledger_entries(ledger_source)
     docs_by_session: dict[str, dict[str, dict[str, str]]] = {}
     session_meta: dict[str, dict[str, object]] = {}
     non_created_sessions: set[str] = set()
@@ -2155,7 +2404,7 @@ def _collect_rollback_ledger_state(ledger_path: Path | str) -> dict[str, object]
             raise ValueError("ledger_schema_mismatch")
         mode = str(row.get("mode") or "")
         status = str(row.get("status") or "")
-        if mode in {"validate_only", "classify"}:
+        if mode in {"validate_only", "classify", "resolve_uncertain"}:
             continue
         if row.get("dry_run") is True or status == "dry_run_validated":
             continue
@@ -2250,10 +2499,12 @@ def _collect_rollback_ledger_state(ledger_path: Path | str) -> dict[str, object]
     }
 
 
-def inspect_rollback_ledger_counts(ledger_path: Path | str) -> dict[str, int]:
+def inspect_rollback_ledger_counts(
+    ledger_source: Path | str | VerifiedLedgerSnapshot,
+) -> dict[str, int]:
     """Return active session and document counts targeted by a rollback ledger."""
 
-    state = _collect_rollback_ledger_state(ledger_path)
+    state = _collect_rollback_ledger_state(ledger_source)
     docs_by_session: dict[str, dict[str, dict[str, str]]] = state["docs_by_session"]  # type: ignore[assignment]
     non_created_sessions: set[str] = state["non_created_sessions"]  # type: ignore[assignment]
     all_sids = set(docs_by_session) | non_created_sessions
@@ -2264,10 +2515,213 @@ def inspect_rollback_ledger_counts(ledger_path: Path | str) -> dict[str, int]:
     }
 
 
+def run_resolve_uncertain(
+    *,
+    store,
+    ledger_path: Path | str | None = None,
+    ledger_snapshot: VerifiedLedgerSnapshot | None = None,
+    ledger_out: Path | str | None = None,
+    batch_id: str = "",
+    dry_run: bool = False,
+) -> dict[str, object]:
+    """Read-only DB check resolving dangling ``write_intent``/uncertain ledger rows.
+
+    Never writes to CouchDB. Uses ``store.get_many_status`` over attempted
+    document IDs: if every attempted doc is ``missing`` and no ``write_confirmed``
+    was recorded for that attempt, appends ``resolved_uncertain_absent`` to
+    ``ledger_out`` so resume can retry; otherwise appends
+    ``blocked_uncertain_present`` requiring manual recovery.
+    """
+
+    snapshot = (
+        ledger_snapshot
+        if ledger_snapshot is not None
+        else read_verified_ledger_snapshot(ledger_path or "")
+    )
+
+    def _resolve_early_error(error_class: str) -> dict[str, object]:
+        return {
+            "schema_version": "transcript_migration_resolve_uncertain.v1",
+            "status": "error",
+            "error_class": error_class,
+            "dry_run": dry_run,
+            "mutation_performed": False,
+            "ledger_mutated": False,
+            "ledger_sha256": snapshot.sha256,
+            "sessions_inspected": 0,
+            "sessions_resolved_absent": 0,
+            "sessions_blocked_present": 0,
+            "errors": 1,
+        }
+
+    if not dry_run and not ledger_out:
+        return _resolve_early_error("ledger_out_required_for_live")
+
+    latest_by_session: dict[str, dict[str, object]] = {}
+    has_confirmed: dict[str, bool] = {}
+    attempted_ids: dict[str, set[str]] = {}
+    session_meta: dict[str, dict[str, object]] = {}
+    for row in snapshot.rows:
+        if str(row.get("schema_version") or "") != LEDGER_SCHEMA_VERSION:
+            raise ValueError("ledger_schema_mismatch")
+        mode = str(row.get("mode") or "")
+        status = str(row.get("status") or "")
+        if mode in {"validate_only", "classify"}:
+            continue
+        if row.get("dry_run") is True or status == "dry_run_validated":
+            continue
+        sid = str(row.get("session_id_hash") or "")
+        if not sid:
+            continue
+
+        meta = session_meta.setdefault(
+            sid,
+            {
+                "entry_seq": int(row.get("entry_seq") or 0),
+                "provider": str(row.get("provider") or ""),
+                "manifest_sha256": str(row.get("manifest_sha256") or ""),
+                "batch_id": str(row.get("batch_id") or ""),
+                "db_fingerprint": _normalized_db_fingerprint(row.get("db_fingerprint")),
+            },
+        )
+        if row.get("provider"):
+            meta["provider"] = str(row.get("provider"))
+        if row.get("entry_seq"):
+            meta["entry_seq"] = int(row.get("entry_seq") or 0)
+        if row.get("manifest_sha256"):
+            meta["manifest_sha256"] = str(row.get("manifest_sha256"))
+        if row.get("batch_id"):
+            meta["batch_id"] = str(row.get("batch_id"))
+        row_fp = _normalized_db_fingerprint(row.get("db_fingerprint"))
+        if any(row_fp.values()):
+            meta["db_fingerprint"] = row_fp
+
+        latest_by_session[sid] = row
+        if mode == "rollback" and status == "resolved_by_rollback":
+            has_confirmed.pop(sid, None)
+            attempted_ids.pop(sid, None)
+            continue
+        if mode == "resolve_uncertain" and status == "resolved_uncertain_absent":
+            has_confirmed.pop(sid, None)
+            attempted_ids.pop(sid, None)
+            continue
+        if mode != "migration":
+            continue
+
+        ids = attempted_ids.setdefault(sid, set())
+        if row.get("doc_id"):
+            ids.add(str(row.get("doc_id")))
+        for doc_id in row.get("attempted_doc_ids") or ():
+            if doc_id:
+                ids.add(str(doc_id))
+        for doc_list_key in ("created_docs", "updated_docs"):
+            for item in row.get(doc_list_key) or ():
+                if isinstance(item, Mapping) and item.get("doc_id"):
+                    ids.add(str(item.get("doc_id")))
+        event = str(row.get("event") or "")
+        if event == "write_confirmed" or row.get("created_docs") or row.get("updated_docs"):
+            has_confirmed[sid] = True
+
+    targets: list[str] = []
+    for sid, row in latest_by_session.items():
+        mode = str(row.get("mode") or "")
+        status = str(row.get("status") or "")
+        if (
+            mode == "migration"
+            and status in {"write_intent", ImportStatus.WRITE_OUTCOME_UNCERTAIN}
+        ) or (mode == "resolve_uncertain" and status == "blocked_uncertain_present"):
+            targets.append(sid)
+    targets.sort()
+
+    store_fp = _db_fingerprint_from_store(store)
+    if not dry_run and any(store_fp.values()):
+        for sid in targets:
+            row_fp = session_meta.get(sid, {}).get("db_fingerprint")
+            if isinstance(row_fp, Mapping) and any(row_fp.values()) and dict(row_fp) != store_fp:
+                return _resolve_early_error("resolve_uncertain_db_mismatch")
+
+    sessions_inspected = 0
+    sessions_resolved_absent = 0
+    sessions_blocked_present = 0
+    errors = 0
+    ledger_mutated = False
+    stopped_reason = ""
+
+    for sid in targets:
+        sessions_inspected += 1
+        meta = session_meta.get(sid) or {}
+        doc_ids = sorted(attempted_ids.get(sid) or ())
+        confirmed = bool(has_confirmed.get(sid))
+        non_missing_ids: list[str] = []
+        if not confirmed and doc_ids:
+            try:
+                status_map = store.get_many_status(doc_ids)
+            except CouchDBError as exc:
+                errors += 1
+                sessions_blocked_present += 1
+                stopped_reason = (
+                    f"couchdb_http_{exc.status_code}" if exc.status_code else "couchdb_error"
+                )
+                break
+            non_missing_ids = [
+                did for did in doc_ids if (status_map.get(did) or {}).get("status") != "missing"
+            ]
+
+        all_absent = (not confirmed) and bool(doc_ids) and not non_missing_ids
+        out_status = "resolved_uncertain_absent" if all_absent else "blocked_uncertain_present"
+        if all_absent:
+            sessions_resolved_absent += 1
+        else:
+            sessions_blocked_present += 1
+
+        effective_batch_id = batch_id or str(meta.get("batch_id") or "") or "resolve_uncertain"
+        row_fp = meta.get("db_fingerprint") if isinstance(meta.get("db_fingerprint"), Mapping) else {}
+        out_fp = store_fp if any(store_fp.values()) else dict(row_fp)
+        out_row = _ledger_entry(
+            mode="resolve_uncertain",
+            batch_id=effective_batch_id,
+            entry_seq=int(meta.get("entry_seq") or 0),
+            provider=str(meta.get("provider") or ""),
+            session_id_hash=sid,
+            status=out_status,
+            error_class="" if all_absent else "uncertain_write_present_requires_manual_recovery",
+            attempted_doc_ids=doc_ids,
+            remaining_doc_ids=non_missing_ids,
+            manifest_sha256=str(meta.get("manifest_sha256") or ""),
+            db_fingerprint=out_fp,
+            dry_run=dry_run,
+            event="resolve_uncertain_summary",
+        )
+        if ledger_out and not dry_run:
+            try:
+                append_ledger_entry(ledger_out, out_row)
+                ledger_mutated = True
+            except LedgerWriteError:
+                errors += 1
+                stopped_reason = "ledger_append_failed"
+                break
+
+    return {
+        "schema_version": "transcript_migration_resolve_uncertain.v1",
+        "status": "ok" if sessions_blocked_present == 0 and errors == 0 and not stopped_reason else "error",
+        "stopped_reason": stopped_reason,
+        "dry_run": dry_run,
+        "mutation_performed": False,
+        "ledger_mutated": ledger_mutated,
+        "ledger_sha256": snapshot.sha256,
+        "sessions_inspected": sessions_inspected,
+        "sessions_resolved_absent": sessions_resolved_absent,
+        "sessions_blocked_present": sessions_blocked_present,
+        "errors": errors,
+    }
+
+
 def run_rollback_ledger(
     *,
     store,
-    ledger_path: Path | str,
+    ledger_path: Path | str | None = None,
+    ledger_snapshot: VerifiedLedgerSnapshot | None = None,
+    expected_ledger_sha256: str | None = None,
     dry_run: bool = False,
     ledger_out: Path | str | None = None,
     batch_id: str = "",
@@ -2281,9 +2735,26 @@ def run_rollback_ledger(
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, object]:
-    """Conditionally roll back newly created ledger documents behind a writer fence."""
+    """Verify and plan a ledger rollback in dry-run mode (live deletion disabled in PR1)."""
 
-    def _rollback_early_error(error_class: str, *, blocked_reasons: dict[str, int] | None = None) -> dict[str, object]:
+    del (
+        ledger_out,
+        batch_id,
+        concurrent_writer_control,
+        timeout_seconds,
+        abort_thresholds,
+        stability_window_ms,
+        sleep_fn,
+        monotonic_fn,
+    )
+
+    def _rollback_early_error(
+        error_class: str,
+        *,
+        blocked_reasons: dict[str, int] | None = None,
+        ledger_sha256: str = "",
+        ledger_byte_size: int = 0,
+    ) -> dict[str, object]:
         return {
             "schema_version": "transcript_migration_rollback.v1",
             "status": "error",
@@ -2291,6 +2762,10 @@ def run_rollback_ledger(
             "stopped_reason": error_class,
             "dry_run": dry_run,
             "mutation_performed": False,
+            "ledger_sha256": ledger_sha256,
+            "ledger_byte_size": ledger_byte_size,
+            "ledger_target_sessions": 0,
+            "ledger_target_docs": 0,
             "sessions_inspected": 0,
             "sessions_rolled_back": 0,
             "sessions_already_rolled_back": 0,
@@ -2300,179 +2775,77 @@ def run_rollback_ledger(
             "docs_already_deleted": 0,
             "docs_already_missing": 0,
             "would_delete_docs": 0,
+            "planned_doc_ids": [],
             "blocked_reasons": dict(blocked_reasons or {}),
         }
 
-    state = _collect_rollback_ledger_state(ledger_path)
+    # Fail closed immediately on non-dry-run calls: live rollback is deferred
+    # to a separate maintenance PR/runbook once concurrent writers can be paused.
+    if not dry_run:
+        return _rollback_early_error("rollback_live_disabled_in_pr1")
+
+    if max_writes_per_sec is not None:
+        try:
+            _WriteRateLimiter(max_writes_per_sec)
+        except ValueError:
+            return _rollback_early_error("invalid_max_writes_per_sec")
+
+    snapshot = (
+        ledger_snapshot
+        if ledger_snapshot is not None
+        else read_verified_ledger_snapshot(ledger_path or "")
+    )
+    if expected_ledger_sha256 is not None and snapshot.sha256 != expected_ledger_sha256:
+        return _rollback_early_error(
+            "rollback_ledger_sha256_mismatch",
+            ledger_sha256=snapshot.sha256,
+            ledger_byte_size=snapshot.byte_size,
+        )
+
+    state = _collect_rollback_ledger_state(snapshot)
     docs_by_session: dict[str, dict[str, dict[str, str]]] = state["docs_by_session"]  # type: ignore[assignment]
-    session_meta: dict[str, dict[str, object]] = state["session_meta"]  # type: ignore[assignment]
     non_created_sessions: set[str] = state["non_created_sessions"]  # type: ignore[assignment]
     prior_deleted_ids: set[str] = state["prior_deleted_ids"]  # type: ignore[assignment]
-    db_fingerprints: list[dict[str, str]] = state["db_fingerprints"]  # type: ignore[assignment]
-    manifest_sha256: str = str(state["manifest_sha256"] or "")
 
     target_sids = sorted(set(docs_by_session) | non_created_sessions)
     total_target_docs = sum(len(docs_by_session.get(sid) or {}) for sid in target_sids)
     if max_sessions is not None and len(target_sids) > int(max_sessions):
-        return _rollback_early_error("rollback_max_sessions_exceeded")
+        return _rollback_early_error(
+            "rollback_max_sessions_exceeded",
+            ledger_sha256=snapshot.sha256,
+            ledger_byte_size=snapshot.byte_size,
+        )
     if max_docs is not None and total_target_docs > int(max_docs):
-        return _rollback_early_error("rollback_max_docs_exceeded")
-
-    store_fp = _db_fingerprint_from_store(store)
-    expected_seq = ""
-    if not dry_run:
-        if not ledger_out:
-            return _rollback_early_error("rollback_ledger_out_required_for_live")
-        if not isinstance(concurrent_writer_control, Mapping):
-            return _rollback_early_error("rollback_fence_required")
-        if (
-            concurrent_writer_control.get("acknowledged") is not True
-            or concurrent_writer_control.get("ingress_overlap_checked") is not True
-        ):
-            return _rollback_early_error("rollback_fence_required")
-        if concurrent_writer_control.get("watch_policy") != "paused":
-            return _rollback_early_error("rollback_fence_concurrent_writers_not_paused")
-
-        if any(fp != store_fp for fp in db_fingerprints if any(store_fp.values())):
-            return _rollback_early_error("rollback_ledger_db_mismatch")
-
-        ident_before = store.get_db_identity() if callable(getattr(store, "get_db_identity", None)) else {}
-        seq1 = str(ident_before.get("update_seq") or "")
-        if stability_window_ms > 0:
-            sleep_fn(float(stability_window_ms) / 1000.0)
-        ident_after = store.get_db_identity() if callable(getattr(store, "get_db_identity", None)) else {}
-        seq2 = str(ident_after.get("update_seq") or "")
-        if seq1 != seq2:
-            return _rollback_early_error("rollback_fence_update_seq_unstable")
-        expected_seq = seq2
-
-    thresholds = dict(abort_thresholds or {})
-    effective_max_errors = _stricter_int_bound(None, thresholds.get("max_errors"))
-    effective_max_conflicts = _stricter_int_bound(None, thresholds.get("max_conflicts"))
-    effective_max_http_5xx = int(thresholds.get("max_http_5xx", 5))
-    effective_max_p95_ms = (
-        float(thresholds["max_p95_latency_ms"])
-        if "max_p95_latency_ms" in thresholds
-        else None
-    )
-
-    started_wall = monotonic_fn()
-    effective_deadline = (
-        started_wall + float(timeout_seconds)
-        if timeout_seconds is not None
-        else None
-    )
-    if effective_deadline is not None and not dry_run and hasattr(store, "deadline_monotonic"):
-        store.deadline_monotonic = effective_deadline
-    rate_limiter = _WriteRateLimiter(
-        max_writes_per_sec,
-        sleep_fn=sleep_fn,
-        monotonic_fn=monotonic_fn,
-    )
+        return _rollback_early_error(
+            "rollback_max_docs_exceeded",
+            ledger_sha256=snapshot.sha256,
+            ledger_byte_size=snapshot.byte_size,
+        )
 
     sessions_inspected = 0
-    sessions_rolled_back = 0
-    sessions_already_rolled_back = 0
     sessions_blocked = 0
-    sessions_partial_rollback = 0
-    docs_deleted = 0
     docs_already_deleted = 0
     docs_already_missing = 0
     would_delete_docs = 0
-    conflicts_seen = 0
-    errors_seen = 0
-    http_5xx = 0
-    durations_ms: list[float] = []
+    planned_doc_ids: list[str] = []
     blocked_reasons: dict[str, int] = {}
-    stopped_reason = ""
-
-    def _record_block(sid: str, reason: str, deleted_ids: list[str], remaining_ids: list[str], meta: Mapping[str, object]) -> None:
-        nonlocal sessions_blocked, sessions_partial_rollback, conflicts_seen, errors_seen
-        sessions_blocked += 1
-        errors_seen += 1
-        conflicts_seen += 1
-        if deleted_ids:
-            sessions_partial_rollback += 1
-        blocked_reasons[reason] = blocked_reasons.get(reason, 0) + 1
-        if ledger_out and not dry_run:
-            rb_status = "partial_rollback" if deleted_ids else "rollback_blocked"
-            append_ledger_entry(
-                ledger_out,
-                _ledger_entry(
-                    mode="rollback",
-                    batch_id=batch_id,
-                    entry_seq=int(meta.get("entry_seq") or 0),
-                    provider=str(meta.get("provider") or ""),
-                    session_id_hash=sid,
-                    status=rb_status,
-                    error_class=reason,
-                    deleted_doc_ids=deleted_ids,
-                    remaining_doc_ids=remaining_ids,
-                    manifest_sha256=manifest_sha256,
-                    db_fingerprint=store_fp,
-                    dry_run=False,
-                    event="rollback_session_summary",
-                ),
-            )
-
-    def _should_abort_rollback() -> str:
-        if http_5xx >= max(1, effective_max_http_5xx):
-            return "http_5xx_threshold_reached"
-        if effective_max_conflicts is not None and conflicts_seen >= max(1, effective_max_conflicts):
-            return "conflict_threshold_reached"
-        if effective_max_errors is not None and errors_seen >= max(1, effective_max_errors):
-            return "error_threshold_reached"
-        if effective_max_p95_ms is not None and len(durations_ms) >= 3:
-            if _percentile(durations_ms, 0.95) > effective_max_p95_ms:
-                return "p95_latency_threshold_exceeded"
-        return ""
 
     for sid in target_sids:
-        if effective_deadline is not None and monotonic_fn() >= effective_deadline:
-            stopped_reason = "timeout_seconds_exceeded"
-            break
-
-        session_start = monotonic_fn()
-        meta = session_meta.get(sid) or {}
-        doc_map = docs_by_session.get(sid) or {}
         sessions_inspected += 1
+        doc_map = docs_by_session.get(sid) or {}
 
         if sid in non_created_sessions:
-            try:
-                _record_block(
-                    sid,
-                    "rollback_blocked_non_created_mutation",
-                    [],
-                    sorted(doc_map),
-                    meta,
-                )
-            except LedgerWriteError:
-                stopped_reason = "ledger_append_failed"
-                break
-            durations_ms.append((monotonic_fn() - session_start) * 1000.0)
-            abort = _should_abort_rollback()
-            if abort:
-                stopped_reason = abort
-                break
+            sessions_blocked += 1
+            blocked_reasons["rollback_blocked_non_created_mutation"] = (
+                blocked_reasons.get("rollback_blocked_non_created_mutation", 0) + 1
+            )
             continue
 
         if _downstream_references_exist(store=store, session_id_hash=sid):
-            try:
-                _record_block(
-                    sid,
-                    "rollback_blocked_downstream_ref",
-                    [],
-                    sorted(doc_map),
-                    meta,
-                )
-            except LedgerWriteError:
-                stopped_reason = "ledger_append_failed"
-                break
-            durations_ms.append((monotonic_fn() - session_start) * 1000.0)
-            abort = _should_abort_rollback()
-            if abort:
-                stopped_reason = abort
-                break
+            sessions_blocked += 1
+            blocked_reasons["rollback_blocked_downstream_ref"] = (
+                blocked_reasons.get("rollback_blocked_downstream_ref", 0) + 1
+            )
             continue
 
         ordered_docs = sorted(doc_map.values(), key=_rollback_sort_key)
@@ -2500,223 +2873,35 @@ def run_rollback_ledger(
             existing_to_delete.append(doc_spec)
 
         if rev_mismatch:
-            try:
-                _record_block(
-                    sid,
-                    "rollback_blocked_rev_moved",
-                    [],
-                    [d["doc_id"] for d in ordered_docs],
-                    meta,
-                )
-            except LedgerWriteError:
-                stopped_reason = "ledger_append_failed"
-                break
-            durations_ms.append((monotonic_fn() - session_start) * 1000.0)
-            abort = _should_abort_rollback()
-            if abort:
-                stopped_reason = abort
-                break
-            continue
-
-        if dry_run:
-            would_delete_docs += len(existing_to_delete)
-            durations_ms.append((monotonic_fn() - session_start) * 1000.0)
-            continue
-
-        if not existing_to_delete:
-            if ledger_out:
-                try:
-                    append_ledger_entry(
-                        ledger_out,
-                        _ledger_entry(
-                            mode="rollback",
-                            batch_id=batch_id,
-                            entry_seq=int(meta.get("entry_seq") or 0),
-                            provider=str(meta.get("provider") or ""),
-                            session_id_hash=sid,
-                            status="resolved_by_rollback",
-                            manifest_sha256=manifest_sha256,
-                            db_fingerprint=store_fp,
-                            dry_run=False,
-                            event="rollback_session_summary",
-                        ),
-                    )
-                except LedgerWriteError:
-                    stopped_reason = "ledger_append_failed"
-                    break
-            sessions_already_rolled_back += 1
-            sessions_rolled_back += 1
-            durations_ms.append((monotonic_fn() - session_start) * 1000.0)
-            continue
-
-        if ledger_out:
-            try:
-                append_ledger_entry(
-                    ledger_out,
-                    _ledger_entry(
-                        mode="rollback",
-                        batch_id=batch_id,
-                        entry_seq=int(meta.get("entry_seq") or 0),
-                        provider=str(meta.get("provider") or ""),
-                        session_id_hash=sid,
-                        status="rollback_intent",
-                        remaining_doc_ids=[d["doc_id"] for d in existing_to_delete],
-                        manifest_sha256=manifest_sha256,
-                        db_fingerprint=store_fp,
-                        dry_run=False,
-                        event="rollback_intent",
-                    ),
-                )
-            except LedgerWriteError:
-                stopped_reason = "ledger_append_failed"
-                break
-
-        deleted_ids: list[str] = []
-        failed_reason = ""
-        ledger_write_failed = False
-        for idx, doc_spec in enumerate(existing_to_delete):
-            doc_id = doc_spec["doc_id"]
-            if effective_deadline is not None and monotonic_fn() >= effective_deadline:
-                failed_reason = "rollback_blocked_timeout_exceeded"
-                stopped_reason = "timeout_seconds_exceeded"
-                break
-            cur_ident = (
-                store.get_db_identity()
-                if callable(getattr(store, "get_db_identity", None))
-                else {}
+            sessions_blocked += 1
+            blocked_reasons["rollback_blocked_rev_moved"] = (
+                blocked_reasons.get("rollback_blocked_rev_moved", 0) + 1
             )
-            cur_seq = str(cur_ident.get("update_seq") or "")
-            if expected_seq and cur_seq != expected_seq:
-                failed_reason = "rollback_blocked_concurrent_db_mutation"
-                break
-            if _downstream_references_exist(store=store, session_id_hash=sid):
-                failed_reason = "rollback_blocked_downstream_ref"
-                break
-            rate_limiter.acquire()
-            if effective_deadline is not None and monotonic_fn() >= effective_deadline:
-                failed_reason = "rollback_blocked_timeout_exceeded"
-                stopped_reason = "timeout_seconds_exceeded"
-                break
-            try:
-                deleted = store.delete_if_revision(
-                    doc_id,
-                    expected_rev=doc_spec["created_rev"],
-                    require_no_downstream_refs=True,
-                )
-            except CouchDBError as exc:
-                if exc.status_code is not None and exc.status_code >= 500:
-                    http_5xx += 1
-                failed_reason = (
-                    f"rollback_blocked_couchdb_http_{exc.status_code}"
-                    if exc.status_code
-                    else "rollback_blocked_CouchDBError"
-                )
-                break
-            except SourceStoreConflict as exc:
-                msg = str(exc).lower()
-                if "downstream reference" in msg or "active source revision" in msg:
-                    failed_reason = "rollback_blocked_downstream_ref"
-                elif "conditional delete revision" in msg or "immutable" in msg or "revision" in msg:
-                    failed_reason = "rollback_blocked_rev_moved"
-                else:
-                    failed_reason = "rollback_blocked_SourceStoreConflict"
-                break
-            except Exception as exc:  # noqa: BLE001 - fail-closed on delete race
-                failed_reason = f"rollback_blocked_{type(exc).__name__}"
-                break
-
-            post_ident = (
-                store.get_db_identity()
-                if callable(getattr(store, "get_db_identity", None))
-                else {}
-            )
-            expected_seq = str(post_ident.get("update_seq") or "")
-            if deleted:
-                deleted_ids.append(doc_id)
-                docs_deleted += 1
-                if ledger_out:
-                    try:
-                        append_ledger_entry(
-                            ledger_out,
-                            _ledger_entry(
-                                mode="rollback",
-                                batch_id=batch_id,
-                                entry_seq=int(meta.get("entry_seq") or 0),
-                                provider=str(meta.get("provider") or ""),
-                                session_id_hash=sid,
-                                status="rollback_doc_deleted",
-                                doc_id=doc_id,
-                                doc_type=doc_spec["doc_type"],
-                                rev=doc_spec["created_rev"],
-                                manifest_sha256=manifest_sha256,
-                                db_fingerprint=store_fp,
-                                dry_run=False,
-                                event="rollback_doc_deleted",
-                            ),
-                        )
-                    except LedgerWriteError:
-                        ledger_write_failed = True
-                        stopped_reason = "ledger_append_failed"
-                        break
-
-        durations_ms.append((monotonic_fn() - session_start) * 1000.0)
-        if ledger_write_failed:
-            break
-        if failed_reason:
-            remaining_ids = [
-                d["doc_id"] for d in existing_to_delete if d["doc_id"] not in set(deleted_ids)
-            ]
-            try:
-                _record_block(sid, failed_reason, deleted_ids, remaining_ids, meta)
-            except LedgerWriteError:
-                stopped_reason = "ledger_append_failed"
-                break
-            if stopped_reason == "timeout_seconds_exceeded":
-                break
-            abort = _should_abort_rollback()
-            if abort:
-                stopped_reason = abort
-                break
             continue
 
-        if ledger_out:
-            try:
-                append_ledger_entry(
-                    ledger_out,
-                    _ledger_entry(
-                        mode="rollback",
-                        batch_id=batch_id,
-                        entry_seq=int(meta.get("entry_seq") or 0),
-                        provider=str(meta.get("provider") or ""),
-                        session_id_hash=sid,
-                        status="resolved_by_rollback",
-                        deleted_doc_ids=deleted_ids,
-                        manifest_sha256=manifest_sha256,
-                        db_fingerprint=store_fp,
-                        dry_run=False,
-                        event="rollback_session_summary",
-                    ),
-                )
-            except LedgerWriteError:
-                stopped_reason = "ledger_append_failed"
-                break
-        sessions_rolled_back += 1
+        would_delete_docs += len(existing_to_delete)
+        planned_doc_ids.extend(doc_spec["doc_id"] for doc_spec in existing_to_delete)
 
     return {
         "schema_version": "transcript_migration_rollback.v1",
-        "status": "ok" if sessions_blocked == 0 and not stopped_reason else "error",
-        "stopped_reason": stopped_reason,
-        "dry_run": dry_run,
-        "mutation_performed": bool(docs_deleted) and not dry_run,
+        "status": "ok" if sessions_blocked == 0 else "error",
+        "stopped_reason": "",
+        "dry_run": True,
+        "mutation_performed": False,
+        "ledger_sha256": snapshot.sha256,
+        "ledger_byte_size": snapshot.byte_size,
+        "ledger_target_sessions": len(target_sids),
+        "ledger_target_docs": total_target_docs,
         "sessions_inspected": sessions_inspected,
-        "sessions_rolled_back": sessions_rolled_back,
-        "sessions_already_rolled_back": sessions_already_rolled_back,
+        "sessions_rolled_back": 0,
+        "sessions_already_rolled_back": 0,
         "sessions_blocked": sessions_blocked,
-        "sessions_partial_rollback": sessions_partial_rollback,
-        "docs_deleted": docs_deleted,
+        "sessions_partial_rollback": 0,
+        "docs_deleted": 0,
         "docs_already_deleted": docs_already_deleted,
         "docs_already_missing": docs_already_missing,
         "would_delete_docs": would_delete_docs,
+        "planned_doc_ids": planned_doc_ids,
         "blocked_reasons": blocked_reasons,
     }
 
@@ -2728,6 +2913,7 @@ __all__ = [
     "TARGET_MANIFEST_SCHEMA_VERSION",
     "TargetManifest",
     "TargetManifestEntry",
+    "VerifiedLedgerSnapshot",
     "VerifiedManifestSource",
     "append_ledger_entry",
     "build_target_manifest_payload",
@@ -2737,10 +2923,12 @@ __all__ = [
     "load_ledger_entries",
     "load_session_id_hashes",
     "load_target_manifest",
+    "read_verified_ledger_snapshot",
     "read_verified_manifest_source",
     "resolve_manifest_source_file",
     "run_classify_targets",
     "run_manifest_migration",
+    "run_resolve_uncertain",
     "run_rollback_ledger",
     "run_validate_only",
     "select_manifest_entries",

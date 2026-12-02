@@ -389,6 +389,19 @@ class _WriteTrackingStoreProxy:
             lambda: self._base.merge_transcript_session_aggregate(incoming=incoming, **kwargs),
         )
 
+    def patch_observed_time_if_content_hash(self, *, doc_id: str, **kwargs):
+        doc_type = (
+            SourceDocType.CONVERSATION_CHUNK
+            if str(doc_id).startswith("conversation_chunk:")
+            else SourceDocType.TRANSCRIPT_SESSION
+        )
+        return self._run_write(
+            "patch_observed_time_if_content_hash",
+            str(doc_id),
+            doc_type,
+            lambda: self._base.patch_observed_time_if_content_hash(doc_id=doc_id, **kwargs),
+        )
+
 
 def import_historical_source(
     *,
@@ -524,6 +537,26 @@ def import_historical_source(
     )
     active_predecessor: ResolvedSourceRevision | None = None
     current_stage = ""
+
+    def _partial_aborted_result(notes: tuple[str, ...]) -> ImportResult:
+        return ImportResult(
+            provider=provider,
+            status=ImportStatus.PARTIAL_WRITE_ABORTED,
+            session_id_hash=session_id_hash,
+            project=resolution.project,
+            project_source=resolution.source,
+            project_ambiguous=resolution.ambiguous,
+            index_project_mismatch=resolution.index_mismatch,
+            notes=notes,
+            write_started=True,
+            failed_stage=current_stage,
+            written_revisions=tuple(tracked_store.written_revisions),
+            written_records=tuple(tracked_store.written_records),
+            attempted_doc_ids=tuple(tracked_store.attempted_doc_ids),
+            source_hash=resolved_plan.source_hash,
+            source_locator_hash=source_locator_hash,
+            expected_chunk_doc_ids=resolved_plan.expected_chunk_doc_ids,
+        )
     try:
         for document in source_documents:
             doc_type = str(document.get("doc_type") or "")
@@ -608,27 +641,12 @@ def import_historical_source(
     except (SourceStoreConflict, SourceRevisionResolutionError) as exc:
         if strict_put_if_absent and isinstance(exc, SourceStoreConflict):
             if tracked_store.write_confirmed:
-                return ImportResult(
-                    provider=provider,
-                    status=ImportStatus.PARTIAL_WRITE_ABORTED,
-                    session_id_hash=session_id_hash,
-                    project=resolution.project,
-                    project_source=resolution.source,
-                    project_ambiguous=resolution.ambiguous,
-                    index_project_mismatch=resolution.index_mismatch,
-                    notes=(
+                return _partial_aborted_result(
+                    (
                         "source_write_started_before_conflict",
                         "existing_source_document_preserved",
                         "partial_state_requires_classification_or_rollback",
-                    ),
-                    write_started=True,
-                    failed_stage=current_stage,
-                    written_revisions=tuple(tracked_store.written_revisions),
-                    written_records=tuple(tracked_store.written_records),
-                    attempted_doc_ids=tuple(tracked_store.attempted_doc_ids),
-                    source_hash=resolved_plan.source_hash,
-                    source_locator_hash=source_locator_hash,
-                    expected_chunk_doc_ids=resolved_plan.expected_chunk_doc_ids,
+                    )
                 )
             return ImportResult(
                 provider=provider,
@@ -712,30 +730,24 @@ def import_historical_source(
         if getattr(exc, "_abort_propagate", False):
             raise
         if (strict_put_if_absent or track_write_outcomes):
+            if getattr(exc, "_budget_exceeded", False):
+                if not tracked_store.write_confirmed:
+                    raise
+                return _partial_aborted_result(
+                    (
+                        "max_docs_budget_exceeded_after_write",
+                        "partial_state_requires_classification_or_rollback",
+                    )
+                )
             if getattr(exc, "_deadline_exceeded", False):
                 if not tracked_store.write_attempted:
                     raise
                 if tracked_store.write_confirmed:
-                    return ImportResult(
-                        provider=provider,
-                        status=ImportStatus.PARTIAL_WRITE_ABORTED,
-                        session_id_hash=session_id_hash,
-                        project=resolution.project,
-                        project_source=resolution.source,
-                        project_ambiguous=resolution.ambiguous,
-                        index_project_mismatch=resolution.index_mismatch,
-                        notes=(
+                    return _partial_aborted_result(
+                        (
                             "deadline_exceeded_after_write",
                             "partial_state_requires_classification_or_rollback",
-                        ),
-                        write_started=True,
-                        failed_stage=current_stage,
-                        written_revisions=tuple(tracked_store.written_revisions),
-                        written_records=tuple(tracked_store.written_records),
-                        attempted_doc_ids=tuple(tracked_store.attempted_doc_ids),
-                        source_hash=resolved_plan.source_hash,
-                        source_locator_hash=source_locator_hash,
-                        expected_chunk_doc_ids=resolved_plan.expected_chunk_doc_ids,
+                        )
                     )
             if tracked_store.write_attempted:
                 status_code = getattr(exc, "status_code", None)

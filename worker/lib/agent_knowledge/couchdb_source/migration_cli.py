@@ -27,6 +27,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import sys
 from collections.abc import Iterator, Sequence
@@ -36,12 +37,13 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from .backfill_control import (
-    compute_file_sha256,
     inspect_rollback_ledger_counts,
     load_session_id_hashes,
     load_target_manifest,
+    read_verified_ledger_snapshot,
     run_classify_targets,
     run_manifest_migration,
+    run_resolve_uncertain,
     run_rollback_ledger,
     run_validate_only,
     select_manifest_entries,
@@ -1090,8 +1092,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-conflicts", type=int, default=None, help="Maximum conflicts before stopping")
     parser.add_argument("--ledger-out", default="", help="Path to append 0600 JSONL execution ledger")
     parser.add_argument("--classify-targets", action="store_true", help="Read-only CouchDB pre-classification for --target-manifest")
-    parser.add_argument("--rollback-ledger", default="", help="Conditionally roll back created_docs in ledger using CAS _rev checks")
-    parser.add_argument("--max-writes-per-sec", type=float, default=None, help="Write-rate cap across sequential sessions")
+    parser.add_argument(
+        "--rollback-ledger",
+        default="",
+        help=(
+            "Dry-run verification and planning for ledger rollback (requires --dry-run in PR1; "
+            "live deletion is disabled and deferred to a separate maintenance PR/runbook)"
+        ),
+    )
+    parser.add_argument(
+        "--resolve-uncertain",
+        action="store_true",
+        help="Read-only DB check resolving dangling write_intent/uncertain ledger entries locally",
+    )
+    parser.add_argument("--max-writes-per-sec", type=float, default=None, help="Write-rate cap (> 0) across sequential writes")
     parser.add_argument("--inter-session-delay-ms", type=int, default=None, help="Fixed sleep delay (ms) between sessions")
     parser.add_argument("--max-chunks-per-batch", type=int, default=None, help="Stop cleanly before exceeding chunk count budget")
     parser.add_argument("--request-timeout-sec", type=float, default=30.0, help="HTTP timeout per CouchDB request in seconds")
@@ -1175,6 +1189,7 @@ def main(argv: list[str] | None = None) -> int:
             or args.validate_only
             or args.classify_targets
             or args.rollback_ledger
+            or args.resolve_uncertain
             or args.session_list
             or args.session_id_hash
             or args.resume_from_ledger
@@ -1253,6 +1268,122 @@ def main(argv: list[str] | None = None) -> int:
     roots = default_source_roots()
     roots.update(roots_override)
 
+    if (
+        (args.max_errors is not None and args.max_errors < 0)
+        or (args.max_conflicts is not None and args.max_conflicts < 0)
+    ):
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": "invalid_threshold",
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
+    if args.stop_on_error and args.max_errors is not None and args.max_errors > 1:
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": "conflicting_error_stop_flags",
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
+    if args.max_writes_per_sec is not None and (
+        not math.isfinite(args.max_writes_per_sec) or args.max_writes_per_sec <= 0
+    ):
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": "invalid_max_writes_per_sec",
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
+    if args.inter_session_delay_ms is not None and args.inter_session_delay_ms < 0:
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": "invalid_inter_session_delay_ms",
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
+
+    if args.resolve_uncertain:
+        if (
+            args.target_manifest
+            or args.rollback_ledger
+            or args.tool_evidence
+            or args.reconcile_coverage
+            or args.classify_targets
+            or args.validate_only
+        ):
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "conflicting_mode_flags",
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        if not args.ledger_out:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "ledger_out_required",
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        try:
+            store = (
+                InMemoryCouchDBSourceStore()
+                if args.dry_run
+                else build_store_from_env(
+                    ensure_db=False,
+                    request_timeout_seconds=args.request_timeout_sec,
+                )
+            )
+        except ValueError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "store_configuration_invalid",
+                "reason": str(exc),
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        source_ledger = args.resume_from_ledger or args.ledger_out
+        try:
+            report = run_resolve_uncertain(
+                store=store,
+                ledger_path=source_ledger,
+                ledger_out=args.ledger_out,
+                batch_id=args.batch_id,
+                dry_run=args.dry_run,
+            )
+        except ValueError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": str(exc).split(":", 1)[0].strip() or "resolve_uncertain_failed",
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] == "ok" else 1
+
     if args.validate_only:
         try:
             report = run_validate_only(
@@ -1324,67 +1455,45 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, sort_keys=True))
         return 0 if report["status"] == "ok" else 1
 
-    if (
-        (args.max_errors is not None and args.max_errors < 0)
-        or (args.max_conflicts is not None and args.max_conflicts < 0)
-    ):
-        print(json.dumps({
-            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
-            "status": "error",
-            "error_class": "invalid_threshold",
-            "dry_run": bool(args.dry_run),
-            "mutation_performed": False,
-            "network_used": False,
-        }, sort_keys=True))
-        return 2
-    if args.stop_on_error and args.max_errors is not None and args.max_errors > 1:
-        print(json.dumps({
-            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
-            "status": "error",
-            "error_class": "conflicting_error_stop_flags",
-            "dry_run": bool(args.dry_run),
-            "mutation_performed": False,
-            "network_used": False,
-        }, sort_keys=True))
-        return 2
-
     if args.rollback_ledger:
         rollback_path = Path(args.rollback_ledger)
-        rb_approval_payload: dict = {}
-        rollback_batch_id = args.batch_id or "rollback"
         if not args.dry_run:
-            if not args.ledger_out:
-                print(json.dumps({
-                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
-                    "status": "error",
-                    "error_class": "ledger_out_required_for_live",
-                    "dry_run": False,
-                    "mutation_performed": False,
-                    "network_used": False,
-                }, sort_keys=True))
-                return 2
-            try:
-                ledger_sha256 = compute_file_sha256(rollback_path)
-                rb_counts = inspect_rollback_ledger_counts(rollback_path)
-            except (OSError, ValueError) as exc:
-                print(json.dumps({
-                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
-                    "status": "error",
-                    "error_class": (
-                        "rollback_ledger_unreadable"
-                        if isinstance(exc, OSError)
-                        else str(exc) or "rollback_ledger_invalid"
-                    ),
-                    "dry_run": False,
-                    "mutation_performed": False,
-                    "network_used": False,
-                }, sort_keys=True))
-                return 2
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "rollback_live_disabled_in_pr1",
+                "dry_run": False,
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+
+        try:
+            ledger_snapshot = read_verified_ledger_snapshot(rollback_path)
+            rb_counts = inspect_rollback_ledger_counts(ledger_snapshot)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": (
+                    "rollback_ledger_unreadable"
+                    if isinstance(exc, OSError)
+                    else str(exc) or "rollback_ledger_invalid"
+                ),
+                "dry_run": True,
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+
+        rb_approval_payload: dict | None = None
+        if args.approval:
+            rollback_batch_id = args.batch_id or "rollback"
             approval_err, rb_approval_payload = _live_v2_approval_error(
                 args.approval,
                 operation=MIGRATION_ROLLBACK_OPERATION,
                 effective_argv=effective_argv,
-                target_manifest_sha256=ledger_sha256,
+                target_manifest_sha256=ledger_snapshot.sha256,
                 batch_id=rollback_batch_id,
                 requested_sessions=rb_counts["sessions"],
                 requested_max_docs=rb_counts["docs"],
@@ -1393,49 +1502,23 @@ def main(argv: list[str] | None = None) -> int:
             if approval_err is not None:
                 print(json.dumps(approval_err, sort_keys=True))
                 return 1
-            store = build_store_from_env(
-                ensure_db=False,
-                request_timeout_seconds=args.request_timeout_sec,
-            )
-            db_identity = store.get_db_identity()
-            approval_err, rb_approval_payload = _live_v2_approval_error(
-                args.approval,
-                operation=MIGRATION_ROLLBACK_OPERATION,
-                effective_argv=effective_argv,
-                target_manifest_sha256=ledger_sha256,
-                batch_id=rollback_batch_id,
-                couchdb_instance_start_time=str(db_identity.get("instance_start_time") or ""),
-                requested_sessions=rb_counts["sessions"],
-                requested_max_docs=rb_counts["docs"],
-                requested_writes_per_sec=args.max_writes_per_sec,
-            )
-            if approval_err is not None:
-                print(json.dumps(approval_err, sort_keys=True))
-                return 1
-        else:
-            store = InMemoryCouchDBSourceStore()
+
         rb_limits = (rb_approval_payload or {}).get("limits") or {}
-        rb_effective_rate = _effective_write_rate(args.max_writes_per_sec, rb_limits)
         try:
             report = run_rollback_ledger(
-                store=store,
-                ledger_path=rollback_path,
-                dry_run=args.dry_run,
-                ledger_out=args.ledger_out or None,
-                batch_id=rollback_batch_id,
-                concurrent_writer_control=(rb_approval_payload or {}).get("concurrent_writer_control"),
+                store=InMemoryCouchDBSourceStore(),
+                ledger_snapshot=ledger_snapshot,
+                expected_ledger_sha256=ledger_snapshot.sha256,
+                dry_run=True,
                 max_sessions=rb_limits.get("max_sessions"),
                 max_docs=rb_limits.get("max_docs"),
-                max_writes_per_sec=rb_effective_rate,
-                timeout_seconds=(rb_approval_payload or {}).get("timeout_seconds"),
-                abort_thresholds=(rb_approval_payload or {}).get("abort_thresholds"),
             )
         except ValueError as exc:
             print(json.dumps({
                 "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                 "status": "error",
                 "error_class": str(exc),
-                "dry_run": bool(args.dry_run),
+                "dry_run": True,
                 "mutation_performed": False,
                 "network_used": False,
             }, sort_keys=True))
@@ -1701,13 +1784,22 @@ def _effective_write_rate(
     limits: dict | None,
 ) -> float | None:
     approved_rate = (limits or {}).get("max_writes_per_sec")
-    if cli_rate is not None and approved_rate is not None:
-        return min(cli_rate, float(approved_rate))
+    approved_val = (
+        float(approved_rate)
+        if approved_rate is not None
+        and not isinstance(approved_rate, bool)
+        and isinstance(approved_rate, (int, float))
+        and math.isfinite(float(approved_rate))
+        and float(approved_rate) > 0
+        else None
+    )
     if cli_rate is not None:
-        return cli_rate
-    if approved_rate is not None:
-        return float(approved_rate)
-    return None
+        if not math.isfinite(cli_rate) or cli_rate <= 0:
+            raise ValueError("invalid_max_writes_per_sec")
+        if approved_val is not None:
+            return min(float(cli_rate), approved_val)
+        return float(cli_rate)
+    return approved_val
 
 
 def _live_v2_approval_error(
