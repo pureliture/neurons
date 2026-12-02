@@ -68,6 +68,7 @@ from .source_store import (
     StoredRevision,
     _classify_document_idempotency,
     _document_envelope_fingerprint,
+    _downstream_references_exist,
     _is_immutable_source_document,
     _is_revision_scoped_source_copy,
     _require_active_source_revision_allows_delete,
@@ -1501,7 +1502,13 @@ class CouchDBHttpSourceStore:
             return False
         raise CouchDBError(f"DELETE {doc_id} failed: HTTP {status}", status_code=status)
 
-    def delete_if_revision(self, doc_id: str, *, expected_rev: str) -> bool:
+    def delete_if_revision(
+        self,
+        doc_id: str,
+        *,
+        expected_rev: str,
+        require_no_downstream_refs: bool = False,
+    ) -> bool:
         """Conditionally delete only when current ``_rev`` equals ``expected_rev``."""
 
         if not isinstance(expected_rev, str) or not expected_rev:
@@ -1511,6 +1518,10 @@ class CouchDBHttpSourceStore:
             return False
         if str(existing.get("_rev") or "") != expected_rev:
             raise SourceStoreConflict("conditional delete revision changed")
+        if require_no_downstream_refs:
+            sid = str(existing.get("session_id_hash") or "")
+            if sid and _downstream_references_exist(store=self, session_id_hash=sid):
+                raise SourceStoreConflict("conditional delete blocked by downstream reference")
         _require_active_source_revision_allows_delete(store=self, document=existing)
         status, _ = self._request(
             "DELETE", f"{self._doc_path(doc_id)}?rev={quote(expected_rev, safe='')}"

@@ -324,6 +324,8 @@ def validate_transcript_migration_approval(
     watch_policy = writer_control.get("watch_policy")
     if watch_policy not in _ALLOWED_WATCH_POLICIES:
         raise ApprovalError("concurrent_writer_control.watch_policy is invalid")
+    if operation == "transcript_migration_rollback" and watch_policy != "paused":
+        raise ApprovalError("rollback requires concurrent_writer_control.watch_policy == 'paused'")
     if writer_control.get("ingress_overlap_checked") is not True:
         raise ApprovalError("concurrent_writer_control.ingress_overlap_checked must be true")
 

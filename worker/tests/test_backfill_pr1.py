@@ -28,6 +28,10 @@ from agent_knowledge.couchdb_source.historical_import import (
     import_historical_source,
     plan_historical_source,
 )
+from agent_knowledge.couchdb_source.source_revision import (
+    SourceRevisionResolutionError,
+    activate_source_revision,
+)
 from agent_knowledge.couchdb_source.source_store import (
     CouchDBSourceStore,
     InMemoryCouchDBSourceStore,
@@ -300,7 +304,10 @@ def _write_v2_approval(
     expires_delta_sec: int = 3600,
     code_ref: str = "PR1-local-test",
     max_leak_blocked: int = 0,
+    max_errors_threshold: int = 0,
+    timeout_seconds: int = 60,
     concurrent_ack: bool = True,
+    watch_policy: str = "paused",
 ) -> Path:
     expires = (datetime.now(timezone.utc) + timedelta(seconds=expires_delta_sec)).isoformat()
     payload = {
@@ -308,7 +315,7 @@ def _write_v2_approval(
         "operation": operation,
         "operator_approval": {"approved": True, "operator": "atlas-test"},
         "redaction_required": True,
-        "timeout_seconds": 60,
+        "timeout_seconds": timeout_seconds,
         "expires_at_utc": expires,
         "code_change_approval_ref": code_ref,
         "command": {"argv": argv},
@@ -326,7 +333,7 @@ def _write_v2_approval(
             "concurrency": concurrency,
         },
         "abort_thresholds": {
-            "max_errors": 0,
+            "max_errors": max_errors_threshold,
             "max_conflicts": 0,
             "max_leak_blocked": max_leak_blocked,
             "max_http_5xx": 1,
@@ -334,7 +341,7 @@ def _write_v2_approval(
         },
         "concurrent_writer_control": {
             "acknowledged": concurrent_ack,
-            "watch_policy": "paused",
+            "watch_policy": watch_policy,
             "ingress_overlap_checked": True,
         },
     }
@@ -643,12 +650,11 @@ def test_gemini_json_deterministic_across_hash_seeds_and_no_disk_writes(tmp_path
         "import json; "
         "from pathlib import Path; "
         "from agent_knowledge.couchdb_source.migration_cli import build_source_locator, convert_gemini_json_to_fixture; "
-        "from agent_knowledge.couchdb_source.document_model import sha256_hash; "
         f"p = Path({str(gem_file)!r}); "
         f"rt = Path({str(runtime_dir)!r}); "
         "loc = build_source_locator('gemini', p); "
         "out = convert_gemini_json_to_fixture(p, rt); "
-        "print(json.dumps({'name': out.name, 'loc': sha256_hash(loc.canonical_source_path)}))"
+        "print(json.dumps({'name': out.name, 'loc': loc.source_locator_hash, 'sp': loc.source_path, 'csp': loc.canonical_source_path}))"
     )
     env1 = {**os.environ, "PYTHONHASHSEED": "101"}
     env2 = {**os.environ, "PYTHONHASHSEED": "909"}
@@ -659,8 +665,43 @@ def test_gemini_json_deterministic_across_hash_seeds_and_no_disk_writes(tmp_path
         subprocess.check_output([sys.executable, "-c", script], env=env2, text=True)
     )
     assert res1 == res2
+    assert res1["sp"] == "" and res1["csp"] == ""
+    assert res1["loc"] == dm.build_source_locator_hash(str(gem_file))
     assert "synth-secret-session-tag-01" not in res1["name"]
     assert res1["name"].startswith("gemini-") and res1["name"].endswith(".json")
+    out_file = runtime_dir / res1["name"]
+    assert stat.S_IMODE(runtime_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(out_file.stat().st_mode) == 0o600
+
+    # temporary_gemini_fixture cleans up on exit and on exception
+    temp_rt = tmp_path / "temp_rt"
+    with cli.temporary_gemini_fixture(gem_file, temp_rt) as temp_path:
+        assert temp_path.exists() and stat.S_IMODE(temp_path.stat().st_mode) == 0o600
+    assert list(temp_rt.iterdir()) == []
+    with pytest.raises(RuntimeError):
+        with cli.temporary_gemini_fixture(gem_file, temp_rt) as temp_path:
+            assert temp_path.exists()
+            raise RuntimeError("boom")
+    assert list(temp_rt.iterdir()) == []
+
+    # run_tool_evidence uses transient fixture and leaves runtime_dir empty
+    ev_store = InMemoryCouchDBSourceStore()
+    cli.run_migration(
+        store=ev_store,
+        providers=["gemini"],
+        roots={"gemini": gem_root},
+        runtime_dir=tmp_path / "seed_rt",
+        dry_run=True,
+    )
+    ev_rt = tmp_path / "ev_rt"
+    ev_report = cli.run_tool_evidence(
+        store=ev_store,
+        roots={"gemini": gem_root},
+        providers=["gemini"],
+        runtime_dir=ev_rt,
+    )
+    assert ev_report["errors"] == 0
+    assert list(ev_rt.iterdir()) == []
 
     # Verify Q3 seam: missing sessionId allowed iff allow_stem_fallback=True
     no_sid = tmp_path / "stem_dir" / "stem-only.json"
@@ -782,7 +823,10 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
     assert dry_res["mutation_performed"] is False
     assert dry_base_store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
     dry_rows = bc.load_ledger_entries(dry_ledger)
-    assert len(dry_rows) == 3 and all(r["status"] == "dry_run_validated" for r in dry_rows)
+    dry_summaries = [r for r in dry_rows if r.get("event") == "session_summary"]
+    assert len(dry_summaries) == 3 and all(r["status"] == "dry_run_validated" for r in dry_summaries)
+    assert any(r.get("event") == "write_intent" for r in dry_rows)
+    assert any(r.get("event") == "write_confirmed" for r in dry_rows)
     selected_after_dry, meta_after_dry = bc.select_manifest_entries(
         manifest, resume_ledger_path=dry_ledger
     )
@@ -825,6 +869,8 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
             "schema_version": bc.LEDGER_SCHEMA_VERSION,
             "mode": "migration",
             "batch_id": "b-bad",
+            "manifest_sha256": manifest.manifest_sha256,
+            "db_fingerprint": bc._db_fingerprint_from_store(store),
             "entry_seq": 1,
             "provider": "codex",
             "session_id_hash": entries[0]["session_id_hash"],
@@ -841,8 +887,10 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
         store=tamper_store,
         manifest=manifest,
         roots=roots,
+        batch_id="tamper-1",
         session_allowlist=[entries[2]["session_id_hash"]],
         strict_put_if_absent=True,
+        ledger_out=tmp_path / "tamper-ledger.jsonl",
     )
     assert tamper_res["status"] == "error"
     assert tamper_res["stopped_reason"] == "error_threshold_reached"
@@ -864,7 +912,8 @@ def test_rate_limit_chunk_budget_and_abort_thresholds(tmp_path):
         now[0] += secs
 
     store = InMemoryCouchDBSourceStore()
-    # 3 chunks/session? Each codex fixture has 1 chunk; max_chunks_per_batch=2 stops before 3rd session
+    budget_ledger = tmp_path / "budget-ledger.jsonl"
+    # max_chunks_per_batch=2 stops before 3rd session
     res = bc.run_manifest_migration(
         store=store,
         manifest=manifest,
@@ -874,12 +923,13 @@ def test_rate_limit_chunk_budget_and_abort_thresholds(tmp_path):
         inter_session_delay_ms=25,
         max_writes_per_sec=10.0,
         strict_put_if_absent=True,
+        ledger_out=budget_ledger,
         sleep_fn=fake_sleep,
         monotonic_fn=fake_monotonic,
     )
     assert res["imported"] == 2
     assert res["stopped_reason"] == "max_chunks_per_batch_reached"
-    assert len(sleeps) >= 1 and min(sleeps) >= 0.025
+    assert len(sleeps) >= 1 and any(s >= 0.025 for s in sleeps)
 
     # Abort on conflict threshold when target already exists in strict mode
     conflict_res = bc.run_manifest_migration(
@@ -890,6 +940,7 @@ def test_rate_limit_chunk_budget_and_abort_thresholds(tmp_path):
         strict_put_if_absent=True,
         stop_on_error=False,
         max_conflicts=1,
+        ledger_out=tmp_path / "conflict-ledger.jsonl",
     )
     assert conflict_res["status"] == "error"
     assert conflict_res["conflicts"] == 1
@@ -904,6 +955,7 @@ def test_rate_limit_chunk_budget_and_abort_thresholds(tmp_path):
         strict_put_if_absent=True,
         stop_on_error=False,
         abort_thresholds={"max_errors": 0, "max_conflicts": 0},
+        ledger_out=tmp_path / "zero-tol-ledger.jsonl",
     )
     assert zero_tol_res["status"] == "error"
     assert zero_tol_res["conflicts"] == 1
@@ -990,12 +1042,26 @@ def test_rollback_ledger_cas_downstream_and_dry_run(tmp_path):
         strict_put_if_absent=True,
         ledger_out=ledger_ok,
     )
+    paused_fence = {
+        "acknowledged": True,
+        "watch_policy": "paused",
+        "ingress_overlap_checked": True,
+    }
     dry_rb = bc.run_rollback_ledger(store=store_ok, ledger_path=ledger_ok, dry_run=True)
     assert dry_rb["mutation_performed"] is False
     assert dry_rb["would_delete_docs"] == 6
     assert dry_rb["docs_deleted"] == 0
 
-    live_rb = bc.run_rollback_ledger(store=store_ok, ledger_path=ledger_ok, dry_run=False)
+    rb_ledger_ok = tmp_path / "rb-ledger-ok.jsonl"
+    live_rb = bc.run_rollback_ledger(
+        store=store_ok,
+        ledger_path=ledger_ok,
+        dry_run=False,
+        ledger_out=rb_ledger_ok,
+        batch_id="rb-live-ok",
+        concurrent_writer_control=paused_fence,
+        stability_window_ms=0,
+    )
     assert live_rb["status"] == "ok"
     assert live_rb["sessions_rolled_back"] == 2
     assert live_rb["docs_deleted"] == 6
@@ -1028,7 +1094,15 @@ def test_rollback_ledger_cas_downstream_and_dry_run(tmp_path):
         }
     )
 
-    rb_blk = bc.run_rollback_ledger(store=store_blocked, ledger_path=ledger_blocked, dry_run=False)
+    rb_blk = bc.run_rollback_ledger(
+        store=store_blocked,
+        ledger_path=ledger_blocked,
+        dry_run=False,
+        ledger_out=tmp_path / "rb-ledger-blk.jsonl",
+        batch_id="rb-live-blk",
+        concurrent_writer_control=paused_fence,
+        stability_window_ms=0,
+    )
     assert rb_blk["status"] == "error"
     assert rb_blk["sessions_blocked"] == 2
     assert rb_blk["docs_deleted"] == 0
@@ -1139,13 +1213,17 @@ def test_cli_live_v2_approval_binding_with_mocked_store(tmp_path, monkeypatch):
     )
     assert cli.main(ok_argv) == 0
     rows = bc.load_ledger_entries(ledger_path)
-    assert len(rows) == 1 and rows[0]["status"] == "imported_verified"
+    summaries = [r for r in rows if r.get("event") == "session_summary"]
+    assert len(summaries) == 1 and summaries[0]["status"] == "imported_verified"
 
-    # Rollback CLI also requires v2 approval bound to instance_start_time
+    # Rollback CLI also requires v2 approval bound to instance_start_time + ledger-out
     rb_approval = tmp_path / "rb-approval.json"
+    rb_ledger_out = tmp_path / "rb-live-ledger.jsonl"
     rb_argv = [
         "--rollback-ledger",
         str(ledger_path),
+        "--ledger-out",
+        str(rb_ledger_out),
         "--batch-id",
         "live-rb-1",
         "--approval",
@@ -1193,6 +1271,8 @@ def test_cli_live_manifest_uses_approved_rate_cap_when_cli_omits_flag(tmp_path, 
         "--batch-id",
         "rate-b1",
         "--strict-put-if-absent",
+        "--ledger-out",
+        str(tmp_path / "rate-ledger.jsonl"),
         "--approval",
         str(approval_path),
     ]
@@ -1207,3 +1287,943 @@ def test_cli_live_manifest_uses_approved_rate_cap_when_cli_omits_flag(tmp_path, 
     )
     assert cli.main(argv) == 0
     assert captured == {"max_writes_per_sec": 4.5, "max_docs": 25}
+
+
+# --- 9. Terra + OMP Security, TOCTOU, Race, Durability & Edge-Case Regressions ---
+
+
+def test_toctou_single_open_swap_and_nested_symlinks(tmp_path, monkeypatch):
+    # Case A: file replaced on disk AFTER read_verified_manifest_source completes (before import/store write)
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("toctou1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    src_file = roots["codex"] / "toctou1.jsonl"
+    orig_verify = bc._verify_expected_manifest_match
+
+    def _swap_after_verify(entry, planned):
+        _write_codex_jsonl(src_file, "toctou1", user_text="SWAPPED MALICIOUS CONTENT")
+        return orig_verify(entry, planned)
+
+    monkeypatch.setattr(bc, "_verify_expected_manifest_match", _swap_after_verify)
+    store = InMemoryCouchDBSourceStore()
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="toctou-b1",
+        strict_put_if_absent=True,
+        ledger_out=tmp_path / "toctou-ledger.jsonl",
+    )
+    assert res["imported"] == 1
+    chunks = store.find_by_session(
+        session_id_hash=entries[0]["session_id_hash"],
+        doc_type=dm.SourceDocType.CONVERSATION_CHUNK,
+    )
+    assert len(chunks) == 1
+    assert "Inspect synthetic module" in chunks[0]["body"]
+    assert "SWAPPED MALICIOUS CONTENT" not in chunks[0]["body"]
+
+    # Case B: direct symlink and nested intermediate symlink both fail closed
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "real.jsonl"
+    _write_codex_jsonl(outside_file, "sym-nested")
+
+    sym_root = tmp_path / "sym_root"
+    sym_root.mkdir()
+    (sym_root / "nested_link").symlink_to(outside_dir)
+    nested_target = sym_root / "nested_link" / "real.jsonl"
+    nested_stat = nested_target.stat()
+    nested_entry = {
+        "entry_seq": 1,
+        "provider": "codex",
+        "session_id_hash": dm.build_session_id_hash("codex", "sym-nested"),
+        "canonical_locator_hash": dm.sha256_hash("synth-sym"),
+        "source_files": [
+            {
+                "root_alias": "codex",
+                "relative_path": "nested_link/real.jsonl",
+                "format": "jsonl",
+                "compression": "none",
+                "byte_size": int(nested_stat.st_size),
+                "mtime_ns": int(nested_stat.st_mtime_ns),
+                "raw_sha256": bc.compute_file_sha256(outside_file),
+            }
+        ],
+    }
+    sym_manifest_path = tmp_path / "sym-manifest.json"
+    sym_manifest_path.write_text(
+        json.dumps(
+            bc.build_target_manifest_payload(
+                provider="codex",
+                wave="sym",
+                root_aliases=["codex"],
+                entries=[nested_entry],
+                created_at_utc="2026-06-17T00:00:00Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    sym_manifest = bc.load_target_manifest(sym_manifest_path)
+    with pytest.raises(ValueError, match="manifest_source_symlink_rejected"):
+        bc.read_verified_manifest_source(sym_manifest.entries[0], {"codex": sym_root})
+
+    # Leaf symlink
+    leaf_root = tmp_path / "leaf_root"
+    (leaf_root / "sub").mkdir(parents=True)
+    (leaf_root / "sub" / "real.jsonl").symlink_to(outside_file)
+    leaf_entry = dict(nested_entry)
+    leaf_entry["source_files"] = [{**nested_entry["source_files"][0], "relative_path": "sub/real.jsonl"}]
+    leaf_m = tmp_path / "leaf-manifest.json"
+    leaf_m.write_text(
+        json.dumps(
+            bc.build_target_manifest_payload(
+                provider="codex",
+                wave="leaf",
+                root_aliases=["codex"],
+                entries=[leaf_entry],
+                created_at_utc="2026-06-17T00:00:00Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="manifest_source_symlink_rejected"):
+        bc.read_verified_manifest_source(bc.load_target_manifest(leaf_m).entries[0], {"codex": leaf_root})
+
+
+def test_manifest_hardening_header_hash_root_alias_types_and_pre_classification(tmp_path):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("mh1",))
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    # Top-level header mutation invalidates manifest_sha256
+    tampered_header = dict(raw, wave="tampered-wave")
+    bad_h = tmp_path / "bad-header.json"
+    bad_h.write_text(json.dumps(tampered_header), encoding="utf-8")
+    with pytest.raises(ValueError, match="manifest_sha256_mismatch"):
+        bc.load_target_manifest(bad_h)
+
+    # Unknown root_alias rejected; roots missing root_alias does NOT fall back to provider
+    bad_alias_entry = json.loads(json.dumps(entries[0]))
+    bad_alias_entry["source_files"][0]["root_alias"] = "unknown_root"
+    bad_alias_p = tmp_path / "bad-alias.json"
+    bad_alias_p.write_text(
+        json.dumps(
+            bc.build_target_manifest_payload(
+                provider="codex",
+                wave="w",
+                root_aliases=["codex"],
+                entries=[bad_alias_entry],
+                created_at_utc="2026-06-17T00:00:00Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="unknown_root_alias"):
+        bc.load_target_manifest(bad_alias_p)
+
+    # Custom root_alias declared in manifest must exist in roots (no silent provider fallback)
+    alias_entry = json.loads(json.dumps(entries[0]))
+    alias_entry["source_files"][0]["root_alias"] = "codex_secondary"
+    alias_p = tmp_path / "custom-alias.json"
+    alias_p.write_text(
+        json.dumps(
+            bc.build_target_manifest_payload(
+                provider="codex",
+                wave="w",
+                root_aliases=["codex_secondary"],
+                entries=[alias_entry],
+                created_at_utc="2026-06-17T00:00:00Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    loaded_alias = bc.load_target_manifest(alias_p)
+    with pytest.raises(ValueError, match="manifest_source_root_missing"):
+        bc.read_verified_manifest_source(loaded_alias.entries[0], roots)
+
+    # Bool / non-int types in shard_order and expected_doc_families rejected
+    for bad_mutator, err_rx in (
+        (lambda e: e["source_files"][0].__setitem__("shard_order", True), "invalid_shard_order"),
+        (lambda e: e["source_files"][0].__setitem__("shard_order", "0"), "invalid_shard_order"),
+        (lambda e: e.__setitem__("expected_doc_families", {"expected_chunk_count": True}), "expected_doc_families"),
+        (lambda e: e.__setitem__("expected_doc_families", {"expected_chunk_count": "1"}), "expected_doc_families"),
+        (lambda e: e.__setitem__("pre_classification", "BOGUS"), "invalid_pre_classification"),
+    ):
+        e_copy = json.loads(json.dumps(entries[0]))
+        bad_mutator(e_copy)
+        p_bad = tmp_path / "bad-types.json"
+        p_bad.write_text(
+            json.dumps(
+                bc.build_target_manifest_payload(
+                    provider="codex",
+                    wave="w",
+                    root_aliases=["codex"],
+                    entries=[e_copy],
+                    created_at_utc="2026-06-17T00:00:00Z",
+                )
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match=err_rx):
+            bc.load_target_manifest(p_bad)
+
+    # Entry with pre_classification="CONFLICT" blocked before store write
+    conflict_entry = json.loads(json.dumps(entries[0]))
+    conflict_entry["pre_classification"] = "CONFLICT"
+    conflict_m = tmp_path / "conflict-pre.json"
+    conflict_m.write_text(
+        json.dumps(
+            bc.build_target_manifest_payload(
+                provider="codex",
+                wave="w",
+                root_aliases=["codex"],
+                entries=[conflict_entry],
+                created_at_utc="2026-06-17T00:00:00Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    res = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(),
+        manifest=bc.load_target_manifest(conflict_m),
+        roots=roots,
+        batch_id="pre-blk",
+        strict_put_if_absent=True,
+        ledger_out=tmp_path / "pre-blk.jsonl",
+    )
+    assert res["status"] == "error"
+    assert res["stopped_reason"] == "pre_classification_blocked"
+    assert res["docs_written"] == 0
+
+
+def test_rollback_fence_downstream_races_and_strict_created_only(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("rb_f1", "rb_f2"))
+    manifest = bc.load_target_manifest(manifest_path)
+    paused_fence = {"acknowledged": True, "watch_policy": "paused", "ingress_overlap_checked": True}
+
+    # Approval v2 rejects observe_bounded for rollback
+    obs_app = _write_v2_approval(
+        tmp_path / "rb-obs.json",
+        operation=cli.MIGRATION_ROLLBACK_OPERATION,
+        argv=["--rollback-ledger", "x"],
+        manifest_sha256=dm.sha256_hash("ledger"),
+        batch_id="rb1",
+        watch_policy="observe_bounded",
+    )
+    with pytest.raises(ApprovalError, match="paused"):
+        validate_transcript_migration_approval(
+            obs_app,
+            operation=cli.MIGRATION_ROLLBACK_OPERATION,
+            command_argv=["--rollback-ledger", "x"],
+            couchdb_url_fingerprint=dm.sha256_hash("http://127.0.0.1:15984"),
+            couchdb_db="transcript_source",
+            couchdb_instance_start_time="in-memory-0",
+            target_manifest_sha256=dm.sha256_hash("ledger"),
+            batch_id="rb1",
+        )
+
+    store = InMemoryCouchDBSourceStore()
+    mig_ledger = tmp_path / "mig.jsonl"
+    bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="mig-b1",
+        strict_put_if_absent=True,
+        ledger_out=mig_ledger,
+    )
+
+    # Missing fence / wrong watch_policy / missing ledger_out refuse live rollback
+    assert (
+        bc.run_rollback_ledger(
+            store=store, ledger_path=mig_ledger, dry_run=False, ledger_out=tmp_path / "x.jsonl"
+        )["error_class"]
+        == "rollback_fence_required"
+    )
+    assert (
+        bc.run_rollback_ledger(
+            store=store,
+            ledger_path=mig_ledger,
+            dry_run=False,
+            ledger_out=tmp_path / "x.jsonl",
+            concurrent_writer_control={**paused_fence, "watch_policy": "observe_bounded"},
+        )["error_class"]
+        == "rollback_fence_concurrent_writers_not_paused"
+    )
+    assert (
+        bc.run_rollback_ledger(
+            store=store,
+            ledger_path=mig_ledger,
+            dry_run=False,
+            concurrent_writer_control=paused_fence,
+        )["error_class"]
+        == "rollback_ledger_out_required_for_live"
+    )
+
+    # Unstable update_seq during stability window aborts without deletes
+    seq_calls = [0]
+    orig_ident = store.get_db_identity
+
+    def _unstable_ident():
+        seq_calls[0] += 1
+        d = dict(orig_ident())
+        d["update_seq"] = str(10 + seq_calls[0])
+        return d
+
+    monkeypatch.setattr(store, "get_db_identity", _unstable_ident)
+    unstable_res = bc.run_rollback_ledger(
+        store=store,
+        ledger_path=mig_ledger,
+        dry_run=False,
+        ledger_out=tmp_path / "unstable.jsonl",
+        concurrent_writer_control=paused_fence,
+        stability_window_ms=0,
+    )
+    assert unstable_res["stopped_reason"] == "rollback_fence_update_seq_unstable"
+    assert unstable_res["docs_deleted"] == 0
+    monkeypatch.undo()
+
+    # Rollback max_sessions / max_docs budget enforced upfront
+    over_sess = bc.run_rollback_ledger(
+        store=store,
+        ledger_path=mig_ledger,
+        dry_run=False,
+        ledger_out=tmp_path / "over-s.jsonl",
+        concurrent_writer_control=paused_fence,
+        max_sessions=1,
+        stability_window_ms=0,
+    )
+    assert over_sess["stopped_reason"] == "rollback_max_sessions_exceeded"
+    over_docs = bc.run_rollback_ledger(
+        store=store,
+        ledger_path=mig_ledger,
+        dry_run=False,
+        ledger_out=tmp_path / "over-d.jsonl",
+        concurrent_writer_control=paused_fence,
+        max_docs=2,
+        stability_window_ms=0,
+    )
+    assert over_docs["stopped_reason"] == "rollback_max_docs_exceeded"
+
+    # Simulated race: downstream reference created AFTER initial check right before delete_if_revision
+    sid1 = entries[0]["session_id_hash"]
+    for ref_kind, doc_factory in (
+        (
+            "active_pointer",
+            lambda s: {
+                "_id": dm.active_source_revision_pointer_doc_id(s),
+                "doc_type": dm.SourceDocType.ACTIVE_SOURCE_REVISION,
+                "session_id_hash": s,
+                "active_revision_id": "rev-race",
+            },
+        ),
+        (
+            "projection",
+            lambda s: {
+                "_id": dm.projection_state_doc_id(s),
+                "doc_type": dm.SourceDocType.PROJECTION_STATE,
+                "session_id_hash": s,
+            },
+        ),
+        (
+            "retention",
+            lambda s: {
+                "_id": dm.retention_manifest_doc_id(s),
+                "doc_type": dm.SourceDocType.RETENTION_MANIFEST,
+                "session_id_hash": s,
+            },
+        ),
+        (
+            "tool_evidence",
+            lambda s: {
+                "_id": f"tool_evidence_bundle:{s}:0",
+                "doc_type": dm.SourceDocType.TOOL_EVIDENCE_BUNDLE,
+                "session_id_hash": s,
+                "content_hash": dm.sha256_hash("ev"),
+            },
+        ),
+    ):
+        race_store = InMemoryCouchDBSourceStore()
+        race_ledger = tmp_path / f"race-{ref_kind}.jsonl"
+        one_m_path, one_roots, one_entries = _build_codex_manifest(tmp_path / f"dir_{ref_kind}", ("rc1",))
+        one_m = bc.load_target_manifest(one_m_path)
+        one_sid = one_entries[0]["session_id_hash"]
+        bc.run_manifest_migration(
+            store=race_store,
+            manifest=one_m,
+            roots=one_roots,
+            batch_id="race-mig",
+            strict_put_if_absent=True,
+            ledger_out=race_ledger,
+        )
+        race_doc = doc_factory(one_sid)
+        orig_del = race_store.delete_if_revision
+
+        def _inject_then_delete(doc_id, *, expected_rev, require_no_downstream_refs=False, _s=race_store, _d=race_doc, _orig=orig_del):
+            if _d["_id"] not in _s._docs:
+                _s._docs[_d["_id"]] = dict(_d, _rev="1-race")
+            return _orig(doc_id, expected_rev=expected_rev, require_no_downstream_refs=require_no_downstream_refs)
+
+        monkeypatch.setattr(race_store, "delete_if_revision", _inject_then_delete)
+        race_rb_out = tmp_path / f"race-rb-{ref_kind}.jsonl"
+        race_res = bc.run_rollback_ledger(
+            store=race_store,
+            ledger_path=race_ledger,
+            dry_run=False,
+            ledger_out=race_rb_out,
+            concurrent_writer_control=paused_fence,
+            stability_window_ms=0,
+        )
+        monkeypatch.undo()
+        assert race_res["docs_deleted"] == 0
+        assert race_res["blocked_reasons"] == {"rollback_blocked_downstream_ref": 1}
+
+    # Updated doc (non-strict overwrite) cannot be rolled back; live CLI requires --strict-put-if-absent
+    no_strict_exit = cli.main(
+        [
+            "--target-manifest",
+            str(manifest_path),
+            "--source-root",
+            f"codex={roots['codex']}",
+            "--batch-id",
+            "no-strict",
+            "--ledger-out",
+            str(tmp_path / "ns.jsonl"),
+        ]
+    )
+    assert no_strict_exit == 2
+
+    upd_store = InMemoryCouchDBSourceStore()
+    existing_sess = dm.build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=sid1,
+            provider="codex",
+            project="other",
+            started_at="2026-06-17T01:00:00Z",
+        )
+    )
+    upd_store.put(existing_sess)
+    upd_res = import_historical_source(
+        locator=cli.build_source_locator("codex", roots["codex"] / "rb_f1.jsonl"),
+        store=upd_store,
+        strict_put_if_absent=False,
+        track_write_outcomes=True,
+    )
+    assert upd_res.status == ImportStatus.IMPORTED
+    assert any(kind == "updated" for _, _, _, kind in upd_res.written_records)
+
+    upd_ledger = tmp_path / "upd-ledger.jsonl"
+    bc.append_ledger_entry(
+        upd_ledger,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="upd-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid1,
+            status="imported_verified",
+            created_docs=[{"doc_id": d, "doc_type": t, "created_rev": r, "mutation_kind": k} for d, t, r, k in upd_res.written_records if k == "created"],
+            updated_docs=[{"doc_id": d, "doc_type": t, "created_rev": r, "mutation_kind": k} for d, t, r, k in upd_res.written_records if k != "created"],
+            manifest_sha256=manifest.manifest_sha256,
+            db_fingerprint=bc._db_fingerprint_from_store(upd_store),
+            strict_put_if_absent=False,
+            event="session_summary",
+        ),
+    )
+    blk_upd = bc.run_rollback_ledger(
+        store=upd_store,
+        ledger_path=upd_ledger,
+        dry_run=False,
+        ledger_out=tmp_path / "rb-upd-out.jsonl",
+        concurrent_writer_control=paused_fence,
+        stability_window_ms=0,
+    )
+    assert blk_upd["docs_deleted"] == 0
+    assert blk_upd["blocked_reasons"] == {"rollback_blocked_non_created_mutation": 1}
+
+
+def test_write_outcome_uncertain_ledger_durability_and_resume_identity(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("u1", "u2"))
+    manifest = bc.load_target_manifest(manifest_path)
+
+    # 1. Server commits 1st PUT then drops response -> WRITE_OUTCOME_UNCERTAIN + intent recorded + blocks resume
+    inner = InMemoryCouchDBSourceStore()
+
+    class _DropFirstPutResponseStore:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put_if_absent(self, document):
+            self._wrapped.put_if_absent(document)  # committed on server!
+            raise CouchDBError("response dropped after commit", status_code=504)
+
+    drop_store = _DropFirstPutResponseStore(inner)
+    u_ledger = tmp_path / "uncertain-ledger.jsonl"
+    u_res = bc.run_manifest_migration(
+        store=drop_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="u-b1",
+        strict_put_if_absent=True,
+        ledger_out=u_ledger,
+    )
+    assert u_res["status"] == "error"
+    assert u_res["uncertain_writes"] == 1
+    assert u_res["http_5xx"] == 1
+    assert u_res["stopped_reason"] == "write_outcome_uncertain"
+    rows = bc.load_ledger_entries(u_ledger)
+    assert any(r.get("status") == "write_intent" and r.get("doc_id") == dm.session_doc_id(entries[0]["session_id_hash"]) for r in rows)
+    assert any(r.get("status") == ImportStatus.WRITE_OUTCOME_UNCERTAIN for r in rows)
+    with pytest.raises(ValueError, match="resume_blocked_unresolved_partial_or_conflict"):
+        bc.select_manifest_entries(
+            manifest,
+            resume_ledger_path=u_ledger,
+            expected_db_fingerprint=bc._db_fingerprint_from_store(inner),
+        )
+
+    # 2. SourceRevisionResolutionError after write attempt returns WRITE_OUTCOME_UNCERTAIN
+    incomplete_ptr_store = InMemoryCouchDBSourceStore()
+    orig_get = incomplete_ptr_store.get
+
+    def _corrupt_pointer_after_first_put(doc_id):
+        if incomplete_ptr_store.find_by_session(session_id_hash=entries[0]["session_id_hash"]) and doc_id.startswith("active_source_revision:"):
+            return {"_id": doc_id, "doc_type": dm.SourceDocType.ACTIVE_SOURCE_REVISION}  # missing active_manifest_id
+        return orig_get(doc_id)
+
+    monkeypatch.setattr(incomplete_ptr_store, "get", _corrupt_pointer_after_first_put)
+    res_ptr_err = import_historical_source(
+        locator=cli.build_source_locator("codex", roots["codex"] / "u1.jsonl"),
+        store=incomplete_ptr_store,
+        strict_put_if_absent=True,
+    )
+    assert res_ptr_err.status == ImportStatus.WRITE_OUTCOME_UNCERTAIN
+    assert res_ptr_err.write_started is True
+    monkeypatch.undo()
+
+    # 3. Ledger fsync failure aborts BEFORE any PUT is issued
+    fsync_store = InMemoryCouchDBSourceStore()
+    calls = {"put": 0}
+    orig_put_absent = fsync_store.put_if_absent
+
+    def _count_put(doc):
+        calls["put"] += 1
+        return orig_put_absent(doc)
+
+    monkeypatch.setattr(fsync_store, "put_if_absent", _count_put)
+    monkeypatch.setattr(os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError("disk full")))
+    fsync_res = bc.run_manifest_migration(
+        store=fsync_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="fsync-fail",
+        strict_put_if_absent=True,
+        ledger_out=tmp_path / "fsync-fail.jsonl",
+    )
+    monkeypatch.undo()
+    assert fsync_res["stopped_reason"] == "ledger_append_failed"
+    assert calls["put"] == 0
+
+    # 4. Mode-scoped & identity-bound resume + resolved_by_rollback + partial_rollback recovery
+    good_store = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-1")
+    mixed_ledger = tmp_path / "mixed.jsonl"
+    # Simulate partial write on u1, then dry_run/validate/classify error rows appended (must NOT clear/block!)
+    bc.run_manifest_migration(
+        store=good_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="m-b1",
+        offset=0,
+        batch_size=1,
+        strict_put_if_absent=True,
+        ledger_out=mixed_ledger,
+    )
+    # Wrong DB / wrong manifest rejected on resume
+    with pytest.raises(ValueError, match="resume_ledger_db_mismatch"):
+        bc.select_manifest_entries(
+            manifest,
+            resume_ledger_path=mixed_ledger,
+            expected_db_fingerprint={"db_name": "other_db", "url_fingerprint": "x", "instance_start_time": "inst-1"},
+        )
+    other_m_path, _, _ = _build_codex_manifest(tmp_path / "other_m", ("u1",))
+    with pytest.raises(ValueError, match="resume_ledger_manifest_mismatch"):
+        bc.select_manifest_entries(bc.load_target_manifest(other_m_path), resume_ledger_path=mixed_ledger)
+
+    # Append validate_only error row & classify error row (must NOT block resume!)
+    bc.append_ledger_entry(
+        mixed_ledger,
+        bc._ledger_entry(
+            mode="validate_only",
+            batch_id="",
+            entry_seq=2,
+            provider="codex",
+            session_id_hash=entries[1]["session_id_hash"],
+            status="error",
+            error_class="transient_validate_err",
+            dry_run=True,
+        ),
+    )
+    selected_ok, meta_ok = bc.select_manifest_entries(
+        manifest,
+        resume_ledger_path=mixed_ledger,
+        expected_db_fingerprint=bc._db_fingerprint_from_store(good_store),
+    )
+    assert meta_ok["skipped_already_imported"] == 1 and len(selected_ok) == 1
+
+    # Simulated mid-session rollback crash after deleting coverage doc -> partial_rollback -> resume skips tombstone!
+    paused_fence = {"acknowledged": True, "watch_policy": "paused", "ingress_overlap_checked": True}
+    rb_crash_ledger = tmp_path / "rb-crash.jsonl"
+    orig_del_if_rev = good_store.delete_if_revision
+    del_count = [0]
+
+    def _crash_after_first_delete(doc_id, *, expected_rev, require_no_downstream_refs=False):
+        del_count[0] += 1
+        if del_count[0] == 2:
+            raise CouchDBError("network drop on 2nd delete", status_code=503)
+        return orig_del_if_rev(doc_id, expected_rev=expected_rev, require_no_downstream_refs=require_no_downstream_refs)
+
+    monkeypatch.setattr(good_store, "delete_if_revision", _crash_after_first_delete)
+    part_rb = bc.run_rollback_ledger(
+        store=good_store,
+        ledger_path=mixed_ledger,
+        dry_run=False,
+        ledger_out=rb_crash_ledger,
+        concurrent_writer_control=paused_fence,
+        stability_window_ms=0,
+    )
+    monkeypatch.undo()
+    assert part_rb["sessions_partial_rollback"] == 1
+    assert part_rb["docs_deleted"] == 1
+
+    # Re-run rollback on partial_rollback + existing tombstone (already_deleted NOT rev_moved!)
+    combined = tmp_path / "combined-rb.jsonl"
+    combined.write_text(
+        mixed_ledger.read_text(encoding="utf-8") + rb_crash_ledger.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    resumed_rb = bc.run_rollback_ledger(
+        store=good_store,
+        ledger_path=combined,
+        dry_run=False,
+        ledger_out=combined,
+        concurrent_writer_control=paused_fence,
+        stability_window_ms=0,
+    )
+    assert resumed_rb["status"] == "ok"
+    assert resumed_rb["docs_already_deleted"] == 1
+    assert resumed_rb["docs_deleted"] == 2
+    assert any(r.get("status") == "resolved_by_rollback" for r in bc.load_ledger_entries(combined))
+
+
+def test_per_put_rate_limit_intra_deadline_cli_errors_and_successor_revisions(tmp_path):
+    # 1. Per-PUT rate limiting inside a SINGLE multi-chunk session
+    big_root = tmp_path / "big_codex"
+    big_file = big_root / "big1.jsonl"
+    big_text = " ".join(f"word{i}" for i in range(4500))  # produces multiple chunks
+    _write_codex_jsonl(big_file, "big-01", user_text=big_text)
+    big_sid = dm.build_session_id_hash("codex", "big-01")
+    big_entry = {
+        "entry_seq": 1,
+        "provider": "codex",
+        "session_id_hash": big_sid,
+        "canonical_locator_hash": dm.sha256_hash(str(big_file)),
+        "source_files": [
+            {
+                "root_alias": "codex",
+                "relative_path": "big1.jsonl",
+                "format": "jsonl",
+                "compression": "none",
+                "byte_size": int(big_file.stat().st_size),
+                "mtime_ns": int(big_file.stat().st_mtime_ns),
+                "raw_sha256": bc.compute_file_sha256(big_file),
+            }
+        ],
+    }
+    big_m_path = tmp_path / "big-m.json"
+    big_m_path.write_text(
+        json.dumps(
+            bc.build_target_manifest_payload(
+                provider="codex",
+                wave="big",
+                root_aliases=["codex"],
+                entries=[big_entry],
+                created_at_utc="2026-06-17T00:00:00Z",
+            )
+        ),
+        encoding="utf-8",
+    )
+    big_m = bc.load_target_manifest(big_m_path)
+    sleeps: list[float] = []
+    now = [0.0]
+
+    def _mono():
+        now[0] += 0.005
+        return now[0]
+
+    def _sleep(sec):
+        sleeps.append(sec)
+        now[0] += sec
+
+    big_store = InMemoryCouchDBSourceStore()
+    big_res = bc.run_manifest_migration(
+        store=big_store,
+        manifest=big_m,
+        roots={"codex": big_root},
+        batch_id="big-rate",
+        max_writes_per_sec=10.0,
+        strict_put_if_absent=True,
+        ledger_out=tmp_path / "big-ledger.jsonl",
+        sleep_fn=_sleep,
+        monotonic_fn=_mono,
+    )
+    assert big_res["status"] == "ok"
+    assert big_res["docs_written"] >= 4
+    assert len(sleeps) == big_res["docs_written"] - 1
+
+    # 2. Intra-session deadline aborts BEFORE 1st write cleanly, OR MID-session leaving partial_write_aborted
+    dl0_now = [0.0]
+
+    def _dl0_mono():
+        dl0_now[0] += 0.4
+        return dl0_now[0]
+
+    dl0_store = InMemoryCouchDBSourceStore()
+    dl0_res = bc.run_manifest_migration(
+        store=dl0_store,
+        manifest=big_m,
+        roots={"codex": big_root},
+        batch_id="big-dl0",
+        timeout_seconds=1.0,
+        strict_put_if_absent=True,
+        ledger_out=tmp_path / "dl0-ledger.jsonl",
+        monotonic_fn=_dl0_mono,
+    )
+    assert dl0_res["status"] == "error"
+    assert dl0_res["docs_written"] == 0
+    assert dl0_res["stopped_reason"] == "timeout_seconds_exceeded"
+    dl0_selected, dl0_meta = bc.select_manifest_entries(
+        big_m,
+        resume_ledger_path=tmp_path / "dl0-ledger.jsonl",
+        expected_db_fingerprint=bc._db_fingerprint_from_store(dl0_store),
+    )
+    assert len(dl0_selected) == 1
+    assert dl0_meta["skipped_already_imported"] == 0
+
+    dl_now = [0.0]
+
+    def _dl_mono():
+        dl_now[0] += 0.15
+        return dl_now[0]
+
+    dl_store = InMemoryCouchDBSourceStore()
+    dl_res = bc.run_manifest_migration(
+        store=dl_store,
+        manifest=big_m,
+        roots={"codex": big_root},
+        batch_id="big-dl",
+        timeout_seconds=0.8,
+        strict_put_if_absent=True,
+        ledger_out=tmp_path / "dl-ledger.jsonl",
+        monotonic_fn=_dl_mono,
+    )
+    assert dl_res["status"] == "error"
+    assert dl_res["docs_written"] >= 1
+    assert dl_res["partial_write_aborted"] == 1
+    assert dl_res["stopped_reason"] == "partial_write_aborted"
+
+    # 3. Conflicting CLI flags (--stop-on-error + --max-errors 2 -> exit 2) and non-1 max-errors working
+    conflict_exit = cli.main(["--stop-on-error", "--max-errors", "2", "--dry-run"])
+    assert conflict_exit == 2
+
+    m2_path, m2_roots, m2_entries = _build_codex_manifest(tmp_path / "m2", ("e1", "e2", "e3"))
+    (m2_roots["codex"] / "e1.jsonl").write_text("tampered1\n", encoding="utf-8")
+    (m2_roots["codex"] / "e2.jsonl").write_text("tampered2\n", encoding="utf-8")
+    m2 = bc.load_target_manifest(m2_path)
+    err_cap_res = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(),
+        manifest=m2,
+        roots=m2_roots,
+        batch_id="err-cap",
+        strict_put_if_absent=True,
+        stop_on_error=False,
+        max_errors=2,
+        ledger_out=tmp_path / "err-cap.jsonl",
+    )
+    assert err_cap_res["errors"] == 2
+    assert err_cap_res["processed"] == 2
+    assert err_cap_res["stopped_reason"] == "error_threshold_reached"
+
+    # 4. Successor reconcile writes captured in written_revisions + written_records (OMP #1)
+    succ_store = InMemoryCouchDBSourceStore()
+    orig_file = m2_roots["codex"] / "e3.jsonl"
+    # Seed initial revision + publish pointer AFTER first origin PUT via store wrapper
+    first_res = import_historical_source(
+        locator=cli.build_source_locator("codex", orig_file),
+        store=succ_store,
+    )
+    assert first_res.status == ImportStatus.IMPORTED
+
+    class _RacePublishStore:
+        def __init__(self, wrapped, sid):
+            self._wrapped = wrapped
+            self._sid = sid
+            self._armed = True
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put(self, document):
+            res = self._wrapped.put(document)
+            if self._armed and document.get("doc_type") == dm.SourceDocType.TRANSCRIPT_SESSION:
+                self._armed = False
+                activate_source_revision(store=self._wrapped, session_id_hash=self._sid)
+            return res
+
+    race_pub_store = _RacePublishStore(succ_store, m2_entries[2]["session_id_hash"])
+    _write_codex_jsonl(orig_file, "e3", user_text="Updated turn text for successor")
+    succ_res = import_historical_source(
+        locator=cli.build_source_locator("codex", orig_file),
+        store=race_pub_store,
+    )
+    assert succ_res.status == ImportStatus.IMPORTED
+    assert "successor_activated" in succ_res.notes
+    written_types = {doc_type for _, doc_type, _ in succ_res.written_revisions}
+    assert dm.SourceDocType.ACTIVE_SOURCE_REVISION in written_types
+    assert dm.SourceDocType.SOURCE_REVISION_MANIFEST in written_types
+    assert dm.SourceDocType.SOURCE_REVISION_MEMBER in written_types
+    assert dm.SourceDocType.COVERAGE_MANIFEST in written_types
+
+
+def test_cli_rollback_approval_limit_wrong_db_resume_tombstone_gen_and_http_ref_guard(
+    tmp_path, monkeypatch
+):
+    # 1. CLI --rollback-ledger rejects ledger exceeding approved limits.max_docs (exit 1, 0 deletes)
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path, ("c1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    store1 = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-a",
+        base_url="http://127.0.0.1:15984",
+    )
+    mig_ledger = tmp_path / "mig-c1.jsonl"
+    bc.run_manifest_migration(
+        store=store1,
+        manifest=manifest,
+        roots=roots,
+        batch_id="c1-b1",
+        strict_put_if_absent=True,
+        ledger_out=mig_ledger,
+    )
+    assert bc.inspect_rollback_ledger_counts(mig_ledger) == {"sessions": 1, "docs": 3}
+
+    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store1)
+    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
+    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
+
+    rb_over_app = tmp_path / "rb-over.json"
+    rb_over_argv = [
+        "--rollback-ledger",
+        str(mig_ledger),
+        "--ledger-out",
+        str(tmp_path / "rb-over-out.jsonl"),
+        "--batch-id",
+        "rb-over-1",
+        "--approval",
+        str(rb_over_app),
+    ]
+    _write_v2_approval(
+        rb_over_app,
+        operation=cli.MIGRATION_ROLLBACK_OPERATION,
+        argv=rb_over_argv,
+        instance_start_time="inst-a",
+        manifest_sha256=bc.compute_file_sha256(mig_ledger),
+        batch_id="rb-over-1",
+        max_docs=2,  # ledger has 3 docs
+    )
+    assert cli.main(rb_over_argv) == 1
+    assert store1.get(dm.session_doc_id(entries[0]["session_id_hash"])) is not None
+
+    # 2. CLI --target-manifest --resume-from-ledger rejects ledger from a different DB instance (exit 2)
+    store2 = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-other",
+        base_url="http://127.0.0.1:15984",
+    )
+    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store2)
+    m2_path, m2_roots, _ = _build_codex_manifest(tmp_path / "m2", ("c2",))
+    res_app = tmp_path / "res-other.json"
+    res_argv = [
+        "--target-manifest",
+        str(manifest_path),
+        "--source-root",
+        f"codex={roots['codex']}",
+        "--batch-id",
+        "c1-b2",
+        "--strict-put-if-absent",
+        "--resume-from-ledger",
+        str(mig_ledger),
+        "--ledger-out",
+        str(tmp_path / "res-other-out.jsonl"),
+        "--approval",
+        str(res_app),
+    ]
+    _write_v2_approval(
+        res_app,
+        argv=res_argv,
+        instance_start_time="inst-other",
+        manifest_sha256=manifest.manifest_sha256,
+        batch_id="c1-b2",
+    )
+    assert cli.main(res_argv) == 2
+
+    # 3. Modified-then-deleted tombstone (gen == created_gen + 2) blocks rollback as rev_moved
+    paused_fence = {"acknowledged": True, "watch_policy": "paused", "ingress_overlap_checked": True}
+    tomb_store = InMemoryCouchDBSourceStore()
+    tomb_ledger = tmp_path / "tomb-mig.jsonl"
+    bc.run_manifest_migration(
+        store=tomb_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="tomb-b1",
+        strict_put_if_absent=True,
+        ledger_out=tomb_ledger,
+    )
+    cov_doc = tomb_store.get(dm.coverage_manifest_doc_id(entries[0]["session_id_hash"]))
+    cov_doc["modified_by_other"] = True
+    tomb_store.put(cov_doc)  # rev -> 2-...
+    tomb_store.delete(cov_doc["_id"])  # tombstone rev -> 3-deleted (created_gen=1, deleted_gen=3)
+    tomb_rb = bc.run_rollback_ledger(
+        store=tomb_store,
+        ledger_path=tomb_ledger,
+        dry_run=False,
+        ledger_out=tmp_path / "tomb-rb.jsonl",
+        concurrent_writer_control=paused_fence,
+        stability_window_ms=0,
+    )
+    assert tomb_rb["blocked_reasons"] == {"rollback_blocked_rev_moved": 1}
+    assert tomb_rb["docs_deleted"] == 0
+
+    # 4. CouchDBHttpSourceStore delete_if_revision(..., require_no_downstream_refs=True) blocks on ref
+    fake = _FakeCouchTransport(db_name="transcript_source", start_time="1700000999")
+    http_store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=fake,
+    )
+    sid_h, sess_h, _, _ = _make_session_docs("codex", "http-ref-guard")
+    sess_rev = http_store.put_if_absent(sess_h).rev
+    http_store.put_if_absent(
+        {
+            "_id": dm.retention_manifest_doc_id(sid_h),
+            "doc_type": dm.SourceDocType.RETENTION_MANIFEST,
+            "session_id_hash": sid_h,
+        }
+    )
+    with pytest.raises(SourceStoreConflict, match="downstream reference"):
+        http_store.delete_if_revision(
+            sess_h["_id"],
+            expected_rev=sess_rev,
+            require_no_downstream_refs=True,
+        )
+    assert http_store.get(sess_h["_id"]) is not None

@@ -29,13 +29,15 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import unquote
 
 from .backfill_control import (
     compute_file_sha256,
+    inspect_rollback_ledger_counts,
     load_session_id_hashes,
     load_target_manifest,
     run_classify_targets,
@@ -162,19 +164,58 @@ def _tool_evidence_source_session_id(
 ) -> str:
     """Read only a source identity when a post-scan sibling appears."""
 
-    source_path = path
-    if provider == "gemini" and path.suffix == ".json":
-        source_path = convert_gemini_json_to_fixture(path, runtime_dir)
-    parsed = parse_transcript_source(
-        provider,
-        str(source_path),
-        project="",
-        source_locator_hash=build_source_locator_hash(str(source_path)),
+    ctx = (
+        temporary_gemini_fixture(path, runtime_dir)
+        if provider == "gemini" and path.suffix == ".json"
+        else nullcontext(path)
     )
+    with ctx as source_path:
+        parsed = parse_transcript_source(
+            provider,
+            str(source_path),
+            project="",
+            source_locator_hash=build_source_locator_hash(str(path)),
+        )
     session_id_hash = str(parsed.session.session_id_hash or "")
     if not session_id_hash:
         raise ValueError("tool evidence source session contract is invalid")
     return session_id_hash
+
+
+def _extract_cwd_from_records(records) -> str:
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        cwd = record.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            return cwd
+        payload = record.get("payload")
+        if isinstance(payload, dict):
+            pcwd = payload.get("cwd")
+            if isinstance(pcwd, str) and pcwd:
+                return pcwd
+        for key in ("workspacePath", "workspace_path", "currentWorkingDirectory"):
+            v = record.get(key)
+            if isinstance(v, str) and v:
+                return v
+    return ""
+
+
+def _iter_jsonl_bytes(raw_bytes: bytes, max_lines: int):
+    try:
+        text = raw_bytes.decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return
+    for i, line in enumerate(text.splitlines()):
+        if i >= max_lines:
+            return
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            yield json.loads(line)
+        except json.JSONDecodeError:
+            continue
 
 
 def _iter_jsonl(path: Path, max_lines: int):
@@ -194,6 +235,20 @@ def _iter_jsonl(path: Path, max_lines: int):
         return
 
 
+def extract_cwd_from_bytes(provider: str, raw_bytes: bytes, *, suffix: str = ".jsonl") -> str:
+    """Extract session ``cwd`` purely from pre-verified in-memory source bytes."""
+
+    if provider == "hermes" and suffix.lower() == ".json":
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return ""
+        return str(payload.get("cwd") or "") if isinstance(payload, dict) else ""
+    if (provider == "gemini" and suffix.lower() == ".json") or provider == "grok":
+        return ""
+    return _extract_cwd_from_records(_iter_jsonl_bytes(raw_bytes, _CWD_SCAN_MAX_LINES))
+
+
 def extract_cwd(provider: str, path: Path) -> str:
     """Best-effort: the session's own working directory (authoritative project)."""
     if provider == "hermes" and path.suffix.lower() == ".json":
@@ -210,22 +265,7 @@ def extract_cwd(provider: str, path: Path) -> str:
         # project authority comes from sessions/<encoded-cwd>/ via
         # ``_grok_project_from_path`` (capture metadata) or dendrite metadata.
         return ""
-    for record in _iter_jsonl(path, _CWD_SCAN_MAX_LINES):
-        if not isinstance(record, dict):
-            continue
-        cwd = record.get("cwd")
-        if isinstance(cwd, str) and cwd:
-            return cwd
-        payload = record.get("payload")
-        if isinstance(payload, dict):
-            pcwd = payload.get("cwd")
-            if isinstance(pcwd, str) and pcwd:
-                return pcwd
-        for key in ("workspacePath", "workspace_path", "currentWorkingDirectory"):
-            v = record.get(key)
-            if isinstance(v, str) and v:
-                return v
-    return ""
+    return _extract_cwd_from_records(_iter_jsonl(path, _CWD_SCAN_MAX_LINES))
 
 
 def _grok_project_from_path(path: Path) -> str:
@@ -263,24 +303,25 @@ def _gemini_project_from_path(path: Path) -> str:
     return ""
 
 
-def build_gemini_json_fixture_payload(
-    path: Path,
+def build_gemini_json_fixture_payload_from_bytes(
+    raw_bytes: bytes,
     *,
+    stem: str,
     allow_stem_fallback: bool = True,
 ) -> dict:
-    """Build an in-memory ``provider_transcript_fixture.v1`` dict from Gemini JSON.
+    """Build an in-memory ``provider_transcript_fixture.v1`` dict from verified bytes."""
 
-    ``allow_stem_fallback`` preserves the open Q3 decision seam on whether chats
-    missing ``sessionId``/``session_id`` fall back to ``path.stem`` or fail.
-    """
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("source_parse_failed: gemini json invalid") from exc
     if not isinstance(data, dict):
         raise ValueError("source_parse_failed: gemini json root must be an object")
     raw_session_id = data.get("sessionId") or data.get("session_id")
     if not raw_session_id:
         if not allow_stem_fallback:
             raise ValueError("source_parse_failed: gemini json missing session_id")
-        session_id = path.stem
+        session_id = stem
     else:
         session_id = str(raw_session_id)
     messages = data.get("messages")
@@ -318,6 +359,23 @@ def build_gemini_json_fixture_payload(
     }
 
 
+def build_gemini_json_fixture_payload(
+    path: Path,
+    *,
+    allow_stem_fallback: bool = True,
+) -> dict:
+    """Build an in-memory ``provider_transcript_fixture.v1`` dict from Gemini JSON.
+
+    ``allow_stem_fallback`` preserves the open Q3 decision seam on whether chats
+    missing ``sessionId``/``session_id`` fall back to ``path.stem`` or fail.
+    """
+    return build_gemini_json_fixture_payload_from_bytes(
+        path.read_bytes(),
+        stem=path.stem,
+        allow_stem_fallback=allow_stem_fallback,
+    )
+
+
 def convert_gemini_json_to_fixture(
     path: Path,
     runtime_dir: Path,
@@ -325,15 +383,50 @@ def convert_gemini_json_to_fixture(
     allow_stem_fallback: bool = True,
 ) -> Path:
     """Convert a gemini ``.json`` chat ({sessionId, messages:[...]}) into a
-    deterministic ``provider_transcript_fixture.v1`` file when a path is needed."""
+    deterministic 0600 ``provider_transcript_fixture.v1`` file when a path is needed."""
     fixture = build_gemini_json_fixture_payload(
         path, allow_stem_fallback=allow_stem_fallback
     )
     runtime_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(runtime_dir, 0o700)
     path_digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
     out = runtime_dir / f"gemini-{path_digest}.json"
-    out.write_text(json.dumps(fixture), encoding="utf-8")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(fixture))
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     return out
+
+
+@contextmanager
+def temporary_gemini_fixture(
+    path: Path,
+    runtime_dir: Path,
+    *,
+    allow_stem_fallback: bool = True,
+) -> Iterator[Path]:
+    """Yield a transient 0600 fixture path and unlink it immediately on exit."""
+
+    out = convert_gemini_json_to_fixture(
+        path,
+        runtime_dir,
+        allow_stem_fallback=allow_stem_fallback,
+    )
+    try:
+        yield out
+    finally:
+        try:
+            out.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def build_source_locator(
@@ -341,25 +434,41 @@ def build_source_locator(
     path: Path,
     *,
     allow_gemini_stem_fallback: bool = True,
+    verified_bytes: bytes | None = None,
+    canonical_path: Path | None = None,
 ) -> SourceLocator:
-    """Build a ``SourceLocator`` with deterministic canonical locator & project."""
-    if provider == "gemini" and path.suffix == ".json":
-        gemini_project = _gemini_project_from_path(path)
-        fixture_payload = build_gemini_json_fixture_payload(
-            path, allow_stem_fallback=allow_gemini_stem_fallback
+    """Build a ``SourceLocator`` separating internal read path from public hash."""
+    canon = canonical_path or path
+    if provider == "gemini" and canon.suffix == ".json":
+        gemini_project = _gemini_project_from_path(canon)
+        fixture_payload = (
+            build_gemini_json_fixture_payload_from_bytes(
+                verified_bytes,
+                stem=canon.stem,
+                allow_stem_fallback=allow_gemini_stem_fallback,
+            )
+            if verified_bytes is not None
+            else build_gemini_json_fixture_payload(
+                canon, allow_stem_fallback=allow_gemini_stem_fallback
+            )
         )
         return SourceLocator(
             provider=provider,
-            source_path=str(path),
-            canonical_source_path=str(path),
+            source_path="",
+            canonical_source_path="",
+            source_locator_hash=build_source_locator_hash(str(canon)),
             in_memory_fixture=fixture_payload,
             capture_metadata_project=gemini_project,
             cwd="",
         )
     # gemini transcripts carry no cwd; the readable project is the
     # ~/.gemini/tmp/<project>/chats/ path segment (for both .jsonl and .json).
-    gemini_project = _gemini_project_from_path(path) if provider == "gemini" else ""
-    cwd = extract_cwd(provider, path)
+    gemini_project = _gemini_project_from_path(canon) if provider == "gemini" else ""
+    cwd = (
+        extract_cwd_from_bytes(provider, verified_bytes, suffix=canon.suffix)
+        if verified_bytes is not None
+        else extract_cwd(provider, path)
+    )
     # The session's own cwd is the authoritative project signal (the
     # capture-metadata tier). Codex session paths are date-based (no project),
     # so cwd must win as capture metadata.
@@ -372,11 +481,12 @@ def build_source_locator(
         elif provider == "grok":
             # Prefer URL-decoded sessions/<encoded-cwd>/ group; never
             # fall back to the updates.jsonl basename as project.
-            capture_project = _grok_project_from_path(path)
+            capture_project = _grok_project_from_path(canon)
     return SourceLocator(
         provider=provider,
         source_path=str(path),
-        canonical_source_path=str(path),
+        canonical_source_path=str(canon),
+        source_locator_hash=build_source_locator_hash(str(canon)),
         capture_metadata_project=capture_project,
         cwd=cwd,
     )
@@ -386,6 +496,7 @@ def build_store_from_env(
     *,
     ensure_db: bool = True,
     request_timeout_seconds: float = 30.0,
+    deadline_monotonic: float | None = None,
 ):
     from .couchdb_http_store import DEFAULT_COUCHDB_DB, basic_auth_header
 
@@ -401,6 +512,7 @@ def build_store_from_env(
         db=db,
         auth_header=auth_header,
         request_timeout_seconds=request_timeout_seconds,
+        deadline_monotonic=deadline_monotonic,
     )
     if ensure_db:
         store.ensure_database()
@@ -522,38 +634,41 @@ def run_tool_evidence(
         incomplete_session_ids: set[str] = set()
         has_unattributed_source_failure = False
         for path in files:
-            source_path = path
             source_locator_hash = ""
             source_session_id_hash = ""
             try:
-                if provider == "gemini" and path.suffix == ".json":
-                    source_path = convert_gemini_json_to_fixture(path, runtime_dir)
-                source_locator_hash = build_source_locator_hash(str(source_path))
-                parsed = parse_transcript_source(
-                    provider,
-                    str(source_path),
-                    project="",
-                    source_locator_hash=source_locator_hash,
+                source_locator_hash = build_source_locator_hash(str(path))
+                fixture_ctx = (
+                    temporary_gemini_fixture(path, runtime_dir)
+                    if provider == "gemini" and path.suffix == ".json"
+                    else nullcontext(path)
                 )
-                source_session_id_hash = str(parsed.session.session_id_hash or "")
-                if not source_session_id_hash:
-                    raise ValueError("tool evidence source session contract is invalid")
-                if source_session_id_hash not in predecessor_by_session:
-                    # Capture the active predecessor before extracting the first
-                    # source for this session. A later full replacement must not
-                    # silently use a generation published during extraction.
-                    predecessor_by_session[source_session_id_hash] = (
-                        resolve_active_source_revision(
-                            session_id_hash=source_session_id_hash,
-                            store=store,
-                        )
+                with fixture_ctx as source_path:
+                    parsed = parse_transcript_source(
+                        provider,
+                        str(source_path),
+                        project="",
+                        source_locator_hash=source_locator_hash,
                     )
-                records = extract_tool_evidence(
-                    provider,
-                    str(source_path),
-                    project="",
-                    source_locator_hash=source_locator_hash,
-                )
+                    source_session_id_hash = str(parsed.session.session_id_hash or "")
+                    if not source_session_id_hash:
+                        raise ValueError("tool evidence source session contract is invalid")
+                    if source_session_id_hash not in predecessor_by_session:
+                        # Capture the active predecessor before extracting the first
+                        # source for this session. A later full replacement must not
+                        # silently use a generation published during extraction.
+                        predecessor_by_session[source_session_id_hash] = (
+                            resolve_active_source_revision(
+                                session_id_hash=source_session_id_hash,
+                                store=store,
+                            )
+                        )
+                    records = extract_tool_evidence(
+                        provider,
+                        str(source_path),
+                        project="",
+                        source_locator_hash=source_locator_hash,
+                    )
                 if not records:
                     session_id_hash = source_session_id_hash
                 else:
@@ -579,12 +694,18 @@ def run_tool_evidence(
                     if not session_id_hash:
                         if not source_locator_hash:
                             raise ValueError("tool evidence failed before source admission")
-                        parsed = parse_transcript_source(
-                            provider,
-                            str(source_path),
-                            project="",
-                            source_locator_hash=source_locator_hash,
+                        fallback_ctx = (
+                            temporary_gemini_fixture(path, runtime_dir)
+                            if provider == "gemini" and path.suffix == ".json"
+                            else nullcontext(path)
                         )
+                        with fallback_ctx as fallback_path:
+                            parsed = parse_transcript_source(
+                                provider,
+                                str(fallback_path),
+                                project="",
+                                source_locator_hash=source_locator_hash,
+                            )
                         session_id_hash = str(parsed.session.session_id_hash or "")
                     if not session_id_hash:
                         raise ValueError("tool evidence source session contract is invalid")
@@ -1203,28 +1324,71 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, sort_keys=True))
         return 0 if report["status"] == "ok" else 1
 
+    if (
+        (args.max_errors is not None and args.max_errors < 0)
+        or (args.max_conflicts is not None and args.max_conflicts < 0)
+    ):
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": "invalid_threshold",
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
+    if args.stop_on_error and args.max_errors is not None and args.max_errors > 1:
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": "conflicting_error_stop_flags",
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
+
     if args.rollback_ledger:
         rollback_path = Path(args.rollback_ledger)
+        rb_approval_payload: dict = {}
+        rollback_batch_id = args.batch_id or "rollback"
         if not args.dry_run:
-            try:
-                ledger_sha256 = compute_file_sha256(rollback_path)
-            except OSError:
+            if not args.ledger_out:
                 print(json.dumps({
                     "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                     "status": "error",
-                    "error_class": "rollback_ledger_unreadable",
+                    "error_class": "ledger_out_required_for_live",
                     "dry_run": False,
                     "mutation_performed": False,
                     "network_used": False,
                 }, sort_keys=True))
                 return 2
-            rollback_batch_id = args.batch_id or "rollback"
-            approval_err, _payload = _live_v2_approval_error(
+            try:
+                ledger_sha256 = compute_file_sha256(rollback_path)
+                rb_counts = inspect_rollback_ledger_counts(rollback_path)
+            except (OSError, ValueError) as exc:
+                print(json.dumps({
+                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                    "status": "error",
+                    "error_class": (
+                        "rollback_ledger_unreadable"
+                        if isinstance(exc, OSError)
+                        else str(exc) or "rollback_ledger_invalid"
+                    ),
+                    "dry_run": False,
+                    "mutation_performed": False,
+                    "network_used": False,
+                }, sort_keys=True))
+                return 2
+            approval_err, rb_approval_payload = _live_v2_approval_error(
                 args.approval,
                 operation=MIGRATION_ROLLBACK_OPERATION,
                 effective_argv=effective_argv,
                 target_manifest_sha256=ledger_sha256,
                 batch_id=rollback_batch_id,
+                requested_sessions=rb_counts["sessions"],
+                requested_max_docs=rb_counts["docs"],
+                requested_writes_per_sec=args.max_writes_per_sec,
             )
             if approval_err is not None:
                 print(json.dumps(approval_err, sort_keys=True))
@@ -1234,24 +1398,37 @@ def main(argv: list[str] | None = None) -> int:
                 request_timeout_seconds=args.request_timeout_sec,
             )
             db_identity = store.get_db_identity()
-            approval_err, _payload = _live_v2_approval_error(
+            approval_err, rb_approval_payload = _live_v2_approval_error(
                 args.approval,
                 operation=MIGRATION_ROLLBACK_OPERATION,
                 effective_argv=effective_argv,
                 target_manifest_sha256=ledger_sha256,
                 batch_id=rollback_batch_id,
                 couchdb_instance_start_time=str(db_identity.get("instance_start_time") or ""),
+                requested_sessions=rb_counts["sessions"],
+                requested_max_docs=rb_counts["docs"],
+                requested_writes_per_sec=args.max_writes_per_sec,
             )
             if approval_err is not None:
                 print(json.dumps(approval_err, sort_keys=True))
                 return 1
         else:
             store = InMemoryCouchDBSourceStore()
+        rb_limits = (rb_approval_payload or {}).get("limits") or {}
+        rb_effective_rate = _effective_write_rate(args.max_writes_per_sec, rb_limits)
         try:
             report = run_rollback_ledger(
                 store=store,
                 ledger_path=rollback_path,
                 dry_run=args.dry_run,
+                ledger_out=args.ledger_out or None,
+                batch_id=rollback_batch_id,
+                concurrent_writer_control=(rb_approval_payload or {}).get("concurrent_writer_control"),
+                max_sessions=rb_limits.get("max_sessions"),
+                max_docs=rb_limits.get("max_docs"),
+                max_writes_per_sec=rb_effective_rate,
+                timeout_seconds=(rb_approval_payload or {}).get("timeout_seconds"),
+                abort_thresholds=(rb_approval_payload or {}).get("abort_thresholds"),
             )
         except ValueError as exc:
             print(json.dumps({
@@ -1353,6 +1530,26 @@ def main(argv: list[str] | None = None) -> int:
 
         approval_payload: dict = {}
         if not args.dry_run:
+            if not args.strict_put_if_absent:
+                print(json.dumps({
+                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                    "status": "error",
+                    "error_class": "manifest_live_requires_strict_put_if_absent",
+                    "dry_run": False,
+                    "mutation_performed": False,
+                    "network_used": False,
+                }, sort_keys=True))
+                return 2
+            if not args.ledger_out:
+                print(json.dumps({
+                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                    "status": "error",
+                    "error_class": "ledger_out_required_for_live",
+                    "dry_run": False,
+                    "mutation_performed": False,
+                    "network_used": False,
+                }, sort_keys=True))
+                return 2
             if not args.batch_id:
                 print(json.dumps({
                     "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
@@ -1393,19 +1590,43 @@ def main(argv: list[str] | None = None) -> int:
             if approval_err is not None:
                 print(json.dumps(approval_err, sort_keys=True))
                 return 1
+            if args.resume_from_ledger:
+                try:
+                    select_manifest_entries(
+                        target_manifest,
+                        session_allowlist=session_allowlist or None,
+                        offset=args.offset,
+                        batch_size=args.batch_size,
+                        resume_ledger_path=args.resume_from_ledger,
+                        expected_db_fingerprint={
+                            "db_name": str(db_identity.get("db_name") or ""),
+                            "url_fingerprint": str(db_identity.get("url_fingerprint") or ""),
+                            "instance_start_time": str(db_identity.get("instance_start_time") or ""),
+                        },
+                    )
+                except ValueError as exc:
+                    print(json.dumps({
+                        "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                        "status": "error",
+                        "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
+                        "dry_run": False,
+                        "mutation_performed": False,
+                        "network_used": False,
+                    }, sort_keys=True))
+                    return 2
         else:
             store = InMemoryCouchDBSourceStore()
 
         limits = (approval_payload or {}).get("limits") or {}
-        approved_rate = limits.get("max_writes_per_sec")
-        effective_rate = (
-            min(args.max_writes_per_sec, float(approved_rate))
-            if (args.max_writes_per_sec is not None and approved_rate is not None)
-            else (
-                args.max_writes_per_sec
-                if args.max_writes_per_sec is not None
-                else (float(approved_rate) if approved_rate is not None else None)
-            )
+        thresholds = (approval_payload or {}).get("abort_thresholds") or {}
+        effective_rate = _effective_write_rate(args.max_writes_per_sec, limits)
+        has_max_errors_limit = args.max_errors is not None or (
+            not args.dry_run and "max_errors" in thresholds
+        )
+        effective_stop_on_error = (
+            True
+            if args.stop_on_error
+            else (False if has_max_errors_limit else (not args.dry_run))
         )
         report = run_manifest_migration(
             store=store,
@@ -1414,14 +1635,14 @@ def main(argv: list[str] | None = None) -> int:
             batch_id=args.batch_id,
             dry_run=args.dry_run,
             strict_put_if_absent=args.strict_put_if_absent,
-            stop_on_error=bool(args.stop_on_error or not args.dry_run),
+            stop_on_error=effective_stop_on_error,
             max_errors=args.max_errors,
             max_conflicts=args.max_conflicts,
             max_writes_per_sec=effective_rate,
             inter_session_delay_ms=args.inter_session_delay_ms,
             max_chunks_per_batch=args.max_chunks_per_batch,
             max_docs=limits.get("max_docs"),
-            abort_thresholds=(approval_payload or {}).get("abort_thresholds"),
+            abort_thresholds=thresholds or None,
             timeout_seconds=(approval_payload or {}).get("timeout_seconds"),
             session_allowlist=session_allowlist or None,
             offset=args.offset,
@@ -1475,6 +1696,20 @@ def _live_approval_error(approval: str, *, dry_run: bool, effective_argv: list[s
     return None
 
 
+def _effective_write_rate(
+    cli_rate: float | None,
+    limits: dict | None,
+) -> float | None:
+    approved_rate = (limits or {}).get("max_writes_per_sec")
+    if cli_rate is not None and approved_rate is not None:
+        return min(cli_rate, float(approved_rate))
+    if cli_rate is not None:
+        return cli_rate
+    if approved_rate is not None:
+        return float(approved_rate)
+    return None
+
+
 def _live_v2_approval_error(
     approval: str,
     *,
@@ -1484,6 +1719,7 @@ def _live_v2_approval_error(
     batch_id: str,
     couchdb_instance_start_time: str | None = None,
     requested_sessions: int | None = None,
+    requested_max_docs: int | None = None,
     requested_writes_per_sec: float | None = None,
 ) -> tuple[dict | None, dict | None]:
     from .couchdb_http_store import DEFAULT_COUCHDB_DB
@@ -1513,6 +1749,7 @@ def _live_v2_approval_error(
             batch_id=batch_id,
             couchdb_instance_start_time=couchdb_instance_start_time,
             requested_sessions=requested_sessions,
+            requested_max_docs=requested_max_docs,
             requested_writes_per_sec=requested_writes_per_sec,
         )
     except ApprovalError as exc:
@@ -1535,10 +1772,13 @@ __all__ = [
     "default_source_roots",
     "enumerate_provider_files",
     "extract_cwd",
+    "extract_cwd_from_bytes",
     "load_hermes_admission_manifest",
     "build_gemini_json_fixture_payload",
+    "build_gemini_json_fixture_payload_from_bytes",
     "build_source_locator",
     "convert_gemini_json_to_fixture",
+    "temporary_gemini_fixture",
     "build_store_from_env",
     "run_migration",
     "reconcile_coverage",

@@ -36,6 +36,8 @@ from .document_model import (
     assert_hash_like,
     assert_no_secret_like_metadata,
     assert_source_text_clean,
+    projection_state_doc_id,
+    retention_manifest_doc_id,
     sha256_hash,
 )
 
@@ -285,7 +287,13 @@ class CouchDBSourceStore(Protocol):
 
     def delete(self, doc_id: str) -> bool: ...
 
-    def delete_if_revision(self, doc_id: str, *, expected_rev: str) -> bool: ...
+    def delete_if_revision(
+        self,
+        doc_id: str,
+        *,
+        expected_rev: str,
+        require_no_downstream_refs: bool = False,
+    ) -> bool: ...
 
     def get_db_identity(self) -> dict[str, object]: ...
 
@@ -412,6 +420,31 @@ def _require_active_source_revision_allows_delete(
     }
     if doc_id in protected_document_ids:
         raise SourceStoreConflict("active source revision document cannot be deleted")
+
+
+def _downstream_references_exist(*, store: CouchDBSourceStore, session_id_hash: str) -> bool:
+    """Return True if any downstream control or evidence reference exists for session."""
+
+    if not session_id_hash:
+        return False
+    control_ids = (
+        active_source_revision_pointer_doc_id(session_id_hash),
+        projection_state_doc_id(session_id_hash),
+        retention_manifest_doc_id(session_id_hash),
+    )
+    status_reader = getattr(store, "get_many_status", None)
+    if callable(status_reader):
+        status_map = status_reader(control_ids)
+        if any(info.get("status") == "present" for info in status_map.values()):
+            return True
+    elif any(store.get(control_id) is not None for control_id in control_ids):
+        return True
+    bundles = store.find_by_session(
+        session_id_hash=session_id_hash,
+        doc_type=SourceDocType.TOOL_EVIDENCE_BUNDLE,
+        fields=["_id"],
+    )
+    return bool(bundles)
 
 
 def payload_hash(document: dict) -> str:
@@ -1060,7 +1093,13 @@ class InMemoryCouchDBSourceStore:
         self._note_change(doc_id, deleted=True)
         return True
 
-    def delete_if_revision(self, doc_id: str, *, expected_rev: str) -> bool:
+    def delete_if_revision(
+        self,
+        doc_id: str,
+        *,
+        expected_rev: str,
+        require_no_downstream_refs: bool = False,
+    ) -> bool:
         """Delete only when the stored revision still matches ``expected_rev``."""
 
         if not isinstance(expected_rev, str) or not expected_rev:
@@ -1070,6 +1109,10 @@ class InMemoryCouchDBSourceStore:
             return False
         if str(existing.get("_rev") or "") != expected_rev:
             raise SourceStoreConflict("conditional delete revision changed")
+        if require_no_downstream_refs:
+            sid = str(existing.get("session_id_hash") or "")
+            if sid and _downstream_references_exist(store=self, session_id_hash=sid):
+                raise SourceStoreConflict("conditional delete blocked by downstream reference")
         _require_active_source_revision_allows_delete(store=self, document=existing)
         prev_rev = str(existing.get("_rev") or "1-0")
         rev_num = int(prev_rev.split("-", 1)[0]) + 1 if prev_rev.split("-", 1)[0].isdigit() else 2
