@@ -865,6 +865,8 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
     assert len(selected_after_dry) == 3 and meta_after_dry["skipped_already_imported"] == 0
 
     # Offset + batch_size selection, resume skips imported_verified
+    selected_slice, slice_meta = bc.select_manifest_entries(manifest, offset=0, batch_size=2)
+    assert len(selected_slice) == 2 and slice_meta["selected"] == 2
     store = InMemoryCouchDBSourceStore()
     mig_ledger = tmp_path / "mig-ledger.jsonl"
     first_batch = bc.run_manifest_migration(
@@ -872,14 +874,14 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
         manifest=manifest,
         roots=roots,
         batch_id="batch-1",
-        offset=0,
-        batch_size=2,
+        max_chunks_per_batch=2,
         strict_put_if_absent=True,
         ledger_out=mig_ledger,
     )
-    assert first_batch["status"] == "ok"
+    assert first_batch["errors"] == 0
+    assert first_batch["stopped_reason"] == "max_chunks_per_batch_reached"
     assert first_batch["imported"] == 2
-    _mark_journal_incomplete(mig_ledger)
+    assert _journal_last_state(mig_ledger) == "run_started"
 
     with pytest.raises(ValueError, match="resume_ledger_batch_id_mismatch"):
         bc.run_manifest_migration(
@@ -3069,13 +3071,14 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
         manifest=manifest,
         roots=roots,
         batch_id="batch-alpha",
-        offset=0,
-        batch_size=2,
+        max_chunks_per_batch=2,
         strict_put_if_absent=True,
         ledger_out=ledger_path,
     )
-    assert first_incomplete["status"] == "ok"
-    _mark_journal_incomplete(ledger_path)
+    assert first_incomplete["errors"] == 0
+    assert first_incomplete["stopped_reason"] == "max_chunks_per_batch_reached"
+    assert first_incomplete["imported"] == 2
+    assert _journal_last_state(ledger_path) == "run_started"
 
     monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store)
     monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
@@ -3126,8 +3129,7 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
     assert over_sess["error_class"] == "max_sessions_exceeded"
     assert over_sess["docs_written"] == 0
 
-    # 3. Single resume snapshot in CLI: ledger file rewritten to empty right after 1st open ->
-    # CLI uses ONLY that single initial snapshot (max_sessions=1 holds; imports only rbs3).
+    # 3. Single resume snapshot in CLI: same-path resume reuses locked handle snapshot without reopening!
     app_ok = tmp_path / "ok-batch-app.json"
     ok_argv = [
         "--target-manifest",
@@ -3153,17 +3155,25 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
         max_sessions=1,
     )
 
+    handle_opens = [0]
     resume_opens = [0]
-    orig_snap = bc.read_verified_ledger_snapshot
+    orig_open_handle = cli.open_exclusive_ledger_handle
+    orig_snap = cli.read_verified_ledger_snapshot
+
+    def _spy_open_handle(path, **kwargs):
+        handle = orig_open_handle(path, **kwargs)
+        if Path(path) == ledger_path:
+            handle_opens[0] += 1
+            # Truncate in-place (same inode) right after lock/snapshot capture:
+            # without reusing the locked handle snapshot, re-reading would see 0 skipped -> 3 sessions > max_sessions=1!
+            ledger_path.write_text("", encoding="utf-8")
+        return handle
 
     def _spy_resume_snap(path):
-        snap = orig_snap(path)
-        if Path(path) == ledger_path:
-            resume_opens[0] += 1
-            # Swap on disk after 1st open: without single snapshot, re-reading would see 0 skipped -> 3 sessions > max_sessions=1!
-            ledger_path.write_text("", encoding="utf-8")
-        return snap
+        resume_opens[0] += 1
+        return orig_snap(path)
 
+    monkeypatch.setattr(cli, "open_exclusive_ledger_handle", _spy_open_handle)
     monkeypatch.setattr(cli, "read_verified_ledger_snapshot", _spy_resume_snap)
     monkeypatch.setattr(bc, "read_verified_ledger_snapshot", _spy_resume_snap)
     capsys.readouterr()
@@ -3172,7 +3182,8 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
     monkeypatch.undo()
 
     assert ok_exit == 0
-    assert resume_opens[0] == 1
+    assert handle_opens[0] == 1
+    assert resume_opens[0] == 0
     assert ok_out["skipped_already_imported"] == 2
     assert ok_out["selected"] == 1
     assert ok_out["imported"] == 1
@@ -4929,35 +4940,6 @@ def test_retention_model_resume_after_failure_and_fresh_ledger(tmp_path):
     assert fresh["imported"] == 1
 
 
-def _mark_journal_incomplete(ledger: Path) -> None:
-    fence = bc._fence_name_for_ledger(ledger)
-    fence_path = _BACKFILL_STATE_DIR / fence
-    fence_meta = json.loads(fence_path.read_text(encoding="utf-8"))
-    path = _BACKFILL_STATE_DIR / f"{fence}.journal"
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(
-            json.dumps(
-                {
-                    "state": "run_started",
-                    "run_id": fence_meta["run_id"],
-                    "recorded_at_utc": "2026-01-01T00:00:00Z",
-                    "pid": 1,
-                }
-            )
-            + "\n"
-        )
-
-
-
-
-
-
-
-
-
-
-
-
 def test_round14_journal_creation_dir_fsync_failure_aborts_before_writes(
     tmp_path, monkeypatch
 ):
@@ -5124,7 +5106,6 @@ def test_round16_concurrent_resolve_uncertain_readonly_and_live_flock_blocking(t
     )
     assert first["status"] == "error"
     assert first["docs_written"] == 0
-    _mark_journal_incomplete(ledger)
 
     handle = bc.open_exclusive_ledger_handle(ledger, allow_existing=True)
     try:
@@ -5385,17 +5366,41 @@ def test_round16_fence_v2_run_id_resume_identity_and_early_retained_artifacts(tm
     assert fence_meta["anchor_dev"] == st_anchor.st_dev
     assert fence_meta["anchor_ino"] == st_anchor.st_ino
 
-    _mark_journal_incomplete(ledger)
-    ledger.unlink()
-    ledger.write_text("", encoding="utf-8")
-    os.chmod(ledger, 0o600)
-    with pytest.raises(ValueError, match="ledger_resume_identity_mismatch"):
+    with pytest.raises(ValueError, match="ledger_already_completed"):
         bc.open_exclusive_ledger_handle(ledger, allow_existing=True)
 
-    anchor.unlink()
-    os.link(ledger, anchor)
+    # Genuinely incomplete timed-out ledger rejects both single-ledger and forged-anchor swaps.
+    inc_ledger = ledger_dir / "inc-ledger.jsonl"
+    inc_anchor = ledger_dir / f".{inc_ledger.name}.anchor"
+    clock = [0.0]
+
+    def _mono():
+        clock[0] += 1.0
+        return clock[0]
+
+    inc_res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="fv2-inc",
+        strict_put_if_absent=True,
+        timeout_seconds=0.05,
+        ledger_out=inc_ledger,
+        monotonic_fn=_mono,
+    )
+    assert inc_res["status"] == "error"
+    assert inc_res["docs_written"] == 0
+
+    inc_ledger.unlink()
+    inc_ledger.write_text("", encoding="utf-8")
+    os.chmod(inc_ledger, 0o600)
     with pytest.raises(ValueError, match="ledger_resume_identity_mismatch"):
-        bc.open_exclusive_ledger_handle(ledger, allow_existing=True)
+        bc.open_exclusive_ledger_handle(inc_ledger, allow_existing=True)
+
+    inc_anchor.unlink()
+    os.link(inc_ledger, inc_anchor)
+    with pytest.raises(ValueError, match="ledger_resume_identity_mismatch"):
+        bc.open_exclusive_ledger_handle(inc_ledger, allow_existing=True)
 
     # (c) Early error report still includes retained_artifacts metadata.
     bad_dir = tmp_path / "fv2" / "bad0755"
@@ -5689,7 +5694,7 @@ def test_round17_resume_rejects_journal_run_id_tampering_and_corrupt_fence_metad
         ledger_out=ledger,
     )
     assert res_multi["status"] == "error"
-    assert res_multi["error_class"] == "ledger_resume_identity_mismatch"
+    assert res_multi["error_class"] == "ledger_journal_corrupt"
     assert res_multi["docs_written"] == 0
     assert writes[0] == 0
 
@@ -5904,3 +5909,380 @@ def test_round17_startup_failure_reports_retention_required_and_actual_artifacts
     assert out2["cleanup_required"] is False
     assert out2["retention_required"] is True
     assert out2["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+
+
+
+def test_round18_journal_strict_state_transitions_reject_post_completed_duplicates_and_earlier_run_id(
+    tmp_path,
+):
+    root_dir = tmp_path / "r18journal"
+    manifest_path, roots, entries = _build_codex_manifest(root_dir, ("r18j1",))
+    os.chmod(root_dir, 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = root_dir / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r18j",
+        base_url="http://127.0.0.1:15984",
+    )
+    ok = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r18j-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert ok["status"] == "ok"
+    assert ok["imported"] == 1
+
+    assert _BACKFILL_STATE_DIR is not None
+    fence_name = bc._fence_name_for_ledger(ledger)
+    fence_meta = json.loads((_BACKFILL_STATE_DIR / fence_name).read_text(encoding="utf-8"))
+    real_run_id = fence_meta["run_id"]
+    journal_path = _BACKFILL_STATE_DIR / f"{fence_name}.journal"
+    lines = journal_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert [json.loads(ln)["state"] for ln in lines] == ["run_started", "run_completed"]
+
+    def _jline(state: str, rid: str, ts: str = "2026-01-01T00:00:00Z") -> str:
+        return (
+            json.dumps(
+                {
+                    "state": state,
+                    "run_id": rid,
+                    "recorded_at_utc": ts,
+                    "pid": 1,
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
+
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+
+    invalid_journals = [
+        # Appending run_started after run_completed must not bypass completion check.
+        _jline("run_started", real_run_id)
+        + _jline("run_completed", real_run_id)
+        + _jline("run_started", real_run_id),
+        # Duplicate run_completed.
+        _jline("run_started", real_run_id)
+        + _jline("run_completed", real_run_id)
+        + _jline("run_completed", real_run_id),
+        # Duplicate run_started.
+        _jline("run_started", real_run_id) + _jline("run_started", real_run_id),
+        # Earlier row run_id tampered while terminal row matches fence.
+        _jline("run_started", "tampered-earlier-run-id")
+        + _jline("run_completed", real_run_id),
+        # Terminal state without initial run_started.
+        _jline("run_completed", real_run_id),
+        # Empty existing journal.
+        "",
+    ]
+
+    for payload in invalid_journals:
+        journal_path.write_text(payload, encoding="utf-8")
+        res = bc.run_manifest_migration(
+            store=store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="r18j-b1",
+            strict_put_if_absent=True,
+            resume_from_ledger=ledger,
+            ledger_out=ledger,
+        )
+        assert res["status"] == "error"
+        assert res["error_class"] == "ledger_journal_corrupt"
+        assert res["docs_written"] == 0
+        assert writes[0] == 0
+
+    # Legitimate multi-resume flow maintains exact single run_started until clean completion.
+    multi_root = tmp_path / "r18multi"
+    multi_manifest_path, multi_roots, _multi_entries = _build_codex_manifest(
+        multi_root, ("m1", "m2", "m3")
+    )
+    os.chmod(multi_root, 0o700)
+    multi_manifest = bc.load_target_manifest(multi_manifest_path)
+    multi_dir = multi_root / "ledgerdir"
+    multi_dir.mkdir()
+    os.chmod(multi_dir, 0o700)
+    multi_ledger = multi_dir / "ledger.jsonl"
+    multi_journal = _BACKFILL_STATE_DIR / f"{bc._fence_name_for_ledger(multi_ledger)}.journal"
+    multi_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r18m",
+        base_url="http://127.0.0.1:15984",
+    )
+
+    step1 = bc.run_manifest_migration(
+        store=multi_store,
+        manifest=multi_manifest,
+        roots=multi_roots,
+        batch_id="r18m-b1",
+        max_chunks_per_batch=1,
+        strict_put_if_absent=True,
+        ledger_out=multi_ledger,
+    )
+    assert step1["errors"] == 0
+    assert step1["imported"] == 1
+    assert [
+        json.loads(ln)["state"]
+        for ln in multi_journal.read_text(encoding="utf-8").splitlines()
+    ] == ["run_started"]
+
+    step2 = bc.run_manifest_migration(
+        store=multi_store,
+        manifest=multi_manifest,
+        roots=multi_roots,
+        batch_id="r18m-b1",
+        max_chunks_per_batch=1,
+        strict_put_if_absent=True,
+        resume_from_ledger=multi_ledger,
+        ledger_out=multi_ledger,
+    )
+    assert step2["errors"] == 0
+    assert step2["imported"] == 1
+    assert [
+        json.loads(ln)["state"]
+        for ln in multi_journal.read_text(encoding="utf-8").splitlines()
+    ] == ["run_started"]
+
+    step3 = bc.run_manifest_migration(
+        store=multi_store,
+        manifest=multi_manifest,
+        roots=multi_roots,
+        batch_id="r18m-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=multi_ledger,
+        ledger_out=multi_ledger,
+    )
+    assert step3["status"] == "ok"
+    assert step3["imported"] == 1
+    assert [
+        json.loads(ln)["state"]
+        for ln in multi_journal.read_text(encoding="utf-8").splitlines()
+    ] == ["run_started", "run_completed"]
+
+    step4 = bc.run_manifest_migration(
+        store=multi_store,
+        manifest=multi_manifest,
+        roots=multi_roots,
+        batch_id="r18m-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=multi_ledger,
+        ledger_out=multi_ledger,
+    )
+    assert step4["status"] == "error"
+    assert step4["error_class"] == "ledger_already_completed"
+    assert entries[0]["session_id_hash"]
+
+
+def test_round18_cli_resume_uses_locked_handle_snapshot_across_temp_swap_and_restore(
+    tmp_path, monkeypatch, capsys
+):
+    root_dir = tmp_path / "r18cli"
+    manifest_path, roots, entries = _build_codex_manifest(root_dir, ("r18c1", "r18c2", "r18c3"))
+    os.chmod(root_dir, 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = root_dir / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    backup = root_dir / "ledger.backup"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r18cli",
+        base_url="http://127.0.0.1:15984",
+    )
+
+    first = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r18cli-b1",
+        max_chunks_per_batch=2,
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert first["errors"] == 0
+    assert first["imported"] == 2
+    assert first["stopped_reason"] == "max_chunks_per_batch_reached"
+
+    app_path = root_dir / "r18cli-app.json"
+    argv = [
+        "--target-manifest",
+        str(manifest_path),
+        "--source-root",
+        f"codex={roots['codex']}",
+        "--batch-id",
+        "r18cli-b1",
+        "--strict-put-if-absent",
+        "--resume-from-ledger",
+        str(ledger),
+        "--ledger-out",
+        str(ledger),
+        "--approval",
+        str(app_path),
+    ]
+    _write_v2_approval(
+        app_path,
+        argv=argv,
+        instance_start_time="inst-r18cli",
+        manifest_sha256=manifest.manifest_sha256,
+        batch_id="r18cli-b1",
+        max_sessions=1,
+    )
+
+    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
+    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
+
+    reopens = [0]
+    swapped = {"done": False}
+    restored = {"done": False}
+    orig_open_handle = cli.open_exclusive_ledger_handle
+    orig_read_snap = cli.read_verified_ledger_snapshot
+
+    def _spy_read_snap(path):
+        reopens[0] += 1
+        return orig_read_snap(path)
+
+    def _open_then_temp_swap(path, **kwargs):
+        handle = orig_open_handle(path, **kwargs)
+        if Path(path) == ledger and not swapped["done"]:
+            os.replace(ledger, backup)
+            ledger.write_text("", encoding="utf-8")
+            os.chmod(ledger, 0o600)
+            swapped["done"] = True
+        return handle
+
+    def _build_store_after_restore(**_kwargs):
+        assert reopens[0] == 0
+        if backup.exists() and not restored["done"]:
+            os.replace(backup, ledger)
+            restored["done"] = True
+        return store
+
+    with monkeypatch.context() as m:
+        m.setattr(cli, "read_verified_ledger_snapshot", _spy_read_snap)
+        m.setattr(bc, "read_verified_ledger_snapshot", _spy_read_snap)
+        m.setattr(cli, "open_exclusive_ledger_handle", _open_then_temp_swap)
+        m.setattr(cli, "build_store_from_env", _build_store_after_restore)
+        capsys.readouterr()
+        rc = cli.main(argv)
+        out = json.loads(capsys.readouterr().out)
+
+    assert swapped["done"] is True
+    assert restored["done"] is True
+    assert rc == 0
+    assert reopens[0] == 0
+    assert out["skipped_already_imported"] == 2
+    assert out["selected"] == 1
+    assert out["imported"] == 1
+    assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is not None
+
+    # Unrestored swap before verify_path_identity() still fails closed with exit 2 and 0 new writes.
+    unrest_root = tmp_path / "r18unrest"
+    un_manifest_path, un_roots, un_entries = _build_codex_manifest(unrest_root, ("u1", "u2"))
+    os.chmod(unrest_root, 0o700)
+    un_manifest = bc.load_target_manifest(un_manifest_path)
+    un_dir = unrest_root / "ledgerdir"
+    un_dir.mkdir()
+    os.chmod(un_dir, 0o700)
+    un_ledger = un_dir / "ledger.jsonl"
+    un_backup = unrest_root / "unledger.backup"
+    un_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r18u",
+        base_url="http://127.0.0.1:15984",
+    )
+    un_first = bc.run_manifest_migration(
+        store=un_store,
+        manifest=un_manifest,
+        roots=un_roots,
+        batch_id="r18u-b1",
+        max_chunks_per_batch=1,
+        strict_put_if_absent=True,
+        ledger_out=un_ledger,
+    )
+    assert un_first["imported"] == 1
+
+    un_app = unrest_root / "u-app.json"
+    un_argv = [
+        "--target-manifest",
+        str(un_manifest_path),
+        "--source-root",
+        f"codex={un_roots['codex']}",
+        "--batch-id",
+        "r18u-b1",
+        "--strict-put-if-absent",
+        "--resume-from-ledger",
+        str(un_ledger),
+        "--ledger-out",
+        str(un_ledger),
+        "--approval",
+        str(un_app),
+    ]
+    _write_v2_approval(
+        un_app,
+        argv=un_argv,
+        instance_start_time="inst-r18u",
+        manifest_sha256=un_manifest.manifest_sha256,
+        batch_id="r18u-b1",
+        max_sessions=1,
+    )
+
+    def _open_then_unrestored_swap(path, **kwargs):
+        handle = orig_open_handle(path, **kwargs)
+        if Path(path) == un_ledger:
+            os.replace(un_ledger, un_backup)
+            un_ledger.write_text("", encoding="utf-8")
+            os.chmod(un_ledger, 0o600)
+        return handle
+
+    with monkeypatch.context() as m:
+        m.setattr(cli, "open_exclusive_ledger_handle", _open_then_unrestored_swap)
+        m.setattr(cli, "build_store_from_env", lambda **_kwargs: un_store)
+        capsys.readouterr()
+        un_rc = cli.main(un_argv)
+        un_out = json.loads(capsys.readouterr().out)
+
+    assert un_rc == 2
+    assert un_out["error_class"] == "ledger_out_replaced"
+    assert un_store.get(dm.session_doc_id(un_entries[1]["session_id_hash"])) is None
+
+    # Restore original inode, then verify symlink --resume-from-ledger pointing to --ledger-out fails closed.
+    os.replace(un_backup, un_ledger)
+    sym_resume = unrest_root / "sym-resume.jsonl"
+    sym_resume.symlink_to(un_ledger)
+    sym_argv = [
+        "--target-manifest",
+        str(un_manifest_path),
+        "--source-root",
+        f"codex={un_roots['codex']}",
+        "--batch-id",
+        "r18u-b1",
+        "--strict-put-if-absent",
+        "--resume-from-ledger",
+        str(sym_resume),
+        "--ledger-out",
+        str(un_ledger),
+        "--approval",
+        str(un_app),
+    ]
+    capsys.readouterr()
+    sym_rc = cli.main(sym_argv)
+    sym_out = json.loads(capsys.readouterr().out)
+    assert sym_rc == 2
+    assert sym_out["error_class"] == "ledger_symlink_rejected"
+    assert un_store.get(dm.session_doc_id(un_entries[1]["session_id_hash"])) is None

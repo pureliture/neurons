@@ -780,6 +780,48 @@ def _normalize_safe_ledger_path(path: Path | str) -> tuple[Path, Path, str]:
     return abs_path, abs_path.parent, leaf_name
 
 
+def _resolve_safe_canonical_ledger_path(path: Path | str) -> Path:
+    abs_path, parent_path, leaf_name = _normalize_safe_ledger_path(path)
+    parent_fd = _open_no_symlink_fd(
+        parent_path,
+        is_dir=True,
+        missing_error="ledger_unreadable",
+        symlink_error="ledger_symlink_rejected",
+    )
+    try:
+        try:
+            st_leaf = os.lstat(leaf_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ValueError("ledger_unreadable") from exc
+        else:
+            if stat.S_ISLNK(st_leaf.st_mode):
+                raise ValueError("ledger_symlink_rejected")
+    finally:
+        try:
+            os.close(parent_fd)
+        except OSError:
+            pass
+    return _canonical_ledger_path(abs_path)
+
+
+def _is_same_safe_ledger_path(
+    resume_path: Path | str | None,
+    ledger_out: Path | str | None,
+) -> bool:
+    if not resume_path or not ledger_out:
+        return False
+    canonical_resume = _resolve_safe_canonical_ledger_path(resume_path)
+    try:
+        canonical_out = _resolve_safe_canonical_ledger_path(ledger_out)
+    except ValueError as exc:
+        if str(exc).split(":", 1)[0].strip() == "ledger_unreadable":
+            return False
+        raise
+    return canonical_resume == canonical_out
+
+
 def _ensure_and_open_parent_dir_fd(
     parent_path: Path,
 ) -> int:
@@ -1028,7 +1070,18 @@ class ExclusiveLedgerHandle:
 
         if not self._fence_fds:
             raise ValueError("ledger_journal_unavailable")
-        _append_journal_record(self._fence_fds[-1], self.journal_name, state, self.run_id)
+        if state != "run_completed":
+            raise ValueError("ledger_journal_corrupt")
+        cur_state, cur_run_id = _read_journal_state(
+            self._fence_fds[-1], self.journal_name
+        )
+        if cur_state == "run_completed":
+            raise ValueError("ledger_already_completed")
+        if cur_state != "run_started" or cur_run_id != self.run_id:
+            raise ValueError("ledger_journal_corrupt")
+        _append_journal_record(
+            self._fence_fds[-1], self.journal_name, "run_completed", self.run_id
+        )
 
     def close(self) -> None:
         if self._closed:
@@ -1202,13 +1255,14 @@ def _journal_record(state: str, run_id: str) -> dict[str, object]:
     }
 
 
-def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, frozenset[str]]:
+def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, str | None]:
     """Parse the append-only run journal strictly.
 
     The journal must stay under 4 MiB. There is no automatic rotation or
     repair; retained artifacts are archived manually by the operator. Any
-    partial, blank, non-object, unknown-state, or malformed record fails closed
-    as ``ledger_journal_corrupt``.
+    partial, blank, non-object, unknown-state, invalid transition,
+    inconsistent run_id, or malformed record fails closed as
+    ``ledger_journal_corrupt``.
     """
     try:
         fd = os.open(
@@ -1217,10 +1271,13 @@ def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, fr
             dir_fd=root_fd,
         )
     except FileNotFoundError:
-        return None, frozenset()
+        return None, None
     except OSError as exc:
         raise ValueError("ledger_journal_corrupt") from exc
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("ledger_journal_corrupt")
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -1242,10 +1299,9 @@ def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, fr
         text = b"".join(chunks).decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("ledger_journal_corrupt") from exc
-    if text and not text.endswith("\n"):
+    if not text or not text.endswith("\n"):
         raise ValueError("ledger_journal_corrupt")
-    last_state: str | None = None
-    run_ids: set[str] = set()
+    entries: list[tuple[str, str]] = []
     for line in text.splitlines():
         if not line.strip():
             raise ValueError("ledger_journal_corrupt")
@@ -1253,7 +1309,12 @@ def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, fr
             record = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError("ledger_journal_corrupt") from exc
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or set(record.keys()) != {
+            "state",
+            "run_id",
+            "recorded_at_utc",
+            "pid",
+        }:
             raise ValueError("ledger_journal_corrupt")
         state = record.get("state")
         if not isinstance(state, str) or state not in _JOURNAL_STATES:
@@ -1268,9 +1329,16 @@ def _read_journal_state(root_fd: int, journal_name: str) -> tuple[str | None, fr
         pid = record.get("pid")
         if isinstance(pid, bool) or not isinstance(pid, int):
             raise ValueError("ledger_journal_corrupt")
-        last_state = str(state)
-        run_ids.add(run_id)
-    return last_state, frozenset(run_ids)
+        entries.append((str(state), run_id))
+    if not entries:
+        raise ValueError("ledger_journal_corrupt")
+    states = [st for st, _ in entries]
+    run_ids = [rid for _, rid in entries]
+    if len(set(run_ids)) != 1:
+        raise ValueError("ledger_journal_corrupt")
+    if states not in (["run_started"], ["run_started", "run_completed"]):
+        raise ValueError("ledger_journal_corrupt")
+    return states[-1], run_ids[0]
 
 
 def _append_journal_record(
@@ -1507,7 +1575,7 @@ def open_exclusive_ledger_handle(
         fence_root_fd = fence_fds[-1]
 
         try:
-            last_journal_state, journal_run_ids = _read_journal_state(
+            last_journal_state, journal_run_id = _read_journal_state(
                 fence_root_fd, journal_name
             )
         except ValueError:
@@ -1587,7 +1655,7 @@ def open_exclusive_ledger_handle(
                 or fence_meta["anchor_dev"] != st_anchor.st_dev
                 or fence_meta["anchor_ino"] != st_anchor.st_ino
                 or (st_anchor.st_dev, st_anchor.st_ino) != (st1.st_dev, st1.st_ino)
-                or journal_run_ids != frozenset({run_id})
+                or journal_run_id != run_id
             ):
                 raise ValueError("ledger_resume_identity_mismatch")
         else:
@@ -1696,8 +1764,7 @@ def open_exclusive_ledger_handle(
                 os.fsync(fence_root_fd)
             except OSError as exc:
                 raise ValueError("ledger_fence_durability_failed") from exc
-
-        _append_journal_record(fence_root_fd, journal_name, "run_started", run_id)
+            _append_journal_record(fence_root_fd, journal_name, "run_started", run_id)
 
         rows = _parse_ledger_bytes(raw_bytes)
         digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
@@ -3242,11 +3309,16 @@ def run_manifest_migration(
                     )
             return final
 
-        resume_same_path = False
-        if resume_from_ledger is not None:
-            resume_same_path = os.path.realpath(str(resume_from_ledger)) == os.path.realpath(
-                str(ledger_out)
-            )
+        try:
+            resume_same_path = _is_same_safe_ledger_path(resume_from_ledger, ledger_out)
+        except ValueError as exc:
+            err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
+            early = _early_error(err_code)
+            retained = _retained_artifacts_for_ledger(ledger_out)
+            if retained:
+                early["retention_required"] = True
+                early["retained_artifacts"] = retained
+            return early
 
         if ledger_out_handle is not None:
             try:
@@ -3259,8 +3331,13 @@ def run_manifest_migration(
                     early["retention_required"] = True
                     early["retained_artifacts"] = retained
                 return early
+            effective_kwargs = dict(common_kwargs)
+            if resume_same_path:
+                effective_kwargs["resume_from_ledger"] = None
+                if effective_kwargs["resume_ledger_snapshot"] is None:
+                    effective_kwargs["resume_ledger_snapshot"] = ledger_out_handle.snapshot
             result = _run_manifest_migration_body(
-                **common_kwargs,
+                **effective_kwargs,
                 active_ledger_handle=ledger_out_handle,
             )
             return _finalize(ledger_out_handle, result)
@@ -3279,8 +3356,13 @@ def run_manifest_migration(
                 early["retained_artifacts"] = retained
             return early
         with owned_handle:
+            effective_kwargs = dict(common_kwargs)
+            if resume_same_path:
+                effective_kwargs["resume_from_ledger"] = None
+                if effective_kwargs["resume_ledger_snapshot"] is None:
+                    effective_kwargs["resume_ledger_snapshot"] = owned_handle.snapshot
             result = _run_manifest_migration_body(
-                **common_kwargs,
+                **effective_kwargs,
                 active_ledger_handle=owned_handle,
             )
             return _finalize(owned_handle, result)

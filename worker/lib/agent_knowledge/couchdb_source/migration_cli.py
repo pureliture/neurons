@@ -37,6 +37,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from .backfill_control import (
+    _is_same_safe_ledger_path,
     _retained_artifacts_for_ledger,
     inspect_rollback_ledger_counts,
     load_session_id_hashes,
@@ -1680,11 +1681,12 @@ def main(argv: list[str] | None = None) -> int:
 
         ledger_handle = None
         ledger_ctx_entered = False
+        same_resume_path = False
         if not args.dry_run and args.ledger_out:
             try:
-                same_resume_path = bool(args.resume_from_ledger) and os.path.realpath(
-                    args.resume_from_ledger
-                ) == os.path.realpath(args.ledger_out)
+                same_resume_path = _is_same_safe_ledger_path(
+                    args.resume_from_ledger, args.ledger_out
+                )
                 ledger_handle = open_exclusive_ledger_handle(
                     args.ledger_out, allow_existing=same_resume_path
                 )
@@ -1706,18 +1708,21 @@ def main(argv: list[str] | None = None) -> int:
         try:
             resume_snapshot = None
             if args.resume_from_ledger:
-                try:
-                    resume_snapshot = read_verified_ledger_snapshot(args.resume_from_ledger)
-                except (OSError, ValueError) as exc:
-                    print(json.dumps(_with_live_retention({
-                        "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
-                        "status": "error",
-                        "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
-                        "dry_run": bool(args.dry_run),
-                        "mutation_performed": False,
-                        "network_used": False,
-                    }), sort_keys=True))
-                    return 2
+                if ledger_handle is not None and same_resume_path:
+                    resume_snapshot = ledger_handle.snapshot
+                else:
+                    try:
+                        resume_snapshot = read_verified_ledger_snapshot(args.resume_from_ledger)
+                    except (OSError, ValueError) as exc:
+                        print(json.dumps(_with_live_retention({
+                            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                            "status": "error",
+                            "error_class": str(exc).split(":", 1)[0].strip() or "resume_ledger_invalid",
+                            "dry_run": bool(args.dry_run),
+                            "mutation_performed": False,
+                            "network_used": False,
+                        }), sort_keys=True))
+                        return 2
 
             try:
                 selected_entries, _selection_meta = select_manifest_entries(
