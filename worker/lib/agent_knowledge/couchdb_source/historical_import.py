@@ -10,6 +10,19 @@ Fail-closed throughout: an unreadable/unparseable source, a still-leaking chunk,
 or an unsupported provider lane never fabricates coverage -- it returns a status
 that excludes the affected coverage from irreversible retirement.
 
+``strict_put_if_absent`` contract
+--------------------------------
+``strict_put_if_absent=True`` is ONLY a new-session no-overwrite guard: it
+verifies before any write that none of the target ids exist and issues
+``put_if_absent`` calls sequentially (``transcript_session`` ->
+``conversation_chunk`` -> ``coverage_manifest``).  CouchDB has no cross-document
+transaction, so ``strict_put_if_absent`` does NOT provide batch atomicity and
+MUST NOT be used as a crash/partial-batch resume mechanism.  If a failure or
+conflict happens after writes begin, ``import_historical_source`` returns
+``ImportStatus.PARTIAL_WRITE_ABORTED`` along with ``written_revisions`` so the
+caller can record created revisions and use target pre-classification or
+conditional CAS rollback instead of blindly re-running strict mode.
+
 Provider lanes
 --------------
 Lanes that route to ``parse_transcript_source``: codex, claude, antigravity,
@@ -58,6 +71,7 @@ from .source_store import CouchDBSourceStore, SourceStoreConflict, payload_hash
 from ..session_memory.transcript_chunking import build_transcript_chunks
 from ..session_memory.transcript_model import canonicalize_provider
 from ..session_memory.transcript_parsers import ParsedTranscript, parse_transcript_source
+from ..session_memory.transcript_parsers.providers.fixture import _parse_provider_fixture
 
 
 @dataclass(frozen=True)
@@ -92,6 +106,7 @@ class ImportStatus:
     ACTIVE_SOURCE_REVISION_BLOCKED = "active_source_revision_blocked"
     ACTIVE_SOURCE_REVISION_UNCERTAIN = "active_source_revision_uncertain"
     SOURCE_STORE_CONFLICT = "source_store_conflict"
+    PARTIAL_WRITE_ABORTED = "partial_write_aborted"
     PI_SOURCE_REJECTED = "pi_source_rejected"
 
 
@@ -104,6 +119,10 @@ class SourceLocator:
     workspace_marker: str = ""
     index_project_hint: str = ""
     scope: str = "historical"  # historical | live
+    canonical_source_path: str = ""
+    in_memory_fixture: Mapping[str, object] | None = field(
+        default=None, hash=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -118,23 +137,54 @@ class ImportResult:
     eligible_for_retirement: bool = False
     conversation_chunk_count: int = 0
     notes: tuple[str, ...] = field(default_factory=tuple)
+    write_started: bool = False
+    failed_stage: str = ""
+    written_revisions: tuple[tuple[str, str, str], ...] = ()
+    source_hash: str = ""
+    source_locator_hash: str = ""
+    expected_chunk_doc_ids: tuple[str, ...] = ()
 
 
-def import_historical_source(
+@dataclass(frozen=True)
+class PlannedHistoricalSource:
+    """Pure, write-free historical import plan for one source locator."""
+
+    provider: str
+    session_id_hash: str
+    resolution: object
+    source_locator_hash: str
+    parsed: ParsedTranscript
+    session_doc: dict
+    chunk_docs: tuple[dict, ...]
+    coverage_doc: dict
+    source_documents: tuple[dict, ...]
+    expected_chunk_doc_ids: tuple[str, ...]
+    source_hash: str
+
+
+def plan_historical_source(
     *,
     locator: SourceLocator,
-    store: CouchDBSourceStore,
     server_inference: Callable[[], str] | None = None,
     ledger_comparison: Mapping[str, object] | None = None,
-    strict_put_if_absent: bool = False,
-) -> ImportResult:
+) -> PlannedHistoricalSource | ImportResult:
+    """Parse, chunk, redact, and assemble CouchDB source docs without writing."""
+
     provider = canonicalize_provider(locator.provider)
     lane = PROVIDER_LANES.get(provider)
     if lane is None:
-        return ImportResult(provider=provider, status=ImportStatus.UNKNOWN_PROVIDER, notes=("provider_not_in_migration_scope",))
+        return ImportResult(
+            provider=provider,
+            status=ImportStatus.UNKNOWN_PROVIDER,
+            notes=("provider_not_in_migration_scope",),
+        )
     if locator.scope == "live" and not lane.live_allowed:
         # Gemini CLI is historical-only; a live event is a scope violation.
-        return ImportResult(provider=provider, status=ImportStatus.SCOPE_VIOLATION, notes=("live_scope_not_allowed_for_provider",))
+        return ImportResult(
+            provider=provider,
+            status=ImportStatus.SCOPE_VIOLATION,
+            notes=("live_scope_not_allowed_for_provider",),
+        )
     if lane.parser is None:
         return ImportResult(
             provider=provider,
@@ -142,11 +192,12 @@ def import_historical_source(
             notes=("parser_not_vendored", "excluded_from_retirement"),
         )
 
+    locator_path = locator.canonical_source_path or locator.source_path
     # Grok ACP SoT files are always named updates.jsonl under ~/.grok/sessions/.
     # Feeding that path into project authority would canonicalize to the basename
     # "updates.jsonl" and falsely mark sessions eligible_for_retirement. Project
     # must come from capture metadata / cwd / workspace marker (or stay unresolved).
-    provider_path_for_authority = "" if provider == "grok" else locator.source_path
+    provider_path_for_authority = "" if provider == "grok" else locator_path
     resolution = resolve_project(
         ProjectAuthorityInput(
             capture_metadata_project=locator.capture_metadata_project,
@@ -158,14 +209,27 @@ def import_historical_source(
         server_inference=server_inference,
     )
 
-    source_locator_hash = build_source_locator_hash(locator.source_path)
+    source_locator_hash = build_source_locator_hash(locator_path)
     try:
-        parsed = lane.parser(
-            provider,
-            locator.source_path,
-            project=resolution.project,
-            source_locator_hash=source_locator_hash,
-        )
+        if locator.in_memory_fixture is not None:
+            fixture_payload = dict(locator.in_memory_fixture)
+            if canonicalize_provider(str(fixture_payload.get("provider") or "")) != provider:
+                raise ValueError("source_parse_failed: provider mismatch")
+            if fixture_payload.get("schema_version") != "provider_transcript_fixture.v1":
+                raise ValueError("source_parse_failed: unsupported fixture schema")
+            parsed = _parse_provider_fixture(
+                provider,
+                fixture_payload,
+                project=resolution.project,
+                source_locator_hash=source_locator_hash,
+            )
+        else:
+            parsed = lane.parser(
+                provider,
+                locator.source_path,
+                project=resolution.project,
+                source_locator_hash=source_locator_hash,
+            )
     except ValueError as exc:
         return ImportResult(
             provider=provider,
@@ -174,15 +238,18 @@ def import_historical_source(
             project_source=resolution.source,
             project_ambiguous=resolution.ambiguous,
             index_project_mismatch=resolution.index_mismatch,
+            source_locator_hash=source_locator_hash,
             notes=(_error_class(exc), "excluded_from_retirement"),
         )
 
     try:
         chunks = build_transcript_chunks(parsed)
-        chunk_docs = [
-            build_conversation_chunk_document(chunk=chunk, source_locator_hash=source_locator_hash)
+        chunk_docs = tuple(
+            build_conversation_chunk_document(
+                chunk=chunk, source_locator_hash=source_locator_hash
+            )
             for chunk in chunks
-        ]
+        )
     except SourceRedactionLeak as exc:
         # Fail closed: a still-leaking chunk blocks the whole session write.
         return ImportResult(
@@ -193,16 +260,82 @@ def import_historical_source(
             project_source=resolution.source,
             project_ambiguous=resolution.ambiguous,
             index_project_mismatch=resolution.index_mismatch,
+            source_locator_hash=source_locator_hash,
             notes=(str(exc), "no_projection"),
         )
 
     session_doc = build_transcript_session_document(session=parsed.session)
-    source_documents = [session_doc, *chunk_docs]
+    source_documents = (session_doc, *chunk_docs)
     session_id_hash = parsed.session.session_id_hash
+    # Coverage is over the *stored* bodies (post public-ingress redaction), so
+    # take the recomputed hash from each built document, not the v2 chunk hash.
+    conversation_content_hashes = [doc["content_hash"] for doc in chunk_docs]
+    coverage_doc = build_coverage_manifest_document(
+        session_id_hash=session_id_hash,
+        provider=parsed.session.provider,
+        project=resolution.project,
+        conversation_chunk_count=len(chunk_docs),
+        tool_evidence_bundle_count=0,  # M3 fills tool evidence coverage
+        conversation_content_hashes=conversation_content_hashes,
+        tool_evidence_coverage_hashes=[],
+        conversation_revision_tokens=[
+            build_source_revision_token(doc, material_hash_field="content_hash")
+            for doc in chunk_docs
+        ],
+        source_locator_hash=source_locator_hash,
+        ledger_comparison=ledger_comparison,
+        project_authority=resolution.to_authority_block(),
+    )
+    return PlannedHistoricalSource(
+        provider=provider,
+        session_id_hash=session_id_hash,
+        resolution=resolution,
+        source_locator_hash=source_locator_hash,
+        parsed=parsed,
+        session_doc=session_doc,
+        chunk_docs=chunk_docs,
+        coverage_doc=coverage_doc,
+        source_documents=source_documents,
+        expected_chunk_doc_ids=tuple(str(doc["_id"]) for doc in chunk_docs),
+        source_hash=str(coverage_doc.get("source_hash") or ""),
+    )
 
-    # Backfill invariant: an already stored session/chunk/coverage document is
-    # never replaced. Fail closed before any mutation when a target id exists;
-    # this only applies to callers that explicitly opt into strict backfill.
+
+def import_historical_source(
+    *,
+    locator: SourceLocator,
+    store: CouchDBSourceStore,
+    server_inference: Callable[[], str] | None = None,
+    ledger_comparison: Mapping[str, object] | None = None,
+    strict_put_if_absent: bool = False,
+) -> ImportResult:
+    """Import one historical session source into CouchDB.
+
+    ``strict_put_if_absent=True`` is a new-session-only no-overwrite guard, not
+    an atomic transaction or crash-resume mechanism.  Mid-session failures after
+    any document write return ``ImportStatus.PARTIAL_WRITE_ABORTED`` with
+    ``written_revisions`` populated.
+    """
+
+    planned = plan_historical_source(
+        locator=locator,
+        server_inference=server_inference,
+        ledger_comparison=ledger_comparison,
+    )
+    if isinstance(planned, ImportResult):
+        return planned
+
+    provider = planned.provider
+    resolution = planned.resolution
+    source_locator_hash = planned.source_locator_hash
+    parsed = planned.parsed
+    source_documents = list(planned.source_documents)
+    chunk_docs = list(planned.chunk_docs)
+    coverage_doc = planned.coverage_doc
+    session_id_hash = planned.session_id_hash
+
+    # New-session no-overwrite precheck: fail closed before any mutation when a
+    # target id exists; this only applies to callers that opt into strict mode.
     if strict_put_if_absent:
         target_ids = [str(document["_id"]) for document in source_documents]
         target_ids.append(coverage_manifest_doc_id(session_id_hash))
@@ -216,6 +349,12 @@ def import_historical_source(
                 project_ambiguous=resolution.ambiguous,
                 index_project_mismatch=resolution.index_mismatch,
                 notes=("existing_source_document_preserved", "no_source_mutation"),
+                write_started=False,
+                failed_stage="precheck",
+                written_revisions=(),
+                source_hash=planned.source_hash,
+                source_locator_hash=source_locator_hash,
+                expected_chunk_doc_ids=planned.expected_chunk_doc_ids,
             )
 
     # An existing pointer means this compatibility writer lacks a predecessor
@@ -247,8 +386,14 @@ def import_historical_source(
 
     active_predecessor: ResolvedSourceRevision | None = None
     source_write_started = False
+    written_revisions: list[tuple[str, str, str]] = []
+    current_stage = ""
     try:
         for document in source_documents:
+            doc_type = str(document.get("doc_type") or "")
+            current_stage = (
+                "session" if doc_type == SourceDocType.TRANSCRIPT_SESSION else "chunk"
+            )
             # Once the post-write recheck observes a pointer, do not overwrite
             # any additional origins.  Additive writes keep the live-ingress
             # recovery contract: the explicit successor below is mandatory
@@ -257,13 +402,18 @@ def import_historical_source(
                 stored = store.put_if_absent(document)
             else:
                 stored = store.put(document)
-            source_write_started = source_write_started or stored.outcome != "duplicate"
+            if stored.outcome != "duplicate":
+                source_write_started = True
+                written_revisions.append(
+                    (str(document["_id"]), doc_type, str(stored.rev or ""))
+                )
             active_predecessor = active_predecessor or _active_revision_after_write(
                 store=store,
                 session_id_hash=session_id_hash,
             )
 
         if active_predecessor is not None:
+            current_stage = "successor_reconcile"
             _reconcile_successor_after_source_write(
                 store=store,
                 session_id_hash=session_id_hash,
@@ -276,33 +426,29 @@ def import_historical_source(
                 provider=provider,
                 session_id_hash=session_id_hash,
                 resolution=resolution,
-                conversation_chunk_count=len(chunks),
+                conversation_chunk_count=len(chunk_docs),
                 successor_activated=True,
+                write_started=source_write_started,
+                written_revisions=tuple(written_revisions),
+                source_hash=planned.source_hash,
+                source_locator_hash=source_locator_hash,
+                expected_chunk_doc_ids=planned.expected_chunk_doc_ids,
             )
 
-        # Coverage is over the *stored* bodies (post public-ingress redaction), so
-        # take the recomputed hash from each built document, not the v2 chunk hash.
-        conversation_content_hashes = [doc["content_hash"] for doc in chunk_docs]
-        coverage_doc = build_coverage_manifest_document(
-            session_id_hash=session_id_hash,
-            provider=parsed.session.provider,
-            project=resolution.project,
-            conversation_chunk_count=len(chunks),
-            tool_evidence_bundle_count=0,  # M3 fills tool evidence coverage
-            conversation_content_hashes=conversation_content_hashes,
-            tool_evidence_coverage_hashes=[],
-            conversation_revision_tokens=[
-                build_source_revision_token(doc, material_hash_field="content_hash")
-                for doc in chunk_docs
-            ],
-            source_locator_hash=source_locator_hash,
-            ledger_comparison=ledger_comparison,
-            project_authority=resolution.to_authority_block(),
-        )
+        current_stage = "coverage"
         if strict_put_if_absent:
-            store.put_if_absent(coverage_doc)
+            stored_cov = store.put_if_absent(coverage_doc)
         else:
-            store.put(coverage_doc)
+            stored_cov = store.put(coverage_doc)
+        if stored_cov.outcome != "duplicate":
+            source_write_started = True
+            written_revisions.append(
+                (
+                    str(coverage_doc["_id"]),
+                    str(coverage_doc.get("doc_type") or SourceDocType.COVERAGE_MANIFEST),
+                    str(stored_cov.rev or ""),
+                )
+            )
 
         # A pointer can be published after the last origin recheck and before
         # this coverage PUT.  Rebuild coverage from the active successor, not
@@ -312,6 +458,7 @@ def import_historical_source(
             session_id_hash=session_id_hash,
         )
         if active_predecessor is not None:
+            current_stage = "successor_reconcile"
             _reconcile_successor_after_source_write(
                 store=store,
                 session_id_hash=session_id_hash,
@@ -324,14 +471,37 @@ def import_historical_source(
                 provider=provider,
                 session_id_hash=session_id_hash,
                 resolution=resolution,
-                conversation_chunk_count=len(chunks),
+                conversation_chunk_count=len(chunk_docs),
                 successor_activated=True,
+                write_started=source_write_started,
+                written_revisions=tuple(written_revisions),
+                source_hash=planned.source_hash,
+                source_locator_hash=source_locator_hash,
+                expected_chunk_doc_ids=planned.expected_chunk_doc_ids,
             )
     except (SourceStoreConflict, SourceRevisionResolutionError) as exc:
         if strict_put_if_absent and isinstance(exc, SourceStoreConflict):
-            notes = ("existing_source_document_preserved",)
             if source_write_started:
-                notes = ("source_write_started_before_conflict", *notes)
+                return ImportResult(
+                    provider=provider,
+                    status=ImportStatus.PARTIAL_WRITE_ABORTED,
+                    session_id_hash=session_id_hash,
+                    project=resolution.project,
+                    project_source=resolution.source,
+                    project_ambiguous=resolution.ambiguous,
+                    index_project_mismatch=resolution.index_mismatch,
+                    notes=(
+                        "source_write_started_before_conflict",
+                        "existing_source_document_preserved",
+                        "partial_state_requires_classification_or_rollback",
+                    ),
+                    write_started=True,
+                    failed_stage=current_stage,
+                    written_revisions=tuple(written_revisions),
+                    source_hash=planned.source_hash,
+                    source_locator_hash=source_locator_hash,
+                    expected_chunk_doc_ids=planned.expected_chunk_doc_ids,
+                )
             return ImportResult(
                 provider=provider,
                 status=ImportStatus.SOURCE_STORE_CONFLICT,
@@ -340,7 +510,13 @@ def import_historical_source(
                 project_source=resolution.source,
                 project_ambiguous=resolution.ambiguous,
                 index_project_mismatch=resolution.index_mismatch,
-                notes=notes,
+                notes=("existing_source_document_preserved",),
+                write_started=False,
+                failed_stage=current_stage,
+                written_revisions=(),
+                source_hash=planned.source_hash,
+                source_locator_hash=source_locator_hash,
+                expected_chunk_doc_ids=planned.expected_chunk_doc_ids,
             )
         active_predecessor = _active_revision_after_write_or_none(
             store=store,
@@ -372,13 +548,43 @@ def import_historical_source(
             provider=provider,
             session_id_hash=session_id_hash,
             resolution=resolution,
+            write_started=source_write_started,
+            failed_stage=current_stage,
+            written_revisions=tuple(written_revisions),
         )
+    except Exception as exc:
+        if strict_put_if_absent and source_write_started:
+            return ImportResult(
+                provider=provider,
+                status=ImportStatus.PARTIAL_WRITE_ABORTED,
+                session_id_hash=session_id_hash,
+                project=resolution.project,
+                project_source=resolution.source,
+                project_ambiguous=resolution.ambiguous,
+                index_project_mismatch=resolution.index_mismatch,
+                notes=(
+                    f"store_write_failed:{type(exc).__name__}",
+                    "partial_state_requires_classification_or_rollback",
+                ),
+                write_started=True,
+                failed_stage=current_stage,
+                written_revisions=tuple(written_revisions),
+                source_hash=planned.source_hash,
+                source_locator_hash=source_locator_hash,
+                expected_chunk_doc_ids=planned.expected_chunk_doc_ids,
+            )
+        raise
 
     return _imported_result(
         provider=provider,
         session_id_hash=session_id_hash,
         resolution=resolution,
-        conversation_chunk_count=len(chunks),
+        conversation_chunk_count=len(chunk_docs),
+        write_started=source_write_started,
+        written_revisions=tuple(written_revisions),
+        source_hash=planned.source_hash,
+        source_locator_hash=source_locator_hash,
+        expected_chunk_doc_ids=planned.expected_chunk_doc_ids,
     )
 
 
@@ -809,6 +1015,11 @@ def _imported_result(
     resolution,
     conversation_chunk_count: int,
     successor_activated: bool = False,
+    write_started: bool = False,
+    written_revisions: tuple[tuple[str, str, str], ...] = (),
+    source_hash: str = "",
+    source_locator_hash: str = "",
+    expected_chunk_doc_ids: tuple[str, ...] = (),
 ) -> ImportResult:
     notes = tuple(resolution.notes)
     if successor_activated:
@@ -824,6 +1035,11 @@ def _imported_result(
         eligible_for_retirement=resolution.eligible_for_retirement,
         conversation_chunk_count=conversation_chunk_count,
         notes=notes,
+        write_started=write_started,
+        written_revisions=written_revisions,
+        source_hash=source_hash,
+        source_locator_hash=source_locator_hash,
+        expected_chunk_doc_ids=expected_chunk_doc_ids,
     )
 
 
@@ -841,7 +1057,13 @@ def _active_revision_blocked_result(*, provider: str, session_id_hash: str, reso
 
 
 def _active_revision_uncertain_result(
-    *, provider: str, session_id_hash: str, resolution
+    *,
+    provider: str,
+    session_id_hash: str,
+    resolution,
+    write_started: bool = False,
+    failed_stage: str = "",
+    written_revisions: tuple[tuple[str, str, str], ...] = (),
 ) -> ImportResult:
     return ImportResult(
         provider=provider,
@@ -855,6 +1077,9 @@ def _active_revision_uncertain_result(
             "active_source_revision_transition_uncertain",
             "no_import_acknowledgement",
         ),
+        write_started=write_started,
+        failed_stage=failed_stage,
+        written_revisions=written_revisions,
     )
 
 
@@ -918,6 +1143,8 @@ __all__ = [
     "ImportStatus",
     "SourceLocator",
     "ImportResult",
+    "PlannedHistoricalSource",
+    "plan_historical_source",
     "import_historical_source",
     "import_historical_sources",
     "import_pi_source_stream",

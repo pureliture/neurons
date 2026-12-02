@@ -25,13 +25,25 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import unquote
 
+from .backfill_control import (
+    compute_file_sha256,
+    load_session_id_hashes,
+    load_target_manifest,
+    run_classify_targets,
+    run_manifest_migration,
+    run_rollback_ledger,
+    run_validate_only,
+    select_manifest_entries,
+)
 from .couchdb_http_store import CouchDBHttpSourceStore
 from .current_source_supersession import (
     CURRENT_SOURCE_IMPORTED,
@@ -48,8 +60,18 @@ from .session_memory_materializer import update_coverage_with_tool_evidence
 from .source_store import InMemoryCouchDBSourceStore
 from .source_revision import resolve_active_source_revision
 from .tool_evidence_bundler import store_tool_evidence_bundles
-from .document_model import build_source_locator_hash, session_doc_id
-from ..session_memory.native_memory_sync_approval import ApprovalError, validate_memory_enqueue_approval
+from .document_model import (
+    build_coverage_hash,
+    build_source_locator_hash,
+    coverage_manifest_doc_id,
+    session_doc_id,
+    sha256_hash,
+)
+from ..session_memory.native_memory_sync_approval import (
+    ApprovalError,
+    validate_memory_enqueue_approval,
+    validate_transcript_migration_approval,
+)
 from ..session_memory.transcript_model import canonicalize_project
 from ..session_memory.transcript_parsers.common import LocatorAdmission
 from ..session_memory.transcript_parsers.providers.codex import admit_codex_locator_snapshot
@@ -60,6 +82,7 @@ from ..session_memory.transcript_parsers import (
 
 MIGRATION_CLI_SCHEMA_VERSION = "transcript_migration_cli.v1"
 MIGRATION_CLI_OPERATION = "transcript_migration"
+MIGRATION_ROLLBACK_OPERATION = "transcript_migration_rollback"
 
 MIGRATION_PROVIDERS = ("codex", "claude", "gemini", "antigravity", "grok", "hermes")
 _CWD_SCAN_MAX_LINES = 50
@@ -240,13 +263,26 @@ def _gemini_project_from_path(path: Path) -> str:
     return ""
 
 
-def convert_gemini_json_to_fixture(path: Path, runtime_dir: Path) -> Path:
-    """Convert a gemini ``.json`` chat ({sessionId, messages:[...]}) into a
-    ``provider_transcript_fixture.v1`` file the parser accepts."""
+def build_gemini_json_fixture_payload(
+    path: Path,
+    *,
+    allow_stem_fallback: bool = True,
+) -> dict:
+    """Build an in-memory ``provider_transcript_fixture.v1`` dict from Gemini JSON.
+
+    ``allow_stem_fallback`` preserves the open Q3 decision seam on whether chats
+    missing ``sessionId``/``session_id`` fall back to ``path.stem`` or fail.
+    """
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("source_parse_failed: gemini json root must be an object")
-    session_id = str(data.get("sessionId") or data.get("session_id") or path.stem)
+    raw_session_id = data.get("sessionId") or data.get("session_id")
+    if not raw_session_id:
+        if not allow_stem_fallback:
+            raise ValueError("source_parse_failed: gemini json missing session_id")
+        session_id = path.stem
+    else:
+        session_id = str(raw_session_id)
     messages = data.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ValueError("source_parse_failed: gemini json missing messages")
@@ -254,7 +290,12 @@ def convert_gemini_json_to_fixture(path: Path, runtime_dir: Path) -> Path:
     for msg in messages:
         if not isinstance(msg, dict):
             continue
-        role = "assistant" if str(msg.get("type") or msg.get("role") or "").lower() in {"gemini", "model", "assistant"} else "user"
+        role = (
+            "assistant"
+            if str(msg.get("type") or msg.get("role") or "").lower()
+            in {"gemini", "model", "assistant"}
+            else "user"
+        )
         content = msg.get("content")
         if isinstance(content, list):
             text = " ".join(str(c.get("text", "")) for c in content if isinstance(c, dict))
@@ -262,10 +303,12 @@ def convert_gemini_json_to_fixture(path: Path, runtime_dir: Path) -> Path:
             text = str(content or "")
         if not text:
             continue
-        turns.append({"role": role, "text": text, "timestamp": str(msg.get("timestamp") or "")})
+        turns.append(
+            {"role": role, "text": text, "timestamp": str(msg.get("timestamp") or "")}
+        )
     if not turns:
         raise ValueError("source_parse_failed: gemini json produced no turns")
-    fixture = {
+    return {
         "provider": "gemini",
         "schema_version": "provider_transcript_fixture.v1",
         "session_id": session_id,
@@ -273,13 +316,77 @@ def convert_gemini_json_to_fixture(path: Path, runtime_dir: Path) -> Path:
         "ended_at": turns[-1].get("timestamp", ""),
         "turns": turns,
     }
+
+
+def convert_gemini_json_to_fixture(
+    path: Path,
+    runtime_dir: Path,
+    *,
+    allow_stem_fallback: bool = True,
+) -> Path:
+    """Convert a gemini ``.json`` chat ({sessionId, messages:[...]}) into a
+    deterministic ``provider_transcript_fixture.v1`` file when a path is needed."""
+    fixture = build_gemini_json_fixture_payload(
+        path, allow_stem_fallback=allow_stem_fallback
+    )
     runtime_dir.mkdir(parents=True, exist_ok=True)
-    out = runtime_dir / f"gemini-{session_id}-{abs(hash(str(path))) % (10**8):08d}.json"
+    path_digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
+    out = runtime_dir / f"gemini-{path_digest}.json"
     out.write_text(json.dumps(fixture), encoding="utf-8")
     return out
 
 
-def build_store_from_env():
+def build_source_locator(
+    provider: str,
+    path: Path,
+    *,
+    allow_gemini_stem_fallback: bool = True,
+) -> SourceLocator:
+    """Build a ``SourceLocator`` with deterministic canonical locator & project."""
+    if provider == "gemini" and path.suffix == ".json":
+        gemini_project = _gemini_project_from_path(path)
+        fixture_payload = build_gemini_json_fixture_payload(
+            path, allow_stem_fallback=allow_gemini_stem_fallback
+        )
+        return SourceLocator(
+            provider=provider,
+            source_path=str(path),
+            canonical_source_path=str(path),
+            in_memory_fixture=fixture_payload,
+            capture_metadata_project=gemini_project,
+            cwd="",
+        )
+    # gemini transcripts carry no cwd; the readable project is the
+    # ~/.gemini/tmp/<project>/chats/ path segment (for both .jsonl and .json).
+    gemini_project = _gemini_project_from_path(path) if provider == "gemini" else ""
+    cwd = extract_cwd(provider, path)
+    # The session's own cwd is the authoritative project signal (the
+    # capture-metadata tier). Codex session paths are date-based (no project),
+    # so cwd must win as capture metadata.
+    capture_project = cwd
+    if not capture_project:
+        if provider == "antigravity":
+            capture_project = "antigravity"
+        elif provider == "gemini":
+            capture_project = gemini_project
+        elif provider == "grok":
+            # Prefer URL-decoded sessions/<encoded-cwd>/ group; never
+            # fall back to the updates.jsonl basename as project.
+            capture_project = _grok_project_from_path(path)
+    return SourceLocator(
+        provider=provider,
+        source_path=str(path),
+        canonical_source_path=str(path),
+        capture_metadata_project=capture_project,
+        cwd=cwd,
+    )
+
+
+def build_store_from_env(
+    *,
+    ensure_db: bool = True,
+    request_timeout_seconds: float = 30.0,
+):
     from .couchdb_http_store import DEFAULT_COUCHDB_DB, basic_auth_header
 
     url = os.environ.get("COUCHDB_URL")
@@ -289,8 +396,14 @@ def build_store_from_env():
     if not url:
         raise ValueError("COUCHDB_URL is required for a live migration (or use --dry-run)")
     auth_header = basic_auth_header(user=user, password=password) if user and password else ""
-    store = CouchDBHttpSourceStore(base_url=url, db=db, auth_header=auth_header)
-    store.ensure_database()
+    store = CouchDBHttpSourceStore(
+        base_url=url,
+        db=db,
+        auth_header=auth_header,
+        request_timeout_seconds=request_timeout_seconds,
+    )
+    if ensure_db:
+        store.ensure_database()
     return store
 
 
@@ -340,35 +453,9 @@ def run_migration(
         prov["found"] = len(files)
         for path in files:
             try:
-                source_path = path
-                # gemini transcripts carry no cwd; the readable project is the
-                # ~/.gemini/tmp/<project>/chats/ path segment (for both .jsonl and
-                # .json). Derive it from the ORIGINAL path before any conversion.
-                gemini_project = _gemini_project_from_path(path) if provider == "gemini" else ""
-                if provider == "gemini" and path.suffix == ".json":
-                    source_path = convert_gemini_json_to_fixture(path, runtime_dir)
-                cwd = extract_cwd(provider, path)
-                # The session's own cwd is the authoritative project signal (the
-                # capture-metadata tier). Codex session paths are date-based (no
-                # project), so passing the file path as the only signal would
-                # falsely conflict with cwd; cwd must win as capture metadata.
-                capture_project = cwd
-                if not capture_project:
-                    if provider == "antigravity":
-                        capture_project = "antigravity"
-                    elif provider == "gemini":
-                        capture_project = gemini_project
-                    elif provider == "grok":
-                        # Prefer URL-decoded sessions/<encoded-cwd>/ group; never
-                        # fall back to the updates.jsonl basename as project.
-                        capture_project = _grok_project_from_path(path)
+                locator = build_source_locator(provider, path)
                 result = import_historical_source(
-                    locator=SourceLocator(
-                        provider=provider,
-                        source_path=str(source_path),
-                        capture_metadata_project=capture_project,
-                        cwd=cwd,
-                    ),
+                    locator=locator,
                     store=store,
                     strict_put_if_absent=strict_put_if_absent,
                 )
@@ -697,19 +784,80 @@ def run_tool_evidence(
     return report
 
 
-def reconcile_coverage(store) -> dict:
-    """Recompute every session's coverage_manifest from the chunks/bundles actually
-    in the store. Multi-file sessions (same session_id_hash across several provider
-    files) write per-file coverage that overwrites; this rebuilds authoritative
-    coverage from the accumulated store so counts/hashes match reality.
+def reconcile_coverage(
+    store,
+    *,
+    session_id_hashes: Sequence[str] | None = None,
+    allow_full_reconcile: bool = False,
+    dry_run: bool = False,
+) -> dict:
+    """Recompute coverage manifests for an explicit session allowlist.
+
+    Full-database reconciliation is refused unless ``allow_full_reconcile=True``
+    is explicitly opted into.
     """
-    sessions = store.find_by_type("transcript_session", fields=["session_id_hash"])
-    sids = sorted({s["session_id_hash"] for s in sessions if s.get("session_id_hash")})
+    sids = sorted({str(item).strip() for item in (session_id_hashes or ()) if str(item).strip()})
+    if not sids:
+        if not allow_full_reconcile:
+            return {
+                "status": "error",
+                "error_class": "reconcile_allowlist_required",
+                "reconciled": 0,
+                "mutation_performed": False,
+            }
+        sessions = store.find_by_type("transcript_session", fields=["session_id_hash"])
+        sids = sorted({s["session_id_hash"] for s in sessions if s.get("session_id_hash")})
+
+    if dry_run:
+        would_reconcile = 0
+        unchanged = 0
+        missing = 0
+        for sid in sids:
+            session_doc = store.get(session_doc_id(sid))
+            cov_doc = store.get(coverage_manifest_doc_id(sid))
+            chunks = store.find_by_session(
+                session_id_hash=sid,
+                doc_type="conversation_chunk",
+                fields=["_id", "content_hash"],
+            )
+            if session_doc is None and cov_doc is None and not chunks:
+                missing += 1
+                continue
+            expected_cov_hash = build_coverage_hash(
+                [str(chunk.get("content_hash") or "") for chunk in chunks]
+            )
+            if (
+                cov_doc is None
+                or int(cov_doc.get("conversation_chunk_count") or 0) != len(chunks)
+                or str(cov_doc.get("conversation_coverage_hash") or "") != expected_cov_hash
+            ):
+                would_reconcile += 1
+            else:
+                unchanged += 1
+        return {
+            "status": "ok",
+            "dry_run": True,
+            "scoped": not allow_full_reconcile,
+            "selected": len(sids),
+            "reconciled": 0,
+            "would_reconcile": would_reconcile,
+            "unchanged": unchanged,
+            "missing": missing,
+            "mutation_performed": False,
+        }
+
     reconciled = 0
     for sid in sids:
         update_coverage_with_tool_evidence(session_id_hash=sid, store=store)
         reconciled += 1
-    return {"status": "ok", "reconciled": reconciled}
+    return {
+        "status": "ok",
+        "dry_run": False,
+        "scoped": not allow_full_reconcile,
+        "selected": len(sids),
+        "reconciled": reconciled,
+        "mutation_performed": bool(reconciled),
+    }
 
 
 def load_corrective_locator_admission_manifest(
@@ -777,7 +925,8 @@ def main(argv: list[str] | None = None) -> int:
         "--limit",
         type=int,
         help=(
-            "maximum source files for migration; unavailable with --tool-evidence"
+            "legacy max source files per provider (deprecated for repeated backfill; "
+            "rejected with --target-manifest and --tool-evidence)"
         ),
     )
     parser.add_argument("--dry-run", action="store_true")
@@ -791,7 +940,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--strict-put-if-absent",
         action="store_true",
-        help="backfill mode: never replace an existing source document; stop on conflict",
+        help="new-session no-overwrite guard (not batch atomicity or crash resume)",
     )
     parser.add_argument("--runtime-dir")
     parser.add_argument(
@@ -799,13 +948,33 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="private bounded Codex locator/admission manifest; corrective dry-run only",
     )
-    parser.add_argument("--reconcile-coverage", action="store_true", help="recompute coverage manifests from stored chunks and exit")
+    parser.add_argument("--reconcile-coverage", action="store_true", help="recompute coverage manifests from stored chunks for allowlisted sessions and exit")
+    parser.add_argument("--allow-full-reconcile", action="store_true", help="explicitly allow full-DB coverage reconciliation without --session-id-hash/--session-list")
     parser.add_argument("--tool-evidence", action="store_true", help="second pass: store tool_evidence_bundle docs and exit")
     parser.add_argument(
         "--corrective-current-source",
         action="store_true",
         help="one Codex corrective current-source import; requires --dry-run and a private admission manifest",
     )
+    parser.add_argument("--target-manifest", default="", help="Path to transcript_backfill_target_manifest.v1 JSON")
+    parser.add_argument("--batch-id", default="", help="Explicit batch identifier bound to live v2 approval")
+    parser.add_argument("--offset", type=int, default=None, help="Zero-based offset into ordered manifest entries")
+    parser.add_argument("--batch-size", type=int, default=None, help="Maximum manifest entries to select from offset")
+    parser.add_argument("--session-list", default="", help="Path to JSON array or newline-delimited sha256:<hex> allowlist")
+    parser.add_argument("--session-id-hash", action="append", default=None, help="Explicit sha256:<hex> session allowlist; repeatable")
+    parser.add_argument("--resume-from-ledger", default="", help="Skip imported_verified sessions from prior ledger (fail-closed on partial/conflict)")
+    parser.add_argument("--validate-only", action="store_true", help="Write-free parse/chunk/redaction/locator validation")
+    parser.add_argument("--stop-on-error", action="store_true", help="Stop immediately on the first session error")
+    parser.add_argument("--max-errors", type=int, default=None, help="Maximum errors before stopping")
+    parser.add_argument("--max-conflicts", type=int, default=None, help="Maximum conflicts before stopping")
+    parser.add_argument("--ledger-out", default="", help="Path to append 0600 JSONL execution ledger")
+    parser.add_argument("--classify-targets", action="store_true", help="Read-only CouchDB pre-classification for --target-manifest")
+    parser.add_argument("--rollback-ledger", default="", help="Conditionally roll back created_docs in ledger using CAS _rev checks")
+    parser.add_argument("--max-writes-per-sec", type=float, default=None, help="Write-rate cap across sequential sessions")
+    parser.add_argument("--inter-session-delay-ms", type=int, default=None, help="Fixed sleep delay (ms) between sessions")
+    parser.add_argument("--max-chunks-per-batch", type=int, default=None, help="Stop cleanly before exceeding chunk count budget")
+    parser.add_argument("--request-timeout-sec", type=float, default=30.0, help="HTTP timeout per CouchDB request in seconds")
+
     args = parser.parse_args(argv if argv is not None else None)
     effective_argv = list(sys.argv[1:] if argv is None else argv)
     requested_providers = args.provider or []
@@ -827,11 +996,24 @@ def main(argv: list[str] | None = None) -> int:
         }, sort_keys=True))
         return 2
 
+    if args.target_manifest and args.limit is not None:
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": "target_manifest_rejects_limit",
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
+
     roots_override: dict[str, Path] = {}
     for raw in args.source_root or []:
-        if "=" in raw:
-            prov, _, p = raw.partition("=")
-            roots_override[prov.strip()] = Path(p.strip()).expanduser()
+        if "=" not in raw:
+            print(json.dumps({"status": "error", "error_class": "bad_source_root", "mutation_performed": False, "network_used": False}, sort_keys=True))
+            return 2
+        prov, _, p = raw.partition("=")
+        roots_override[prov.strip()] = Path(p.strip()).expanduser()
     hermes_manifest = None
     if args.hermes_admission_manifest:
         try:
@@ -868,6 +1050,14 @@ def main(argv: list[str] | None = None) -> int:
             or args.runtime_dir
             or args.hermes_admission_manifest
             or args.strict_put_if_absent
+            or args.target_manifest
+            or args.validate_only
+            or args.classify_targets
+            or args.rollback_ledger
+            or args.session_list
+            or args.session_id_hash
+            or args.resume_from_ledger
+            or args.ledger_out
         ):
             print(json.dumps({
                 "status": "error",
@@ -909,14 +1099,179 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, sort_keys=True))
         return 0 if report["errors"] == 0 else 1
 
+    try:
+        session_allowlist = load_session_id_hashes(
+            args.session_list or None, args.session_id_hash
+        )
+    except ValueError as exc:
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": str(exc),
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
+
+    target_manifest = None
+    if args.target_manifest:
+        try:
+            target_manifest = load_target_manifest(args.target_manifest)
+        except ValueError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": str(exc).split(":", 1)[0].strip() or "target_manifest_invalid",
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+
+    roots = default_source_roots()
+    roots.update(roots_override)
+
+    if args.validate_only:
+        try:
+            report = run_validate_only(
+                roots=roots,
+                providers=args.provider or ([target_manifest.provider] if target_manifest else list(MIGRATION_PROVIDERS)),
+                manifest=target_manifest,
+                session_allowlist=session_allowlist or None,
+                offset=args.offset,
+                batch_size=args.batch_size,
+                resume_from_ledger=args.resume_from_ledger or None,
+                ledger_out=args.ledger_out or None,
+                locator_builder=build_source_locator,
+                enumerate_fn=enumerate_provider_files,
+            )
+        except ValueError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": str(exc).split(":", 1)[0].strip() or "validate_only_failed",
+                "dry_run": True,
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] == "ok" else 1
+
+    if args.classify_targets:
+        if target_manifest is None:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "target_manifest_required",
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        try:
+            store = (
+                InMemoryCouchDBSourceStore()
+                if args.dry_run
+                else build_store_from_env(
+                    ensure_db=False,
+                    request_timeout_seconds=args.request_timeout_sec,
+                )
+            )
+        except ValueError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "store_configuration_invalid",
+                "reason": str(exc),
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        report = run_classify_targets(
+            store=store,
+            manifest=target_manifest,
+            roots=roots,
+            session_allowlist=session_allowlist or None,
+            offset=args.offset,
+            batch_size=args.batch_size,
+            ledger_out=args.ledger_out or None,
+            locator_builder=build_source_locator,
+        )
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] == "ok" else 1
+
+    if args.rollback_ledger:
+        rollback_path = Path(args.rollback_ledger)
+        if not args.dry_run:
+            try:
+                ledger_sha256 = compute_file_sha256(rollback_path)
+            except OSError:
+                print(json.dumps({
+                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                    "status": "error",
+                    "error_class": "rollback_ledger_unreadable",
+                    "dry_run": False,
+                    "mutation_performed": False,
+                    "network_used": False,
+                }, sort_keys=True))
+                return 2
+            rollback_batch_id = args.batch_id or "rollback"
+            approval_err, _payload = _live_v2_approval_error(
+                args.approval,
+                operation=MIGRATION_ROLLBACK_OPERATION,
+                effective_argv=effective_argv,
+                target_manifest_sha256=ledger_sha256,
+                batch_id=rollback_batch_id,
+            )
+            if approval_err is not None:
+                print(json.dumps(approval_err, sort_keys=True))
+                return 1
+            store = build_store_from_env(
+                ensure_db=False,
+                request_timeout_seconds=args.request_timeout_sec,
+            )
+            db_identity = store.get_db_identity()
+            approval_err, _payload = _live_v2_approval_error(
+                args.approval,
+                operation=MIGRATION_ROLLBACK_OPERATION,
+                effective_argv=effective_argv,
+                target_manifest_sha256=ledger_sha256,
+                batch_id=rollback_batch_id,
+                couchdb_instance_start_time=str(db_identity.get("instance_start_time") or ""),
+            )
+            if approval_err is not None:
+                print(json.dumps(approval_err, sort_keys=True))
+                return 1
+        else:
+            store = InMemoryCouchDBSourceStore()
+        try:
+            report = run_rollback_ledger(
+                store=store,
+                ledger_path=rollback_path,
+                dry_run=args.dry_run,
+            )
+        except ValueError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": str(exc),
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] == "ok" else 1
+
     if args.tool_evidence:
         approval_error = _live_approval_error(args.approval, dry_run=args.dry_run, effective_argv=effective_argv)
         if approval_error is not None:
             print(json.dumps(approval_error, sort_keys=True))
             return 1
         store = InMemoryCouchDBSourceStore() if args.dry_run else build_store_from_env()
-        roots = default_source_roots()
-        roots.update(roots_override)
         runtime_dir = Path(args.runtime_dir) if args.runtime_dir else None
         source_context_seed_errors = 0
         if args.dry_run:
@@ -945,22 +1300,138 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["errors"] == 0 else 1
 
     if args.reconcile_coverage:
+        if not session_allowlist and not args.allow_full_reconcile:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "reconcile_allowlist_required",
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
         approval_error = _live_approval_error(args.approval, dry_run=args.dry_run, effective_argv=effective_argv)
         if approval_error is not None:
             print(json.dumps(approval_error, sort_keys=True))
             return 1
-        store = InMemoryCouchDBSourceStore() if args.dry_run else build_store_from_env()
-        report = reconcile_coverage(store)
+        store = (
+            InMemoryCouchDBSourceStore()
+            if args.dry_run
+            else build_store_from_env(
+                ensure_db=False,
+                request_timeout_seconds=args.request_timeout_sec,
+            )
+        )
+        report = reconcile_coverage(
+            store,
+            session_id_hashes=session_allowlist,
+            allow_full_reconcile=args.allow_full_reconcile,
+            dry_run=args.dry_run,
+        )
         print(json.dumps(report, sort_keys=True))
-        return 0
+        return 0 if report.get("status") == "ok" else 1
 
-    roots = default_source_roots()
-    for raw in args.source_root or []:
-        if "=" not in raw:
-            print(json.dumps({"status": "error", "error_class": "bad_source_root"}))
+    if target_manifest is not None:
+        try:
+            selected_entries, _selection_meta = select_manifest_entries(
+                target_manifest,
+                session_allowlist=session_allowlist or None,
+                offset=args.offset,
+                batch_size=args.batch_size,
+                resume_ledger_path=args.resume_from_ledger or None,
+            )
+        except ValueError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": str(exc).split(":", 1)[0].strip() or "manifest_selection_invalid",
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
             return 2
-        prov, _, p = raw.partition("=")
-        roots[prov.strip()] = Path(p.strip()).expanduser()
+
+        approval_payload: dict = {}
+        if not args.dry_run:
+            if not args.batch_id:
+                print(json.dumps({
+                    "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                    "status": "error",
+                    "error_class": "batch_id_required",
+                    "dry_run": False,
+                    "mutation_performed": False,
+                    "network_used": False,
+                }, sort_keys=True))
+                return 2
+            approval_err, approval_payload = _live_v2_approval_error(
+                args.approval,
+                operation=MIGRATION_CLI_OPERATION,
+                effective_argv=effective_argv,
+                target_manifest_sha256=target_manifest.manifest_sha256,
+                batch_id=args.batch_id,
+                requested_sessions=len(selected_entries),
+                requested_writes_per_sec=args.max_writes_per_sec,
+            )
+            if approval_err is not None:
+                print(json.dumps(approval_err, sort_keys=True))
+                return 1
+            store = build_store_from_env(
+                ensure_db=False,
+                request_timeout_seconds=args.request_timeout_sec,
+            )
+            db_identity = store.get_db_identity()
+            approval_err, approval_payload = _live_v2_approval_error(
+                args.approval,
+                operation=MIGRATION_CLI_OPERATION,
+                effective_argv=effective_argv,
+                target_manifest_sha256=target_manifest.manifest_sha256,
+                batch_id=args.batch_id,
+                couchdb_instance_start_time=str(db_identity.get("instance_start_time") or ""),
+                requested_sessions=len(selected_entries),
+                requested_writes_per_sec=args.max_writes_per_sec,
+            )
+            if approval_err is not None:
+                print(json.dumps(approval_err, sort_keys=True))
+                return 1
+        else:
+            store = InMemoryCouchDBSourceStore()
+
+        limits = (approval_payload or {}).get("limits") or {}
+        approved_rate = limits.get("max_writes_per_sec")
+        effective_rate = (
+            min(args.max_writes_per_sec, float(approved_rate))
+            if (args.max_writes_per_sec is not None and approved_rate is not None)
+            else (
+                args.max_writes_per_sec
+                if args.max_writes_per_sec is not None
+                else (float(approved_rate) if approved_rate is not None else None)
+            )
+        )
+        report = run_manifest_migration(
+            store=store,
+            manifest=target_manifest,
+            roots=roots,
+            batch_id=args.batch_id,
+            dry_run=args.dry_run,
+            strict_put_if_absent=args.strict_put_if_absent,
+            stop_on_error=bool(args.stop_on_error or not args.dry_run),
+            max_errors=args.max_errors,
+            max_conflicts=args.max_conflicts,
+            max_writes_per_sec=effective_rate,
+            inter_session_delay_ms=args.inter_session_delay_ms,
+            max_chunks_per_batch=args.max_chunks_per_batch,
+            max_docs=limits.get("max_docs"),
+            abort_thresholds=(approval_payload or {}).get("abort_thresholds"),
+            timeout_seconds=(approval_payload or {}).get("timeout_seconds"),
+            session_allowlist=session_allowlist or None,
+            offset=args.offset,
+            batch_size=args.batch_size,
+            resume_from_ledger=args.resume_from_ledger or None,
+            ledger_out=args.ledger_out or None,
+            locator_builder=build_source_locator,
+        )
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["status"] == "ok" else 1
 
     approval_error = _live_approval_error(args.approval, dry_run=args.dry_run, effective_argv=effective_argv)
     if approval_error is not None:
@@ -1004,15 +1475,73 @@ def _live_approval_error(approval: str, *, dry_run: bool, effective_argv: list[s
     return None
 
 
+def _live_v2_approval_error(
+    approval: str,
+    *,
+    operation: str,
+    effective_argv: list[str],
+    target_manifest_sha256: str,
+    batch_id: str,
+    couchdb_instance_start_time: str | None = None,
+    requested_sessions: int | None = None,
+    requested_writes_per_sec: float | None = None,
+) -> tuple[dict | None, dict | None]:
+    from .couchdb_http_store import DEFAULT_COUCHDB_DB
+
+    url = str(os.environ.get("COUCHDB_URL") or "").strip().rstrip("/")
+    db = str(os.environ.get("COUCHDB_DB") or DEFAULT_COUCHDB_DB).strip()
+    if not url:
+        return (
+            {
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "error": "approval_rejected",
+                "reason": "COUCHDB_URL is required to bind live approval target",
+                "dry_run": False,
+                "mutation_performed": False,
+                "network_used": False,
+            },
+            None,
+        )
+    try:
+        payload = validate_transcript_migration_approval(
+            approval or None,
+            operation=operation,
+            command_argv=effective_argv,
+            couchdb_url_fingerprint=sha256_hash(url),
+            couchdb_db=db,
+            target_manifest_sha256=target_manifest_sha256,
+            batch_id=batch_id,
+            couchdb_instance_start_time=couchdb_instance_start_time,
+            requested_sessions=requested_sessions,
+            requested_writes_per_sec=requested_writes_per_sec,
+        )
+    except ApprovalError as exc:
+        return (
+            {
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "error": "approval_rejected",
+                "reason": str(exc),
+                "dry_run": False,
+                "mutation_performed": False,
+                "network_used": False,
+            },
+            None,
+        )
+    return None, payload
+
+
 __all__ = [
     "MIGRATION_PROVIDERS",
     "default_source_roots",
     "enumerate_provider_files",
     "extract_cwd",
     "load_hermes_admission_manifest",
+    "build_gemini_json_fixture_payload",
+    "build_source_locator",
     "convert_gemini_json_to_fixture",
     "build_store_from_env",
     "run_migration",
+    "reconcile_coverage",
     "load_corrective_locator_admission_manifest",
     "run_corrective_current_import",
     "main",
