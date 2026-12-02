@@ -1068,12 +1068,13 @@ class ExclusiveLedgerHandle:
                 pass
 
     def remove_recovery_markers(self) -> None:
-        """Identity-check, then journal cleanup_started -> fence -> anchor -> cleanup_done."""
+        """Identity-check, journal cleanup_started + cleanup_done, then remove fence/anchor."""
 
         self._verify_cleanup_paths()
         root_fd = self._fence_fds[-1]
         journal_name = _journal_name_for_fence(self.fence_name)
         _append_journal_record(root_fd, journal_name, "cleanup_started")
+        _append_journal_record(root_fd, journal_name, "cleanup_done")
 
         try:
             os.unlink(self.fence_name, dir_fd=root_fd)
@@ -1094,8 +1095,6 @@ class ExclusiveLedgerHandle:
         except OSError as exc:
             raise ValueError("ledger_anchor_cleanup_failed") from exc
         self._anchor_present = False
-
-        _append_journal_record(root_fd, journal_name, "cleanup_done")
 
         if self._fence_fd >= 0:
             try:
@@ -1331,6 +1330,8 @@ def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
         text = b"".join(chunks).decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("ledger_journal_corrupt") from exc
+    if text and not text.endswith("\n"):
+        raise ValueError("ledger_journal_corrupt")
     last_state: str | None = None
     for line in text.splitlines():
         if not line.strip():
@@ -1342,7 +1343,7 @@ def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
         if not isinstance(record, dict):
             raise ValueError("ledger_journal_corrupt")
         state = record.get("state")
-        if state not in _JOURNAL_STATES:
+        if not isinstance(state, str) or state not in _JOURNAL_STATES:
             raise ValueError("ledger_journal_corrupt")
         if not isinstance(record.get("recorded_at_utc"), str) or not record.get(
             "recorded_at_utc"
@@ -1502,8 +1503,19 @@ def open_exclusive_ledger_handle(
 
         fence_name = _fence_name_for_ledger(abs_path)
         journal_name = _journal_name_for_fence(fence_name)
+        anchor_name = f".{leaf_name}.anchor"
         fence_fds, fence_paths = _open_fence_root_chain(fence_root)
         fence_root_fd = fence_fds[-1]
+
+        def _exists_in_dir(name: str, dir_fd: int) -> bool:
+            try:
+                os.lstat(name, dir_fd=dir_fd)
+                return True
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+
         try:
             last_journal_state = _read_journal_state(fence_root_fd, journal_name)
         except ValueError:
@@ -1516,6 +1528,14 @@ def open_exclusive_ledger_handle(
             fence_fds = ()
             fence_paths = ()
             raise ValueError("ledger_cleanup_pending")
+        if last_journal_state == "cleanup_done":
+            if _exists_in_dir(fence_name, fence_root_fd) or _exists_in_dir(
+                anchor_name, parent_fd
+            ):
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                raise ValueError("ledger_cleanup_incomplete")
         try:
             fence_fd = os.open(
                 fence_name,
@@ -1571,7 +1591,6 @@ def open_exclusive_ledger_handle(
             raise ValueError("ledger_fence_durability_failed") from exc
         _append_journal_record(fence_root_fd, journal_name, "run_started")
 
-        anchor_name = f".{leaf_name}.anchor"
         try:
             os.link(
                 leaf_name,
