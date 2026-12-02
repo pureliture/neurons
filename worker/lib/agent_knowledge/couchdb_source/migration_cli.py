@@ -1415,7 +1415,6 @@ def main(argv: list[str] | None = None) -> int:
                 offset=args.offset,
                 batch_size=args.batch_size,
                 resume_from_ledger=args.resume_from_ledger or None,
-                ledger_out=args.ledger_out or None,
                 locator_builder=build_source_locator,
                 enumerate_fn=enumerate_provider_files,
             )
@@ -1471,7 +1470,6 @@ def main(argv: list[str] | None = None) -> int:
                 session_allowlist=session_allowlist or None,
                 offset=args.offset,
                 batch_size=args.batch_size,
-                ledger_out=args.ledger_out or None,
                 locator_builder=build_source_locator,
             )
         except CouchDBError as exc:

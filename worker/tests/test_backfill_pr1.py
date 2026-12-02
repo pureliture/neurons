@@ -763,10 +763,7 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
         ]
     )
     assert r1 == 0 and r2 == 0
-    mode = stat.S_IMODE(ledger_path.stat().st_mode)
-    assert mode == 0o600
-    rows = bc.load_ledger_entries(ledger_path)
-    assert len(rows) == 3
+    assert not ledger_path.exists()
 
     # --session-list CLI filtering
     slist_path = tmp_path / "session-list.txt"
@@ -786,8 +783,7 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
         ]
     )
     assert r_slist == 0
-    slist_rows = bc.load_ledger_entries(slist_ledger)
-    assert len(slist_rows) == 1 and slist_rows[0]["session_id_hash"] == entries[0]["session_id_hash"]
+    assert not slist_ledger.exists()
 
     manifest = bc.load_target_manifest(manifest_path)
     res1 = bc.run_validate_only(roots=roots, manifest=manifest)
@@ -866,6 +862,8 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
             strict_put_if_absent=True,
             ledger_out=mig_ledger,
         )
+    # Pre-write config abort preserves the recovery anchor; operator clears it before retry.
+    (tmp_path / f".{mig_ledger.name}.anchor").unlink()
 
     second_batch = bc.run_manifest_migration(
         store=store,
@@ -1205,6 +1203,8 @@ def test_cli_live_v2_approval_binding_with_mocked_store(tmp_path, monkeypatch):
     # Fail closed BEFORE any writes on mismatched instance_start_time
     assert cli.main(bad_argv) == 1
     assert not ledger_path.exists()
+    # Approval rejection preserves the recovery anchor; operator clears it before retry.
+    (tmp_path / f".{ledger_path.name}.anchor").unlink()
 
     approval_ok = tmp_path / "approval-ok.json"
     ok_argv = [
@@ -3073,6 +3073,8 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
     assert cli.main(wrong_batch_argv) == 2
     assert json.loads(capsys.readouterr().out)["error_class"] == "resume_ledger_batch_id_mismatch"
     assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is None
+    # Pre-write resume abort preserves the recovery anchor; operator clears it before retry.
+    (tmp_path / f".{ledger_path.name}.anchor").unlink()
 
     # 2. Direct execution boundary enforces max_sessions
     over_sess = bc.run_manifest_migration(
@@ -3522,6 +3524,8 @@ def test_round5_terra_live_append_prescans_existing_ledger_out_fail_closed(
         assert direct_res["docs_written"] == 0
         assert direct_res["mutation_performed"] is False
         assert put_calls[0] == 0
+        # Pre-write abort preserves the recovery anchor; operator clears it before retry.
+        (tmp_path / f".{existing_ledger.name}.anchor").unlink()
 
         # Live CLI WITHOUT --resume-from-ledger fails closed (exit 2, 0 DB writes, no network/approval call)
         monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("should fail closed before store")))
@@ -4191,13 +4195,13 @@ def test_round7_pre_put_swap_is_zero_writes(tmp_path, monkeypatch):
     assert store.get(dm.session_doc_id(sid)) is None
 
 
-def test_round7_post_put_swap_records_uncertain_on_original_fd(tmp_path, monkeypatch):
+def test_round7_post_put_swap_records_uncertain_on_anchor(tmp_path, monkeypatch):
     manifest_path, roots, entries = _build_codex_manifest(tmp_path / "post", ("post1",))
     os.chmod(tmp_path / "post", 0o700)
     manifest = bc.load_target_manifest(manifest_path)
     sid = entries[0]["session_id_hash"]
     ledger = tmp_path / "post" / "ledger.jsonl"
-    original_copy = tmp_path / "post" / "ledger.old.jsonl"
+    anchor = tmp_path / "post" / f".{ledger.name}.anchor"
     replacement = tmp_path / "post" / "ledger.new.jsonl"
     replacement.write_text("", encoding="utf-8")
     store = InMemoryCouchDBSourceStore(
@@ -4211,7 +4215,6 @@ def test_round7_post_put_swap_records_uncertain_on_original_fd(tmp_path, monkeyp
     def _append_then_swap_after_confirmed(self, record):
         orig_append(self, record)
         if record.get("status") == "write_confirmed" and not swapped["done"]:
-            os.rename(ledger, original_copy)
             os.replace(replacement, ledger)
             swapped["done"] = True
 
@@ -4230,14 +4233,25 @@ def test_round7_post_put_swap_records_uncertain_on_original_fd(tmp_path, monkeyp
     assert res["stopped_reason"] == "write_outcome_uncertain"
     assert res["docs_written"] == 1
     assert res["imported"] == 0
-    original_rows = bc.load_ledger_entries(original_copy)
-    assert original_rows[-1]["status"] == "write_outcome_uncertain"
-    assert original_rows[-1]["event"] == "write_confirmed_after_ledger_replace"
-    assert original_rows[-1]["doc_id"] == dm.session_doc_id(sid)
+    assert res["uncertain_writes"] == 1
+    assert anchor.is_file()
+    anchor_rows = bc.load_ledger_entries(anchor)
+    assert anchor_rows[-1]["status"] == "write_outcome_uncertain"
+    assert anchor_rows[-1]["event"] == "write_confirmed_after_ledger_replace"
+    assert anchor_rows[-1]["doc_id"] == dm.session_doc_id(sid)
     assert not any(
         row.get("status") == "write_outcome_uncertain"
         for row in bc.load_ledger_entries(ledger)
     )
+    rerun = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="post-b2",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert rerun["error_class"] == "ledger_anchor_exists"
 
 
 def test_round7_ledger_parent_dir_security_rejects_insecure_and_foreign_owner(
@@ -4329,3 +4343,60 @@ def test_round7_resolve_uncertain_is_output_only(tmp_path):
     assert report["mutation_performed"] is False
     assert report["sessions_absent_observed"] == 1
     assert ledger.read_bytes() == before
+
+
+def test_round7b_validate_and_classify_are_output_only(tmp_path):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "vc", ("vc1",))
+    os.chmod(tmp_path / "vc", 0o700)
+    ledger = tmp_path / "vc" / "existing-ledger.jsonl"
+    ledger.write_bytes(b'{"sentinel":true}\n')
+    before = ledger.read_bytes()
+
+    r_validate = cli.main(
+        [
+            "--validate-only",
+            "--target-manifest",
+            str(manifest_path),
+            "--source-root",
+            f"codex={roots['codex']}",
+            "--ledger-out",
+            str(ledger),
+        ]
+    )
+    assert r_validate == 0
+    assert ledger.read_bytes() == before
+
+    r_classify = cli.main(
+        [
+            "--classify-targets",
+            "--dry-run",
+            "--target-manifest",
+            str(manifest_path),
+            "--source-root",
+            f"codex={roots['codex']}",
+            "--ledger-out",
+            str(ledger),
+        ]
+    )
+    assert r_classify == 0
+    assert ledger.read_bytes() == before
+
+    clean_ledger = tmp_path / "vc" / "clean-ledger.jsonl"
+    clean_anchor = tmp_path / "vc" / f".{clean_ledger.name}.anchor"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-vc",
+        base_url="http://127.0.0.1:15984",
+    )
+    manifest = bc.load_target_manifest(manifest_path)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="vc-b1",
+        strict_put_if_absent=True,
+        ledger_out=clean_ledger,
+    )
+    assert res["status"] == "ok"
+    assert res["imported"] == 1
+    assert not clean_anchor.exists()

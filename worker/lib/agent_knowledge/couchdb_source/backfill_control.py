@@ -845,10 +845,13 @@ class ExclusiveLedgerHandle:
         stat_ino: int,
         created_new: bool,
         snapshot: VerifiedLedgerSnapshot,
+        anchor_name: str,
     ) -> None:
         self.path = path
         self.parent_path = parent_path
         self.leaf_name = leaf_name
+        self.anchor_name = anchor_name
+        self._anchor_present = True
         self._parent_fd = parent_fd
         self._fd = fd
         self.parent_dev = parent_dev
@@ -877,6 +880,15 @@ class ExclusiveLedgerHandle:
         if stat.S_ISLNK(st_parent_leaf.st_mode) or (
             st_parent_leaf.st_dev,
             st_parent_leaf.st_ino,
+        ) != (self.stat_dev, self.stat_ino):
+            raise ValueError("ledger_out_replaced")
+        try:
+            st_anchor = os.lstat(self.anchor_name, dir_fd=self._parent_fd)
+        except OSError as exc:
+            raise ValueError("ledger_out_replaced") from exc
+        if stat.S_ISLNK(st_anchor.st_mode) or (
+            st_anchor.st_dev,
+            st_anchor.st_ino,
         ) != (self.stat_dev, self.stat_ino):
             raise ValueError("ledger_out_replaced")
 
@@ -942,6 +954,25 @@ class ExclusiveLedgerHandle:
             raise LedgerWriteError("ledger_append_failed")
         self._write_record_bytes(record)
 
+    def remove_anchor(self) -> None:
+        """Remove the recovery anchor after a clean run; keep it after any stop."""
+
+        if not self._anchor_present or self._parent_fd < 0:
+            return
+        try:
+            st_anchor = os.lstat(self.anchor_name, dir_fd=self._parent_fd)
+            if stat.S_ISLNK(st_anchor.st_mode) or (
+                st_anchor.st_dev,
+                st_anchor.st_ino,
+            ) != (self.stat_dev, self.stat_ino):
+                self._anchor_present = False
+                return
+            os.unlink(self.anchor_name, dir_fd=self._parent_fd)
+            os.fsync(self._parent_fd)
+        except OSError:
+            pass
+        self._anchor_present = False
+
     def __enter__(self) -> "ExclusiveLedgerHandle":
         current = _ACTIVE_LEDGER_HANDLES.get()
         self._ctx_tokens.append(_ACTIVE_LEDGER_HANDLES.set((*current, self)))
@@ -1003,6 +1034,8 @@ def open_exclusive_ledger_handle(
     o_emlink = getattr(errno, "EMLINK", errno.ELOOP)
     fd = -1
     created_new = False
+    anchor_created = False
+    anchor_name = ""
     handle: ExclusiveLedgerHandle | None = None
     try:
         parent_st = os.fstat(parent_fd)
@@ -1080,6 +1113,30 @@ def open_exclusive_ledger_handle(
         ) or len(raw_bytes) != st1.st_size:
             raise ValueError("ledger_out_replaced")
 
+        anchor_name = f".{leaf_name}.anchor"
+        try:
+            os.link(
+                leaf_name,
+                anchor_name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+                follow_symlinks=False,
+            )
+            anchor_created = True
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                raise ValueError("ledger_anchor_exists") from exc
+            raise ValueError("ledger_unreadable") from exc
+        try:
+            st_anchor = os.lstat(anchor_name, dir_fd=parent_fd)
+        except OSError as exc:
+            raise ValueError("ledger_unreadable") from exc
+        if stat.S_ISLNK(st_anchor.st_mode) or (
+            st_anchor.st_dev,
+            st_anchor.st_ino,
+        ) != (st1.st_dev, st1.st_ino):
+            raise ValueError("ledger_out_replaced")
+
         rows = _parse_ledger_bytes(raw_bytes)
         digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
         snapshot = VerifiedLedgerSnapshot(
@@ -1102,6 +1159,7 @@ def open_exclusive_ledger_handle(
             stat_ino=st1.st_ino,
             created_new=created_new,
             snapshot=snapshot,
+            anchor_name=anchor_name,
         )
         handle.verify_path_identity()
         if expected_snapshot is not None:
@@ -1113,8 +1171,14 @@ def open_exclusive_ledger_handle(
         return handle
     except OSError as exc:
         if handle is not None:
+            handle.remove_anchor()
             handle.close()
         else:
+            if anchor_created:
+                try:
+                    os.unlink(anchor_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
             if fd >= 0:
                 if created_new:
                     try:
@@ -1136,8 +1200,14 @@ def open_exclusive_ledger_handle(
         raise ValueError("ledger_unreadable") from exc
     except Exception:
         if handle is not None:
+            handle.remove_anchor()
             handle.close()
         else:
+            if anchor_created:
+                try:
+                    os.unlink(anchor_name, dir_fd=parent_fd)
+                except OSError:
+                    pass
             if fd >= 0:
                 if created_new:
                     try:
@@ -1919,7 +1989,6 @@ def run_validate_only(
     offset: int | None = None,
     batch_size: int | None = None,
     resume_from_ledger: Path | str | None = None,
-    ledger_out: Path | str | None = None,
     locator_builder: Callable[..., SourceLocator] | None = None,
     enumerate_fn: Callable[[str, Path], list[Path]] | None = None,
 ) -> dict[str, object]:
@@ -1986,7 +2055,6 @@ def run_validate_only(
         selection_meta["selected"] = len(items)
 
     for entry_seq, provider, hinted_sid, raw_path, manifest_entry in items:
-        started = time.monotonic()
         prov_stats = _record_prov(provider)
         prov_stats["found"] += 1
         error_class = ""
@@ -2012,27 +2080,9 @@ def run_validate_only(
             leak_blocked += 1
             prov_stats["leak_blocked"] += 1
 
-        duration_ms = (time.monotonic() - started) * 1000.0
         if error_class or not isinstance(planned, PlannedHistoricalSource):
             errors += 1
             prov_stats["errors"] += 1
-            if ledger_out:
-                append_ledger_entry(
-                    ledger_out,
-                    _ledger_entry(
-                        mode="validate_only",
-                        batch_id="",
-                        entry_seq=entry_seq,
-                        provider=provider,
-                        session_id_hash=hinted_sid
-                        or (planned.session_id_hash if isinstance(planned, ImportResult) else ""),
-                        status="error",
-                        error_class=error_class or "validation_failed",
-                        duration_ms=duration_ms,
-                        manifest_sha256=manifest.manifest_sha256 if manifest is not None else "",
-                        dry_run=True,
-                    ),
-                )
             continue
 
         if session_allowlist and manifest_entry is None and planned.session_id_hash not in set(session_allowlist):
@@ -2054,24 +2104,6 @@ def run_validate_only(
                 "expected_source_hash": planned.source_hash,
             }
         )
-        if ledger_out:
-            append_ledger_entry(
-                ledger_out,
-                _ledger_entry(
-                    mode="validate_only",
-                    batch_id="",
-                    entry_seq=entry_seq,
-                    provider=planned.provider,
-                    session_id_hash=planned.session_id_hash,
-                    source_locator_hash=planned.source_locator_hash,
-                    status="validated",
-                    expected_chunk_count=len(planned.chunk_docs),
-                    source_hash=planned.source_hash,
-                    duration_ms=duration_ms,
-                    manifest_sha256=manifest.manifest_sha256 if manifest is not None else "",
-                    dry_run=True,
-                ),
-            )
 
     digests.sort(key=lambda item: (int(item["entry_seq"]), str(item["session_id_hash"])))
     results_digest = sha256_hash(
@@ -2193,7 +2225,6 @@ def run_classify_targets(
     session_allowlist: Sequence[str] | None = None,
     offset: int | None = None,
     batch_size: int | None = None,
-    ledger_out: Path | str | None = None,
     locator_builder: Callable[..., SourceLocator] | None = None,
 ) -> dict[str, object]:
     """Read-only CouchDB pre-classification of every selected manifest session."""
@@ -2211,11 +2242,9 @@ def run_classify_targets(
     classifications: list[dict[str, object]] = []
 
     for entry in selected:
-        started = time.monotonic()
         _loc, planned, err = _plan_item_for_manifest_entry(
             entry, roots, locator_builder=build_locator
         )
-        duration_ms = (time.monotonic() - started) * 1000.0
         if err or not isinstance(planned, PlannedHistoricalSource):
             errors += 1
             classifications.append(
@@ -2226,22 +2255,6 @@ def run_classify_targets(
                     "reason": err or "plan_failed",
                 }
             )
-            if ledger_out:
-                append_ledger_entry(
-                    ledger_out,
-                    _ledger_entry(
-                        mode="classify",
-                        batch_id="",
-                        entry_seq=entry.entry_seq,
-                        provider=entry.provider,
-                        session_id_hash=entry.session_id_hash,
-                        status="error",
-                        error_class=err or "plan_failed",
-                        duration_ms=duration_ms,
-                        manifest_sha256=manifest.manifest_sha256,
-                        dry_run=True,
-                    ),
-                )
             continue
 
         state, reason = _classify_one_session(store=store, planned=planned)
@@ -2254,26 +2267,6 @@ def run_classify_targets(
                 "reason": reason,
             }
         )
-        if ledger_out:
-            append_ledger_entry(
-                ledger_out,
-                _ledger_entry(
-                    mode="classify",
-                    batch_id="",
-                    entry_seq=entry.entry_seq,
-                    provider=planned.provider,
-                    session_id_hash=planned.session_id_hash,
-                    source_locator_hash=planned.source_locator_hash,
-                    pre_state=state,
-                    status="classified",
-                    error_class=reason,
-                    expected_chunk_count=len(planned.chunk_docs),
-                    source_hash=planned.source_hash,
-                    duration_ms=duration_ms,
-                    manifest_sha256=manifest.manifest_sha256,
-                    dry_run=True,
-                ),
-            )
 
     return {
         "schema_version": "transcript_migration_classify.v1",
@@ -2601,16 +2594,26 @@ def run_manifest_migration(
     )
 
     if not dry_run and ledger_out:
+        def _ledger_run_clean(result: Mapping[str, object]) -> bool:
+            return (
+                result.get("status") == "ok"
+                and not result.get("stopped_reason")
+                and not result.get("uncertain_writes")
+            )
+
         if ledger_out_handle is not None:
             try:
                 ledger_out_handle.verify_path_identity()
             except ValueError as exc:
                 err_code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
                 return _early_error(err_code)
-            return _run_manifest_migration_body(
+            result = _run_manifest_migration_body(
                 **common_kwargs,
                 active_ledger_handle=ledger_out_handle,
             )
+            if _ledger_run_clean(result):
+                ledger_out_handle.remove_anchor()
+            return result
         try:
             owned_handle = open_exclusive_ledger_handle(
                 ledger_out,
@@ -2620,10 +2623,13 @@ def run_manifest_migration(
             err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
             return _early_error(err_code)
         with owned_handle:
-            return _run_manifest_migration_body(
+            result = _run_manifest_migration_body(
                 **common_kwargs,
                 active_ledger_handle=owned_handle,
             )
+            if _ledger_run_clean(result):
+                owned_handle.remove_anchor()
+            return result
 
     return _run_manifest_migration_body(
         **common_kwargs,
@@ -3061,6 +3067,7 @@ def _run_manifest_migration_body(
             consecutive_5xx = 0
         except _LedgerReplacedAfterWrite:
             errors += 1
+            uncertain_writes += 1
             docs_written_total += len(session_confirmed)
             stopped_reason = "write_outcome_uncertain"
             break
