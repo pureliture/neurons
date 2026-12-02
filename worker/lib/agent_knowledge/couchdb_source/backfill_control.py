@@ -3351,6 +3351,36 @@ def run_manifest_migration(
                     return early
                 resume_same_path = True
 
+        def _snapshots_match(
+            provided: VerifiedLedgerSnapshot, expected: VerifiedLedgerSnapshot
+        ) -> bool:
+            return (
+                isinstance(provided, VerifiedLedgerSnapshot)
+                and provided.stat_dev == expected.stat_dev
+                and provided.stat_ino == expected.stat_ino
+                and provided.sha256 == expected.sha256
+                and provided.byte_size == expected.byte_size
+            )
+
+        def _prepare_handle_kwargs(
+            active_handle: ExclusiveLedgerHandle,
+        ) -> tuple[dict[str, object] | None, dict[str, object] | None]:
+            effective_kwargs = dict(common_kwargs)
+            if resume_ledger_snapshot is not None:
+                if not _snapshots_match(resume_ledger_snapshot, active_handle.snapshot):
+                    early = _early_error("resume_snapshot_mismatch")
+                    retained = _retained_artifacts_for_ledger(effective_ledger_out)
+                    if retained:
+                        early["retention_required"] = True
+                        early["retained_artifacts"] = retained
+                    return None, early
+                effective_kwargs["resume_from_ledger"] = None
+                effective_kwargs["resume_ledger_snapshot"] = active_handle.snapshot
+            elif resume_same_path:
+                effective_kwargs["resume_from_ledger"] = None
+                effective_kwargs["resume_ledger_snapshot"] = active_handle.snapshot
+            return effective_kwargs, None
+
         if ledger_out_handle is not None:
             try:
                 ledger_out_handle.verify_path_identity()
@@ -3362,11 +3392,10 @@ def run_manifest_migration(
                     early["retention_required"] = True
                     early["retained_artifacts"] = retained
                 return early
-            effective_kwargs = dict(common_kwargs)
-            if resume_same_path:
-                effective_kwargs["resume_from_ledger"] = None
-                if effective_kwargs["resume_ledger_snapshot"] is None:
-                    effective_kwargs["resume_ledger_snapshot"] = ledger_out_handle.snapshot
+            effective_kwargs, early = _prepare_handle_kwargs(ledger_out_handle)
+            if early is not None:
+                return early
+            assert effective_kwargs is not None
             result = _run_manifest_migration_body(
                 **effective_kwargs,
                 active_ledger_handle=ledger_out_handle,
@@ -3387,11 +3416,10 @@ def run_manifest_migration(
                 early["retained_artifacts"] = retained
             return early
         with owned_handle:
-            effective_kwargs = dict(common_kwargs)
-            if resume_same_path:
-                effective_kwargs["resume_from_ledger"] = None
-                if effective_kwargs["resume_ledger_snapshot"] is None:
-                    effective_kwargs["resume_ledger_snapshot"] = owned_handle.snapshot
+            effective_kwargs, early = _prepare_handle_kwargs(owned_handle)
+            if early is not None:
+                return early
+            assert effective_kwargs is not None
             result = _run_manifest_migration_body(
                 **effective_kwargs,
                 active_ledger_handle=owned_handle,

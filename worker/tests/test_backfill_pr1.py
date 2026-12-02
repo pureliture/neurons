@@ -6555,3 +6555,218 @@ def test_round19_design_a_live_resume_only_uses_same_ledger_and_preserves_comple
     assert out_done["status"] == "error"
     assert out_done["error_class"] == "ledger_already_completed"
     assert writes[0] == 0
+
+
+
+def test_round20_resume_snapshot_mismatch_rejected_for_owned_and_external_handles_zero_writes(
+    tmp_path,
+):
+    from dataclasses import replace as dc_replace
+
+    root_dir = tmp_path / "r20snap"
+    manifest_path, roots, entries = _build_codex_manifest(root_dir, ("r20-1", "r20-2", "r20-3"))
+    os.chmod(root_dir, 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = root_dir / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger_a = ledger_dir / "ledger-a.jsonl"
+    ledger_other = ledger_dir / "ledger-other.jsonl"
+
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r20",
+        base_url="http://127.0.0.1:15984",
+    )
+
+    step1 = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r20-b1",
+        max_chunks_per_batch=1,
+        strict_put_if_absent=True,
+        ledger_out=ledger_a,
+    )
+    assert step1["errors"] == 0
+    assert step1["imported"] == 1
+    stale_snap = bc.read_verified_ledger_snapshot(ledger_a)
+
+    step2 = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r20-b1",
+        max_chunks_per_batch=1,
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger_a,
+        ledger_out=None,
+    )
+    assert step2["errors"] == 0
+    assert step2["imported"] == 1
+
+    # Distinct ledger on disk gives a distinct dev/ino/sha256/byte_size snapshot.
+    other_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r20",
+        base_url="http://127.0.0.1:15984",
+    )
+    other_res = bc.run_manifest_migration(
+        store=other_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r20-b1",
+        max_chunks_per_batch=1,
+        strict_put_if_absent=True,
+        ledger_out=ledger_other,
+    )
+    assert other_res["imported"] == 1
+    other_snap = bc.read_verified_ledger_snapshot(ledger_other)
+
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+
+    # (a) Owned handle same-path resume with stale snapshot (same dev/ino, old sha256/byte_size).
+    res_stale = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r20-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger_a,
+        resume_ledger_snapshot=stale_snap,
+        ledger_out=ledger_a,
+    )
+    assert res_stale["status"] == "error"
+    assert res_stale["error_class"] == "resume_snapshot_mismatch"
+    assert res_stale["docs_written"] == 0
+    assert res_stale["retention_required"] is True
+    assert res_stale["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+    assert writes[0] == 0
+
+    # (b) Owned handle with snapshot from another ledger (same-path resume AND fresh ledger_out).
+    res_other = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r20-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger_a,
+        resume_ledger_snapshot=other_snap,
+        ledger_out=ledger_a,
+    )
+    assert res_other["status"] == "error"
+    assert res_other["error_class"] == "resume_snapshot_mismatch"
+    assert res_other["docs_written"] == 0
+    assert res_other["retention_required"] is True
+    assert res_other["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+    assert writes[0] == 0
+
+    fresh_ledger = ledger_dir / "fresh-r20.jsonl"
+    res_fresh = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r20-b1",
+        strict_put_if_absent=True,
+        resume_ledger_snapshot=other_snap,
+        ledger_out=fresh_ledger,
+    )
+    assert res_fresh["status"] == "error"
+    assert res_fresh["error_class"] == "resume_snapshot_mismatch"
+    assert res_fresh["docs_written"] == 0
+    assert res_fresh["retention_required"] is True
+    assert res_fresh["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+    assert writes[0] == 0
+
+    # (c) External ledger_out_handle rejects single-field mismatch on stat_dev/stat_ino/sha256/byte_size.
+    ext_handle = bc.open_exclusive_ledger_handle(ledger_a, allow_existing=True)
+    try:
+        mismatched_variants = (
+            dc_replace(ext_handle.snapshot, stat_dev=ext_handle.snapshot.stat_dev + 1),
+            dc_replace(ext_handle.snapshot, stat_ino=ext_handle.snapshot.stat_ino + 1),
+            dc_replace(ext_handle.snapshot, sha256="sha256:" + ("0" * 64)),
+            dc_replace(ext_handle.snapshot, byte_size=ext_handle.snapshot.byte_size + 1),
+        )
+        for bad_snap in mismatched_variants:
+            ext_res = bc.run_manifest_migration(
+                store=store,
+                manifest=manifest,
+                roots=roots,
+                batch_id="r20-b1",
+                strict_put_if_absent=True,
+                resume_ledger_snapshot=bad_snap,
+                ledger_out=ledger_a,
+                ledger_out_handle=ext_handle,
+            )
+            assert ext_res["status"] == "error"
+            assert ext_res["error_class"] == "resume_snapshot_mismatch"
+            assert ext_res["docs_written"] == 0
+            assert ext_res["retention_required"] is True
+            assert ext_res["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+            assert writes[0] == 0
+    finally:
+        ext_handle.close()
+
+    assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is None
+
+    # (d) Exact matching snapshot succeeds cleanly.
+    matching_snap = bc.read_verified_ledger_snapshot(ledger_a)
+    ok_match = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r20-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger_a,
+        resume_ledger_snapshot=matching_snap,
+        ledger_out=ledger_a,
+    )
+    assert ok_match["status"] == "ok"
+    assert ok_match["skipped_already_imported"] == 2
+    assert ok_match["imported"] == 1
+    assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is not None
+
+    # (e) resume_ledger_snapshot=None uses handle.snapshot normally.
+    none_path, none_roots, none_entries = _build_codex_manifest(root_dir / "nonecase", ("n1", "n2"))
+    os.chmod(root_dir / "nonecase", 0o700)
+    none_manifest = bc.load_target_manifest(none_path)
+    none_dir = root_dir / "nonecase" / "ledgerdir"
+    none_dir.mkdir()
+    os.chmod(none_dir, 0o700)
+    none_ledger = none_dir / "ledger.jsonl"
+    none_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r20n",
+        base_url="http://127.0.0.1:15984",
+    )
+    none_1 = bc.run_manifest_migration(
+        store=none_store,
+        manifest=none_manifest,
+        roots=none_roots,
+        batch_id="r20n-b1",
+        max_chunks_per_batch=1,
+        strict_put_if_absent=True,
+        ledger_out=none_ledger,
+    )
+    assert none_1["imported"] == 1
+    none_2 = bc.run_manifest_migration(
+        store=none_store,
+        manifest=none_manifest,
+        roots=none_roots,
+        batch_id="r20n-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=none_ledger,
+        resume_ledger_snapshot=None,
+        ledger_out=none_ledger,
+    )
+    assert none_2["status"] == "ok"
+    assert none_2["skipped_already_imported"] == 1
+    assert none_2["imported"] == 1
+    assert none_store.get(dm.session_doc_id(none_entries[1]["session_id_hash"])) is not None

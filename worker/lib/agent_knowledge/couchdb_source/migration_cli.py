@@ -1926,6 +1926,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ledger_fence_file_replaced",
                 "ledger_resume_identity_mismatch",
                 "resume_ledger_out_mismatch",
+                "resume_snapshot_mismatch",
             }
             if (
                 report.get("error_class") in fatal_ledger_errors
