@@ -272,7 +272,7 @@ def test_full_input_no_redirect_blocks_301_302_303_307_308_cross_host_for_plain_
             base_url=f"http://127.0.0.1:{redirect_srv.server_port}/v1",
             model="hy4-flash-free",
             api_key="synthetic-key",
-            fallback_models=("beam-free",),
+            fallback_models=("hy4-flash",),
             disallow_redirects=True,
         )
         assert extractor._disallow_redirects is True

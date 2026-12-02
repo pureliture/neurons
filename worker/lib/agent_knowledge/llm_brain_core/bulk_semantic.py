@@ -236,7 +236,7 @@ class BulkSemanticWriteReport:
 
 # Only explicitly approved free models may be used as automatic fallbacks.
 # Paid models require a separate operator decision and are never auto-selected.
-_FREE_FALLBACK_MODELS = frozenset({"beam-free"})
+_FREE_FALLBACK_MODELS = frozenset({"hy4-flash"})
 
 
 class OpenAICompatibleBulkSemanticExtractor:
@@ -316,7 +316,7 @@ class OpenAICompatibleBulkSemanticExtractor:
             ),
             fallback_models=tuple(
                 item.strip()
-                for item in env.get("LLM_BRAIN_LLM_FALLBACK_MODELS", "beam-free").split(",")
+                for item in env.get("LLM_BRAIN_LLM_FALLBACK_MODELS", "hy4-flash").split(",")
                 if item.strip()
             ),
             max_streamed_request_bytes=_positive_int_env(
