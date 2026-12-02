@@ -798,7 +798,11 @@ def read_verified_manifest_source(
         stat_ino=st1.st_ino,
         byte_size=st1.st_size,
         raw_sha256=source_spec.raw_sha256,
-        suffix=candidate.suffix.lower() or f".{source_spec.format}",
+        suffix=(
+            ".jsonl.zst"
+            if source_spec.format == "jsonl_zst"
+            else (candidate.suffix.lower() or f".{source_spec.format}")
+        ),
     )
 
 

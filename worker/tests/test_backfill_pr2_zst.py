@@ -14,6 +14,7 @@ from agent_knowledge.couchdb_source.backfill_control import (
 from agent_knowledge.couchdb_source.migration_cli import (
     enumerate_provider_files,
     extract_cwd,
+    extract_cwd_from_bytes,
 )
 from agent_knowledge.session_memory.transcript_parsers import (
     extract_tool_evidence,
@@ -142,6 +143,16 @@ def test_extract_cwd_reads_zst_payload(tmp_path):
     _write_zst(zst, _codex_records(cwd="/Users/example/workspace/from-zst"))
 
     assert extract_cwd("codex", zst) == "/Users/example/workspace/from-zst"
+
+
+def test_extract_cwd_from_bytes_reads_zst_payload(tmp_path):
+    zst = tmp_path / "sessions" / "c-bytes.jsonl.zst"
+    _write_zst(zst, _codex_records(cwd="/Users/example/workspace/from-zst-bytes"))
+
+    assert (
+        extract_cwd_from_bytes("codex", zst.read_bytes(), suffix=".jsonl.zst")
+        == "/Users/example/workspace/from-zst-bytes"
+    )
 
 
 def test_corrupt_zst_frame_fails_closed(tmp_path):
