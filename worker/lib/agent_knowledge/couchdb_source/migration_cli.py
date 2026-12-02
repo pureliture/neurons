@@ -38,6 +38,7 @@ from urllib.parse import unquote
 
 from .backfill_control import (
     _is_same_safe_ledger_path,
+    _resolve_safe_canonical_ledger_path,
     _retained_artifacts_for_ledger,
     inspect_rollback_ledger_counts,
     load_session_id_hashes,
@@ -1093,10 +1094,12 @@ def main(argv: list[str] | None = None) -> int:
         "--resume-from-ledger",
         default="",
         help=(
-            "Resume the same retained ledger path (fail-closed on any historical unresolved "
-            "write_intent, write_outcome_uncertain, or partial_write_aborted). Rejected with "
-            "ledger_already_completed once run_completed is durable. PR1 has no automatic "
-            "resolution or artifact cleanup."
+            "Resume an incomplete retained ledger path directly (fail-closed on any historical "
+            "unresolved write_intent, write_outcome_uncertain, or partial_write_aborted). "
+            "When specified without --ledger-out in live mode, reuses this path as the active "
+            "ledger; specifying a different --ledger-out fails closed with "
+            "resume_ledger_out_mismatch. Rejected with ledger_already_completed once run_completed "
+            "is durable. PR1 has no automatic resolution or artifact cleanup."
         ),
     )
     parser.add_argument("--validate-only", action="store_true", help="Write-free parse/chunk/redaction/locator validation")
@@ -1107,9 +1110,11 @@ def main(argv: list[str] | None = None) -> int:
         "--ledger-out",
         default="",
         help=(
-            "New ledger path for live runs. Existing paths are rejected with "
-            "ledger_already_exists unless --resume-from-ledger points at the same path. "
-            "Ledger, fence, anchor, and journal are always retained for manual archival."
+            "New ledger path for live runs (may be omitted when --resume-from-ledger is given "
+            "in live mode). Existing paths are rejected with ledger_already_exists unless "
+            "--resume-from-ledger points at the exact same path (mismatch fails with "
+            "resume_ledger_out_mismatch). Ledger, fence, anchor, and journal are always "
+            "retained for manual archival."
         ),
     )
     parser.add_argument("--classify-targets", action="store_true", help="Read-only CouchDB pre-classification for --target-manifest")
@@ -1637,6 +1642,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report.get("status") == "ok" else 1
 
     if target_manifest is not None:
+        effective_ledger_out = args.ledger_out or (
+            args.resume_from_ledger if not args.dry_run else ""
+        )
         if not args.dry_run:
             if not args.strict_put_if_absent:
                 print(json.dumps({
@@ -1648,7 +1656,7 @@ def main(argv: list[str] | None = None) -> int:
                     "network_used": False,
                 }, sort_keys=True))
                 return 2
-            if not args.ledger_out:
+            if not effective_ledger_out:
                 print(json.dumps({
                     "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
                     "status": "error",
@@ -1671,8 +1679,8 @@ def main(argv: list[str] | None = None) -> int:
 
         def _with_live_retention(payload: Mapping[str, object]) -> dict[str, object]:
             out = dict(payload)
-            if not args.dry_run and args.ledger_out:
-                retained = _retained_artifacts_for_ledger(args.ledger_out)
+            if not args.dry_run and effective_ledger_out:
+                retained = _retained_artifacts_for_ledger(effective_ledger_out)
                 out["cleanup_required"] = False
                 out["retention_required"] = bool(retained)
                 out["retained_artifacts"] = retained
@@ -1681,13 +1689,28 @@ def main(argv: list[str] | None = None) -> int:
         ledger_handle = None
         ledger_ctx_entered = False
         same_resume_path = False
-        if not args.dry_run and args.ledger_out:
+        if not args.dry_run and effective_ledger_out:
             try:
-                same_resume_path = _is_same_safe_ledger_path(
-                    args.resume_from_ledger, args.ledger_out
-                )
+                if args.resume_from_ledger:
+                    if args.ledger_out:
+                        same_resume_path = _is_same_safe_ledger_path(
+                            args.resume_from_ledger, args.ledger_out
+                        )
+                        if not same_resume_path:
+                            print(json.dumps(_with_live_retention({
+                                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                                "status": "error",
+                                "error_class": "resume_ledger_out_mismatch",
+                                "dry_run": False,
+                                "mutation_performed": False,
+                                "network_used": False,
+                            }), sort_keys=True))
+                            return 2
+                    else:
+                        _resolve_safe_canonical_ledger_path(args.resume_from_ledger)
+                        same_resume_path = True
                 ledger_handle = open_exclusive_ledger_handle(
-                    args.ledger_out, allow_existing=same_resume_path
+                    effective_ledger_out, allow_existing=same_resume_path
                 )
                 ledger_handle.__enter__()
                 ledger_ctx_entered = True
@@ -1744,7 +1767,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
 
             ledger_out_snapshot = None
-            if not args.dry_run and args.ledger_out:
+            if not args.dry_run and effective_ledger_out:
                 if ledger_handle is None:
                     raise ValueError("ledger_unreadable")
                 try:
@@ -1887,7 +1910,7 @@ def main(argv: list[str] | None = None) -> int:
                 resume_from_ledger=None,
                 resume_ledger_snapshot=resume_snapshot,
                 expected_batch_id=(approved_batch_id if not args.dry_run else (args.batch_id or None)),
-                ledger_out=args.ledger_out or None,
+                ledger_out=effective_ledger_out or None,
                 ledger_out_snapshot=ledger_out_snapshot,
                 ledger_out_handle=ledger_handle,
                 locator_builder=build_source_locator,
@@ -1902,6 +1925,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ledger_fence_dir_replaced",
                 "ledger_fence_file_replaced",
                 "ledger_resume_identity_mismatch",
+                "resume_ledger_out_mismatch",
             }
             if (
                 report.get("error_class") in fatal_ledger_errors

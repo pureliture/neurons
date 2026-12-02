@@ -6302,3 +6302,256 @@ def test_round18_cli_resume_uses_locked_handle_snapshot_across_temp_swap_and_res
     assert sym_rc == 2
     assert sym_out["error_class"] == "ledger_symlink_rejected"
     assert un_store.get(dm.session_doc_id(un_entries[1]["session_id_hash"])) is None
+
+
+
+def test_round19_design_a_live_resume_ledger_out_mismatch_zero_writes_and_zero_artifacts(
+    tmp_path, monkeypatch, capsys
+):
+    root_dir = tmp_path / "r19mismatch"
+    manifest_path, roots, entries = _build_codex_manifest(root_dir, ("r19m1", "r19m2"))
+    os.chmod(root_dir, 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = root_dir / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger_a = ledger_dir / "ledger-a.jsonl"
+    ledger_b = root_dir / "uncreated_out_dir" / "ledger-b.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r19m",
+        base_url="http://127.0.0.1:15984",
+    )
+
+    step1 = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r19m-b1",
+        max_chunks_per_batch=1,
+        strict_put_if_absent=True,
+        ledger_out=ledger_a,
+    )
+    assert step1["errors"] == 0
+    assert step1["imported"] == 1
+    assert step1["stopped_reason"] == "max_chunks_per_batch_reached"
+
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+
+    # (a) Direct API rejects differing resume_from_ledger vs ledger_out with 0 writes & 0 new artifacts.
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r19m-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger_a,
+        ledger_out=ledger_b,
+    )
+    assert res["status"] == "error"
+    assert res["error_class"] == "resume_ledger_out_mismatch"
+    assert res["docs_written"] == 0
+    assert writes[0] == 0
+    assert res["retention_required"] is False
+    assert res["retained_artifacts"] == []
+    assert not ledger_b.exists()
+    assert not ledger_b.parent.exists()
+    assert _BACKFILL_STATE_DIR is not None
+    assert not (_BACKFILL_STATE_DIR / bc._fence_name_for_ledger(ledger_b)).exists()
+    assert store.get(dm.session_doc_id(entries[1]["session_id_hash"])) is None
+
+    # (b) Live CLI rejects differing --resume-from-ledger vs --ledger-out before opening/creating ledger_b.
+    app_path = root_dir / "r19m-app.json"
+    argv = [
+        "--target-manifest",
+        str(manifest_path),
+        "--source-root",
+        f"codex={roots['codex']}",
+        "--batch-id",
+        "r19m-b1",
+        "--strict-put-if-absent",
+        "--resume-from-ledger",
+        str(ledger_a),
+        "--ledger-out",
+        str(ledger_b),
+        "--approval",
+        str(app_path),
+    ]
+    _write_v2_approval(
+        app_path,
+        argv=argv,
+        instance_start_time="inst-r19m",
+        manifest_sha256=manifest.manifest_sha256,
+        batch_id="r19m-b1",
+        max_sessions=1,
+    )
+    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
+    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
+    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store)
+    capsys.readouterr()
+    rc = cli.main(argv)
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    monkeypatch.undo()
+
+    assert rc == 2
+    assert out["status"] == "error"
+    assert out["error_class"] == "resume_ledger_out_mismatch"
+    assert out["mutation_performed"] is False
+    assert out["network_used"] is False
+    assert out["retention_required"] is False
+    assert out["retained_artifacts"] == []
+    assert writes[0] == 0
+    assert not ledger_b.exists()
+    assert not ledger_b.parent.exists()
+    assert store.get(dm.session_doc_id(entries[1]["session_id_hash"])) is None
+
+
+def test_round19_design_a_live_resume_only_uses_same_ledger_and_preserves_completion_block(
+    tmp_path, monkeypatch, capsys
+):
+    root_dir = tmp_path / "r19only"
+    manifest_path, roots, _entries = _build_codex_manifest(root_dir, ("r19o1", "r19o2", "r19o3"))
+    os.chmod(root_dir, 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = root_dir / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-r19o",
+        base_url="http://127.0.0.1:15984",
+    )
+
+    step1 = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r19o-b1",
+        max_chunks_per_batch=1,
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert step1["errors"] == 0
+    assert step1["imported"] == 1
+
+    assert _BACKFILL_STATE_DIR is not None
+    fence_name = bc._fence_name_for_ledger(ledger)
+    journal_name = f"{fence_name}.journal"
+    run_id = json.loads((_BACKFILL_STATE_DIR / fence_name).read_text(encoding="utf-8"))["run_id"]
+    dir_fd = os.open(_BACKFILL_STATE_DIR, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        assert bc._read_journal_state(dir_fd, journal_name) == (("run_started", run_id),)
+
+        # (a) Direct API with resume_from_ledger only (ledger_out=None) reuses the resumed ledger directly.
+        step2 = bc.run_manifest_migration(
+            store=store,
+            manifest=manifest,
+            roots=roots,
+            batch_id="r19o-b1",
+            max_chunks_per_batch=1,
+            strict_put_if_absent=True,
+            resume_from_ledger=ledger,
+            ledger_out=None,
+        )
+        assert step2["errors"] == 0
+        assert step2["skipped_already_imported"] == 1
+        assert step2["imported"] == 1
+        assert {p.name for p in ledger_dir.iterdir()} == {ledger.name, f".{ledger.name}.anchor"}
+        assert bc._read_journal_state(dir_fd, journal_name) == (("run_started", run_id),)
+
+        # (b) Live CLI with --resume-from-ledger ONLY (no --ledger-out) reuses locked handle snapshot cleanly.
+        app_path = root_dir / "r19o-app.json"
+        cli_argv = [
+            "--target-manifest",
+            str(manifest_path),
+            "--source-root",
+            f"codex={roots['codex']}",
+            "--batch-id",
+            "r19o-b1",
+            "--strict-put-if-absent",
+            "--resume-from-ledger",
+            str(ledger),
+            "--approval",
+            str(app_path),
+        ]
+        _write_v2_approval(
+            app_path,
+            argv=cli_argv,
+            instance_start_time="inst-r19o",
+            manifest_sha256=manifest.manifest_sha256,
+            batch_id="r19o-b1",
+            max_sessions=1,
+        )
+        reopens = [0]
+        orig_snap = cli.read_verified_ledger_snapshot
+
+        def _spy_snap(path):
+            reopens[0] += 1
+            return orig_snap(path)
+
+        with monkeypatch.context() as m:
+            m.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
+            m.setenv("COUCHDB_DB", "transcript_source")
+            m.setattr(cli, "build_store_from_env", lambda **_kwargs: store)
+            m.setattr(cli, "read_verified_ledger_snapshot", _spy_snap)
+            m.setattr(bc, "read_verified_ledger_snapshot", _spy_snap)
+            capsys.readouterr()
+            rc = cli.main(cli_argv)
+            out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+        assert rc == 0
+        assert reopens[0] == 0
+        assert out["skipped_already_imported"] == 2
+        assert out["selected"] == 1
+        assert out["imported"] == 1
+        assert {p.name for p in ledger_dir.iterdir()} == {ledger.name, f".{ledger.name}.anchor"}
+        assert bc._read_journal_state(dir_fd, journal_name) == (
+            ("run_started", run_id),
+            ("run_completed", run_id),
+        )
+    finally:
+        os.close(dir_fd)
+
+    # (c) Completed ledger block remains enforced for resume-only invocations (0 writes).
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    done_direct = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r19o-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger,
+        ledger_out=None,
+    )
+    assert done_direct["status"] == "error"
+    assert done_direct["error_class"] == "ledger_already_completed"
+    assert done_direct["docs_written"] == 0
+    assert writes[0] == 0
+
+    with monkeypatch.context() as m:
+        m.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
+        m.setenv("COUCHDB_DB", "transcript_source")
+        m.setattr(cli, "build_store_from_env", lambda **_kwargs: store)
+        capsys.readouterr()
+        rc_done = cli.main(cli_argv)
+        out_done = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    assert rc_done == 2
+    assert out_done["status"] == "error"
+    assert out_done["error_class"] == "ledger_already_completed"
+    assert writes[0] == 0

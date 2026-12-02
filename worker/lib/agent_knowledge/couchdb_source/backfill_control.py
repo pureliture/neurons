@@ -3203,10 +3203,16 @@ def run_manifest_migration(
             "retained_artifacts": [],
         }
 
+    has_ledger_out = bool(ledger_out and str(ledger_out).strip())
+    has_resume = bool(resume_from_ledger and str(resume_from_ledger).strip())
+    effective_ledger_out: Path | str | None = (
+        ledger_out if has_ledger_out else (resume_from_ledger if (not dry_run and has_resume) else None)
+    )
+
     if not dry_run:
         if not strict_put_if_absent:
             return _early_error("manifest_live_requires_strict_put_if_absent")
-        if not ledger_out:
+        if not effective_ledger_out:
             return _early_error("ledger_out_required_for_live")
         if not str(batch_id or "").strip():
             return _early_error("batch_id_required")
@@ -3258,7 +3264,7 @@ def run_manifest_migration(
         resume_from_ledger=resume_from_ledger,
         resume_ledger_snapshot=resume_ledger_snapshot,
         expected_batch_id=expected_batch_id,
-        ledger_out=ledger_out,
+        ledger_out=effective_ledger_out,
         ledger_out_snapshot=ledger_out_snapshot,
         locator_builder=locator_builder,
         sleep_fn=sleep_fn,
@@ -3266,7 +3272,7 @@ def run_manifest_migration(
         early_error_fn=_early_error,
     )
 
-    if not dry_run and ledger_out:
+    if not dry_run and effective_ledger_out:
         def _ledger_run_clean(result: Mapping[str, object]) -> bool:
             return (
                 result.get("status") == "ok"
@@ -3309,16 +3315,41 @@ def run_manifest_migration(
                     )
             return final
 
-        try:
-            resume_same_path = _is_same_safe_ledger_path(resume_from_ledger, ledger_out)
-        except ValueError as exc:
-            err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
-            early = _early_error(err_code)
-            retained = _retained_artifacts_for_ledger(ledger_out)
-            if retained:
-                early["retention_required"] = True
-                early["retained_artifacts"] = retained
-            return early
+        resume_same_path = False
+        if has_resume:
+            assert resume_from_ledger is not None
+            if has_ledger_out:
+                try:
+                    resume_same_path = _is_same_safe_ledger_path(
+                        resume_from_ledger, ledger_out
+                    )
+                except ValueError as exc:
+                    err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
+                    early = _early_error(err_code)
+                    retained = _retained_artifacts_for_ledger(effective_ledger_out)
+                    if retained:
+                        early["retention_required"] = True
+                        early["retained_artifacts"] = retained
+                    return early
+                if not resume_same_path:
+                    early = _early_error("resume_ledger_out_mismatch")
+                    retained = _retained_artifacts_for_ledger(effective_ledger_out)
+                    if retained:
+                        early["retention_required"] = True
+                        early["retained_artifacts"] = retained
+                    return early
+            else:
+                try:
+                    _resolve_safe_canonical_ledger_path(resume_from_ledger)
+                except ValueError as exc:
+                    err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
+                    early = _early_error(err_code)
+                    retained = _retained_artifacts_for_ledger(effective_ledger_out)
+                    if retained:
+                        early["retention_required"] = True
+                        early["retained_artifacts"] = retained
+                    return early
+                resume_same_path = True
 
         if ledger_out_handle is not None:
             try:
@@ -3326,7 +3357,7 @@ def run_manifest_migration(
             except ValueError as exc:
                 err_code = str(exc).split(":", 1)[0].strip() or "ledger_out_replaced"
                 early = _early_error(err_code)
-                retained = _retained_artifacts_for_ledger(ledger_out)
+                retained = _retained_artifacts_for_ledger(effective_ledger_out)
                 if retained:
                     early["retention_required"] = True
                     early["retained_artifacts"] = retained
@@ -3343,14 +3374,14 @@ def run_manifest_migration(
             return _finalize(ledger_out_handle, result)
         try:
             owned_handle = open_exclusive_ledger_handle(
-                ledger_out,
+                effective_ledger_out,
                 expected_snapshot=ledger_out_snapshot,
                 allow_existing=resume_same_path,
             )
         except ValueError as exc:
             err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
             early = _early_error(err_code)
-            retained = _retained_artifacts_for_ledger(ledger_out)
+            retained = _retained_artifacts_for_ledger(effective_ledger_out)
             if retained:
                 early["retention_required"] = True
                 early["retained_artifacts"] = retained
