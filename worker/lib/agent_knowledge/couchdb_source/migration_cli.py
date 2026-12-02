@@ -1092,9 +1092,10 @@ def main(argv: list[str] | None = None) -> int:
         "--resume-from-ledger",
         default="",
         help=(
-            "Skip imported_verified sessions from prior ledger (fail-closed on any historical "
-            "unresolved write_intent, write_outcome_uncertain, or partial_write_aborted; "
-            "PR1 has no automatic resolution and requires manual recovery plus a fresh ledger)"
+            "Resume the same retained ledger path (fail-closed on any historical unresolved "
+            "write_intent, write_outcome_uncertain, or partial_write_aborted). Rejected with "
+            "ledger_already_completed once run_completed is durable. PR1 has no automatic "
+            "resolution or artifact cleanup."
         ),
     )
     parser.add_argument("--validate-only", action="store_true", help="Write-free parse/chunk/redaction/locator validation")
@@ -1105,8 +1106,9 @@ def main(argv: list[str] | None = None) -> int:
         "--ledger-out",
         default="",
         help=(
-            "Path to append 0600 JSONL execution ledger (live runs fail closed if existing "
-            "ledger contains any unresolved or uncertain session)"
+            "New ledger path for live runs. Existing paths are rejected with "
+            "ledger_already_exists unless --resume-from-ledger points at the same path. "
+            "Ledger, fence, anchor, and journal are always retained for manual archival."
         ),
     )
     parser.add_argument("--classify-targets", action="store_true", help="Read-only CouchDB pre-classification for --target-manifest")
@@ -1670,7 +1672,12 @@ def main(argv: list[str] | None = None) -> int:
         ledger_ctx_entered = False
         if not args.dry_run and args.ledger_out:
             try:
-                ledger_handle = open_exclusive_ledger_handle(args.ledger_out)
+                same_resume_path = bool(args.resume_from_ledger) and os.path.realpath(
+                    args.resume_from_ledger
+                ) == os.path.realpath(args.ledger_out)
+                ledger_handle = open_exclusive_ledger_handle(
+                    args.ledger_out, allow_existing=same_resume_path
+                )
                 ledger_handle.__enter__()
                 ledger_ctx_entered = True
             except (OSError, ValueError) as exc:

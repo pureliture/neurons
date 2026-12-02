@@ -15,13 +15,12 @@ recovery plus a fresh ledger.
 Raw transcript bodies, raw session IDs, secrets, and host absolute paths must
 never appear in ledger entries or public reports emitted by this module.
 
-The per-ledger cleanup journal under the fence root is append-only and fsynced.
-It records run_started, cleanup_started, cleanup_done, and cleanup_finalized.
-Only a durable cleanup_finalized last record permits a new run; cleanup_done
-means the final marker deletions were not durably confirmed. It is never
-rotated automatically: archive or remove it manually only after a
-``cleanup_finalized`` last record and with no in-flight run. Exceeding 4 MiB or
-any malformed record fails closed.
+The per-ledger run journal under the fence root is append-only and fsynced. It
+records run_started and run_completed; the ledger, fence, anchor, and journal
+are retained after every run (success or failure). Reusing a ledger requires
+``--resume-from-ledger`` and is rejected once run_completed is durable. There is
+no automatic rotation: archive or remove retained artifacts manually for a new
+batch. Exceeding 4 MiB or any malformed record fails closed.
 """
 
 from __future__ import annotations
@@ -72,15 +71,7 @@ TARGET_MANIFEST_SCHEMA_VERSION = "transcript_backfill_target_manifest.v1"
 LEDGER_SCHEMA_VERSION = "transcript_migration_ledger.v1"
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _JOURNAL_MAX_BYTES = 4 * 1024 * 1024
-_JOURNAL_STATES = frozenset(
-    {
-        "run_started",
-        "cleanup_started",
-        "cleanup_committing",
-        "cleanup_done",
-        "cleanup_finalized",
-    }
-)
+_JOURNAL_STATES = frozenset({"run_started", "run_completed"})
 _PR1_SUPPORTED_FORMATS = frozenset({"jsonl", "json"})
 _PR1_SUPPORTED_COMPRESSIONS = frozenset({"none"})
 # Explicit allowlists for --resume-from-ledger: unknown statuses, readback/HTTP
@@ -772,7 +763,7 @@ def _normalize_safe_ledger_path(path: Path | str) -> tuple[Path, Path, str]:
 
 
 def _ensure_and_open_parent_dir_fd(
-    parent_path: Path, *, create_missing: bool = True
+    parent_path: Path,
 ) -> int:
     """Open or create parent directories step-by-step with kernel O_NOFOLLOW."""
 
@@ -821,8 +812,6 @@ def _ensure_and_open_parent_dir_fd(
                 elif is_sym:
                     raise ValueError("ledger_symlink_rejected") from exc
                 elif exc.errno == errno.ENOENT:
-                    if not create_missing:
-                        raise ValueError("ledger_cleanup_path_replaced") from exc
                     try:
                         os.mkdir(part, 0o700, dir_fd=cur_fd)
                     except FileExistsError:
@@ -873,6 +862,7 @@ class ExclusiveLedgerHandle:
         fence_paths: tuple[Path, ...],
         fence_name: str,
         fence_fd: int,
+        journal_name: str,
     ) -> None:
         self.path = path
         self.parent_path = parent_path
@@ -883,6 +873,7 @@ class ExclusiveLedgerHandle:
         self._fence_paths = fence_paths
         self.fence_name = fence_name
         self._fence_fd = fence_fd
+        self.journal_name = journal_name
         self._fence_present = True
         self._parent_fd = parent_fd
         self._fd = fd
@@ -1010,119 +1001,12 @@ class ExclusiveLedgerHandle:
             _ACTIVE_LEDGER_HANDLES.reset(self._ctx_tokens.pop())
         self.close()
 
-    def _verify_cleanup_paths(self) -> None:
-        """Re-traverse trusted roots and compare every held fd against the path."""
+    def append_journal_state(self, state: str) -> None:
+        """Append one durable run journal state; artifacts are never removed."""
 
-        if not self._fence_fds or self._fence_fd < 0 or not self._fence_present:
-            raise ValueError("ledger_cleanup_path_replaced")
-        fresh_fds: tuple[int, ...] = ()
-        try:
-            try:
-                fresh_fds, _fresh_paths = _open_fence_root_chain(_backfill_fence_root())
-            except ValueError as exc:
-                raise ValueError("ledger_cleanup_path_replaced") from exc
-            if len(fresh_fds) != len(self._fence_fds):
-                raise ValueError("ledger_cleanup_path_replaced")
-            for fresh_fd, held_fd in zip(fresh_fds, self._fence_fds):
-                fresh_st = os.fstat(fresh_fd)
-                held_st = os.fstat(held_fd)
-                if (fresh_st.st_dev, fresh_st.st_ino) != (
-                    held_st.st_dev,
-                    held_st.st_ino,
-                ):
-                    raise ValueError("ledger_cleanup_path_replaced")
-            try:
-                st_fd = os.fstat(self._fence_fd)
-                st_path = os.lstat(self.fence_name, dir_fd=fresh_fds[-1])
-            except OSError as exc:
-                raise ValueError("ledger_cleanup_path_replaced") from exc
-            if stat.S_ISLNK(st_path.st_mode) or (
-                st_path.st_dev,
-                st_path.st_ino,
-            ) != (st_fd.st_dev, st_fd.st_ino):
-                raise ValueError("ledger_cleanup_path_replaced")
-        finally:
-            if fresh_fds:
-                _close_fence_fds(fresh_fds)
-
-        try:
-            fresh_parent = _ensure_and_open_parent_dir_fd(
-                self.parent_path, create_missing=False
-            )
-        except ValueError as exc:
-            raise ValueError("ledger_cleanup_path_replaced") from exc
-        try:
-            fresh_st = os.fstat(fresh_parent)
-            held_st = os.fstat(self._parent_fd)
-            if (fresh_st.st_dev, fresh_st.st_ino) != (held_st.st_dev, held_st.st_ino):
-                raise ValueError("ledger_cleanup_path_replaced")
-            st_leaf = os.lstat(self.leaf_name, dir_fd=fresh_parent)
-            st_anchor = os.lstat(self.anchor_name, dir_fd=fresh_parent)
-            if stat.S_ISLNK(st_leaf.st_mode) or (
-                st_leaf.st_dev,
-                st_leaf.st_ino,
-            ) != (self.stat_dev, self.stat_ino):
-                raise ValueError("ledger_cleanup_path_replaced")
-            if stat.S_ISLNK(st_anchor.st_mode) or (
-                st_anchor.st_dev,
-                st_anchor.st_ino,
-            ) != (self.stat_dev, self.stat_ino):
-                raise ValueError("ledger_cleanup_path_replaced")
-        except OSError as exc:
-            raise ValueError("ledger_cleanup_path_replaced") from exc
-        finally:
-            try:
-                os.close(fresh_parent)
-            except OSError:
-                pass
-
-    def remove_recovery_markers(self) -> None:
-        """Identity-check, journal cleanup_started + cleanup_done, then remove fence/anchor."""
-
-        self._verify_cleanup_paths()
-        root_fd = self._fence_fds[-1]
-        journal_name = _journal_name_for_fence(self.fence_name)
-        _append_journal_record(root_fd, journal_name, "cleanup_started")
-        _append_journal_record(root_fd, journal_name, "cleanup_done")
-
-        try:
-            os.unlink(self.fence_name, dir_fd=root_fd)
-        except OSError as exc:
-            raise ValueError("ledger_fence_cleanup_failed") from exc
-        try:
-            os.fsync(root_fd)
-        except OSError as exc:
-            raise ValueError("ledger_fence_cleanup_failed") from exc
-        self._fence_present = False
-
-        try:
-            os.unlink(self.anchor_name, dir_fd=self._parent_fd)
-        except OSError as exc:
-            raise ValueError("ledger_anchor_cleanup_failed") from exc
-        try:
-            os.fsync(self._parent_fd)
-        except OSError as exc:
-            raise ValueError("ledger_anchor_cleanup_failed") from exc
-        self._anchor_present = False
-
-        try:
-            _append_journal_record(root_fd, journal_name, "cleanup_finalized")
-        except ValueError:
-            try:
-                _append_journal_record(root_fd, journal_name, "cleanup_done")
-            except ValueError:
-                pass
-            raise
-
-        if self._fence_fd >= 0:
-            try:
-                os.close(self._fence_fd)
-            except OSError:
-                pass
-            self._fence_fd = -1
-        if self._fence_fds:
-            _close_fence_fds(self._fence_fds)
-            self._fence_fds = ()
+        if not self._fence_fds:
+            raise ValueError("ledger_journal_unavailable")
+        _append_journal_record(self._fence_fds[-1], self.journal_name, state)
 
     def close(self) -> None:
         if self._closed:
@@ -1137,18 +1021,6 @@ class ExclusiveLedgerHandle:
         self._fence_fds = ()
         self._fence_fd = -1
         try:
-            if fd >= 0 and parent_fd >= 0 and self.created_new and self.bytes_written == 0:
-                try:
-                    st_fd = os.fstat(fd)
-                    st_leaf = os.lstat(self.leaf_name, dir_fd=parent_fd)
-                    if (
-                        st_fd.st_size == 0
-                        and not stat.S_ISLNK(st_leaf.st_mode)
-                        and (st_leaf.st_dev, st_leaf.st_ino) == (self.stat_dev, self.stat_ino)
-                    ):
-                        os.unlink(self.leaf_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
             if fd >= 0:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1308,13 +1180,12 @@ def _journal_record(state: str) -> dict[str, object]:
 
 
 def _read_journal_state(root_fd: int, journal_name: str) -> str | None:
-    """Parse the append-only cleanup journal strictly.
+    """Parse the append-only run journal strictly.
 
     The journal must stay under 4 MiB. There is no automatic rotation or
-    repair: operators must archive/remove it manually only after confirming a
-    clean ``cleanup_done`` state and no in-flight run. Any partial, blank,
-    non-object, unknown-state, or malformed record fails closed as
-    ``ledger_journal_corrupt``.
+    repair; retained artifacts are archived manually by the operator. Any
+    partial, blank, non-object, unknown-state, or malformed record fails closed
+    as ``ledger_journal_corrupt``.
     """
     try:
         fd = os.open(
@@ -1423,8 +1294,13 @@ def open_exclusive_ledger_handle(
     path: Path | str,
     *,
     expected_snapshot: VerifiedLedgerSnapshot | None = None,
+    allow_existing: bool = False,
 ) -> ExclusiveLedgerHandle:
-    """Open ledger once via parent ``dir_fd`` with ``O_NOFOLLOW`` + non-blocking ``flock``."""
+    """Open a new ledger, or resume an existing one when explicitly allowed.
+
+    Live runs never reuse a ledger path unless ``allow_existing`` is set for
+    ``--resume-from-ledger`` pointing at the same path.
+    """
 
     abs_path, parent_path, leaf_name = _normalize_safe_ledger_path(path)
     fence_root = _backfill_fence_root()
@@ -1435,56 +1311,40 @@ def open_exclusive_ledger_handle(
     o_emlink = getattr(errno, "EMLINK", errno.ELOOP)
     fd = -1
     created_new = False
-    anchor_created = False
     anchor_name = ""
     fence_fds: tuple[int, ...] = ()
     fence_paths: tuple[Path, ...] = ()
     fence_name = ""
     fence_fd = -1
-    fence_created = False
     handle: ExclusiveLedgerHandle | None = None
     try:
         parent_st = os.fstat(parent_fd)
         if parent_st.st_uid != os.geteuid() or (stat.S_IMODE(parent_st.st_mode) & 0o077) != 0:
             raise ValueError("ledger_dir_insecure")
         try:
-            fd = os.open(
-                leaf_name,
-                os.O_RDWR | os.O_APPEND | o_nofollow,
-                0o600,
-                dir_fd=parent_fd,
-            )
-            created_new = False
+            st_leaf_path = os.lstat(leaf_name, dir_fd=parent_fd)
+            ledger_exists = True
+        except FileNotFoundError:
+            ledger_exists = False
+        except OSError as exc:
+            raise ValueError("ledger_unreadable") from exc
+        if ledger_exists and stat.S_ISLNK(st_leaf_path.st_mode):
+            raise ValueError("ledger_symlink_rejected")
+        if ledger_exists and not allow_existing:
+            raise ValueError("ledger_already_exists")
+        if allow_existing and not ledger_exists:
+            raise ValueError("ledger_missing_for_resume")
+
+        open_flags = os.O_RDWR | os.O_APPEND | o_nofollow
+        if not allow_existing:
+            open_flags |= os.O_CREAT | os.O_EXCL
+        try:
+            fd = os.open(leaf_name, open_flags, 0o600, dir_fd=parent_fd)
+            created_new = not allow_existing
         except OSError as exc:
             if exc.errno in (errno.ELOOP, o_emlink):
                 raise ValueError("ledger_symlink_rejected") from exc
-            if exc.errno != errno.ENOENT:
-                raise ValueError("ledger_unreadable") from exc
-            try:
-                fd = os.open(
-                    leaf_name,
-                    os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_APPEND | o_nofollow,
-                    0o600,
-                    dir_fd=parent_fd,
-                )
-                created_new = True
-            except FileExistsError:
-                try:
-                    fd = os.open(
-                        leaf_name,
-                        os.O_RDWR | os.O_APPEND | o_nofollow,
-                        0o600,
-                        dir_fd=parent_fd,
-                    )
-                    created_new = False
-                except OSError as retry_exc:
-                    if retry_exc.errno in (errno.ELOOP, o_emlink):
-                        raise ValueError("ledger_symlink_rejected") from retry_exc
-                    raise ValueError("ledger_unreadable") from retry_exc
-            except OSError as create_exc:
-                if create_exc.errno in (errno.ELOOP, o_emlink):
-                    raise ValueError("ledger_symlink_rejected") from create_exc
-                raise ValueError("ledger_unreadable") from create_exc
+            raise ValueError("ledger_unreadable") from exc
 
         st1 = os.fstat(fd)
         if not stat.S_ISREG(st1.st_mode):
@@ -1532,97 +1392,146 @@ def open_exclusive_ledger_handle(
             fence_fds = ()
             fence_paths = ()
             raise
-        if last_journal_state in {"cleanup_started", "cleanup_committing"}:
-            _close_fence_fds(fence_fds)
-            fence_fds = ()
-            fence_paths = ()
-            raise ValueError("ledger_cleanup_pending")
-        if last_journal_state == "cleanup_done":
-            _close_fence_fds(fence_fds)
-            fence_fds = ()
-            fence_paths = ()
-            raise ValueError("ledger_cleanup_incomplete")
-        try:
-            fence_fd = os.open(
-                fence_name,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-                dir_fd=fence_root_fd,
-            )
-        except OSError as exc:
-            _close_fence_fds(fence_fds)
-            fence_fds = ()
-            fence_paths = ()
-            if exc.errno == errno.EEXIST:
-                raise ValueError("ledger_fence_exists") from exc
-            raise ValueError("ledger_fence_create_failed") from exc
-        fence_created = True
-        try:
-            metadata = json.dumps(
-                {
-                    "schema_version": "transcript_migration_fence.v1",
-                    "ledger_path_sha256": hashlib.sha256(
-                        str(_canonical_ledger_path(abs_path)).encode("utf-8")
-                    ).hexdigest(),
-                    "created_at_utc": datetime.now(timezone.utc).strftime(
-                        "%Y-%m-%dT%H:%M:%SZ"
-                    ),
-                    "pid": os.getpid(),
-                    "parent_dev": parent_st.st_dev,
-                    "parent_ino": parent_st.st_ino,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-                ensure_ascii=True,
-            ).encode("utf-8")
-            view = memoryview(metadata)
-            written = 0
-            while written < len(metadata):
-                step = os.write(fence_fd, view[written:])
-                if step <= 0:
-                    raise OSError("short write to fence")
-                written += step
-            os.fsync(fence_fd)
-        except OSError as exc:
-            try:
-                os.close(fence_fd)
-            except OSError:
-                pass
-            fence_fd = -1
-            raise ValueError("ledger_fence_create_failed") from exc
-        _validate_fence_chain(fence_paths, fence_fds)
-        try:
-            os.fsync(fence_root_fd)
-        except OSError as exc:
-            raise ValueError("ledger_fence_durability_failed") from exc
-        _append_journal_record(fence_root_fd, journal_name, "run_started")
 
-        try:
-            os.link(
-                leaf_name,
-                anchor_name,
-                src_dir_fd=parent_fd,
-                dst_dir_fd=parent_fd,
-                follow_symlinks=False,
-            )
-            anchor_created = True
-        except OSError as exc:
-            if exc.errno == errno.EEXIST:
-                raise ValueError("ledger_anchor_exists") from exc
-            raise ValueError("ledger_unreadable") from exc
-        try:
-            st_anchor = os.lstat(anchor_name, dir_fd=parent_fd)
-        except OSError as exc:
-            raise ValueError("ledger_unreadable") from exc
-        if stat.S_ISLNK(st_anchor.st_mode) or (
-            st_anchor.st_dev,
-            st_anchor.st_ino,
-        ) != (st1.st_dev, st1.st_ino):
-            raise ValueError("ledger_out_replaced")
-        try:
-            os.fsync(parent_fd)
-        except OSError as exc:
-            raise ValueError("ledger_anchor_durability_failed") from exc
+        if allow_existing:
+            if last_journal_state is None:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                raise ValueError("ledger_retention_missing")
+            if last_journal_state == "run_completed":
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                raise ValueError("ledger_already_completed")
+            if last_journal_state != "run_started":
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                raise ValueError("ledger_journal_corrupt")
+            try:
+                fence_fd = os.open(
+                    fence_name,
+                    os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+                    dir_fd=fence_root_fd,
+                )
+            except FileNotFoundError as exc:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                raise ValueError("ledger_fence_missing") from exc
+            except OSError as exc:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                raise ValueError("ledger_fence_replaced") from exc
+            try:
+                st_fence_fd = os.fstat(fence_fd)
+                st_fence_path = os.lstat(fence_name, dir_fd=fence_root_fd)
+            except OSError as exc:
+                raise ValueError("ledger_fence_replaced") from exc
+            if stat.S_ISLNK(st_fence_path.st_mode) or (
+                st_fence_path.st_dev,
+                st_fence_path.st_ino,
+            ) != (st_fence_fd.st_dev, st_fence_fd.st_ino):
+                raise ValueError("ledger_fence_replaced")
+            try:
+                st_anchor = os.lstat(anchor_name, dir_fd=parent_fd)
+            except FileNotFoundError as exc:
+                raise ValueError("ledger_anchor_missing") from exc
+            except OSError as exc:
+                raise ValueError("ledger_anchor_replaced") from exc
+            if stat.S_ISLNK(st_anchor.st_mode) or (
+                st_anchor.st_dev,
+                st_anchor.st_ino,
+            ) != (st1.st_dev, st1.st_ino):
+                raise ValueError("ledger_anchor_replaced")
+        else:
+            if last_journal_state is not None:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                raise ValueError("ledger_retention_exists")
+            try:
+                fence_fd = os.open(
+                    fence_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=fence_root_fd,
+                )
+            except OSError as exc:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
+                fence_paths = ()
+                if exc.errno == errno.EEXIST:
+                    raise ValueError("ledger_fence_exists") from exc
+                raise ValueError("ledger_fence_create_failed") from exc
+            try:
+                metadata = json.dumps(
+                    {
+                        "schema_version": "transcript_migration_fence.v1",
+                        "ledger_path_sha256": hashlib.sha256(
+                            str(_canonical_ledger_path(abs_path)).encode("utf-8")
+                        ).hexdigest(),
+                        "created_at_utc": datetime.now(timezone.utc).strftime(
+                            "%Y-%m-%dT%H:%M:%SZ"
+                        ),
+                        "pid": os.getpid(),
+                        "parent_dev": parent_st.st_dev,
+                        "parent_ino": parent_st.st_ino,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                ).encode("utf-8")
+                view = memoryview(metadata)
+                written = 0
+                while written < len(metadata):
+                    step = os.write(fence_fd, view[written:])
+                    if step <= 0:
+                        raise OSError("short write to fence")
+                    written += step
+                os.fsync(fence_fd)
+            except OSError as exc:
+                try:
+                    os.close(fence_fd)
+                except OSError:
+                    pass
+                fence_fd = -1
+                raise ValueError("ledger_fence_create_failed") from exc
+            _validate_fence_chain(fence_paths, fence_fds)
+            try:
+                os.fsync(fence_root_fd)
+            except OSError as exc:
+                raise ValueError("ledger_fence_durability_failed") from exc
+
+            try:
+                os.link(
+                    leaf_name,
+                    anchor_name,
+                    src_dir_fd=parent_fd,
+                    dst_dir_fd=parent_fd,
+                    follow_symlinks=False,
+                )
+            except OSError as exc:
+                if exc.errno == errno.EEXIST:
+                    raise ValueError("ledger_anchor_exists") from exc
+                raise ValueError("ledger_unreadable") from exc
+            try:
+                st_anchor = os.lstat(anchor_name, dir_fd=parent_fd)
+            except OSError as exc:
+                raise ValueError("ledger_unreadable") from exc
+            if stat.S_ISLNK(st_anchor.st_mode) or (
+                st_anchor.st_dev,
+                st_anchor.st_ino,
+            ) != (st1.st_dev, st1.st_ino):
+                raise ValueError("ledger_out_replaced")
+            try:
+                os.fsync(parent_fd)
+            except OSError as exc:
+                raise ValueError("ledger_anchor_durability_failed") from exc
+
+        _append_journal_record(fence_root_fd, journal_name, "run_started")
 
         rows = _parse_ledger_bytes(raw_bytes)
         digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
@@ -1651,6 +1560,7 @@ def open_exclusive_ledger_handle(
             fence_paths=fence_paths,
             fence_name=fence_name,
             fence_fd=fence_fd,
+            journal_name=journal_name,
         )
         handle.verify_path_identity()
         if expected_snapshot is not None:
@@ -1662,37 +1572,17 @@ def open_exclusive_ledger_handle(
         return handle
     except OSError as exc:
         if handle is not None:
-            try:
-                handle.remove_recovery_markers()
-            except (ValueError, LedgerWriteError):
-                pass
             handle.close()
         else:
-            if anchor_created:
-                try:
-                    os.unlink(anchor_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
-            if fence_created and fence_fds:
-                try:
-                    os.unlink(fence_name, dir_fd=fence_fds[-1])
-                except OSError:
-                    pass
-            if fence_fds:
-                _close_fence_fds(fence_fds)
-                fence_fds = ()
             if fence_fd >= 0:
                 try:
                     os.close(fence_fd)
                 except OSError:
                     pass
-                fence_fd = -1
+            if fence_fds:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
             if fd >= 0:
-                if created_new:
-                    try:
-                        os.unlink(leaf_name, dir_fd=parent_fd)
-                    except OSError:
-                        pass
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError:
@@ -1708,37 +1598,17 @@ def open_exclusive_ledger_handle(
         raise ValueError("ledger_unreadable") from exc
     except Exception:
         if handle is not None:
-            try:
-                handle.remove_recovery_markers()
-            except (ValueError, LedgerWriteError):
-                pass
             handle.close()
         else:
-            if anchor_created:
-                try:
-                    os.unlink(anchor_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
-            if fence_created and fence_fds:
-                try:
-                    os.unlink(fence_name, dir_fd=fence_fds[-1])
-                except OSError:
-                    pass
-            if fence_fds:
-                _close_fence_fds(fence_fds)
-                fence_fds = ()
             if fence_fd >= 0:
                 try:
                     os.close(fence_fd)
                 except OSError:
                     pass
-                fence_fd = -1
+            if fence_fds:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
             if fd >= 0:
-                if created_new:
-                    try:
-                        os.unlink(leaf_name, dir_fd=parent_fd)
-                    except OSError:
-                        pass
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError:
@@ -2988,16 +2858,6 @@ def _notes_have_http_5xx(notes: Sequence[str]) -> bool:
     return any(str(note).startswith("couchdb_http_5") for note in notes)
 
 
-def _cleanup_failure(
-    result: Mapping[str, object], error_class: str
-) -> dict[str, object]:
-    failed = dict(result)
-    failed["status"] = "error"
-    failed["error_class"] = error_class
-    failed["stopped_reason"] = error_class
-    return failed
-
-
 def run_manifest_migration(
     *,
     store,
@@ -3031,11 +2891,10 @@ def run_manifest_migration(
 ) -> dict[str, object]:
     """Execute bounded manifest-driven migration with fail-fast and durable ledger.
 
-    Live runs acquire an exclusive ``flock`` on ``ledger_out`` via its parent
-    ``dir_fd`` with ``O_NOFOLLOW``, verify path/parent identity before writes and
-    before every append, reuse the same file descriptor throughout the run, and
-    fail closed if an existing ledger contains unresolved, tainted, or
-    conflicted sessions (PR1 requires manual recovery and a fresh ledger).
+    Live runs require a new ledger path (or an explicit --resume-from-ledger to the
+    same path), acquire an exclusive flock, and retain ledger/fence/anchor/journal
+    after every outcome. Success appends a durable run_completed record and reports
+    retention_required=True; nothing is deleted automatically.
     """
 
     def _early_error(error_class: str) -> dict[str, object]:
@@ -3063,6 +2922,9 @@ def run_manifest_migration(
             "docs_written": 0,
             "p95_latency_ms": 0.0,
             "stopped_reason": error_class,
+            "cleanup_required": False,
+            "retention_required": False,
+            "retained_artifacts": [],
         }
 
     if not dry_run:
@@ -3136,6 +2998,47 @@ def run_manifest_migration(
                 and not result.get("uncertain_writes")
             )
 
+        def _retention_result(
+            result: Mapping[str, object], *, started: bool
+        ) -> dict[str, object]:
+            final = dict(result)
+            final["cleanup_required"] = False
+            final["retention_required"] = started
+            final["retained_artifacts"] = (
+                ["ledger", "fence", "anchor", "journal"] if started else []
+            )
+            return final
+
+        def _error_result(
+            result: Mapping[str, object], error_class: str
+        ) -> dict[str, object]:
+            failed = dict(result)
+            failed["status"] = "error"
+            failed["error_class"] = error_class
+            failed["stopped_reason"] = error_class
+            return failed
+
+        def _finalize(
+            active_handle: ExclusiveLedgerHandle, result: Mapping[str, object]
+        ) -> dict[str, object]:
+            final = _retention_result(result, started=True)
+            if _ledger_run_clean(result):
+                try:
+                    active_handle.append_journal_state("run_completed")
+                except ValueError as exc:
+                    return _error_result(
+                        final,
+                        str(exc).split(":", 1)[0].strip()
+                        or "ledger_journal_append_failed",
+                    )
+            return final
+
+        resume_same_path = False
+        if resume_from_ledger is not None:
+            resume_same_path = os.path.realpath(str(resume_from_ledger)) == os.path.realpath(
+                str(ledger_out)
+            )
+
         if ledger_out_handle is not None:
             try:
                 ledger_out_handle.verify_path_identity()
@@ -3146,20 +3049,12 @@ def run_manifest_migration(
                 **common_kwargs,
                 active_ledger_handle=ledger_out_handle,
             )
-            if _ledger_run_clean(result):
-                try:
-                    ledger_out_handle.remove_recovery_markers()
-                except ValueError as exc:
-                    return _cleanup_failure(
-                        result,
-                        str(exc).split(":", 1)[0].strip()
-                        or "ledger_fence_cleanup_identity_mismatch",
-                    )
-            return result
+            return _finalize(ledger_out_handle, result)
         try:
             owned_handle = open_exclusive_ledger_handle(
                 ledger_out,
                 expected_snapshot=ledger_out_snapshot,
+                allow_existing=resume_same_path,
             )
         except ValueError as exc:
             err_code = str(exc).split(":", 1)[0].strip() or "ledger_unreadable"
@@ -3169,21 +3064,16 @@ def run_manifest_migration(
                 **common_kwargs,
                 active_ledger_handle=owned_handle,
             )
-            if _ledger_run_clean(result):
-                try:
-                    owned_handle.remove_recovery_markers()
-                except ValueError as exc:
-                    return _cleanup_failure(
-                        result,
-                        str(exc).split(":", 1)[0].strip()
-                        or "ledger_fence_cleanup_identity_mismatch",
-                    )
-            return result
+            return _finalize(owned_handle, result)
 
-    return _run_manifest_migration_body(
+    dry_result = _run_manifest_migration_body(
         **common_kwargs,
         active_ledger_handle=None,
     )
+    dry_result["cleanup_required"] = False
+    dry_result["retention_required"] = False
+    dry_result["retained_artifacts"] = []
+    return dry_result
 
 
 def _run_manifest_migration_body(

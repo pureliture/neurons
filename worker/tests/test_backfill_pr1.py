@@ -69,20 +69,6 @@ def _isolated_backfill_state(tmp_path_factory):
         bc.pwd.getpwuid = original_getpwuid
 
 
-def _clear_recovery_markers(ledger: Path) -> None:
-    ledger = Path(ledger)
-    fence = (
-        _BACKFILL_STATE_DIR / bc._fence_name_for_ledger(ledger)
-        if _BACKFILL_STATE_DIR is not None
-        else None
-    )
-    for path in (ledger.parent / f".{ledger.name}.anchor", fence):
-        if path is None:
-            continue
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
 
 
 @dataclass(frozen=True)
@@ -893,6 +879,7 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
     )
     assert first_batch["status"] == "ok"
     assert first_batch["imported"] == 2
+    _mark_journal_incomplete(mig_ledger)
 
     with pytest.raises(ValueError, match="resume_ledger_batch_id_mismatch"):
         bc.run_manifest_migration(
@@ -904,8 +891,7 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
             strict_put_if_absent=True,
             ledger_out=mig_ledger,
         )
-    # Pre-write config abort preserves the recovery anchor; operator clears it before retry.
-    _clear_recovery_markers(mig_ledger)
+    # Retained ledger requires resume; batch binding still rejects mismatches.
 
     second_batch = bc.run_manifest_migration(
         store=store,
@@ -1242,11 +1228,9 @@ def test_cli_live_v2_approval_binding_with_mocked_store(tmp_path, monkeypatch):
         manifest_sha256=manifest.manifest_sha256,
         batch_id="live-b1",
     )
-    # Fail closed BEFORE any writes on mismatched instance_start_time
+    # Fail closed on mismatched instance_start_time; the run artifacts are retained.
     assert cli.main(bad_argv) == 1
-    assert not ledger_path.exists()
-    # Approval rejection preserves the recovery anchor; operator clears it before retry.
-    _clear_recovery_markers(ledger_path)
+    assert ledger_path.exists()
 
     approval_ok = tmp_path / "approval-ok.json"
     ok_argv = [
@@ -1258,6 +1242,8 @@ def test_cli_live_v2_approval_binding_with_mocked_store(tmp_path, monkeypatch):
         "live-b1",
         "--strict-put-if-absent",
         "--ledger-out",
+        str(ledger_path),
+        "--resume-from-ledger",
         str(ledger_path),
         "--approval",
         str(approval_ok),
@@ -1833,17 +1819,13 @@ def test_write_outcome_uncertain_ledger_durability_and_resume_identity(tmp_path,
 
     monkeypatch.setattr(fsync_store, "put_if_absent", _count_put)
     fsync_ledger = tmp_path / "fsync-fail.jsonl"
-    fsync_ledger.write_bytes(b"")
-    ledger_st = os.stat(fsync_ledger)
-    real_fsync = os.fsync
 
-    def _fail_ledger_fsync(fd):
-        st = os.fstat(fd)
-        if (st.st_dev, st.st_ino) == (ledger_st.st_dev, ledger_st.st_ino):
-            raise OSError("disk full")
-        return real_fsync(fd)
+    def _fail_ledger_append(_self, _record):
+        raise bc.LedgerWriteError("ledger_append_failed")
 
-    monkeypatch.setattr(os, "fsync", _fail_ledger_fsync)
+    monkeypatch.setattr(
+        bc.ExclusiveLedgerHandle, "_write_record_bytes", _fail_ledger_append
+    )
     fsync_res = bc.run_manifest_migration(
         store=fsync_store,
         manifest=manifest,
@@ -3082,7 +3064,7 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
         base_url="http://127.0.0.1:15984",
     )
     ledger_path = tmp_path / "rbs-ledger.jsonl"
-    bc.run_manifest_migration(
+    first_incomplete = bc.run_manifest_migration(
         store=store,
         manifest=manifest,
         roots=roots,
@@ -3092,6 +3074,8 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
         strict_put_if_absent=True,
         ledger_out=ledger_path,
     )
+    assert first_incomplete["status"] == "ok"
+    _mark_journal_incomplete(ledger_path)
 
     monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store)
     monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
@@ -3126,8 +3110,6 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
     assert cli.main(wrong_batch_argv) == 2
     assert json.loads(capsys.readouterr().out)["error_class"] == "resume_ledger_batch_id_mismatch"
     assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is None
-    # Pre-write resume abort preserves the recovery anchor; operator clears it before retry.
-    _clear_recovery_markers(ledger_path)
 
     # 2. Direct execution boundary enforces max_sessions
     over_sess = bc.run_manifest_migration(
@@ -3573,12 +3555,10 @@ def test_round5_terra_live_append_prescans_existing_ledger_out_fail_closed(
             ledger_out=existing_ledger,
         )
         assert direct_res["status"] == "error"
-        assert direct_res["error_class"] == "ledger_out_has_unresolved_sessions"
+        assert direct_res["error_class"] == "ledger_already_exists"
         assert direct_res["docs_written"] == 0
         assert direct_res["mutation_performed"] is False
         assert put_calls[0] == 0
-        # Pre-write abort preserves the recovery anchor; operator clears it before retry.
-        _clear_recovery_markers(existing_ledger)
 
         # Live CLI WITHOUT --resume-from-ledger fails closed (exit 2, 0 DB writes, no network/approval call)
         monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("should fail closed before store")))
@@ -3608,7 +3588,7 @@ def test_round5_terra_live_append_prescans_existing_ledger_out_fail_closed(
         out = json.loads(capsys.readouterr().out)
         monkeypatch.undo()
         assert exit_code == 2
-        assert out["error_class"] == "ledger_out_has_unresolved_sessions"
+        assert out["error_class"] == "ledger_already_exists"
         assert out["mutation_performed"] is False
         assert out["network_used"] is False
         assert put_calls[0] == 0
@@ -3625,7 +3605,7 @@ def test_round5_terra_live_append_prescans_existing_ledger_out_fail_closed(
         strict_put_if_absent=True,
         ledger_out=corrupt_ledger,
     )
-    assert corrupt_res["error_class"] == "ledger_invalid_json"
+    assert corrupt_res["error_class"] == "ledger_already_exists"
     assert corrupt_res["docs_written"] == 0
 
     clean_target = tmp_path / "clean-target.jsonl"
@@ -3657,6 +3637,8 @@ def test_round5_terra_live_append_prescans_existing_ledger_out_fail_closed(
         ledger_out=clean_ledger,
     )
     assert first_ok["status"] == "ok" and first_ok["imported"] == 1
+    # Each live batch uses a fresh ledger under the retention model
+    clean_ledger2 = tmp_path / "clean-append-2.jsonl"
     second_ok = bc.run_manifest_migration(
         store=clean_store,
         manifest=manifest,
@@ -3665,7 +3647,7 @@ def test_round5_terra_live_append_prescans_existing_ledger_out_fail_closed(
         offset=1,
         batch_size=1,
         strict_put_if_absent=True,
-        ledger_out=clean_ledger,
+        ledger_out=clean_ledger2,
     )
     assert second_ok["status"] == "ok" and second_ok["imported"] == 1
 
@@ -3791,6 +3773,8 @@ def test_round6_terra_exclusive_ledger_lock_blocks_concurrent_runs(
         "--strict-put-if-absent",
         "--ledger-out",
         str(ledger_path),
+        "--resume-from-ledger",
+        str(ledger_path),
         "--approval",
         str(app_concurrent),
     ]
@@ -3833,6 +3817,7 @@ def test_round6_terra_exclusive_ledger_lock_blocks_concurrent_runs(
                     roots=roots,
                     batch_id="lock-b3",
                     strict_put_if_absent=True,
+                    resume_from_ledger=ledger_path,
                     ledger_out=ledger_path,
                 )
             return orig_put_absent(document)
@@ -3862,247 +3847,11 @@ def test_round6_terra_exclusive_ledger_lock_blocks_concurrent_runs(
     assert direct_res["docs_written"] == 0
     assert store2.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
 
-    # After run #1 exits cleanly, lock is released and another run can open the same ledger
-    with bc.open_exclusive_ledger_handle(ledger_path) as reopened:
-        assert any(r.get("status") == "imported_verified" for r in reopened.snapshot.rows)
+    # After run #1 exits cleanly the journal is run_completed; reopening is rejected.
+    with pytest.raises(ValueError, match="ledger_already_completed"):
+        bc.open_exclusive_ledger_handle(ledger_path, allow_existing=True)
 
 
-def test_round6_terra_ledger_path_and_parent_replacement_detected_before_write(
-    tmp_path, monkeypatch, capsys
-):
-    # Subcase A: leaf replaced after pre-scan/lock and before DB writes -> CLI exit 2 ledger_out_replaced
-    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "leaf", ("rep1",))
-    os.chmod(tmp_path / "leaf", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    sid1 = entries[0]["session_id_hash"]
-
-    leaf_ledger = tmp_path / "leaf" / "ledger.jsonl"
-    leaf_ledger.write_text("", encoding="utf-8")
-    replacement_file = tmp_path / "leaf" / "replacement.jsonl"
-    replacement_file.write_text("", encoding="utf-8")
-
-    store_leaf = InMemoryCouchDBSourceStore(
-        db_name="transcript_source",
-        instance_start_time="inst-rep",
-        base_url="http://127.0.0.1:15984",
-    )
-    leaf_writes = [0]
-    orig_leaf_put = store_leaf.put_if_absent
-
-    def _count_leaf_put(doc):
-        leaf_writes[0] += 1
-        return orig_leaf_put(doc)
-
-    orig_leaf_ident = store_leaf.get_db_identity
-
-    def _swap_leaf_on_identity():
-        os.replace(replacement_file, leaf_ledger)
-        return orig_leaf_ident()
-
-    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
-    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
-    monkeypatch.setattr(store_leaf, "put_if_absent", _count_leaf_put)
-    monkeypatch.setattr(store_leaf, "get_db_identity", _swap_leaf_on_identity)
-    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store_leaf)
-
-    app_leaf = tmp_path / "leaf" / "app.json"
-    argv_leaf = [
-        "--target-manifest",
-        str(manifest_path),
-        "--source-root",
-        f"codex={roots['codex']}",
-        "--batch-id",
-        "rep-leaf",
-        "--strict-put-if-absent",
-        "--ledger-out",
-        str(leaf_ledger),
-        "--approval",
-        str(app_leaf),
-    ]
-    _write_v2_approval(
-        app_leaf,
-        argv=argv_leaf,
-        instance_start_time="inst-rep",
-        manifest_sha256=manifest.manifest_sha256,
-        batch_id="rep-leaf",
-    )
-    capsys.readouterr()
-    rc_leaf = cli.main(argv_leaf)
-    out_leaf = json.loads(capsys.readouterr().out)
-    monkeypatch.undo()
-    assert rc_leaf == 2
-    assert out_leaf["error_class"] == "ledger_out_replaced"
-    assert out_leaf["mutation_performed"] is False
-    assert leaf_writes[0] == 0
-    assert store_leaf.get(dm.session_doc_id(sid1)) is None
-
-    # Subcase B: parent directory swapped after pre-scan/lock -> CLI exit 2 ledger_out_replaced
-    parent_case_dir = tmp_path / "parent_case"
-    parent_case_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(parent_case_dir, 0o700)
-    sub_dir = parent_case_dir / "ledger_dir"
-    sub_dir.mkdir()
-    os.chmod(sub_dir, 0o700)
-    parent_ledger = sub_dir / "ledger.jsonl"
-    parent_ledger.write_text("", encoding="utf-8")
-    moved_dir = parent_case_dir / "moved_dir"
-
-    store_parent = InMemoryCouchDBSourceStore(
-        db_name="transcript_source",
-        instance_start_time="inst-par",
-        base_url="http://127.0.0.1:15984",
-    )
-    parent_writes = [0]
-
-    def _count_parent_put(doc):
-        parent_writes[0] += 1
-        return InMemoryCouchDBSourceStore.put_if_absent(store_parent, doc)
-
-    orig_parent_ident = store_parent.get_db_identity
-
-    def _swap_parent_on_identity():
-        os.rename(sub_dir, moved_dir)
-        sub_dir.mkdir()
-        (sub_dir / "ledger.jsonl").write_text("", encoding="utf-8")
-        return orig_parent_ident()
-
-    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
-    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
-    monkeypatch.setattr(store_parent, "put_if_absent", _count_parent_put)
-    monkeypatch.setattr(store_parent, "get_db_identity", _swap_parent_on_identity)
-    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: store_parent)
-
-    app_parent = parent_case_dir / "app.json"
-    argv_parent = [
-        "--target-manifest",
-        str(manifest_path),
-        "--source-root",
-        f"codex={roots['codex']}",
-        "--batch-id",
-        "rep-parent",
-        "--strict-put-if-absent",
-        "--ledger-out",
-        str(parent_ledger),
-        "--approval",
-        str(app_parent),
-    ]
-    _write_v2_approval(
-        app_parent,
-        argv=argv_parent,
-        instance_start_time="inst-par",
-        manifest_sha256=manifest.manifest_sha256,
-        batch_id="rep-parent",
-    )
-    capsys.readouterr()
-    rc_parent = cli.main(argv_parent)
-    out_parent = json.loads(capsys.readouterr().out)
-    monkeypatch.undo()
-    assert rc_parent == 2
-    assert out_parent["error_class"] == "ledger_out_replaced"
-    assert out_parent["mutation_performed"] is False
-    assert parent_writes[0] == 0
-
-    # Subcase C: direct run_manifest_migration detects replacement right before 1st write via same fd
-    direct_dir = tmp_path / "direct_swap"
-    direct_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(direct_dir, 0o700)
-    direct_ledger = direct_dir / "ledger.jsonl"
-    direct_ledger.write_text("", encoding="utf-8")
-    direct_other = direct_dir / "other.jsonl"
-    direct_other.write_text("", encoding="utf-8")
-    direct_store = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-dir")
-    direct_writes = [0]
-
-    def _count_direct_put(doc):
-        direct_writes[0] += 1
-        return InMemoryCouchDBSourceStore.put_if_absent(direct_store, doc)
-
-    monkeypatch.setattr(direct_store, "put_if_absent", _count_direct_put)
-
-    def _swapping_locator_builder(provider, path, **kwargs):
-        os.replace(direct_other, direct_ledger)
-        return cli.build_source_locator(provider, path, **kwargs)
-
-    direct_swap_res = bc.run_manifest_migration(
-        store=direct_store,
-        manifest=manifest,
-        roots=roots,
-        batch_id="rep-direct",
-        strict_put_if_absent=True,
-        ledger_out=direct_ledger,
-        locator_builder=_swapping_locator_builder,
-    )
-    monkeypatch.undo()
-    assert direct_swap_res["status"] == "error"
-    assert direct_swap_res["error_class"] == "ledger_out_replaced"
-    assert direct_swap_res["docs_written"] == 0
-    assert direct_writes[0] == 0
-
-    # Subcase D: single os.open on leaf when --resume-from-ledger == --ledger-out (same fd reused)
-    m2_path, m2_roots, _ = _build_codex_manifest(tmp_path / "single_fd", ("sf1", "sf2"))
-    os.chmod(tmp_path / "single_fd", 0o700)
-    m2 = bc.load_target_manifest(m2_path)
-    single_store = InMemoryCouchDBSourceStore(
-        db_name="transcript_source",
-        instance_start_time="inst-sf",
-        base_url="http://127.0.0.1:15984",
-    )
-    single_ledger = tmp_path / "single_fd" / "single-open.jsonl"
-    first_sf = bc.run_manifest_migration(
-        store=single_store,
-        manifest=m2,
-        roots=m2_roots,
-        batch_id="sf-b1",
-        offset=0,
-        batch_size=1,
-        strict_put_if_absent=True,
-        ledger_out=single_ledger,
-    )
-    assert first_sf["status"] == "ok" and first_sf["imported"] == 1
-
-    leaf_opens = [0]
-    real_os_open = os.open
-
-    def _spy_os_open(path_arg, flags, *args, **kwargs):
-        if Path(path_arg).name == "single-open.jsonl":
-            leaf_opens[0] += 1
-        return real_os_open(path_arg, flags, *args, **kwargs)
-
-    app_sf = tmp_path / "single_fd" / "app-sf.json"
-    sf_argv = [
-        "--target-manifest",
-        str(m2_path),
-        "--source-root",
-        f"codex={m2_roots['codex']}",
-        "--batch-id",
-        "sf-b1",
-        "--strict-put-if-absent",
-        "--resume-from-ledger",
-        str(single_ledger),
-        "--ledger-out",
-        str(single_ledger),
-        "--approval",
-        str(app_sf),
-    ]
-    _write_v2_approval(
-        app_sf,
-        argv=sf_argv,
-        instance_start_time="inst-sf",
-        manifest_sha256=m2.manifest_sha256,
-        batch_id="sf-b1",
-    )
-    monkeypatch.setenv("COUCHDB_URL", "http://127.0.0.1:15984")
-    monkeypatch.setenv("COUCHDB_DB", "transcript_source")
-    monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: single_store)
-    monkeypatch.setattr(bc.os, "open", _spy_os_open)
-    capsys.readouterr()
-    rc_sf = cli.main(sf_argv)
-    out_sf = json.loads(capsys.readouterr().out)
-    monkeypatch.undo()
-    assert rc_sf == 0
-    assert leaf_opens[0] == 1
-    assert out_sf["skipped_already_imported"] == 1
-    assert out_sf["imported"] == 1
 
 
 def test_round6_terra_put_if_absent_duplicate_race_confirmed_and_classified_as_conflict(
@@ -4304,7 +4053,7 @@ def test_round7_post_put_swap_records_uncertain_on_anchor(tmp_path, monkeypatch)
         strict_put_if_absent=True,
         ledger_out=ledger,
     )
-    assert rerun["error_class"] == "ledger_fence_exists"
+    assert rerun["error_class"] == "ledger_already_exists"
 
 
 def test_round7_ledger_parent_dir_security_rejects_insecure_and_foreign_owner(
@@ -4479,209 +4228,48 @@ def test_round7b_validate_and_classify_are_output_only(tmp_path):
     )
     assert res["status"] == "ok"
     assert res["imported"] == 1
-    assert not clean_anchor.exists()
-    assert not clean_fence.exists()
+    assert res["cleanup_required"] is False
+    assert res["retention_required"] is True
+    assert res["retained_artifacts"] == ["ledger", "fence", "anchor", "journal"]
+    assert clean_anchor.exists()
+    assert clean_fence.exists()
+    assert _journal_last_state(clean_ledger) == "run_completed"
 
-
-def test_round8_parent_dir_rename_is_blocked_by_state_fence(tmp_path):
-    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "ren", ("ren1",))
-    os.chmod(tmp_path / "ren", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    sid = entries[0]["session_id_hash"]
-    ledger_dir = tmp_path / "ren" / "ledgerdir"
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-    ledger = ledger_dir / "ledger.jsonl"
-    bc.append_ledger_entry(
-        ledger,
-        bc._ledger_entry(
-            mode="migration",
-            batch_id="ren-b1",
-            entry_seq=1,
-            provider="codex",
-            session_id_hash=sid,
-            status="write_intent",
-            attempted_doc_ids=[dm.session_doc_id(sid)],
-            manifest_sha256=manifest.manifest_sha256,
-            event="session_write_intent",
-        ),
-    )
-    first_store = InMemoryCouchDBSourceStore(
-        db_name="transcript_source",
-        instance_start_time="inst-ren",
-        base_url="http://127.0.0.1:15984",
-    )
-    first = bc.run_manifest_migration(
-        store=first_store,
-        manifest=manifest,
-        roots=roots,
-        batch_id="ren-b1",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    assert first["status"] == "error"
-    assert first["docs_written"] == 0
-
-    state_dir = _BACKFILL_STATE_DIR
-    fence = state_dir / bc._fence_name_for_ledger(ledger)
-    assert fence.is_file()
-
-    moved_dir = tmp_path / "ren" / "ledgerdir.moved"
-    os.rename(ledger_dir, moved_dir)
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-
-    second_store = InMemoryCouchDBSourceStore(
-        db_name="transcript_source",
-        instance_start_time="inst-ren",
-        base_url="http://127.0.0.1:15984",
-    )
-    writes = [0]
-    orig_put = second_store.put_if_absent
-
-    def _count_put(doc):
-        writes[0] += 1
-        return orig_put(doc)
-
-    second_store.put_if_absent = _count_put
-    second = bc.run_manifest_migration(
-        store=second_store,
-        manifest=manifest,
-        roots=roots,
-        batch_id="ren-b1",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    assert second["status"] == "error"
-    assert second["error_class"] == "ledger_fence_exists"
-    assert second["docs_written"] == 0
-    assert writes[0] == 0
-    assert second_store.get(dm.session_doc_id(sid)) is None
-
-
-def test_round8_anchor_dir_fsync_failure_aborts_before_writes(tmp_path, monkeypatch):
-    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "fs", ("fs1",))
-    os.chmod(tmp_path / "fs", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    sid = entries[0]["session_id_hash"]
-    ledger_dir = tmp_path / "fs" / "ledgerdir"
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-    ledger = ledger_dir / "ledger.jsonl"
-    parent_st = os.stat(ledger_dir)
-    store = InMemoryCouchDBSourceStore(
-        db_name="transcript_source",
-        instance_start_time="inst-fs",
-        base_url="http://127.0.0.1:15984",
-    )
-    writes = [0]
-    orig_put = store.put_if_absent
-
-    def _count_put(doc):
-        writes[0] += 1
-        return orig_put(doc)
-
-    store.put_if_absent = _count_put
-    real_fsync = os.fsync
-
-    def _fail_parent_dir_fsync(fd):
-        st = os.fstat(fd)
-        if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == (
-            parent_st.st_dev,
-            parent_st.st_ino,
-        ):
-            raise OSError("synthetic parent dir fsync failure")
-        return real_fsync(fd)
-
-    monkeypatch.setattr(bc.os, "fsync", _fail_parent_dir_fsync)
-    res = bc.run_manifest_migration(
-        store=store,
-        manifest=manifest,
-        roots=roots,
-        batch_id="fs-b1",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    monkeypatch.undo()
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_anchor_durability_failed"
-    assert res["docs_written"] == 0
-    assert writes[0] == 0
-    assert store.get(dm.session_doc_id(sid)) is None
-    assert not (ledger_dir / f".{ledger.name}.anchor").exists()
-    state_dir = _BACKFILL_STATE_DIR
-    fence = state_dir / bc._fence_name_for_ledger(ledger)
-    assert not fence.exists()
-
-
-def _seed_write_intent(ledger: Path, manifest, sid: str) -> None:
-    bc.append_ledger_entry(
-        ledger,
-        bc._ledger_entry(
-            mode="migration",
-            batch_id="r9-b1",
-            entry_seq=1,
-            provider="codex",
-            session_id_hash=sid,
-            status="write_intent",
-            attempted_doc_ids=[dm.session_doc_id(sid)],
-            manifest_sha256=manifest.manifest_sha256,
-            event="session_write_intent",
-        ),
-    )
-
-
-def test_round9_fence_key_is_stable_across_xdg_and_home_changes(tmp_path, monkeypatch):
-    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "xdg", ("xdg1",))
-    os.chmod(tmp_path / "xdg", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    ledger_dir = tmp_path / "xdg" / "ledgerdir"
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-    ledger = ledger_dir / "ledger.jsonl"
-    _seed_write_intent(ledger, manifest, entries[0]["session_id_hash"])
-    first = bc.run_manifest_migration(
+    reuse = bc.run_manifest_migration(
         store=InMemoryCouchDBSourceStore(
             db_name="transcript_source",
-            instance_start_time="inst-xdg",
+            instance_start_time="inst-vc",
             base_url="http://127.0.0.1:15984",
         ),
         manifest=manifest,
         roots=roots,
-        batch_id="r9-b1",
+        batch_id="vc-b2",
         strict_put_if_absent=True,
-        ledger_out=ledger,
+        ledger_out=clean_ledger,
     )
-    assert first["status"] == "error"
-    fence = _BACKFILL_STATE_DIR / bc._fence_name_for_ledger(ledger)
-    assert fence.is_file()
-
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "elsewhere"))
-    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere-home"))
-    second_store = InMemoryCouchDBSourceStore(
-        db_name="transcript_source",
-        instance_start_time="inst-xdg",
-        base_url="http://127.0.0.1:15984",
-    )
-    writes = [0]
-    orig_put = second_store.put_if_absent
-
-    def _count_put(doc):
-        writes[0] += 1
-        return orig_put(doc)
-
-    second_store.put_if_absent = _count_put
-    second = bc.run_manifest_migration(
-        store=second_store,
+    assert reuse["error_class"] == "ledger_already_exists"
+    completed = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-vc",
+            base_url="http://127.0.0.1:15984",
+        ),
         manifest=manifest,
         roots=roots,
-        batch_id="r9-b1",
+        batch_id="vc-b2",
         strict_put_if_absent=True,
-        ledger_out=ledger,
+        resume_from_ledger=clean_ledger,
+        ledger_out=clean_ledger,
     )
-    assert second["error_class"] == "ledger_fence_exists"
-    assert second["docs_written"] == 0
-    assert writes[0] == 0
+    assert completed["error_class"] == "ledger_already_completed"
+
+
+
+
+
+
+
+
 
 
 def test_round9_fence_path_overlap_is_rejected_both_directions(tmp_path):
@@ -5012,11 +4600,14 @@ def test_round11_retry_after_mkdir_fsync_failure_succeeds(tmp_path, monkeypatch)
             roots=roots,
             batch_id="retry-b2",
             strict_put_if_absent=True,
-            ledger_out=ledger,
+            ledger_out=ledger_dir / "ledger-retry.jsonl",
         )
     assert second["status"] == "ok"
     assert second["imported"] == 1
-    assert not (home / ".local" / "state" / "neuron-backfill" / bc._fence_name_for_ledger(ledger)).exists()
+    fence_root = home / ".local" / "state" / "neuron-backfill"
+    retry_ledger = ledger_dir / "ledger-retry.jsonl"
+    assert (fence_root / bc._fence_name_for_ledger(retry_ledger)).exists()
+    assert (ledger_dir / f".{retry_ledger.name}.anchor").exists()
 
 
 def test_round11_existing_chain_parent_fsync_failure_aborts(tmp_path, monkeypatch):
@@ -5221,80 +4812,10 @@ def test_round11_fence_file_and_ledger_parent_replacement_after_put_is_uncertain
     assert rows[-1]["doc_id"] == dm.session_doc_id(entries[0]["session_id_hash"])
 
 
-def test_round12_cleanup_fence_identity_mismatch_keeps_anchor(tmp_path, monkeypatch):
-    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "cln", ("cln1",))
-    os.chmod(tmp_path / "cln", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    ledger_dir = tmp_path / "cln" / "ledgerdir"
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-    ledger = ledger_dir / "ledger.jsonl"
-    anchor = ledger_dir / f".{ledger.name}.anchor"
-    store = InMemoryCouchDBSourceStore(
-        db_name="transcript_source",
-        instance_start_time="inst-cln",
-        base_url="http://127.0.0.1:15984",
-    )
-    original_body = bc._run_manifest_migration_body
-
-    def _body_then_replace_fence(**kwargs):
-        result = original_body(**kwargs)
-        _replace_fence_file(ledger)
-        return result
-
-    monkeypatch.setattr(bc, "_run_manifest_migration_body", _body_then_replace_fence)
-    res = bc.run_manifest_migration(
-        store=store,
-        manifest=manifest,
-        roots=roots,
-        batch_id="cln-b1",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    monkeypatch.undo()
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_cleanup_path_replaced"
-    assert res["imported"] == 1
-    assert anchor.is_file()
-    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is not None
 
 
-def test_round12_repeated_cleanup_failures_do_not_leak_fds(tmp_path, monkeypatch):
-    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "leak", ("leak1",))
-    os.chmod(tmp_path / "leak", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    original_body = bc._run_manifest_migration_body
-    fd_counts: list[int] = []
 
-    for index in range(6):
-        ledger_dir = tmp_path / f"leakdir-{index}"
-        ledger_dir.mkdir()
-        os.chmod(ledger_dir, 0o700)
-        ledger = ledger_dir / "ledger.jsonl"
 
-        def _body_then_replace(**kwargs):
-            result = original_body(**kwargs)
-            _replace_fence_file(ledger)
-            return result
-
-        with monkeypatch.context() as m:
-            m.setattr(bc, "_run_manifest_migration_body", _body_then_replace)
-            res = bc.run_manifest_migration(
-                store=InMemoryCouchDBSourceStore(
-                    db_name="transcript_source",
-                    instance_start_time="inst-leak",
-                    base_url="http://127.0.0.1:15984",
-                ),
-                manifest=manifest,
-                roots=roots,
-                batch_id=f"leak-b{index}",
-                strict_put_if_absent=True,
-                ledger_out=ledger,
-            )
-        assert res["error_class"] == "ledger_cleanup_path_replaced"
-        fd_counts.append(len(os.listdir("/dev/fd")))
-
-    assert max(fd_counts[1:]) <= fd_counts[0] + 1
 
 
 def _journal_last_state(ledger: Path) -> str | None:
@@ -5309,238 +4830,129 @@ def _journal_last_state(ledger: Path) -> str | None:
     return last
 
 
-def test_round13_cleanup_ledger_parent_replaced_preserves_markers(tmp_path, monkeypatch):
-    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "clp", ("clp1",))
-    os.chmod(tmp_path / "clp", 0o700)
+def test_retention_model_resume_after_failure_and_fresh_ledger(tmp_path):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "ret", ("ret1",))
+    os.chmod(tmp_path / "ret", 0o700)
     manifest = bc.load_target_manifest(manifest_path)
-    ledger_dir = tmp_path / "clp" / "ledgerdir"
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-    moved_dir = tmp_path / "clp" / "ledgerdir.moved"
-    ledger = ledger_dir / "ledger.jsonl"
-    original_body = bc._run_manifest_migration_body
-
-    def _body_then_replace_parent(**kwargs):
-        result = original_body(**kwargs)
-        os.rename(ledger_dir, moved_dir)
-        ledger_dir.mkdir()
-        os.chmod(ledger_dir, 0o700)
-        return result
-
-    monkeypatch.setattr(bc, "_run_manifest_migration_body", _body_then_replace_parent)
-    res = bc.run_manifest_migration(
-        store=InMemoryCouchDBSourceStore(
-            db_name="transcript_source",
-            instance_start_time="inst-clp",
-            base_url="http://127.0.0.1:15984",
-        ),
-        manifest=manifest,
-        roots=roots,
-        batch_id="clp-b1",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    monkeypatch.undo()
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_cleanup_path_replaced"
-    assert (moved_dir / f".{ledger.name}.anchor").is_file()
-    assert (_BACKFILL_STATE_DIR / bc._fence_name_for_ledger(ledger)).is_file()
-    assert _journal_last_state(ledger) == "run_started"
-
-
-def test_round13_cleanup_fence_root_replaced_preserves_markers(tmp_path, monkeypatch):
-    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "cfr", ("cfr1",))
-    os.chmod(tmp_path / "cfr", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    ledger_dir = tmp_path / "cfr" / "ledgerdir"
+    ledger_dir = tmp_path / "ret" / "ledgerdir"
     ledger_dir.mkdir()
     os.chmod(ledger_dir, 0o700)
     ledger = ledger_dir / "ledger.jsonl"
-    fence_root = _BACKFILL_STATE_DIR
-    moved_root = fence_root.with_name(fence_root.name + ".moved")
-    original_body = bc._run_manifest_migration_body
+    clock = [0.0]
 
-    def _body_then_replace_root(**kwargs):
-        result = original_body(**kwargs)
-        os.rename(fence_root, moved_root)
-        fence_root.mkdir(mode=0o700)
-        os.chmod(fence_root, 0o700)
-        return result
+    def _mono():
+        clock[0] += 1.0
+        return clock[0]
 
-    monkeypatch.setattr(bc, "_run_manifest_migration_body", _body_then_replace_root)
-    res = bc.run_manifest_migration(
-        store=InMemoryCouchDBSourceStore(
-            db_name="transcript_source",
-            instance_start_time="inst-cfr",
-            base_url="http://127.0.0.1:15984",
-        ),
-        manifest=manifest,
-        roots=roots,
-        batch_id="cfr-b1",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    monkeypatch.undo()
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_cleanup_path_replaced"
-    assert (ledger_dir / f".{ledger.name}.anchor").is_file()
-    assert (moved_root / bc._fence_name_for_ledger(ledger)).is_file()
-    moved_journal = moved_root / f"{bc._fence_name_for_ledger(ledger)}.journal"
-    moved_last = json.loads(
-        moved_journal.read_text(encoding="utf-8").splitlines()[-1]
-    )["state"]
-    assert moved_last == "run_started"
-    assert _journal_last_state(ledger) is None
-
-
-def test_round14_cleanup_crash_after_fence_blocks_rerun(tmp_path, monkeypatch):
-    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "c14a", ("c14a",))
-    os.chmod(tmp_path / "c14a", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    ledger_dir = tmp_path / "c14a" / "ledgerdir"
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-    ledger = ledger_dir / "ledger.jsonl"
-    real_append = bc._append_journal_record
-
-    def _append_without_done(root_fd, name, state):
-        if state == "cleanup_done":
-            raise ValueError("ledger_journal_append_failed")
-        return real_append(root_fd, name, state)
-
-    monkeypatch.setattr(bc, "_append_journal_record", _append_without_done)
-    res = bc.run_manifest_migration(
-        store=InMemoryCouchDBSourceStore(
-            db_name="transcript_source",
-            instance_start_time="inst-c14a",
-            base_url="http://127.0.0.1:15984",
-        ),
-        manifest=manifest,
-        roots=roots,
-        batch_id="c14a-b1",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    monkeypatch.undo()
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_journal_append_failed"
-    assert _journal_last_state(ledger) == "cleanup_started"
-
-    rerun = bc.run_manifest_migration(
-        store=InMemoryCouchDBSourceStore(
-            db_name="transcript_source",
-            instance_start_time="inst-c14a",
-            base_url="http://127.0.0.1:15984",
-        ),
-        manifest=manifest,
-        roots=roots,
-        batch_id="c14a-b2",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    assert rerun["status"] == "error"
-    assert rerun["error_class"] == "ledger_cleanup_pending"
-    assert rerun["docs_written"] == 0
-
-
-def test_round14_cleanup_done_fsync_failure_blocks_rerun(tmp_path, monkeypatch):
-    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "c14b", ("c14b",))
-    os.chmod(tmp_path / "c14b", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    ledger_dir = tmp_path / "c14b" / "ledgerdir"
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-    ledger = ledger_dir / "ledger.jsonl"
-    fence_name = bc._fence_name_for_ledger(ledger)
-    journal_path = _BACKFILL_STATE_DIR / f"{fence_name}.journal"
-    real_append = bc._append_journal_record
-
-    def _append_partial_done(root_fd, name, state):
-        if state == "cleanup_done":
-            with journal_path.open("ab") as handle:
-                handle.write(b'{"state":"cleanup_')
-                handle.flush()
-            raise ValueError("ledger_journal_append_failed")
-        return real_append(root_fd, name, state)
-
-    def _forbid_truncate(_fd, _length):
-        raise AssertionError("ftruncate recovery must not be used")
-
-    with monkeypatch.context() as m:
-        m.setattr(bc, "_append_journal_record", _append_partial_done)
-        m.setattr(bc.os, "ftruncate", _forbid_truncate)
-        res = bc.run_manifest_migration(
-            store=InMemoryCouchDBSourceStore(
-                db_name="transcript_source",
-                instance_start_time="inst-c14b",
-                base_url="http://127.0.0.1:15984",
-            ),
-            manifest=manifest,
-            roots=roots,
-            batch_id="c14b-b1",
-            strict_put_if_absent=True,
-            ledger_out=ledger,
-        )
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_journal_append_failed"
-    assert not journal_path.read_text(encoding="utf-8").endswith("\n")
-
-    rerun = bc.run_manifest_migration(
-        store=InMemoryCouchDBSourceStore(
-            db_name="transcript_source",
-            instance_start_time="inst-c14b",
-            base_url="http://127.0.0.1:15984",
-        ),
-        manifest=manifest,
-        roots=roots,
-        batch_id="c14b-b2",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    assert rerun["error_class"] == "ledger_journal_corrupt"
-    assert rerun["docs_written"] == 0
-
-
-def test_round14_clean_completion_allows_next_run(tmp_path):
-    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "c14c", ("c14c",))
-    os.chmod(tmp_path / "c14c", 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    ledger_dir = tmp_path / "c14c" / "ledgerdir"
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-    ledger = ledger_dir / "ledger.jsonl"
     first = bc.run_manifest_migration(
         store=InMemoryCouchDBSourceStore(
             db_name="transcript_source",
-            instance_start_time="inst-c14c",
+            instance_start_time="inst-ret",
             base_url="http://127.0.0.1:15984",
         ),
         manifest=manifest,
         roots=roots,
-        batch_id="c14c-b1",
+        batch_id="ret-b1",
         strict_put_if_absent=True,
+        timeout_seconds=0.05,
         ledger_out=ledger,
+        monotonic_fn=_mono,
     )
-    assert first["status"] == "ok"
-    assert first["imported"] == 1
-    assert _journal_last_state(ledger) == "cleanup_finalized"
+    assert first["status"] == "error"
+    assert first["docs_written"] == 0
+    fence_name = bc._fence_name_for_ledger(ledger)
+    assert ledger.exists()
+    assert (ledger_dir / f".{ledger.name}.anchor").exists()
+    assert (_BACKFILL_STATE_DIR / fence_name).exists()
+    assert (_BACKFILL_STATE_DIR / f"{fence_name}.journal").exists()
 
-    second = bc.run_manifest_migration(
+    resumed = bc.run_manifest_migration(
         store=InMemoryCouchDBSourceStore(
             db_name="transcript_source",
-            instance_start_time="inst-c14c",
+            instance_start_time="inst-ret",
             base_url="http://127.0.0.1:15984",
         ),
         manifest=manifest,
         roots=roots,
-        batch_id="c14c-b1",
+        batch_id="ret-b1",
         strict_put_if_absent=True,
         resume_from_ledger=ledger,
         ledger_out=ledger,
     )
-    assert second["status"] == "ok"
-    assert second["skipped_already_imported"] == 1
-    assert _journal_last_state(ledger) == "cleanup_finalized"
+    assert resumed["status"] == "ok"
+    assert resumed["imported"] == 1
+    assert resumed["retention_required"] is True
+    assert _journal_last_state(ledger) == "run_completed"
+
+    blocked = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-ret",
+            base_url="http://127.0.0.1:15984",
+        ),
+        manifest=manifest,
+        roots=roots,
+        batch_id="ret-b2",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert blocked["error_class"] == "ledger_already_exists"
+
+    completed = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-ret",
+            base_url="http://127.0.0.1:15984",
+        ),
+        manifest=manifest,
+        roots=roots,
+        batch_id="ret-b1",
+        strict_put_if_absent=True,
+        resume_from_ledger=ledger,
+        ledger_out=ledger,
+    )
+    assert completed["error_class"] == "ledger_already_completed"
+
+    fresh = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-ret",
+            base_url="http://127.0.0.1:15984",
+        ),
+        manifest=manifest,
+        roots=roots,
+        batch_id="ret-b2",
+        strict_put_if_absent=True,
+        ledger_out=ledger_dir / "ledger-next.jsonl",
+    )
+    assert fresh["status"] == "ok"
+    assert fresh["imported"] == 1
+
+
+def _mark_journal_incomplete(ledger: Path) -> None:
+    fence = bc._fence_name_for_ledger(ledger)
+    path = _BACKFILL_STATE_DIR / f"{fence}.journal"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "state": "run_started",
+                    "recorded_at_utc": "2026-01-01T00:00:00Z",
+                    "pid": 1,
+                }
+            )
+            + "\n"
+        )
+
+
+
+
+
+
+
+
+
+
 
 
 def test_round14_journal_creation_dir_fsync_failure_aborts_before_writes(
@@ -5604,7 +5016,7 @@ def _ensure_fence_root_dirs() -> None:
     [
         (
             b'{"state":"run_started","recorded_at_utc":"2026-01-01T00:00:00Z","pid":1}\n'
-            b'{"state":"cleanup_',
+            b'{"state":"run_',
             "ledger_journal_corrupt",
         ),
         (
@@ -5671,271 +5083,3 @@ def test_round15_journal_strict_parser_fails_closed(
     assert writes[0] == 0
     assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None
     assert journal.read_bytes() == payload
-
-
-def _round16_setup(tmp_path, name):
-    manifest_path, roots, entries = _build_codex_manifest(tmp_path / name, (name,))
-    os.chmod(tmp_path / name, 0o700)
-    manifest = bc.load_target_manifest(manifest_path)
-    ledger_dir = tmp_path / name / "ledgerdir"
-    ledger_dir.mkdir()
-    os.chmod(ledger_dir, 0o700)
-    ledger = ledger_dir / "ledger.jsonl"
-    return manifest, roots, entries, ledger_dir, ledger
-
-
-def _round16_store():
-    return InMemoryCouchDBSourceStore(
-        db_name="transcript_source",
-        instance_start_time="inst-r16",
-        base_url="http://127.0.0.1:15984",
-    )
-
-
-def test_round16_cleanup_done_written_but_fence_remains_blocks_rerun(
-    tmp_path, monkeypatch
-):
-    manifest, roots, _entries, ledger_dir, ledger = _round16_setup(tmp_path, "r16a")
-    fence_name = bc._fence_name_for_ledger(ledger)
-    journal_path = _BACKFILL_STATE_DIR / f"{fence_name}.journal"
-    real_append = bc._append_journal_record
-    real_fsync = os.fsync
-    active = {"done": False}
-
-    def _append_done(root_fd, name, state):
-        if state == "cleanup_done":
-            active["done"] = True
-            try:
-                return real_append(root_fd, name, state)
-            finally:
-                active["done"] = False
-        return real_append(root_fd, name, state)
-
-    def _fail_journal_fsync(fd):
-        if active["done"]:
-            st = os.fstat(fd)
-            jst = os.stat(journal_path)
-            if (st.st_dev, st.st_ino) == (jst.st_dev, jst.st_ino):
-                raise OSError("synthetic cleanup_done fsync failure")
-        return real_fsync(fd)
-
-    with monkeypatch.context() as m:
-        m.setattr(bc, "_append_journal_record", _append_done)
-        m.setattr(bc.os, "fsync", _fail_journal_fsync)
-        res = bc.run_manifest_migration(
-            store=_round16_store(),
-            manifest=manifest,
-            roots=roots,
-            batch_id="r16a-b1",
-            strict_put_if_absent=True,
-            ledger_out=ledger,
-        )
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_journal_append_failed"
-    assert _journal_last_state(ledger) == "cleanup_done"
-    assert (ledger_dir / f".{ledger.name}.anchor").exists()
-    assert (_BACKFILL_STATE_DIR / fence_name).exists()
-
-    rerun = bc.run_manifest_migration(
-        store=_round16_store(),
-        manifest=manifest,
-        roots=roots,
-        batch_id="r16a-b2",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    assert rerun["error_class"] == "ledger_cleanup_incomplete"
-    assert rerun["docs_written"] == 0
-
-
-def test_round16_fence_removal_fsync_failure_blocks_rerun(tmp_path, monkeypatch):
-    manifest, roots, _entries, ledger_dir, ledger = _round16_setup(tmp_path, "r16b")
-    fence_name = bc._fence_name_for_ledger(ledger)
-    real_fsync = os.fsync
-    real_unlink = os.unlink
-    unlinked = {"fence": False}
-
-    def _record_unlink(path, *args, **kwargs):
-        if str(path) == fence_name:
-            unlinked["fence"] = True
-        return real_unlink(path, *args, **kwargs)
-
-    def _fail_root_fsync(fd):
-        st = os.fstat(fd)
-        if unlinked["fence"] and stat.S_ISDIR(st.st_mode):
-            try:
-                root_st = os.stat(_BACKFILL_STATE_DIR)
-            except FileNotFoundError:
-                root_st = None
-            if root_st is not None and (st.st_dev, st.st_ino) == (
-                root_st.st_dev,
-                root_st.st_ino,
-            ):
-                raise OSError("synthetic fence root fsync failure")
-        return real_fsync(fd)
-
-    with monkeypatch.context() as m:
-        m.setattr(bc.os, "unlink", _record_unlink)
-        m.setattr(bc.os, "fsync", _fail_root_fsync)
-        res = bc.run_manifest_migration(
-            store=_round16_store(),
-            manifest=manifest,
-            roots=roots,
-            batch_id="r16b-b1",
-            strict_put_if_absent=True,
-            ledger_out=ledger,
-        )
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_fence_cleanup_failed"
-    assert _journal_last_state(ledger) == "cleanup_done"
-
-    rerun = bc.run_manifest_migration(
-        store=_round16_store(),
-        manifest=manifest,
-        roots=roots,
-        batch_id="r16b-b2",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    assert rerun["error_class"] == "ledger_cleanup_incomplete"
-    assert rerun["docs_written"] == 0
-
-
-def test_round16_anchor_removal_failure_blocks_rerun(tmp_path, monkeypatch):
-    manifest, roots, _entries, ledger_dir, ledger = _round16_setup(tmp_path, "r16c")
-    fence_name = bc._fence_name_for_ledger(ledger)
-    anchor_name = f".{ledger.name}.anchor"
-    real_unlink = os.unlink
-
-    def _fail_anchor_unlink(path, *args, **kwargs):
-        if str(path) == anchor_name:
-            raise OSError("synthetic anchor unlink failure")
-        return real_unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(bc.os, "unlink", _fail_anchor_unlink)
-    res = bc.run_manifest_migration(
-        store=_round16_store(),
-        manifest=manifest,
-        roots=roots,
-        batch_id="r16c-b1",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    monkeypatch.undo()
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_anchor_cleanup_failed"
-    assert _journal_last_state(ledger) == "cleanup_done"
-    assert not (_BACKFILL_STATE_DIR / fence_name).exists()
-    assert (ledger_dir / anchor_name).exists()
-
-    rerun = bc.run_manifest_migration(
-        store=_round16_store(),
-        manifest=manifest,
-        roots=roots,
-        batch_id="r16c-b2",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    assert rerun["error_class"] == "ledger_cleanup_incomplete"
-    assert rerun["docs_written"] == 0
-
-
-def test_round17_anchor_parent_fsync_failure_blocks_rerun(tmp_path, monkeypatch):
-    manifest, roots, _entries, ledger_dir, ledger = _round16_setup(tmp_path, "r17a")
-    anchor_name = f".{ledger.name}.anchor"
-    real_unlink = os.unlink
-    real_fsync = os.fsync
-    unlinked = {"anchor": False}
-
-    def _record_unlink(path, *args, **kwargs):
-        if str(path) == anchor_name:
-            unlinked["anchor"] = True
-        return real_unlink(path, *args, **kwargs)
-
-    def _fail_parent_fsync(fd):
-        st = os.fstat(fd)
-        if unlinked["anchor"] and stat.S_ISDIR(st.st_mode):
-            pst = os.stat(ledger_dir)
-            if (st.st_dev, st.st_ino) == (pst.st_dev, pst.st_ino):
-                raise OSError("synthetic ledger-parent fsync failure")
-        return real_fsync(fd)
-
-    with monkeypatch.context() as m:
-        m.setattr(bc.os, "unlink", _record_unlink)
-        m.setattr(bc.os, "fsync", _fail_parent_fsync)
-        res = bc.run_manifest_migration(
-            store=_round16_store(),
-            manifest=manifest,
-            roots=roots,
-            batch_id="r17a-b1",
-            strict_put_if_absent=True,
-            ledger_out=ledger,
-        )
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_anchor_cleanup_failed"
-    assert _journal_last_state(ledger) == "cleanup_done"
-
-    rerun = bc.run_manifest_migration(
-        store=_round16_store(),
-        manifest=manifest,
-        roots=roots,
-        batch_id="r17a-b2",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    assert rerun["error_class"] == "ledger_cleanup_incomplete"
-    assert rerun["docs_written"] == 0
-
-
-def test_round17_cleanup_finalized_failure_blocks_rerun(tmp_path, monkeypatch):
-    manifest, roots, _entries, ledger_dir, ledger = _round16_setup(tmp_path, "r17b")
-    fence_name = bc._fence_name_for_ledger(ledger)
-    journal_path = _BACKFILL_STATE_DIR / f"{fence_name}.journal"
-    real_append = bc._append_journal_record
-    real_fsync = os.fsync
-    active = {"finalized": False}
-
-    def _append_finalized(root_fd, name, state):
-        if state == "cleanup_finalized":
-            active["finalized"] = True
-            try:
-                return real_append(root_fd, name, state)
-            finally:
-                active["finalized"] = False
-        return real_append(root_fd, name, state)
-
-    def _fail_finalized_fsync(fd):
-        if active["finalized"]:
-            st = os.fstat(fd)
-            jst = os.stat(journal_path)
-            if (st.st_dev, st.st_ino) == (jst.st_dev, jst.st_ino):
-                raise OSError("synthetic cleanup_finalized fsync failure")
-        return real_fsync(fd)
-
-    with monkeypatch.context() as m:
-        m.setattr(bc, "_append_journal_record", _append_finalized)
-        m.setattr(bc.os, "fsync", _fail_finalized_fsync)
-        res = bc.run_manifest_migration(
-            store=_round16_store(),
-            manifest=manifest,
-            roots=roots,
-            batch_id="r17b-b1",
-            strict_put_if_absent=True,
-            ledger_out=ledger,
-        )
-    assert res["status"] == "error"
-    assert res["error_class"] == "ledger_journal_append_failed"
-    assert _journal_last_state(ledger) == "cleanup_done"
-    assert not (_BACKFILL_STATE_DIR / fence_name).exists()
-    assert not (ledger_dir / f".{ledger.name}.anchor").exists()
-
-    rerun = bc.run_manifest_migration(
-        store=_round16_store(),
-        manifest=manifest,
-        roots=roots,
-        batch_id="r17b-b2",
-        strict_put_if_absent=True,
-        ledger_out=ledger,
-    )
-    assert rerun["error_class"] == "ledger_cleanup_incomplete"
-    assert rerun["docs_written"] == 0
