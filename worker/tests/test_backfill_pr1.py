@@ -56,25 +56,23 @@ _BACKFILL_STATE_DIR: Path | None = None
 
 
 @pytest.fixture(autouse=True)
-def _isolated_backfill_state(tmp_path):
+def _isolated_backfill_state(tmp_path_factory):
     global _BACKFILL_STATE_DIR
-    _BACKFILL_STATE_DIR = tmp_path / "xdg-state" / "neuron-backfill"
-    previous = os.environ.get("XDG_STATE_HOME")
-    os.environ["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    fake_home = tmp_path_factory.mktemp("backfill-home")
+    os.chmod(fake_home, 0o700)
+    _BACKFILL_STATE_DIR = fake_home / ".local" / "state" / "neuron-backfill"
+    original_getpwuid = bc.pwd.getpwuid
+    bc.pwd.getpwuid = lambda _uid: SimpleNamespace(pw_dir=str(fake_home))
     try:
         yield
     finally:
-        if previous is None:
-            os.environ.pop("XDG_STATE_HOME", None)
-        else:
-            os.environ["XDG_STATE_HOME"] = previous
+        bc.pwd.getpwuid = original_getpwuid
 
 
 def _clear_recovery_markers(ledger: Path) -> None:
     ledger = Path(ledger)
     fence = (
-        _BACKFILL_STATE_DIR
-        / f"{hashlib.sha256(str(ledger).encode()).hexdigest()}.fence"
+        _BACKFILL_STATE_DIR / bc._fence_name_for_ledger(ledger)
         if _BACKFILL_STATE_DIR is not None
         else None
     )
@@ -4463,8 +4461,8 @@ def test_round7b_validate_and_classify_are_output_only(tmp_path):
 
     clean_ledger = tmp_path / "vc" / "clean-ledger.jsonl"
     clean_anchor = tmp_path / "vc" / f".{clean_ledger.name}.anchor"
-    state_dir = tmp_path / "xdg-state" / "neuron-backfill"
-    clean_fence = state_dir / f"{hashlib.sha256(str(clean_ledger).encode()).hexdigest()}.fence"
+    state_dir = _BACKFILL_STATE_DIR
+    clean_fence = state_dir / bc._fence_name_for_ledger(clean_ledger)
     store = InMemoryCouchDBSourceStore(
         db_name="transcript_source",
         instance_start_time="inst-vc",
@@ -4524,8 +4522,8 @@ def test_round8_parent_dir_rename_is_blocked_by_state_fence(tmp_path):
     assert first["status"] == "error"
     assert first["docs_written"] == 0
 
-    state_dir = tmp_path / "xdg-state" / "neuron-backfill"
-    fence = state_dir / f"{hashlib.sha256(str(ledger).encode()).hexdigest()}.fence"
+    state_dir = _BACKFILL_STATE_DIR
+    fence = state_dir / bc._fence_name_for_ledger(ledger)
     assert fence.is_file()
 
     moved_dir = tmp_path / "ren" / "ledgerdir.moved"
@@ -4611,6 +4609,181 @@ def test_round8_anchor_dir_fsync_failure_aborts_before_writes(tmp_path, monkeypa
     assert writes[0] == 0
     assert store.get(dm.session_doc_id(sid)) is None
     assert not (ledger_dir / f".{ledger.name}.anchor").exists()
-    state_dir = tmp_path / "xdg-state" / "neuron-backfill"
-    fence = state_dir / f"{hashlib.sha256(str(ledger).encode()).hexdigest()}.fence"
+    state_dir = _BACKFILL_STATE_DIR
+    fence = state_dir / bc._fence_name_for_ledger(ledger)
     assert not fence.exists()
+
+
+def _seed_write_intent(ledger: Path, manifest, sid: str) -> None:
+    bc.append_ledger_entry(
+        ledger,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="r9-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid,
+            status="write_intent",
+            attempted_doc_ids=[dm.session_doc_id(sid)],
+            manifest_sha256=manifest.manifest_sha256,
+            event="session_write_intent",
+        ),
+    )
+
+
+def test_round9_fence_key_is_stable_across_xdg_and_home_changes(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "xdg", ("xdg1",))
+    os.chmod(tmp_path / "xdg", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "xdg" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    _seed_write_intent(ledger, manifest, entries[0]["session_id_hash"])
+    first = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-xdg",
+            base_url="http://127.0.0.1:15984",
+        ),
+        manifest=manifest,
+        roots=roots,
+        batch_id="r9-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert first["status"] == "error"
+    fence = _BACKFILL_STATE_DIR / bc._fence_name_for_ledger(ledger)
+    assert fence.is_file()
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "elsewhere"))
+    monkeypatch.setenv("HOME", str(tmp_path / "elsewhere-home"))
+    second_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-xdg",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = second_store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    second_store.put_if_absent = _count_put
+    second = bc.run_manifest_migration(
+        store=second_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="r9-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert second["error_class"] == "ledger_fence_exists"
+    assert second["docs_written"] == 0
+    assert writes[0] == 0
+
+
+def test_round9_fence_path_overlap_is_rejected_both_directions(tmp_path):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "ovl", ("ovl1",))
+    os.chmod(tmp_path / "ovl", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    fake_home = Path(bc.pwd.getpwuid(os.geteuid()).pw_dir)
+
+    store_a = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-ovl",
+        base_url="http://127.0.0.1:15984",
+    )
+    fence_root_inside_ledger_parent = bc.run_manifest_migration(
+        store=store_a,
+        manifest=manifest,
+        roots=roots,
+        batch_id="ovl-a",
+        strict_put_if_absent=True,
+        ledger_out=fake_home / "top-level-ledger.jsonl",
+    )
+    assert fence_root_inside_ledger_parent["error_class"] == "ledger_fence_path_overlap"
+    assert fence_root_inside_ledger_parent["docs_written"] == 0
+
+    store_b = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-ovl",
+        base_url="http://127.0.0.1:15984",
+    )
+    inner_ledger = fake_home / ".local" / "state" / "neuron-backfill" / "inner" / "ledger.jsonl"
+    ledger_parent_inside_fence_root = bc.run_manifest_migration(
+        store=store_b,
+        manifest=manifest,
+        roots=roots,
+        batch_id="ovl-b",
+        strict_put_if_absent=True,
+        ledger_out=inner_ledger,
+    )
+    assert (
+        ledger_parent_inside_fence_root["error_class"] == "ledger_fence_path_overlap"
+    )
+    assert ledger_parent_inside_fence_root["docs_written"] == 0
+    assert store_b.get(dm.session_doc_id(_entries[0]["session_id_hash"])) is None
+
+
+def test_round9_fence_key_canonicalizes_var_alias():
+    if os.path.realpath("/var") != os.path.realpath("/private/var"):
+        pytest.skip("no /var alias on this platform")
+    var_key = bc._fence_name_for_ledger(Path("/var/tmp/r9-alias-ledger.jsonl"))
+    private_key = bc._fence_name_for_ledger(
+        Path("/private/var/tmp/r9-alias-ledger.jsonl")
+    )
+    assert var_key == private_key
+
+
+def test_round9_fence_dir_replacement_is_detected(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "frep", ("frep1",))
+    os.chmod(tmp_path / "frep", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "frep" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-frep",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    original_chain = bc._open_fence_root_chain
+    swapped = {"done": False}
+
+    def _chain_then_swap(fence_root):
+        fds, paths = original_chain(fence_root)
+        if not swapped["done"]:
+            moved = fence_root.with_name(fence_root.name + ".moved")
+            os.rename(fence_root, moved)
+            fence_root.mkdir(mode=0o700)
+            os.chmod(fence_root, 0o700)
+            swapped["done"] = True
+        return fds, paths
+
+    monkeypatch.setattr(bc, "_open_fence_root_chain", _chain_then_swap)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="frep-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert swapped["done"] is True
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_fence_dir_replaced"
+    assert res["docs_written"] == 0
+    assert writes[0] == 0
+    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is None

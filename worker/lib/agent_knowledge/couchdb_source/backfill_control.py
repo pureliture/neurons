@@ -26,6 +26,7 @@ import inspect
 import json
 import math
 import os
+import pwd
 import re
 import stat
 import sys
@@ -846,7 +847,7 @@ class ExclusiveLedgerHandle:
         created_new: bool,
         snapshot: VerifiedLedgerSnapshot,
         anchor_name: str,
-        state_fd: int,
+        fence_fds: tuple[int, ...],
         fence_name: str,
     ) -> None:
         self.path = path
@@ -854,7 +855,7 @@ class ExclusiveLedgerHandle:
         self.leaf_name = leaf_name
         self.anchor_name = anchor_name
         self._anchor_present = True
-        self._state_fd = state_fd
+        self._fence_fds = fence_fds
         self.fence_name = fence_name
         self._fence_present = True
         self._parent_fd = parent_fd
@@ -992,19 +993,17 @@ class ExclusiveLedgerHandle:
         """Remove anchor + run fence only after a clean completion."""
 
         self.remove_anchor()
-        if self._fence_present and self._state_fd >= 0:
+        if self._fence_present and self._fence_fds:
+            root_fd = self._fence_fds[-1]
             try:
-                os.unlink(self.fence_name, dir_fd=self._state_fd)
-                os.fsync(self._state_fd)
+                os.unlink(self.fence_name, dir_fd=root_fd)
+                os.fsync(root_fd)
             except OSError:
                 pass
             self._fence_present = False
-        if self._state_fd >= 0:
-            try:
-                os.close(self._state_fd)
-            except OSError:
-                pass
-            self._state_fd = -1
+        if self._fence_fds:
+            _close_fence_fds(self._fence_fds)
+            self._fence_fds = ()
 
     def close(self) -> None:
         if self._closed:
@@ -1012,10 +1011,10 @@ class ExclusiveLedgerHandle:
         self._closed = True
         fd = self._fd
         parent_fd = self._parent_fd
-        state_fd = self._state_fd
+        fence_fds = self._fence_fds
         self._fd = -1
         self._parent_fd = -1
-        self._state_fd = -1
+        self._fence_fds = ()
         try:
             if fd >= 0 and parent_fd >= 0 and self.created_new and self.bytes_written == 0:
                 try:
@@ -1044,43 +1043,123 @@ class ExclusiveLedgerHandle:
                     os.close(parent_fd)
                 except OSError:
                     pass
-            if state_fd >= 0:
-                try:
-                    os.close(state_fd)
-                except OSError:
-                    pass
+            if fence_fds:
+                _close_fence_fds(fence_fds)
 
 
-def _backfill_state_dir() -> Path:
-    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(base) / "neuron-backfill"
-
-
-def _open_backfill_state_dir() -> int:
-    state_dir = _backfill_state_dir()
+def _backfill_fence_root() -> Path:
     try:
-        state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    except OSError as exc:
+        home = pwd.getpwuid(os.geteuid()).pw_dir
+    except (KeyError, OSError) as exc:
         raise ValueError("ledger_fence_dir_unavailable") from exc
-    try:
-        fd = os.open(
-            state_dir,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
-    except OSError as exc:
-        raise ValueError("ledger_fence_dir_insecure") from exc
+    if not home:
+        raise ValueError("ledger_fence_dir_unavailable")
+    return Path(home) / ".local" / "state" / "neuron-backfill"
+
+
+def _canonical_ledger_path(abs_path: Path) -> Path:
+    return Path(os.path.realpath(str(abs_path.parent))) / abs_path.name
+
+
+def _fence_path_overlaps_ledger(abs_path: Path, fence_root: Path) -> bool:
+    ledger_parent = Path(os.path.realpath(str(abs_path.parent)))
+    root = Path(os.path.realpath(str(fence_root)))
+    return (
+        ledger_parent == root
+        or ledger_parent.is_relative_to(root)
+        or root.is_relative_to(ledger_parent)
+    )
+
+
+def _validate_fence_dir_fd(fd: int) -> None:
     st = os.fstat(fd)
     if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        raise ValueError("ledger_fence_dir_insecure")
+
+
+def _open_fence_root_chain(fence_root: Path) -> tuple[tuple[int, ...], tuple[Path, ...]]:
+    """Open ``<home>/.local/state/neuron-backfill`` with no symlinks, retaining fds."""
+
+    home = fence_root.parents[2]
+    try:
+        relative = fence_root.relative_to(home)
+    except ValueError as exc:
+        raise ValueError("ledger_fence_dir_insecure") from exc
+    if not relative.parts:
+        raise ValueError("ledger_fence_dir_insecure")
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fds: list[int] = []
+    paths: list[Path] = []
+
+    def _close_all() -> None:
+        for opened in reversed(fds):
+            try:
+                os.close(opened)
+            except OSError:
+                pass
+        fds.clear()
+
+    try:
+        try:
+            home_fd = os.open(home, os.O_RDONLY | o_dir | o_nofollow)
+        except OSError as exc:
+            raise ValueError("ledger_fence_dir_insecure") from exc
+        fds.append(home_fd)
+        paths.append(home)
+        _validate_fence_dir_fd(home_fd)
+        current = home
+        for part in relative.parts:
+            current = current / part
+            try:
+                fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=fds[-1])
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, mode=0o700, dir_fd=fds[-1])
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise ValueError("ledger_fence_dir_unavailable") from exc
+                try:
+                    fd = os.open(part, os.O_RDONLY | o_dir | o_nofollow, dir_fd=fds[-1])
+                except OSError as exc:
+                    raise ValueError("ledger_fence_dir_insecure") from exc
+            except OSError as exc:
+                raise ValueError("ledger_fence_dir_insecure") from exc
+            fds.append(fd)
+            paths.append(current)
+            _validate_fence_dir_fd(fd)
+    except Exception:
+        _close_all()
+        raise
+    return tuple(fds), tuple(paths)
+
+
+def _validate_fence_chain(paths: Sequence[Path], fds: Sequence[int]) -> None:
+    for path, fd in zip(paths, fds):
+        try:
+            st_path = os.lstat(path)
+        except OSError as exc:
+            raise ValueError("ledger_fence_dir_replaced") from exc
+        st_fd = os.fstat(fd)
+        if stat.S_ISLNK(st_path.st_mode) or (st_path.st_dev, st_path.st_ino) != (
+            st_fd.st_dev,
+            st_fd.st_ino,
+        ):
+            raise ValueError("ledger_fence_dir_replaced")
+
+
+def _close_fence_fds(fds: Sequence[int]) -> None:
+    for fd in reversed(fds):
         try:
             os.close(fd)
         except OSError:
             pass
-        raise ValueError("ledger_fence_dir_insecure")
-    return fd
 
 
 def _fence_name_for_ledger(abs_path: Path) -> str:
-    digest = hashlib.sha256(str(abs_path).encode("utf-8")).hexdigest()
+    canonical = str(_canonical_ledger_path(abs_path))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"{digest}.fence"
 
 
@@ -1092,6 +1171,9 @@ def open_exclusive_ledger_handle(
     """Open ledger once via parent ``dir_fd`` with ``O_NOFOLLOW`` + non-blocking ``flock``."""
 
     abs_path, parent_path, leaf_name = _normalize_safe_ledger_path(path)
+    fence_root = _backfill_fence_root()
+    if _fence_path_overlaps_ledger(abs_path, fence_root):
+        raise ValueError("ledger_fence_path_overlap")
     parent_fd = _ensure_and_open_parent_dir_fd(parent_path)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     o_emlink = getattr(errno, "EMLINK", errno.ELOOP)
@@ -1099,7 +1181,8 @@ def open_exclusive_ledger_handle(
     created_new = False
     anchor_created = False
     anchor_name = ""
-    state_fd = -1
+    fence_fds: tuple[int, ...] = ()
+    fence_paths: tuple[Path, ...] = ()
     fence_name = ""
     fence_created = False
     handle: ExclusiveLedgerHandle | None = None
@@ -1179,28 +1262,22 @@ def open_exclusive_ledger_handle(
         ) or len(raw_bytes) != st1.st_size:
             raise ValueError("ledger_out_replaced")
 
-        state_fd = _open_backfill_state_dir()
         fence_name = _fence_name_for_ledger(abs_path)
+        fence_fds, fence_paths = _open_fence_root_chain(fence_root)
+        fence_root_fd = fence_fds[-1]
         try:
             fence_fd = os.open(
                 fence_name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                 0o600,
-                dir_fd=state_fd,
+                dir_fd=fence_root_fd,
             )
         except OSError as exc:
+            _close_fence_fds(fence_fds)
+            fence_fds = ()
+            fence_paths = ()
             if exc.errno == errno.EEXIST:
-                try:
-                    os.close(state_fd)
-                except OSError:
-                    pass
-                state_fd = -1
                 raise ValueError("ledger_fence_exists") from exc
-            try:
-                os.close(state_fd)
-            except OSError:
-                pass
-            state_fd = -1
             raise ValueError("ledger_fence_create_failed") from exc
         fence_created = True
         try:
@@ -1208,7 +1285,7 @@ def open_exclusive_ledger_handle(
                 {
                     "schema_version": "transcript_migration_fence.v1",
                     "ledger_path_sha256": hashlib.sha256(
-                        str(abs_path).encode("utf-8")
+                        str(_canonical_ledger_path(abs_path)).encode("utf-8")
                     ).hexdigest(),
                     "created_at_utc": datetime.now(timezone.utc).strftime(
                         "%Y-%m-%dT%H:%M:%SZ"
@@ -1236,8 +1313,9 @@ def open_exclusive_ledger_handle(
                 os.close(fence_fd)
             except OSError:
                 pass
+        _validate_fence_chain(fence_paths, fence_fds)
         try:
-            os.fsync(state_fd)
+            os.fsync(fence_root_fd)
         except OSError as exc:
             raise ValueError("ledger_fence_durability_failed") from exc
 
@@ -1292,7 +1370,7 @@ def open_exclusive_ledger_handle(
             created_new=created_new,
             snapshot=snapshot,
             anchor_name=anchor_name,
-            state_fd=state_fd,
+            fence_fds=fence_fds,
             fence_name=fence_name,
         )
         handle.verify_path_identity()
@@ -1313,17 +1391,14 @@ def open_exclusive_ledger_handle(
                     os.unlink(anchor_name, dir_fd=parent_fd)
                 except OSError:
                     pass
-            if fence_created and state_fd >= 0:
+            if fence_created and fence_fds:
                 try:
-                    os.unlink(fence_name, dir_fd=state_fd)
+                    os.unlink(fence_name, dir_fd=fence_fds[-1])
                 except OSError:
                     pass
-            if state_fd >= 0:
-                try:
-                    os.close(state_fd)
-                except OSError:
-                    pass
-                state_fd = -1
+            if fence_fds:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
             if fd >= 0:
                 if created_new:
                     try:
@@ -1353,17 +1428,14 @@ def open_exclusive_ledger_handle(
                     os.unlink(anchor_name, dir_fd=parent_fd)
                 except OSError:
                     pass
-            if fence_created and state_fd >= 0:
+            if fence_created and fence_fds:
                 try:
-                    os.unlink(fence_name, dir_fd=state_fd)
+                    os.unlink(fence_name, dir_fd=fence_fds[-1])
                 except OSError:
                     pass
-            if state_fd >= 0:
-                try:
-                    os.close(state_fd)
-                except OSError:
-                    pass
-                state_fd = -1
+            if fence_fds:
+                _close_fence_fds(fence_fds)
+                fence_fds = ()
             if fd >= 0:
                 if created_new:
                     try:
