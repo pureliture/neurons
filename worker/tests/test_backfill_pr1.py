@@ -5253,7 +5253,7 @@ def test_round12_cleanup_fence_identity_mismatch_keeps_anchor(tmp_path, monkeypa
     )
     monkeypatch.undo()
     assert res["status"] == "error"
-    assert res["error_class"] == "ledger_fence_cleanup_identity_mismatch"
+    assert res["error_class"] == "ledger_cleanup_path_replaced"
     assert res["imported"] == 1
     assert anchor.is_file()
     assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is not None
@@ -5291,7 +5291,180 @@ def test_round12_repeated_cleanup_failures_do_not_leak_fds(tmp_path, monkeypatch
                 strict_put_if_absent=True,
                 ledger_out=ledger,
             )
-        assert res["error_class"] == "ledger_fence_cleanup_identity_mismatch"
+        assert res["error_class"] == "ledger_cleanup_path_replaced"
         fd_counts.append(len(os.listdir("/dev/fd")))
 
     assert max(fd_counts[1:]) <= fd_counts[0] + 1
+
+
+def test_round13_cleanup_ledger_parent_replaced_preserves_markers(tmp_path, monkeypatch):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "clp", ("clp1",))
+    os.chmod(tmp_path / "clp", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "clp" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    moved_dir = tmp_path / "clp" / "ledgerdir.moved"
+    ledger = ledger_dir / "ledger.jsonl"
+    original_body = bc._run_manifest_migration_body
+
+    def _body_then_replace_parent(**kwargs):
+        result = original_body(**kwargs)
+        os.rename(ledger_dir, moved_dir)
+        ledger_dir.mkdir()
+        os.chmod(ledger_dir, 0o700)
+        return result
+
+    monkeypatch.setattr(bc, "_run_manifest_migration_body", _body_then_replace_parent)
+    res = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-clp",
+            base_url="http://127.0.0.1:15984",
+        ),
+        manifest=manifest,
+        roots=roots,
+        batch_id="clp-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_cleanup_path_replaced"
+    assert (moved_dir / f".{ledger.name}.anchor").is_file()
+    assert (_BACKFILL_STATE_DIR / bc._fence_name_for_ledger(ledger)).is_file()
+    assert not (_BACKFILL_STATE_DIR / f"{bc._fence_name_for_ledger(ledger)}.cleanup").exists()
+
+
+def test_round13_cleanup_fence_root_replaced_preserves_markers(tmp_path, monkeypatch):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "cfr", ("cfr1",))
+    os.chmod(tmp_path / "cfr", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "cfr" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    fence_root = _BACKFILL_STATE_DIR
+    moved_root = fence_root.with_name(fence_root.name + ".moved")
+    original_body = bc._run_manifest_migration_body
+
+    def _body_then_replace_root(**kwargs):
+        result = original_body(**kwargs)
+        os.rename(fence_root, moved_root)
+        fence_root.mkdir(mode=0o700)
+        os.chmod(fence_root, 0o700)
+        return result
+
+    monkeypatch.setattr(bc, "_run_manifest_migration_body", _body_then_replace_root)
+    res = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(
+            db_name="transcript_source",
+            instance_start_time="inst-cfr",
+            base_url="http://127.0.0.1:15984",
+        ),
+        manifest=manifest,
+        roots=roots,
+        batch_id="cfr-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_cleanup_path_replaced"
+    assert (ledger_dir / f".{ledger.name}.anchor").is_file()
+    assert (moved_root / bc._fence_name_for_ledger(ledger)).is_file()
+    assert not (fence_root / f"{bc._fence_name_for_ledger(ledger)}.cleanup").exists()
+
+
+@pytest.mark.parametrize(
+    "stage,expected_code",
+    [
+        ("marker", "ledger_cleanup_marker_failed"),
+        ("fence_root", "ledger_fence_cleanup_failed"),
+        ("anchor_parent", "ledger_anchor_cleanup_failed"),
+        ("final", "ledger_cleanup_marker_failed"),
+    ],
+)
+def test_round13_cleanup_fsync_failure_leaves_marker_and_blocks_rerun(
+    tmp_path, monkeypatch, stage, expected_code
+):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "cfs", ("cfs1",))
+    os.chmod(tmp_path / "cfs", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "cfs" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    fence_name = bc._fence_name_for_ledger(ledger)
+    fence_path = _BACKFILL_STATE_DIR / fence_name
+    marker_path = _BACKFILL_STATE_DIR / f"{fence_name}.cleanup"
+    real_unlink = os.unlink
+    real_fsync = os.fsync
+    unlinked = {"fence": False, "anchor": False, "marker": False}
+
+    def _record_unlink(path, *args, **kwargs):
+        raw = Path(path) if not isinstance(path, int) else Path(str(path))
+        name = raw.name
+        if name == fence_name:
+            unlinked["fence"] = True
+        elif name == f".{ledger.name}.anchor":
+            unlinked["anchor"] = True
+        elif name == f"{fence_name}.cleanup":
+            unlinked["marker"] = True
+        return real_unlink(path, *args, **kwargs)
+
+    def _maybe_fail_fsync(fd):
+        st = os.fstat(fd)
+        if stage == "marker":
+            try:
+                mst = os.lstat(marker_path)
+            except FileNotFoundError:
+                mst = None
+            if mst is not None and (st.st_dev, st.st_ino) == (
+                mst.st_dev,
+                mst.st_ino,
+            ):
+                raise OSError("synthetic marker fsync failure")
+        elif stage == "fence_root" and unlinked["fence"] and stat.S_ISDIR(st.st_mode):
+            raise OSError("synthetic fence-root fsync failure")
+        elif stage == "anchor_parent" and unlinked["anchor"] and stat.S_ISDIR(st.st_mode):
+            raise OSError("synthetic parent fsync failure")
+        elif stage == "final" and unlinked["marker"] and stat.S_ISDIR(st.st_mode):
+            raise OSError("synthetic marker-unlink fsync failure")
+        return real_fsync(fd)
+
+    with monkeypatch.context() as m:
+        m.setattr(bc.os, "unlink", _record_unlink)
+        m.setattr(bc.os, "fsync", _maybe_fail_fsync)
+        res = bc.run_manifest_migration(
+            store=InMemoryCouchDBSourceStore(
+                db_name="transcript_source",
+                instance_start_time="inst-cfs",
+                base_url="http://127.0.0.1:15984",
+            ),
+            manifest=manifest,
+            roots=roots,
+            batch_id="cfs-b1",
+            strict_put_if_absent=True,
+            ledger_out=ledger,
+        )
+    assert res["status"] == "error"
+    assert res["error_class"] == expected_code
+    assert marker_path.is_file()
+
+    rerun_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-cfs",
+        base_url="http://127.0.0.1:15984",
+    )
+    rerun = bc.run_manifest_migration(
+        store=rerun_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="cfs-b2",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert rerun["status"] == "error"
+    assert rerun["error_class"] == "ledger_cleanup_pending"
+    assert rerun["docs_written"] == 0

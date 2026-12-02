@@ -753,7 +753,9 @@ def _normalize_safe_ledger_path(path: Path | str) -> tuple[Path, Path, str]:
     return abs_path, abs_path.parent, leaf_name
 
 
-def _ensure_and_open_parent_dir_fd(parent_path: Path) -> int:
+def _ensure_and_open_parent_dir_fd(
+    parent_path: Path, *, create_missing: bool = True
+) -> int:
     """Open or create parent directories step-by-step with kernel O_NOFOLLOW."""
 
     o_dir = getattr(os, "O_DIRECTORY", 0)
@@ -801,6 +803,8 @@ def _ensure_and_open_parent_dir_fd(parent_path: Path) -> int:
                 elif is_sym:
                     raise ValueError("ledger_symlink_rejected") from exc
                 elif exc.errno == errno.ENOENT:
+                    if not create_missing:
+                        raise ValueError("ledger_cleanup_path_replaced") from exc
                     try:
                         os.mkdir(part, 0o700, dir_fd=cur_fd)
                     except FileExistsError:
@@ -988,48 +992,142 @@ class ExclusiveLedgerHandle:
             _ACTIVE_LEDGER_HANDLES.reset(self._ctx_tokens.pop())
         self.close()
 
-    def remove_recovery_markers(self) -> None:
-        """Verify fence identity first, then fence -> dir fsync -> anchor -> dir fsync."""
+    def _cleanup_marker_name(self) -> str:
+        return f"{self.fence_name}.cleanup"
 
-        if self._fence_present:
-            if not self._fence_fds or self._fence_fd < 0:
-                raise ValueError("ledger_fence_cleanup_identity_mismatch")
-            root_fd = self._fence_fds[-1]
+    def _verify_cleanup_paths(self) -> None:
+        """Re-traverse trusted roots and compare every held fd against the path."""
+
+        if not self._fence_fds or self._fence_fd < 0 or not self._fence_present:
+            raise ValueError("ledger_cleanup_path_replaced")
+        fresh_fds: tuple[int, ...] = ()
+        try:
+            try:
+                fresh_fds, _fresh_paths = _open_fence_root_chain(_backfill_fence_root())
+            except ValueError as exc:
+                raise ValueError("ledger_cleanup_path_replaced") from exc
+            if len(fresh_fds) != len(self._fence_fds):
+                raise ValueError("ledger_cleanup_path_replaced")
+            for fresh_fd, held_fd in zip(fresh_fds, self._fence_fds):
+                fresh_st = os.fstat(fresh_fd)
+                held_st = os.fstat(held_fd)
+                if (fresh_st.st_dev, fresh_st.st_ino) != (
+                    held_st.st_dev,
+                    held_st.st_ino,
+                ):
+                    raise ValueError("ledger_cleanup_path_replaced")
             try:
                 st_fd = os.fstat(self._fence_fd)
-                st_path = os.lstat(self.fence_name, dir_fd=root_fd)
+                st_path = os.lstat(self.fence_name, dir_fd=fresh_fds[-1])
             except OSError as exc:
-                raise ValueError("ledger_fence_cleanup_identity_mismatch") from exc
+                raise ValueError("ledger_cleanup_path_replaced") from exc
             if stat.S_ISLNK(st_path.st_mode) or (
                 st_path.st_dev,
                 st_path.st_ino,
             ) != (st_fd.st_dev, st_fd.st_ino):
-                raise ValueError("ledger_fence_cleanup_identity_mismatch")
-            try:
-                os.unlink(self.fence_name, dir_fd=root_fd)
-                os.fsync(root_fd)
-            except OSError as exc:
-                raise ValueError("ledger_fence_cleanup_failed") from exc
-            self._fence_present = False
+                raise ValueError("ledger_cleanup_path_replaced")
+        finally:
+            if fresh_fds:
+                _close_fence_fds(fresh_fds)
 
-        if self._anchor_present:
-            if self._parent_fd < 0:
-                raise ValueError("ledger_anchor_cleanup_identity_mismatch")
-            try:
-                st_anchor = os.lstat(self.anchor_name, dir_fd=self._parent_fd)
-            except OSError as exc:
-                raise ValueError("ledger_anchor_cleanup_identity_mismatch") from exc
+        try:
+            fresh_parent = _ensure_and_open_parent_dir_fd(
+                self.parent_path, create_missing=False
+            )
+        except ValueError as exc:
+            raise ValueError("ledger_cleanup_path_replaced") from exc
+        try:
+            fresh_st = os.fstat(fresh_parent)
+            held_st = os.fstat(self._parent_fd)
+            if (fresh_st.st_dev, fresh_st.st_ino) != (held_st.st_dev, held_st.st_ino):
+                raise ValueError("ledger_cleanup_path_replaced")
+            st_leaf = os.lstat(self.leaf_name, dir_fd=fresh_parent)
+            st_anchor = os.lstat(self.anchor_name, dir_fd=fresh_parent)
+            if stat.S_ISLNK(st_leaf.st_mode) or (
+                st_leaf.st_dev,
+                st_leaf.st_ino,
+            ) != (self.stat_dev, self.stat_ino):
+                raise ValueError("ledger_cleanup_path_replaced")
             if stat.S_ISLNK(st_anchor.st_mode) or (
                 st_anchor.st_dev,
                 st_anchor.st_ino,
             ) != (self.stat_dev, self.stat_ino):
-                raise ValueError("ledger_anchor_cleanup_identity_mismatch")
+                raise ValueError("ledger_cleanup_path_replaced")
+        except OSError as exc:
+            raise ValueError("ledger_cleanup_path_replaced") from exc
+        finally:
             try:
-                os.unlink(self.anchor_name, dir_fd=self._parent_fd)
-                os.fsync(self._parent_fd)
+                os.close(fresh_parent)
+            except OSError:
+                pass
+
+    def remove_recovery_markers(self) -> None:
+        """Identity-check, then fence -> dir fsync -> anchor -> dir fsync -> marker removal."""
+
+        self._verify_cleanup_paths()
+        root_fd = self._fence_fds[-1]
+        marker_name = self._cleanup_marker_name()
+
+        try:
+            marker_fd = os.open(
+                marker_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=root_fd,
+            )
+        except FileExistsError as exc:
+            raise ValueError("ledger_cleanup_pending") from exc
+        except OSError as exc:
+            raise ValueError("ledger_cleanup_marker_failed") from exc
+        try:
+            try:
+                os.fsync(marker_fd)
             except OSError as exc:
-                raise ValueError("ledger_anchor_cleanup_failed") from exc
-            self._anchor_present = False
+                raise ValueError("ledger_cleanup_marker_failed") from exc
+        finally:
+            try:
+                os.close(marker_fd)
+            except OSError:
+                pass
+
+        try:
+            os.unlink(self.fence_name, dir_fd=root_fd)
+        except OSError as exc:
+            raise ValueError("ledger_fence_cleanup_failed") from exc
+        try:
+            os.fsync(root_fd)
+        except OSError as exc:
+            raise ValueError("ledger_fence_cleanup_failed") from exc
+        self._fence_present = False
+
+        try:
+            os.unlink(self.anchor_name, dir_fd=self._parent_fd)
+        except OSError as exc:
+            raise ValueError("ledger_anchor_cleanup_failed") from exc
+        try:
+            os.fsync(self._parent_fd)
+        except OSError as exc:
+            raise ValueError("ledger_anchor_cleanup_failed") from exc
+        self._anchor_present = False
+
+        try:
+            os.unlink(marker_name, dir_fd=root_fd)
+            os.fsync(root_fd)
+        except OSError as exc:
+            try:
+                replacement_fd = os.open(
+                    marker_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                    dir_fd=root_fd,
+                )
+                try:
+                    os.fsync(replacement_fd)
+                finally:
+                    os.close(replacement_fd)
+            except OSError:
+                pass
+            raise ValueError("ledger_cleanup_marker_failed") from exc
 
         if self._fence_fd >= 0:
             try:
@@ -1177,11 +1275,11 @@ def _open_fence_root_chain(fence_root: Path) -> tuple[tuple[int, ...], tuple[Pat
                 os.fsync(parent_fd_for_component)
             except OSError as exc:
                 raise ValueError("ledger_fence_dir_durability_failed") from exc
+        _validate_fence_chain(tuple(paths), tuple(fds))
+        return tuple(fds), tuple(paths)
     except Exception:
         _close_all()
         raise
-    _validate_fence_chain(tuple(paths), tuple(fds))
-    return tuple(fds), tuple(paths)
 
 
 def _validate_fence_chain(paths: Sequence[Path], fds: Sequence[int]) -> None:
@@ -1315,6 +1413,21 @@ def open_exclusive_ledger_handle(
         fence_name = _fence_name_for_ledger(abs_path)
         fence_fds, fence_paths = _open_fence_root_chain(fence_root)
         fence_root_fd = fence_fds[-1]
+        cleanup_marker_name = f"{fence_name}.cleanup"
+        try:
+            os.lstat(cleanup_marker_name, dir_fd=fence_root_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _close_fence_fds(fence_fds)
+            fence_fds = ()
+            fence_paths = ()
+            raise ValueError("ledger_cleanup_pending") from exc
+        else:
+            _close_fence_fds(fence_fds)
+            fence_fds = ()
+            fence_paths = ()
+            raise ValueError("ledger_cleanup_pending")
         try:
             fence_fd = os.open(
                 fence_name,
