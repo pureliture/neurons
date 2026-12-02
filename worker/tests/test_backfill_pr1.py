@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import stat
 import subprocess
@@ -49,6 +50,41 @@ from agent_knowledge.session_memory.transcript_model import (
     TranscriptChunk,
     TranscriptSession,
 )
+
+
+_BACKFILL_STATE_DIR: Path | None = None
+
+
+@pytest.fixture(autouse=True)
+def _isolated_backfill_state(tmp_path):
+    global _BACKFILL_STATE_DIR
+    _BACKFILL_STATE_DIR = tmp_path / "xdg-state" / "neuron-backfill"
+    previous = os.environ.get("XDG_STATE_HOME")
+    os.environ["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = previous
+
+
+def _clear_recovery_markers(ledger: Path) -> None:
+    ledger = Path(ledger)
+    fence = (
+        _BACKFILL_STATE_DIR
+        / f"{hashlib.sha256(str(ledger).encode()).hexdigest()}.fence"
+        if _BACKFILL_STATE_DIR is not None
+        else None
+    )
+    for path in (ledger.parent / f".{ledger.name}.anchor", fence):
+        if path is None:
+            continue
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 @dataclass(frozen=True)
@@ -742,7 +778,7 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
     )
     ledger_path = tmp_path / "validate-ledger.jsonl"
 
-    r1 = cli.main(
+    r_reject = cli.main(
         [
             "--validate-only",
             "--target-manifest",
@@ -751,6 +787,18 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
             f"codex={roots['codex']}",
             "--ledger-out",
             str(ledger_path),
+        ]
+    )
+    assert r_reject == 2
+    assert not ledger_path.exists()
+
+    r1 = cli.main(
+        [
+            "--validate-only",
+            "--target-manifest",
+            str(manifest_path),
+            "--source-root",
+            f"codex={roots['codex']}",
         ]
     )
     r2 = cli.main(
@@ -767,7 +815,6 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
 
     # --session-list CLI filtering
     slist_path = tmp_path / "session-list.txt"
-    slist_ledger = tmp_path / "slist-ledger.jsonl"
     slist_path.write_text(f"{entries[0]['session_id_hash']}\n", encoding="utf-8")
     r_slist = cli.main(
         [
@@ -778,12 +825,9 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
             f"codex={roots['codex']}",
             "--session-list",
             str(slist_path),
-            "--ledger-out",
-            str(slist_ledger),
         ]
     )
     assert r_slist == 0
-    assert not slist_ledger.exists()
 
     manifest = bc.load_target_manifest(manifest_path)
     res1 = bc.run_validate_only(roots=roots, manifest=manifest)
@@ -863,7 +907,7 @@ def test_validate_only_and_manifest_slice_resume_tamper(tmp_path):
             ledger_out=mig_ledger,
         )
     # Pre-write config abort preserves the recovery anchor; operator clears it before retry.
-    (tmp_path / f".{mig_ledger.name}.anchor").unlink()
+    _clear_recovery_markers(mig_ledger)
 
     second_batch = bc.run_manifest_migration(
         store=store,
@@ -1204,7 +1248,7 @@ def test_cli_live_v2_approval_binding_with_mocked_store(tmp_path, monkeypatch):
     assert cli.main(bad_argv) == 1
     assert not ledger_path.exists()
     # Approval rejection preserves the recovery anchor; operator clears it before retry.
-    (tmp_path / f".{ledger_path.name}.anchor").unlink()
+    _clear_recovery_markers(ledger_path)
 
     approval_ok = tmp_path / "approval-ok.json"
     ok_argv = [
@@ -1790,14 +1834,25 @@ def test_write_outcome_uncertain_ledger_durability_and_resume_identity(tmp_path,
         return orig_put_absent(doc)
 
     monkeypatch.setattr(fsync_store, "put_if_absent", _count_put)
-    monkeypatch.setattr(os, "fsync", lambda _fd: (_ for _ in ()).throw(OSError("disk full")))
+    fsync_ledger = tmp_path / "fsync-fail.jsonl"
+    fsync_ledger.write_bytes(b"")
+    ledger_st = os.stat(fsync_ledger)
+    real_fsync = os.fsync
+
+    def _fail_ledger_fsync(fd):
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) == (ledger_st.st_dev, ledger_st.st_ino):
+            raise OSError("disk full")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _fail_ledger_fsync)
     fsync_res = bc.run_manifest_migration(
         store=fsync_store,
         manifest=manifest,
         roots=roots,
         batch_id="fsync-fail",
         strict_put_if_absent=True,
-        ledger_out=tmp_path / "fsync-fail.jsonl",
+        ledger_out=fsync_ledger,
     )
     monkeypatch.undo()
     assert fsync_res["stopped_reason"] == "ledger_append_failed"
@@ -3074,7 +3129,7 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
     assert json.loads(capsys.readouterr().out)["error_class"] == "resume_ledger_batch_id_mismatch"
     assert store.get(dm.session_doc_id(entries[2]["session_id_hash"])) is None
     # Pre-write resume abort preserves the recovery anchor; operator clears it before retry.
-    (tmp_path / f".{ledger_path.name}.anchor").unlink()
+    _clear_recovery_markers(ledger_path)
 
     # 2. Direct execution boundary enforces max_sessions
     over_sess = bc.run_manifest_migration(
@@ -3525,7 +3580,7 @@ def test_round5_terra_live_append_prescans_existing_ledger_out_fail_closed(
         assert direct_res["mutation_performed"] is False
         assert put_calls[0] == 0
         # Pre-write abort preserves the recovery anchor; operator clears it before retry.
-        (tmp_path / f".{existing_ledger.name}.anchor").unlink()
+        _clear_recovery_markers(existing_ledger)
 
         # Live CLI WITHOUT --resume-from-ledger fails closed (exit 2, 0 DB writes, no network/approval call)
         monkeypatch.setattr(cli, "build_store_from_env", lambda **_kwargs: (_ for _ in ()).throw(AssertionError("should fail closed before store")))
@@ -4251,7 +4306,7 @@ def test_round7_post_put_swap_records_uncertain_on_anchor(tmp_path, monkeypatch)
         strict_put_if_absent=True,
         ledger_out=ledger,
     )
-    assert rerun["error_class"] == "ledger_anchor_exists"
+    assert rerun["error_class"] == "ledger_fence_exists"
 
 
 def test_round7_ledger_parent_dir_security_rejects_insecure_and_foreign_owner(
@@ -4363,7 +4418,19 @@ def test_round7b_validate_and_classify_are_output_only(tmp_path):
             str(ledger),
         ]
     )
-    assert r_validate == 0
+    assert r_validate == 2
+    assert ledger.read_bytes() == before
+
+    r_validate_ok = cli.main(
+        [
+            "--validate-only",
+            "--target-manifest",
+            str(manifest_path),
+            "--source-root",
+            f"codex={roots['codex']}",
+        ]
+    )
+    assert r_validate_ok == 0
     assert ledger.read_bytes() == before
 
     r_classify = cli.main(
@@ -4378,11 +4445,26 @@ def test_round7b_validate_and_classify_are_output_only(tmp_path):
             str(ledger),
         ]
     )
-    assert r_classify == 0
+    assert r_classify == 2
+    assert ledger.read_bytes() == before
+
+    r_classify_ok = cli.main(
+        [
+            "--classify-targets",
+            "--dry-run",
+            "--target-manifest",
+            str(manifest_path),
+            "--source-root",
+            f"codex={roots['codex']}",
+        ]
+    )
+    assert r_classify_ok == 0
     assert ledger.read_bytes() == before
 
     clean_ledger = tmp_path / "vc" / "clean-ledger.jsonl"
     clean_anchor = tmp_path / "vc" / f".{clean_ledger.name}.anchor"
+    state_dir = tmp_path / "xdg-state" / "neuron-backfill"
+    clean_fence = state_dir / f"{hashlib.sha256(str(clean_ledger).encode()).hexdigest()}.fence"
     store = InMemoryCouchDBSourceStore(
         db_name="transcript_source",
         instance_start_time="inst-vc",
@@ -4400,3 +4482,135 @@ def test_round7b_validate_and_classify_are_output_only(tmp_path):
     assert res["status"] == "ok"
     assert res["imported"] == 1
     assert not clean_anchor.exists()
+    assert not clean_fence.exists()
+
+
+def test_round8_parent_dir_rename_is_blocked_by_state_fence(tmp_path):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "ren", ("ren1",))
+    os.chmod(tmp_path / "ren", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    sid = entries[0]["session_id_hash"]
+    ledger_dir = tmp_path / "ren" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    bc.append_ledger_entry(
+        ledger,
+        bc._ledger_entry(
+            mode="migration",
+            batch_id="ren-b1",
+            entry_seq=1,
+            provider="codex",
+            session_id_hash=sid,
+            status="write_intent",
+            attempted_doc_ids=[dm.session_doc_id(sid)],
+            manifest_sha256=manifest.manifest_sha256,
+            event="session_write_intent",
+        ),
+    )
+    first_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-ren",
+        base_url="http://127.0.0.1:15984",
+    )
+    first = bc.run_manifest_migration(
+        store=first_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="ren-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert first["status"] == "error"
+    assert first["docs_written"] == 0
+
+    state_dir = tmp_path / "xdg-state" / "neuron-backfill"
+    fence = state_dir / f"{hashlib.sha256(str(ledger).encode()).hexdigest()}.fence"
+    assert fence.is_file()
+
+    moved_dir = tmp_path / "ren" / "ledgerdir.moved"
+    os.rename(ledger_dir, moved_dir)
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+
+    second_store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-ren",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = second_store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    second_store.put_if_absent = _count_put
+    second = bc.run_manifest_migration(
+        store=second_store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="ren-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    assert second["status"] == "error"
+    assert second["error_class"] == "ledger_fence_exists"
+    assert second["docs_written"] == 0
+    assert writes[0] == 0
+    assert second_store.get(dm.session_doc_id(sid)) is None
+
+
+def test_round8_anchor_dir_fsync_failure_aborts_before_writes(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "fs", ("fs1",))
+    os.chmod(tmp_path / "fs", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    sid = entries[0]["session_id_hash"]
+    ledger_dir = tmp_path / "fs" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    parent_st = os.stat(ledger_dir)
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-fs",
+        base_url="http://127.0.0.1:15984",
+    )
+    writes = [0]
+    orig_put = store.put_if_absent
+
+    def _count_put(doc):
+        writes[0] += 1
+        return orig_put(doc)
+
+    store.put_if_absent = _count_put
+    real_fsync = os.fsync
+
+    def _fail_parent_dir_fsync(fd):
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and (st.st_dev, st.st_ino) == (
+            parent_st.st_dev,
+            parent_st.st_ino,
+        ):
+            raise OSError("synthetic parent dir fsync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(bc.os, "fsync", _fail_parent_dir_fsync)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="fs-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_anchor_durability_failed"
+    assert res["docs_written"] == 0
+    assert writes[0] == 0
+    assert store.get(dm.session_doc_id(sid)) is None
+    assert not (ledger_dir / f".{ledger.name}.anchor").exists()
+    state_dir = tmp_path / "xdg-state" / "neuron-backfill"
+    fence = state_dir / f"{hashlib.sha256(str(ledger).encode()).hexdigest()}.fence"
+    assert not fence.exists()

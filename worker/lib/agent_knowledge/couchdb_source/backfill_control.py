@@ -846,12 +846,17 @@ class ExclusiveLedgerHandle:
         created_new: bool,
         snapshot: VerifiedLedgerSnapshot,
         anchor_name: str,
+        state_fd: int,
+        fence_name: str,
     ) -> None:
         self.path = path
         self.parent_path = parent_path
         self.leaf_name = leaf_name
         self.anchor_name = anchor_name
         self._anchor_present = True
+        self._state_fd = state_fd
+        self.fence_name = fence_name
+        self._fence_present = True
         self._parent_fd = parent_fd
         self._fd = fd
         self.parent_dev = parent_dev
@@ -983,14 +988,34 @@ class ExclusiveLedgerHandle:
             _ACTIVE_LEDGER_HANDLES.reset(self._ctx_tokens.pop())
         self.close()
 
+    def remove_recovery_markers(self) -> None:
+        """Remove anchor + run fence only after a clean completion."""
+
+        self.remove_anchor()
+        if self._fence_present and self._state_fd >= 0:
+            try:
+                os.unlink(self.fence_name, dir_fd=self._state_fd)
+                os.fsync(self._state_fd)
+            except OSError:
+                pass
+            self._fence_present = False
+        if self._state_fd >= 0:
+            try:
+                os.close(self._state_fd)
+            except OSError:
+                pass
+            self._state_fd = -1
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
         fd = self._fd
         parent_fd = self._parent_fd
+        state_fd = self._state_fd
         self._fd = -1
         self._parent_fd = -1
+        self._state_fd = -1
         try:
             if fd >= 0 and parent_fd >= 0 and self.created_new and self.bytes_written == 0:
                 try:
@@ -1019,6 +1044,44 @@ class ExclusiveLedgerHandle:
                     os.close(parent_fd)
                 except OSError:
                     pass
+            if state_fd >= 0:
+                try:
+                    os.close(state_fd)
+                except OSError:
+                    pass
+
+
+def _backfill_state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "neuron-backfill"
+
+
+def _open_backfill_state_dir() -> int:
+    state_dir = _backfill_state_dir()
+    try:
+        state_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise ValueError("ledger_fence_dir_unavailable") from exc
+    try:
+        fd = os.open(
+            state_dir,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+    except OSError as exc:
+        raise ValueError("ledger_fence_dir_insecure") from exc
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise ValueError("ledger_fence_dir_insecure")
+    return fd
+
+
+def _fence_name_for_ledger(abs_path: Path) -> str:
+    digest = hashlib.sha256(str(abs_path).encode("utf-8")).hexdigest()
+    return f"{digest}.fence"
 
 
 def open_exclusive_ledger_handle(
@@ -1036,6 +1099,9 @@ def open_exclusive_ledger_handle(
     created_new = False
     anchor_created = False
     anchor_name = ""
+    state_fd = -1
+    fence_name = ""
+    fence_created = False
     handle: ExclusiveLedgerHandle | None = None
     try:
         parent_st = os.fstat(parent_fd)
@@ -1113,6 +1179,68 @@ def open_exclusive_ledger_handle(
         ) or len(raw_bytes) != st1.st_size:
             raise ValueError("ledger_out_replaced")
 
+        state_fd = _open_backfill_state_dir()
+        fence_name = _fence_name_for_ledger(abs_path)
+        try:
+            fence_fd = os.open(
+                fence_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+                dir_fd=state_fd,
+            )
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                try:
+                    os.close(state_fd)
+                except OSError:
+                    pass
+                state_fd = -1
+                raise ValueError("ledger_fence_exists") from exc
+            try:
+                os.close(state_fd)
+            except OSError:
+                pass
+            state_fd = -1
+            raise ValueError("ledger_fence_create_failed") from exc
+        fence_created = True
+        try:
+            metadata = json.dumps(
+                {
+                    "schema_version": "transcript_migration_fence.v1",
+                    "ledger_path_sha256": hashlib.sha256(
+                        str(abs_path).encode("utf-8")
+                    ).hexdigest(),
+                    "created_at_utc": datetime.now(timezone.utc).strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    ),
+                    "pid": os.getpid(),
+                    "parent_dev": parent_st.st_dev,
+                    "parent_ino": parent_st.st_ino,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ).encode("utf-8")
+            view = memoryview(metadata)
+            written = 0
+            while written < len(metadata):
+                step = os.write(fence_fd, view[written:])
+                if step <= 0:
+                    raise OSError("short write to fence")
+                written += step
+            os.fsync(fence_fd)
+        except OSError as exc:
+            raise ValueError("ledger_fence_create_failed") from exc
+        finally:
+            try:
+                os.close(fence_fd)
+            except OSError:
+                pass
+        try:
+            os.fsync(state_fd)
+        except OSError as exc:
+            raise ValueError("ledger_fence_durability_failed") from exc
+
         anchor_name = f".{leaf_name}.anchor"
         try:
             os.link(
@@ -1136,6 +1264,10 @@ def open_exclusive_ledger_handle(
             st_anchor.st_ino,
         ) != (st1.st_dev, st1.st_ino):
             raise ValueError("ledger_out_replaced")
+        try:
+            os.fsync(parent_fd)
+        except OSError as exc:
+            raise ValueError("ledger_anchor_durability_failed") from exc
 
         rows = _parse_ledger_bytes(raw_bytes)
         digest = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
@@ -1160,6 +1292,8 @@ def open_exclusive_ledger_handle(
             created_new=created_new,
             snapshot=snapshot,
             anchor_name=anchor_name,
+            state_fd=state_fd,
+            fence_name=fence_name,
         )
         handle.verify_path_identity()
         if expected_snapshot is not None:
@@ -1171,7 +1305,7 @@ def open_exclusive_ledger_handle(
         return handle
     except OSError as exc:
         if handle is not None:
-            handle.remove_anchor()
+            handle.remove_recovery_markers()
             handle.close()
         else:
             if anchor_created:
@@ -1179,6 +1313,17 @@ def open_exclusive_ledger_handle(
                     os.unlink(anchor_name, dir_fd=parent_fd)
                 except OSError:
                     pass
+            if fence_created and state_fd >= 0:
+                try:
+                    os.unlink(fence_name, dir_fd=state_fd)
+                except OSError:
+                    pass
+            if state_fd >= 0:
+                try:
+                    os.close(state_fd)
+                except OSError:
+                    pass
+                state_fd = -1
             if fd >= 0:
                 if created_new:
                     try:
@@ -1200,7 +1345,7 @@ def open_exclusive_ledger_handle(
         raise ValueError("ledger_unreadable") from exc
     except Exception:
         if handle is not None:
-            handle.remove_anchor()
+            handle.remove_recovery_markers()
             handle.close()
         else:
             if anchor_created:
@@ -1208,6 +1353,17 @@ def open_exclusive_ledger_handle(
                     os.unlink(anchor_name, dir_fd=parent_fd)
                 except OSError:
                     pass
+            if fence_created and state_fd >= 0:
+                try:
+                    os.unlink(fence_name, dir_fd=state_fd)
+                except OSError:
+                    pass
+            if state_fd >= 0:
+                try:
+                    os.close(state_fd)
+                except OSError:
+                    pass
+                state_fd = -1
             if fd >= 0:
                 if created_new:
                     try:
@@ -2612,7 +2768,7 @@ def run_manifest_migration(
                 active_ledger_handle=ledger_out_handle,
             )
             if _ledger_run_clean(result):
-                ledger_out_handle.remove_anchor()
+                ledger_out_handle.remove_recovery_markers()
             return result
         try:
             owned_handle = open_exclusive_ledger_handle(
@@ -2628,7 +2784,7 @@ def run_manifest_migration(
                 active_ledger_handle=owned_handle,
             )
             if _ledger_run_clean(result):
-                owned_handle.remove_anchor()
+                owned_handle.remove_recovery_markers()
             return result
 
     return _run_manifest_migration_body(

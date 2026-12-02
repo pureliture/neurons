@@ -1134,6 +1134,17 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv if argv is not None else None)
     effective_argv = list(sys.argv[1:] if argv is None else argv)
+
+    if args.ledger_out and (args.validate_only or args.classify_targets):
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": "ledger_out_unsupported_for_read_only_mode",
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
     requested_providers = args.provider or []
     if "hermes" in requested_providers and not args.hermes_admission_manifest:
         print(json.dumps({"status": "error", "error_class": "hermes_admission_manifest_required", "dry_run": bool(args.dry_run), "mutation_performed": False, "network_used": False}, sort_keys=True))
