@@ -27,10 +27,13 @@ def _job(outbox_id: int, fencing_token: int) -> LocalOutboxJob:
 
 
 class _LeaseStore:
-    def __init__(self, jobs, *, renew=True, renew_raises=False):
+    _UNSET = object()
+
+    def __init__(self, jobs, *, renew=True, renew_raises=False, renew_result=_UNSET):
         self._jobs = list(jobs)
         self.renew = renew
         self.renew_raises = renew_raises
+        self.renew_result = renew_result
         self.renewals: list[dict] = []
         self.completions: list[dict] = []
         self.failures: list[dict] = []
@@ -45,6 +48,8 @@ class _LeaseStore:
             self.renewals.append(dict(kwargs))
         if self.renew_raises:
             raise RuntimeError("synthetic db down")
+        if self.renew_result is not self._UNSET:
+            return self.renew_result
         return self.renew
 
     def complete_local_outbox_cas(self, **kwargs):
@@ -105,6 +110,19 @@ def test_heartbeat_renews_waiting_jobs_in_the_same_claimed_batch():
     renewed_ids = {r["outbox_id"] for r in store.renewals}
     assert renewed_ids == {1, 2}
     assert worker.last_batch_completed == 2
+
+
+def test_lease_contention_keeps_processing():
+    job = _job(1, 7)
+    store = _LeaseStore([job], renew_result=None)
+    worker = _worker(store, _slow_embed(0.6), lease_seconds=0.6)
+
+    worker.run_once()
+
+    assert store.renewals
+    assert store.completions
+    assert worker.last_batch_stale == 0
+    assert worker.last_batch_completed == 1
 
 
 def test_lost_lease_skips_completion_cas():

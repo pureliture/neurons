@@ -455,9 +455,10 @@ class _LocalOutboxLeaseHeartbeat:
                     # A transient DB failure leaves the existing lease in place;
                     # retry on the next tick instead of declaring ownership lost.
                     continue
-                if not renewed:
+                if renewed is False:
                     with self._lock:
                         self._lost.add(outbox_id)
+                # renewed is None: transient lock contention, retry next tick.
 
     def mark_done(self, outbox_id: int) -> None:
         with self._lock:
@@ -607,7 +608,7 @@ class LocalEmbeddingOutboxWorker:
         outbox_id: int,
         lease_seconds: int = 30,
         fencing_token: int = 1,
-    ) -> bool:
+    ) -> bool | None:
         """Renew active lease for a long-running local embedding job."""
         return self.store.renew_local_outbox_lease(
             outbox_id=outbox_id,
