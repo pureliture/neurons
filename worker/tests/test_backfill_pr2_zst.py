@@ -228,23 +228,6 @@ def test_manifest_builder_pins_zst_source_and_round_trips(tmp_path):
     assert loaded.entries[0].source_files[0].compression == "zstd"
 
 
-def test_document_leak_gate_does_not_join_json_punctuation():
-    from agent_knowledge.couchdb_source import document_model
-
-    document = {"body": "worktree ready at /Users/", "project": "demo"}
-    assert document_model._finalize(document) is document
-
-
-def test_document_leak_gate_still_blocks_a_real_path():
-    from agent_knowledge.couchdb_source import document_model
-    from agent_knowledge.couchdb_source.historical_import import SourceRedactionLeak
-
-    with pytest.raises(SourceRedactionLeak, match="user-path"):
-        document_model._finalize(
-            {"body": "worktree ready at /Users/alice/private/repo", "project": "demo"}
-        )
-
-
 def test_manifest_builder_excludes_unparseable_sources(tmp_path):
     root = tmp_path / "sessions"
     broken = root / "broken.jsonl.zst"

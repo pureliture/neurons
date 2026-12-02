@@ -865,29 +865,14 @@ def _assert_no_secret_like_keys_deep(value: object) -> None:
             _assert_no_secret_like_keys_deep(item)
 
 
-def _iter_document_strings(value: object):
-    """Yield every string value in a document tree without JSON punctuation."""
-
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, Mapping):
-        for item in value.values():
-            yield from _iter_document_strings(item)
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _iter_document_strings(item)
-
-
 def _finalize(document: dict) -> dict:
     """Last-line public-safety checks applied to every built document."""
 
     _assert_no_secret_like_keys_deep(document)
-    leaks: set[str] = set()
-    for text in _iter_document_strings(document):
-        leaks.update(public_ingress_leak_violations(text))
+    leaks = public_ingress_leak_violations(json.dumps(document, ensure_ascii=False))
     if leaks:
         raise SourceRedactionLeak(
-            "document failed leak check; categories=" + ",".join(sorted(leaks))
+            "document failed leak check; categories=" + ",".join(sorted(set(leaks)))
         )
     return document
 
