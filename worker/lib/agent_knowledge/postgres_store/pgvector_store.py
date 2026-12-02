@@ -3334,11 +3334,67 @@ class PgVectorStore(PiCheckpointStore):
         worker_id: str,
         fencing_token: int,
         lease_seconds: int = 30,
-    ) -> bool:
+    ) -> bool | None:
+        """Renew a still-owned lease without blocking behind another writer.
+
+        ``None`` means a transient row-lock conflict; the heartbeat retries on
+        the next tick. ``False`` means deterministic ownership loss.
+        """
         if not worker_id or lease_seconds < 1 or fencing_token < 1:
             raise ValueError("invalid local outbox lease renewal arguments")
         with self._scope(write=True) as db:
             with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT outbox_id
+                      FROM local_embedding_outbox
+                     WHERE outbox_id = %s
+                       AND status = 'processing'
+                       AND worker_id = %s
+                       AND fencing_token = %s
+                       AND lease_until > clock_timestamp()
+                     FOR UPDATE SKIP LOCKED
+                    """,
+                    (int(outbox_id), worker_id, int(fencing_token)),
+                )
+                if cur.fetchone() is None:
+                    # Distinguish a transient locked row from real ownership
+                    # loss with a plain read; this read takes no row lock.
+                    cur.execute(
+                        """
+                        SELECT worker_id, fencing_token, lease_until
+                          FROM local_embedding_outbox
+                         WHERE outbox_id = %s
+                           AND status = 'processing'
+                        """,
+                        (int(outbox_id),),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        return False
+                    owner = str(_row_value(row, "worker_id", 0) or "")
+                    token = _row_value(row, "fencing_token", 1)
+                    lease_until = _row_value(row, "lease_until", 2)
+                    try:
+                        token_int = int(token)
+                    except (TypeError, ValueError):
+                        token_int = -1
+                    if owner != worker_id or token_int != int(fencing_token):
+                        return False
+                    lease_dt = lease_until
+                    if isinstance(lease_dt, str):
+                        try:
+                            lease_dt = datetime.fromisoformat(lease_dt.replace("Z", "+00:00"))
+                        except ValueError:
+                            return False
+                    if not isinstance(lease_dt, datetime):
+                        return False
+                    if lease_dt.tzinfo is None:
+                        lease_dt = lease_dt.replace(tzinfo=timezone.utc)
+                    if lease_dt <= datetime.now(timezone.utc):
+                        return False
+                    return None
+
                 cur.execute(
                     """
                     UPDATE local_embedding_outbox
