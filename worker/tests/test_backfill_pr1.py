@@ -5219,3 +5219,79 @@ def test_round11_fence_file_and_ledger_parent_replacement_after_put_is_uncertain
         "ledger_fence_file_replaced_after_write",
     }
     assert rows[-1]["doc_id"] == dm.session_doc_id(entries[0]["session_id_hash"])
+
+
+def test_round12_cleanup_fence_identity_mismatch_keeps_anchor(tmp_path, monkeypatch):
+    manifest_path, roots, entries = _build_codex_manifest(tmp_path / "cln", ("cln1",))
+    os.chmod(tmp_path / "cln", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    ledger_dir = tmp_path / "cln" / "ledgerdir"
+    ledger_dir.mkdir()
+    os.chmod(ledger_dir, 0o700)
+    ledger = ledger_dir / "ledger.jsonl"
+    anchor = ledger_dir / f".{ledger.name}.anchor"
+    store = InMemoryCouchDBSourceStore(
+        db_name="transcript_source",
+        instance_start_time="inst-cln",
+        base_url="http://127.0.0.1:15984",
+    )
+    original_body = bc._run_manifest_migration_body
+
+    def _body_then_replace_fence(**kwargs):
+        result = original_body(**kwargs)
+        _replace_fence_file(ledger)
+        return result
+
+    monkeypatch.setattr(bc, "_run_manifest_migration_body", _body_then_replace_fence)
+    res = bc.run_manifest_migration(
+        store=store,
+        manifest=manifest,
+        roots=roots,
+        batch_id="cln-b1",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    monkeypatch.undo()
+    assert res["status"] == "error"
+    assert res["error_class"] == "ledger_fence_cleanup_identity_mismatch"
+    assert res["imported"] == 1
+    assert anchor.is_file()
+    assert store.get(dm.session_doc_id(entries[0]["session_id_hash"])) is not None
+
+
+def test_round12_repeated_cleanup_failures_do_not_leak_fds(tmp_path, monkeypatch):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path / "leak", ("leak1",))
+    os.chmod(tmp_path / "leak", 0o700)
+    manifest = bc.load_target_manifest(manifest_path)
+    original_body = bc._run_manifest_migration_body
+    fd_counts: list[int] = []
+
+    for index in range(6):
+        ledger_dir = tmp_path / f"leakdir-{index}"
+        ledger_dir.mkdir()
+        os.chmod(ledger_dir, 0o700)
+        ledger = ledger_dir / "ledger.jsonl"
+
+        def _body_then_replace(**kwargs):
+            result = original_body(**kwargs)
+            _replace_fence_file(ledger)
+            return result
+
+        with monkeypatch.context() as m:
+            m.setattr(bc, "_run_manifest_migration_body", _body_then_replace)
+            res = bc.run_manifest_migration(
+                store=InMemoryCouchDBSourceStore(
+                    db_name="transcript_source",
+                    instance_start_time="inst-leak",
+                    base_url="http://127.0.0.1:15984",
+                ),
+                manifest=manifest,
+                roots=roots,
+                batch_id=f"leak-b{index}",
+                strict_put_if_absent=True,
+                ledger_out=ledger,
+            )
+        assert res["error_class"] == "ledger_fence_cleanup_identity_mismatch"
+        fd_counts.append(len(os.listdir("/dev/fd")))
+
+    assert max(fd_counts[1:]) <= fd_counts[0] + 1

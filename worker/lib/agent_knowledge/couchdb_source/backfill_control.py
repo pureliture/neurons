@@ -978,25 +978,6 @@ class ExclusiveLedgerHandle:
             raise LedgerWriteError("ledger_append_failed")
         self._write_record_bytes(record)
 
-    def remove_anchor(self) -> None:
-        """Remove the recovery anchor after a clean run; keep it after any stop."""
-
-        if not self._anchor_present or self._parent_fd < 0:
-            return
-        try:
-            st_anchor = os.lstat(self.anchor_name, dir_fd=self._parent_fd)
-            if stat.S_ISLNK(st_anchor.st_mode) or (
-                st_anchor.st_dev,
-                st_anchor.st_ino,
-            ) != (self.stat_dev, self.stat_ino):
-                self._anchor_present = False
-                return
-            os.unlink(self.anchor_name, dir_fd=self._parent_fd)
-            os.fsync(self._parent_fd)
-        except OSError:
-            pass
-        self._anchor_present = False
-
     def __enter__(self) -> "ExclusiveLedgerHandle":
         current = _ACTIVE_LEDGER_HANDLES.get()
         self._ctx_tokens.append(_ACTIVE_LEDGER_HANDLES.set((*current, self)))
@@ -1008,24 +989,48 @@ class ExclusiveLedgerHandle:
         self.close()
 
     def remove_recovery_markers(self) -> None:
-        """Remove anchor + run fence only after a clean completion."""
+        """Verify fence identity first, then fence -> dir fsync -> anchor -> dir fsync."""
 
-        self.remove_anchor()
-        if self._fence_present and self._fence_fds:
+        if self._fence_present:
+            if not self._fence_fds or self._fence_fd < 0:
+                raise ValueError("ledger_fence_cleanup_identity_mismatch")
             root_fd = self._fence_fds[-1]
             try:
-                st_fd = os.fstat(self._fence_fd) if self._fence_fd >= 0 else None
+                st_fd = os.fstat(self._fence_fd)
                 st_path = os.lstat(self.fence_name, dir_fd=root_fd)
-                if (
-                    st_fd is not None
-                    and not stat.S_ISLNK(st_path.st_mode)
-                    and (st_path.st_dev, st_path.st_ino) == (st_fd.st_dev, st_fd.st_ino)
-                ):
-                    os.unlink(self.fence_name, dir_fd=root_fd)
-                    os.fsync(root_fd)
-            except OSError:
-                pass
+            except OSError as exc:
+                raise ValueError("ledger_fence_cleanup_identity_mismatch") from exc
+            if stat.S_ISLNK(st_path.st_mode) or (
+                st_path.st_dev,
+                st_path.st_ino,
+            ) != (st_fd.st_dev, st_fd.st_ino):
+                raise ValueError("ledger_fence_cleanup_identity_mismatch")
+            try:
+                os.unlink(self.fence_name, dir_fd=root_fd)
+                os.fsync(root_fd)
+            except OSError as exc:
+                raise ValueError("ledger_fence_cleanup_failed") from exc
             self._fence_present = False
+
+        if self._anchor_present:
+            if self._parent_fd < 0:
+                raise ValueError("ledger_anchor_cleanup_identity_mismatch")
+            try:
+                st_anchor = os.lstat(self.anchor_name, dir_fd=self._parent_fd)
+            except OSError as exc:
+                raise ValueError("ledger_anchor_cleanup_identity_mismatch") from exc
+            if stat.S_ISLNK(st_anchor.st_mode) or (
+                st_anchor.st_dev,
+                st_anchor.st_ino,
+            ) != (self.stat_dev, self.stat_ino):
+                raise ValueError("ledger_anchor_cleanup_identity_mismatch")
+            try:
+                os.unlink(self.anchor_name, dir_fd=self._parent_fd)
+                os.fsync(self._parent_fd)
+            except OSError as exc:
+                raise ValueError("ledger_anchor_cleanup_failed") from exc
+            self._anchor_present = False
+
         if self._fence_fd >= 0:
             try:
                 os.close(self._fence_fd)
@@ -1078,6 +1083,11 @@ class ExclusiveLedgerHandle:
                     pass
             if fence_fds:
                 _close_fence_fds(fence_fds)
+            if fence_fd >= 0:
+                try:
+                    os.close(fence_fd)
+                except OSError:
+                    pass
 
 
 def _backfill_fence_root() -> Path:
@@ -1425,7 +1435,10 @@ def open_exclusive_ledger_handle(
         return handle
     except OSError as exc:
         if handle is not None:
-            handle.remove_recovery_markers()
+            try:
+                handle.remove_recovery_markers()
+            except (ValueError, LedgerWriteError):
+                pass
             handle.close()
         else:
             if anchor_created:
@@ -1468,7 +1481,10 @@ def open_exclusive_ledger_handle(
         raise ValueError("ledger_unreadable") from exc
     except Exception:
         if handle is not None:
-            handle.remove_recovery_markers()
+            try:
+                handle.remove_recovery_markers()
+            except (ValueError, LedgerWriteError):
+                pass
             handle.close()
         else:
             if anchor_created:
@@ -2745,6 +2761,16 @@ def _notes_have_http_5xx(notes: Sequence[str]) -> bool:
     return any(str(note).startswith("couchdb_http_5") for note in notes)
 
 
+def _cleanup_failure(
+    result: Mapping[str, object], error_class: str
+) -> dict[str, object]:
+    failed = dict(result)
+    failed["status"] = "error"
+    failed["error_class"] = error_class
+    failed["stopped_reason"] = error_class
+    return failed
+
+
 def run_manifest_migration(
     *,
     store,
@@ -2894,7 +2920,14 @@ def run_manifest_migration(
                 active_ledger_handle=ledger_out_handle,
             )
             if _ledger_run_clean(result):
-                ledger_out_handle.remove_recovery_markers()
+                try:
+                    ledger_out_handle.remove_recovery_markers()
+                except ValueError as exc:
+                    return _cleanup_failure(
+                        result,
+                        str(exc).split(":", 1)[0].strip()
+                        or "ledger_fence_cleanup_identity_mismatch",
+                    )
             return result
         try:
             owned_handle = open_exclusive_ledger_handle(
@@ -2910,7 +2943,14 @@ def run_manifest_migration(
                 active_ledger_handle=owned_handle,
             )
             if _ledger_run_clean(result):
-                owned_handle.remove_recovery_markers()
+                try:
+                    owned_handle.remove_recovery_markers()
+                except ValueError as exc:
+                    return _cleanup_failure(
+                        result,
+                        str(exc).split(":", 1)[0].strip()
+                        or "ledger_fence_cleanup_identity_mismatch",
+                    )
             return result
 
     return _run_manifest_migration_body(
