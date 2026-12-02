@@ -269,6 +269,16 @@ def extract_cwd_from_bytes(provider: str, raw_bytes: bytes, *, suffix: str = ".j
         return str(payload.get("cwd") or "") if isinstance(payload, dict) else ""
     if (provider == "gemini" and suffix.lower() == ".json") or provider == "grok":
         return ""
+    if provider == "codex" and suffix.lower() == ".jsonl.zst":
+        try:
+            import zstandard
+
+            raw = zstandard.ZstdDecompressor().decompress(
+                raw_bytes, max_output_size=64 * 1024 * 1024
+            )
+        except Exception:
+            return ""
+        return _extract_cwd_from_records(_iter_jsonl_bytes(raw, _CWD_SCAN_MAX_LINES))
     return _extract_cwd_from_records(_iter_jsonl_bytes(raw_bytes, _CWD_SCAN_MAX_LINES))
 
 
@@ -462,6 +472,9 @@ def build_source_locator(
 ) -> SourceLocator:
     """Build a ``SourceLocator`` separating internal read path from public hash."""
     canon = canonical_path or path
+    effective_suffix = (
+        ".jsonl.zst" if canon.name.lower().endswith(".jsonl.zst") else canon.suffix
+    )
     if provider == "gemini" and canon.suffix == ".json":
         gemini_project = _gemini_project_from_path(canon)
         fixture_payload = (
@@ -488,7 +501,7 @@ def build_source_locator(
     # ~/.gemini/tmp/<project>/chats/ path segment (for both .jsonl and .json).
     gemini_project = _gemini_project_from_path(canon) if provider == "gemini" else ""
     cwd = (
-        extract_cwd_from_bytes(provider, verified_bytes, suffix=canon.suffix)
+        extract_cwd_from_bytes(provider, verified_bytes, suffix=effective_suffix)
         if verified_bytes is not None
         else extract_cwd(provider, path)
     )

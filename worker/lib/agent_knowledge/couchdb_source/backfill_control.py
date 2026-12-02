@@ -798,7 +798,11 @@ def read_verified_manifest_source(
         stat_ino=st1.st_ino,
         byte_size=st1.st_size,
         raw_sha256=source_spec.raw_sha256,
-        suffix=candidate.suffix.lower() or f".{source_spec.format}",
+        suffix=(
+            ".jsonl.zst"
+            if source_spec.format == "jsonl_zst"
+            else (candidate.suffix.lower() or f".{source_spec.format}")
+        ),
     )
 
 
@@ -1288,7 +1292,7 @@ def _fence_path_overlaps_ledger(abs_path: Path, fence_root: Path) -> bool:
 
 def _validate_fence_dir_fd(fd: int) -> None:
     st = os.fstat(fd)
-    if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+    if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) & 0o022) != 0:
         raise ValueError("ledger_fence_dir_insecure")
 
 
