@@ -1538,9 +1538,19 @@ def test_find_by_session_cache_entry_budget_evicts_oldest(monkeypatch):
     monkeypatch.setattr(couchdb_http_store, "SESSION_SCAN_CACHE_MAX_ENTRIES", 1)
 
     assert store.find_by_session(session_id_hash=_sid()) == [first]
+    first_keys = list(store._session_scan_cache)
+    assert len(first_keys) == 1
+    first_key = first_keys[0]
+    first_bytes = store._session_scan_cache[first_key][2]
+    assert first_bytes > 0
+
     assert store.find_by_session(session_id_hash=second_sid) == [second]
-    assert len(store._session_scan_cache) == 1
-    assert store._session_scan_cache_bytes >= 0
+    remaining_keys = list(store._session_scan_cache)
+    assert len(remaining_keys) == 1
+    assert first_key not in store._session_scan_cache
+    remaining_key = remaining_keys[0]
+    assert remaining_key != first_key
+    assert store._session_scan_cache_bytes == store._session_scan_cache[remaining_key][2]
 
 
 def test_find_by_session_cache_byte_budget_disables_unbounded_reuse(monkeypatch):
