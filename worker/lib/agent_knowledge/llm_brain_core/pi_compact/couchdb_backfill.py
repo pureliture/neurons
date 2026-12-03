@@ -92,9 +92,15 @@ def _timeline_support_gaps(
         supported = {int(value) for value in raw}
     except Exception:
         return ("pi_timeline_support_gate_failed",)
-    for event in timeline.events:
-        if event.role in ("prompt", "response") and event.ordinal not in supported:
-            return ("pi_timeline_support_missing",)
+    if not supported:
+        return ("pi_timeline_support_missing",)
+    event_ordinals = {
+        event.ordinal
+        for event in timeline.events
+        if event.role in ("prompt", "response")
+    }
+    if not supported.issubset(event_ordinals):
+        return ("pi_timeline_support_orphan",)
     return ()
 
 
