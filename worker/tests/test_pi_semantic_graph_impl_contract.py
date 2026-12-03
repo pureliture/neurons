@@ -175,7 +175,17 @@ def test_couchdb_feed_selects_normal_session_and_excludes_permanent_quarantine(m
 
     normal = _hash("a")
     quarantined = _hash("f")
-    _patch_revision(monkeypatch, couchdb_feed, [_chunk(normal)])
+    bundle = {
+        "session_id_hash": normal,
+        "observed_at_start": "2026-11-28T09:02:00+00:00",
+        "body": (
+            "### 3 test/success\n"
+            "- tool: shell\n"
+            "- command: pytest -q\n"
+            "- result: 1 passed\n"
+        ),
+    }
+    _patch_revision(monkeypatch, couchdb_feed, [_chunk(normal)], bundles=(bundle,))
     selection = couchdb_feed.iter_eligible_session_candidates(
         _FeedStore([_session_doc(normal), _session_doc(quarantined, status="quarantined")]),
         project="neurons",
