@@ -83,7 +83,7 @@ def _event(**overrides) -> PiEventCandidate:
     return PiEventCandidate(**values)
 
 
-def _fact_candidate() -> PiFactCandidate:
+def _fact_candidate(*, fact_id: str = _FACT) -> PiFactCandidate:
     evidence = SimpleNamespace(
         support_id=_hash("support"),
         source_ordinal=1,
@@ -94,7 +94,7 @@ def _fact_candidate() -> PiFactCandidate:
         timestamp_quality="exact_turn_ts",
     )
     return PiFactCandidate(
-        fact_id=_FACT,
+        fact_id=fact_id,
         operation_id=_hash("op"),
         window_id=_hash("window"),
         subject_key="pi_subject:abc",
@@ -222,6 +222,36 @@ def test_fact_card_carries_session_provider_and_source_provenance() -> None:
     assert typed["session_id_hash"] == _SESSION
     assert typed["provider"] == "codex"
     assert typed["source_hash"] == _hash("source")
+
+
+def test_card_memory_id_normalizes_existing_pi_prefixes() -> None:
+    event_adapter = PiNeo4jGraphMemoryAdapter(
+        _FakeStore(events=[_event(event_id="pi_event:" + _EVENT)]),
+        _FakePg(),
+        default_project=_PROJECT,
+    )
+    event_episode = event_adapter.search_context(
+        brain_id=f"/project/{_PROJECT}", query="pytest"
+    ).episodes[0]
+    event_card = session_graph_timeline_card(event_episode)
+    assert event_card is not None
+    assert event_card["memory_id"] == "pi_event:" + _EVENT
+
+    fact_adapter = PiNeo4jGraphMemoryAdapter(
+        _FakeStore(facts=[_fact_candidate(fact_id="pi_fact:" + _FACT)]),
+        _FakePg({_hash("support")}),
+        default_project=_PROJECT,
+    )
+    fact_episode = fact_adapter.search_context(
+        brain_id=f"/project/{_PROJECT}", query="sqlite", entity_types=["PiFact"]
+    ).episodes[0]
+    from agent_knowledge.llm_brain_core.graph_first_resolver import (
+        session_graph_fact_card,
+    )
+
+    fact_card = session_graph_fact_card(fact_episode)
+    assert fact_card is not None
+    assert fact_card["memory_id"] == "pi_fact:" + _FACT
 
 
 def test_timeline_card_rejects_malformed_event() -> None:

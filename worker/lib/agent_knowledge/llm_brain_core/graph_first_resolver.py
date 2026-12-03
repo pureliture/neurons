@@ -1772,8 +1772,9 @@ def session_graph_fact_card(episode: Any, *, as_of: str = "") -> dict[str, Any] 
     }
     if disputed:
         typed["disputed_support_ids"] = disputed
+    normalized_fact_id = fact_id.removeprefix("pi_fact:")
     card: dict[str, Any] = {
-        "memory_id": "pi_fact:" + _derived_text(fact_id, limit=120),
+        "memory_id": "pi_fact:" + _derived_text(normalized_fact_id, limit=120),
         "card_type": "session_fact",
         "title": _derived_text(f"{typed['subject_key']} {typed['predicate']}".strip(), limit=200),
         "summary": _derived_text(fact_text, limit=4096),
@@ -1880,8 +1881,9 @@ def session_graph_timeline_card(episode: Any, *, as_of: str = "") -> dict[str, A
         "fact_texts": fact_texts,
         "command_summary": _derived_text(payload.get("command_summary"), limit=512),
     }
+    normalized_event_id = event_id.removeprefix("pi_event:")
     card: dict[str, Any] = {
-        "memory_id": "pi_event:" + event_id,
+        "memory_id": "pi_event:" + normalized_event_id,
         "card_type": "session_event",
         "title": _derived_text(title, limit=200),
         "summary": _derived_text(summary, limit=4096),
