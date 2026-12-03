@@ -8,7 +8,7 @@
 
 ## 목표 계약
 
-- `version_key`는 `stable_pi_version_key`가 `["pi_version.v1", extractor_version, prompt_version]`의 canonical JSON을 해시한 값이다. 같은 쌍은 재실행해도 같고 한쪽이 다르면 달라야 한다. 문자열 연결 시 구분자 충돌을 허용하지 않는다. 모델명은 이미 생성된 operation의 정체성을 변경하지 않는다. 이 helper는 아직 storage, reader 또는 fencing에 연결되지 않았다.
+- `version_key`는 `stable_pi_version_key`가 `["pi_version.v1", extractor_version, prompt_version]`의 canonical JSON을 SHA-256 해시한 값이다. 같은 쌍은 재실행해도 같고 한쪽이 다르면 달라야 한다. 배열 인코딩으로 extractor/prompt 경계와 구분자 모호성을 피한다. SHA-256 충돌은 불가능하다고 단정하지 않는다. 두 값은 비어 있거나 공백만 있어서는 안 되며, 승인된 식별자의 정확한 문자열을 사용한다. 대소문자·공백·Unicode 정규화나 암묵적 버전 변환은 하지 않는다. 모델명은 이미 생성된 operation의 정체성을 변경하지 않는다. 이 helper는 아직 storage, reader 또는 fencing에 연결되지 않았다.
 - `PiFact` identity는 `(project, version_key, fact_id)`, `PiEntity` identity는 `(project, version_key, canonical_key)`다. 같은 논리 ID의 v1/v2 node는 공존해야 한다. `PiOperation`과 `PiSupport`에도 version_key를 보존하고, support 관계는 동일 project와 version의 대상만 가리킨다.
 - stage, promote, currentness, supersession, correction, support 비활성화 및 candidate 조회는 동일 version_key만 다룬다. 같은 version의 재실행은 안정적인 operation/support identity로 중복 없이 재개한다. 다른 version의 node, 속성, 관계와 상태는 바꾸지 않는다.
 - reader와 timeline fact 부착은 project의 **단일 active version**을 명시적으로 사용한다. 버전 미지정, 미등록 또는 불일치는 fail-closed다. 단순히 중복 fact_id를 제거하거나 두 버전의 support를 합쳐서는 안 된다. source ordinal이 같은 다른 세션의 support도 결합하지 않는다.
@@ -16,15 +16,47 @@
 - 프로젝트별 version 전환은 기존 cursor를 v2 완료 증거로 재사용하지 않는다. version별 cursor 또는 검증된 별도 재처리 계획이 필요하다. legacy writer가 generation 검사를 우회할 수 있으면 전환은 금지한다.
 - 원문 `exact_quote`, transcript, secret은 graph, public report 또는 migration receipt에 기록하지 않는다. 기존 public-safe gate 및 evidence 검증은 유지한다.
 
+### Support identity와 관계
+
+`PiSupport`의 물리 identity는 기존 `(project, support_id)`를 유지한다. 현재 `pi_support_id`는 project, logical fact/entity ID, window, **operation ID**와 evidence 위치를 해시하고 operation ID는 extractor/prompt 버전을 포함한다. 따라서 지원 ID를 다시 만들어 legacy 참조를 바꾸지 않는다. 해시 충돌이나 기존 ID에 다른 payload가 있는 경우 덮어쓰지 않고 fail-closed로 중단한다.
+
+모든 support에는 검증된 operation의 `version_key`를 저장한다. stage 시 support, operation과 fact/entity의 project 및 version이 모두 같은지 검증하고 각각 해당 버전의 fact/entity에만 관계를 만든다. support 조회, timeline 부착, correction/dispute, supersession 및 비활성화는 `(project, version_key, ...)`로 범위를 제한하고 PG receipt와 operation ID도 확인한다. ID만 같다는 이유로 다른 version의 support를 결합하거나 비활성화하지 않는다. 기존 support에 버전을 부여할 때 operation provenance가 누락·불일치하면 임의 추론하지 않는다.
+
+### PiSession, PiEvent와 timeline
+
+`PiSession`은 `(project, version_key, session_id_hash)`, `PiEvent`는 `(project, version_key, event_id)`를 물리 identity로 사용한다. 논리 session/event ID는 유지하며 기존 v1 node에 검증된 v1 version_key를 추가한다. 새 버전의 structural event는 별도 node로 구성한다. 기존 v1 node, 관계, event ID와 공개 v1 read 결과를 보존한다. `HAS_EVENT`와 `NEXT`는 같은 project·version·session 안에서만 연결한다.
+
+timeline stage·currentness 검사·promotion·fact 부착·event 조회도 active version과 generation을 명시적으로 전달한다. fact 부착은 event, support, fact, operation의 project·version·session과 PG 검증 support를 일치시킨다. event의 fact IDs, fact text 및 search text는 해당 버전의 projection에만 기록한다. event 또는 session에 version이 없거나 상이하면 legacy로 추정하거나 빈 성공으로 처리하지 않고 unavailable 오류로 실패한다. v1/v2의 논리 event ID가 같더라도 active version의 결과만 반환한다.
+
+### Resolver API와 caller
+
+`PiGraphAdapter.search_context` 및 `get_episodes_by_ids`의 진입점은 PG project version registry에서 active version과 generation을 읽고, 그 값을 fact 및 event 후보 조회와 PG support 검증에 일관되게 전달한다. 응답을 공개하기 전에 generation이 바뀌지 않았음을 재검증한다. 이중 저장소 사이에서 원자적 snapshot이 보장되지 않으므로 전환 중이거나 재검증이 실패하면 결과를 폐기하고 unavailable로 반환한다. 전환 중 자동으로 v1로 fallback하거나 v1/v2 support를 합성하지 않는다.
+
+기존 caller의 논리 fact/event ID와 기본 응답 형태는 유지하되 한 요청은 단일 active version만 본다. 미등록 project, version 불일치, ambiguous identity 또는 registry 접근 실패는 성공한 빈 결과와 구분되는 fail-closed 오류다. cache를 사용할 경우 project와 generation을 key에 포함하고 전환 후 오래된 결과를 재사용하지 않는다. 외부 API에 version 선택을 노출하는 경우 권한과 호환성은 별도 계약으로 검토하며, caller가 임의의 inactive version을 자동 선택하게 하지 않는다.
+
+### PG fencing 트랜잭션 경계
+
+version registry의 generation 변경은 project registry row에 배타 lock을 잡고 수행한다. lease 획득·갱신, durable output 저장, operation/support commit과 cursor 전진의 각 PG 트랜잭션은 **registry row를 먼저 lock한 뒤 lease row를 lock**하는 고정 순서를 사용한다. 같은 트랜잭션 안에서 project, write version, generation, lease owner/epoch/만료와 이전 cursor를 확인하고 관련 write를 수행한다. output과 receipt에는 version/generation을 보존하며 stale 상태면 해당 트랜잭션 전체를 rollback한다. 모델 호출 동안 DB lock을 잡아 두지 않고 호출 전후 fence를 다시 검사한다.
+
+Neo4j stage/promote는 PG 트랜잭션에 포함되지 않는다. committed PG receipt의 version/generation을 기준으로 재개하며, version 전환은 admission을 막고 in-flight graph stage/promote를 drain한 뒤 수행한다. 전환 중이거나 검증 불가능한 receipt는 재개·promotion하지 않는다. 사전 PG read 한 번만으로 cross-store 원자성을 보장한다고 간주하지 않는다. 구버전 writer가 registry fencing을 강제하지 못하면 모두 중지·차단된 사실이 확인될 때까지 migration과 전환을 금지한다.
+
 ## 비파괴 전환과 복구
 
 1. 모든 legacy writer와 예약 실행을 중지하고 lease가 없음을 확인한다. pause 이후 새 writer가 시작되지 않도록 admission을 차단한다. 버전 fencing을 강제하지 못하면 중단한다.
 2. project별 PG operation/output/support와 Neo4j fact/entity/support/관계의 수와 provenance fingerprint, active reader 및 cursor를 기록한다. 예상 수는 실행 전 live read로 확인하며, 과거 pilot의 368 facts 같은 수치를 전역 불변값으로 사용하지 않는다.
 3. 각 legacy node의 operation provenance에서 정확한 버전을 판별한다. 누락·다중·충돌 provenance 또는 중복 identity가 있으면 자동으로 v1을 가정하지 않고 전체 전환을 중단한다. verified legacy v1에만 version_key를 부여한다. node와 관계, 상태 및 원본 속성은 삭제하지 않는다.
-4. 버전별 identity constraint와 관계 일관성, PG receipt 결합, timeline/reader scope를 검증한다. 같은 migration을 재실행해도 결과가 바뀌지 않아야 한다. v1-only read 결과와 수·fingerprint가 기준과 다르면 active version을 바꾸지 않는다.
+4. 아래 constraint 전환을 적용하고 버전별 identity constraint와 관계 일관성, PG receipt 결합, timeline/reader scope를 검증한다. 같은 migration을 재실행해도 결과가 바뀌지 않아야 한다. v1-only read 결과와 수·fingerprint가 기준과 다르면 active version을 바꾸지 않는다.
 5. version-aware writer와 reader 및 fencing을 배포하고 v1 단독 검증을 마친 후에만 별도 승인된 방식으로 active/write version을 전환한다. v2 재처리와 품질 평가에는 별도 gate가 필요하다.
 
 전환 전에 실패하면 writer를 계속 차단하고 v1 데이터 및 receipt를 보존한다. 전환 후 rollback은 먼저 writer를 fence하고 in-flight 작업을 종료한 뒤, 검증된 이전 generation의 reader와 cursor로 되돌리는 절차로 수행한다. v2 데이터 삭제나 shared node 삭제를 자동 rollback으로 취급하지 않는다. 구버전 writer 재시작은 v2 node가 존재하는 동안 금지한다. 실제 migration과 rollback 명령은 구현·격리 환경 검증 및 승인 전까지 제공하지 않는다.
+
+### Constraint와 index 전환
+
+1. Neo4j의 실제 constraints, backing indexes, 이름·정의·상태를 읽기 전용으로 inventory한다. 저장소 코드만으로 기존 `(project, fact_id)` 또는 `(project, canonical_key)` uniqueness constraint가 실제 존재한다고 가정하지 않는다. constraint가 database 전체에 적용되므로 영향받는 모든 project를 inventory하고 writer를 fence한다. 영향을 격리할 수 없으면 중단한다.
+2. 모든 대상 legacy node의 provenance와 새 composite identity 중복을 검사하고 version_key 누락을 해소한다. 새 uniqueness constraint는 null/missing 속성의 존재를 보장한다고 가정하지 않는다. 모든 대상 node가 version_key를 갖는지 별도 검사하고 누락 시 쓰기 허용을 막는다.
+3. 기존 constraint를 유지한 채 가능한 versioned composite uniqueness constraint와 필요한 version-scoped 조회 index를 생성하고, 각각 생성 성공 및 ONLINE 상태를 확인한다. `PiFact (project, version_key, fact_id)`, `PiEntity (project, version_key, canonical_key)`, versioned session/event identity가 대상이다. legacy `(project, support_id)`는 유지하고 support의 version-scoped 조회 index 및 관계 일관성을 별도 확인한다.
+4. 새 constraint와 backfill 검증이 모두 통과한 후에만 실제로 존재하는 충돌 legacy uniqueness constraint를 정확한 정의와 함께 기록하고 제거한다. 이전 constraint가 남아 있는 동안은 같은 논리 ID의 v2 node 생성을 금지한다. 권한 부족, duplicate, constraint 생성·삭제 실패, index 미완료 또는 검증 불일치 시 active version을 바꾸지 않고 writer를 계속 차단한다.
+5. v2 node가 생기기 전 rollback은 writer를 fence한 상태에서 기록된 구 constraint를 복구·ONLINE 확인한 뒤 v1-only reader를 검증한다. **v1/v2 중복 논리 ID가 이미 존재하면 구 uniqueness constraint 재생성은 실패할 수 있다.** 이때 node 삭제로 맞추지 않고 version-aware v1-only reader와 fencing을 유지하며, 백업 복원 등 별도 검증·승인된 복구 절차가 필요하다. DB별 지원 기능과 명령은 구현 및 격리 환경 검증 전 확정하지 않는다.
 
 ## 필수 검증
 
@@ -33,6 +65,8 @@
 - active v1/v2 각각의 fact resolver와 timeline은 지정된 버전의 PG 검증 support만 반환하고 다른 버전의 후보를 합성하지 않는다.
 - legacy 데이터 backfill 전후와 재실행에서 node/관계 수, 상태 및 provenance가 보존된다. ambiguous provenance는 중단한다.
 - 병행 writer, stale lease/generation, project version 불일치와 전환 중 crash를 실제 PG 및 Neo4j 통합 테스트로 검증한다. 다른 project의 writer와 데이터는 영향을 받지 않아야 한다.
+- 서로 다른 project의 동시 writer는 각자의 registry·lease·cursor만 lock하고 독립적으로 진행한다. 단 database 전체에 영향을 주는 constraint 전환에서는 위 global fence 범위를 검증한다. 한 project의 실패·rollback이 다른 project의 데이터, active version 또는 cursor를 바꾸지 않음을 확인한다.
+- 각 constraint 생성·검증·기존 constraint 제거, PG commit 전후, graph stage/promotion, generation 전환 전후에 crash를 주입한다. 재시도는 idempotent해야 하며 stale receipt 재개 차단, v1 provenance 보존과 위 rollback 분기(구 constraint 재생성 불가 포함)를 검증한다.
 - 고정 synthetic window `sha256:` + `a` 64자, extractor `pi-window.v1`, kind `window`, correction 없음에서 prompt `pi-graph.v1`의 operation ID는 `sha256:8dd712294dc2021fce95d3f8882f7af24202ba5867b35b7937e62844dd00871f`, `pi-graph.v2`는 `sha256:cb62f8e126353cf8dc0e20f17e5a18864f403d965272dac9d9ead293e52bf132`다.
 
 위 항목은 acceptance 조건이며 구현 또는 live migration이 완료됐다는 주장이 아니다.

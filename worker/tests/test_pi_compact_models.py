@@ -336,11 +336,15 @@ def test_synthetic_pi_prompt_versions_have_stable_distinct_operation_ids() -> No
 
 def test_pi_version_namespace_is_stable_and_unambiguous() -> None:
     v1 = stable_pi_version_key("pi-window.v1", "pi-graph.v1")
+    assert v1 == "sha256:df924a70a62c4a51c77ce0091233bc555acbb056cfbabec84a83df75ce2948d5"
     assert v1 == stable_pi_version_key("pi-window.v1", "pi-graph.v1")
     assert v1 != stable_pi_version_key("pi-window.v1", "pi-graph.v2")
     assert v1 != stable_pi_version_key("pi-window.v2", "pi-graph.v1")
     assert stable_pi_version_key("a:b", "c") != stable_pi_version_key("a", "b:c")
+    assert stable_pi_version_key("extractor", "prompt") != stable_pi_version_key("prompt", "extractor")
     with pytest.raises(ValueError):
         stable_pi_version_key("", "pi-graph.v1")
     with pytest.raises(ValueError):
         stable_pi_version_key("pi-window.v1", "")
+    with pytest.raises(ValueError):
+        stable_pi_version_key("  ", "pi-graph.v1")
