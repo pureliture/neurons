@@ -55,6 +55,7 @@ EXCLUSION_SOURCE_LOCATOR_MISSING = "source_locator_missing"
 EXCLUSION_NO_CHUNKS = "conversation_chunks_missing"
 EXCLUSION_ROLE_STRUCTURE_MISSING = "role_structure_missing"
 EXCLUSION_EXPLICIT = "explicitly_excluded"
+EXCLUSION_NOT_ALLOWLISTED = "not_allowlisted"
 EXCLUSION_STATUS = "source_status_excluded"
 EXCLUSION_LIMIT = "selection_limit_reached"
 
@@ -365,6 +366,7 @@ def iter_eligible_session_candidates(
     limit: int = 100,
     cursor: str | FeedCursor = "",
     excluded_session_hashes: Iterable[str] = (),
+    allowlist_session_hashes: Iterable[str] = (),
 ) -> FeedSelection:
     """Select CouchDB sessions in deterministic ``(project, hash)`` order."""
 
@@ -375,6 +377,11 @@ def iter_eligible_session_candidates(
     excluded = {
         str(value)
         for value in excluded_session_hashes
+        if _is_hash(str(value))
+    }
+    allowlist = {
+        str(value)
+        for value in allowlist_session_hashes
         if _is_hash(str(value))
     }
     candidates: list[CouchSessionCandidate] = []
@@ -420,6 +427,9 @@ def iter_eligible_session_candidates(
             continue
         if session_hash in excluded:
             exclude(EXCLUSION_EXPLICIT)
+            continue
+        if allowlist and session_hash not in allowlist:
+            exclude(EXCLUSION_NOT_ALLOWLISTED)
             continue
         if str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES:
             exclude(EXCLUSION_STATUS)

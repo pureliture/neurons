@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .._util import public_safe_text
 from .couchdb_feed import (
     COUCHDB_FEED_SCHEMA_VERSION,
     CouchSessionCandidate,
@@ -114,6 +115,9 @@ def run_couchdb_pi_backfill(
     limit: int = 100,
     cursor: str = "",
     excluded_session_hashes: Sequence[str] = (),
+    allowlist_session_hashes: Sequence[str] = (),
+    run_id: str = "",
+    dry_run_select: bool = False,
     owner: str = DEFAULT_OWNER,
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
@@ -129,7 +133,9 @@ def run_couchdb_pi_backfill(
         limit=limit,
         cursor=cursor,
         excluded_session_hashes=excluded_session_hashes,
+        allowlist_session_hashes=allowlist_session_hashes,
     )
+    safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
     sessions: list[dict[str, Any]] = []
     timeline_gaps: list[str] = []
     timeline_events = 0
@@ -184,11 +190,34 @@ def run_couchdb_pi_backfill(
 
     aggregate = aggregate_pi_run_report(sessions)
     exclusions = Counter(item.reason_code for item in selection.exclusions)
+    if dry_run_select:
+        result = {
+            "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
+            "status": "ok",
+            "dry_run": True,
+            "mutation_performed": False,
+            "run_ref": safe_run_id,
+            "selection": {
+                "scanned_sessions": selection.scanned_sessions,
+                "eligible_sessions": len(selection.candidates),
+                "excluded_sessions": len(selection.exclusions),
+                "exclusion_reasons": dict(sorted(exclusions.items())),
+                "truncated": selection.truncated,
+                "next_cursor": selection.next_cursor.token(),
+            },
+            "source": {
+                "lane": "couchdb",
+                "session_document": "transcript_session",
+                "chunk_document": "conversation_chunk",
+                "tool_evidence_document": "tool_evidence_bundle",
+            },
+        }
+        return result
     result = aggregate.to_dict(
         schema_version=PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
         projection_schema_version=PI_PIPELINE_SCHEMA_VERSION,
         pi_schema_version=COUCHDB_FEED_SCHEMA_VERSION,
-        run_ref="",
+        run_ref=safe_run_id,
         project=str(project or ""),
         project_ref="",
         provider=str(provider or ""),
@@ -210,6 +239,7 @@ def run_couchdb_pi_backfill(
         "cursor_offset": 0,
         "cursor_advance": len(selection.candidates),
         "next_cursor": selection.next_cursor.token(),
+        "run_id": safe_run_id,
     }
     result["pi"]["timeline"] = {
         "events": timeline_events,

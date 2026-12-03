@@ -15,6 +15,7 @@ from agent_knowledge.couchdb_source.document_model import (
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
     EXCLUSION_EXPLICIT,
+    EXCLUSION_NOT_ALLOWLISTED,
     EXCLUSION_ROLE_STRUCTURE_MISSING,
     EXCLUSION_STATUS,
     FeedCursor,
@@ -226,6 +227,21 @@ def test_tool_evidence_becomes_work_event_without_prompt_text() -> None:
     assert prompt.summary == ""
     assert "hello" not in repr(prompt)
     assert timeline.gaps == ()
+
+
+def test_allowlist_selects_only_requested_session_hashes() -> None:
+    store, first_hash = _store_with_session(label="a")
+    second, second_hash = _store_with_session(label="b")
+    for doc_id, doc in second._docs.items():
+        store._docs[doc_id] = doc
+
+    selection = iter_eligible_session_candidates(
+        store, limit=10, allowlist_session_hashes=[first_hash]
+    )
+
+    assert [item.session_id_hash for item in selection.candidates] == [first_hash]
+    reasons = {item.session_id_hash: item.reason_code for item in selection.exclusions}
+    assert reasons[second_hash] == EXCLUSION_NOT_ALLOWLISTED
 
 
 def test_markdown_blank_lines_inside_a_turn_do_not_break_parsing() -> None:

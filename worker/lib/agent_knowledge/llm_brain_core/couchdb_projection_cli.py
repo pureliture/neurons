@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 import signal
@@ -160,6 +161,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pi-limit", type=int, default=100)
     parser.add_argument("--pi-cursor", default="")
     parser.add_argument("--pi-excluded-hashes", default="")
+    parser.add_argument(
+        "--pi-session-hash",
+        action="append",
+        default=[],
+        help="Positive allowlist (repeatable). Only these Pi session hashes are selected.",
+    )
+    parser.add_argument("--run-id", default="")
+    parser.add_argument("--dry-run-select", action="store_true")
     parser.add_argument("--pi-owner", default="")
     parser.add_argument("--pg-dsn", default="")
     parser.add_argument("--neo4j-uri", default="")
@@ -190,6 +199,27 @@ def main(argv: list[str] | None = None) -> int:
                 couchdb_user=str(args.couchdb_user),
                 couchdb_password_env=str(args.couchdb_password_env),
             )
+            excluded = _load_public_hashes(
+                Path(args.pi_excluded_hashes) if args.pi_excluded_hashes else None
+            )
+            allowlist = _normalize_sha256_hashes(args.pi_session_hash)
+            if args.dry_run_select:
+                pi_report = run_couchdb_pi_backfill(
+                    source_store=source_store,
+                    pg=None,
+                    store=None,
+                    client=None,
+                    project=str(args.project or ""),
+                    provider=str(args.provider or ""),
+                    limit=int(args.pi_limit),
+                    cursor=str(args.pi_cursor or ""),
+                    excluded_session_hashes=excluded,
+                    allowlist_session_hashes=allowlist,
+                    run_id=str(args.run_id or ""),
+                    dry_run_select=True,
+                )
+                print(json.dumps(pi_report, sort_keys=True))
+                return 0
             pg, pi_store, client = build_pi_runtime(
                 pg_dsn=str(args.pg_dsn),
                 neo4j_uri=str(args.neo4j_uri),
@@ -197,9 +227,6 @@ def main(argv: list[str] | None = None) -> int:
                 neo4j_password_env=str(args.neo4j_password_env),
                 provider=str(args.pi_provider),
                 model=str(args.pi_model),
-            )
-            excluded = _load_public_hashes(
-                Path(args.pi_excluded_hashes) if args.pi_excluded_hashes else None
             )
             pi_report = run_couchdb_pi_backfill(
                 source_store=source_store,
@@ -211,6 +238,8 @@ def main(argv: list[str] | None = None) -> int:
                 limit=int(args.pi_limit),
                 cursor=str(args.pi_cursor or ""),
                 excluded_session_hashes=excluded,
+                allowlist_session_hashes=allowlist,
+                run_id=str(args.run_id or ""),
                 owner=str(args.pi_owner or ""),
                 budget_bytes=int(args.pi_budget_bytes),
                 ttl_seconds=int(args.pi_ttl_seconds),
@@ -1015,6 +1044,18 @@ def _write_scheduler_cursor(
     temporary.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
     temporary.chmod(0o600)
     temporary.replace(path)
+
+
+def _normalize_sha256_hashes(values: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for value in values:
+        text = str(value or "").strip()
+        if not text:
+            continue
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", text) is None:
+            raise ValueError("pi session hash must be sha256:<64hex>")
+        normalized.append(text)
+    return tuple(dict.fromkeys(normalized))
 
 
 def _load_public_hashes(path: Path | None) -> tuple[str, ...]:

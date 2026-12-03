@@ -314,6 +314,51 @@ def test_backfill_projects_timeline_only_after_healthy_pipeline(monkeypatch) -> 
     assert report["scheduler"]["next_cursor"]
 
 
+def test_dry_run_select_returns_selection_without_pipeline_or_writes(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    def _must_not_run(**kwargs):
+        raise AssertionError("dry-run must not invoke the pipeline")
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _must_not_run)
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=None,
+        store=None,
+        client=None,
+        run_id="pilot-2026-12-03",
+        dry_run_select=True,
+    )
+
+    assert report["status"] == "ok"
+    assert report["dry_run"] is True
+    assert report["mutation_performed"] is False
+    assert report["run_ref"] == "pilot-2026-12-03"
+    assert report["selection"]["eligible_sessions"] == 1
+    assert report["selection"]["next_cursor"]
+
+
+def test_cli_session_hash_normalization_rejects_raw_values() -> None:
+    from agent_knowledge.llm_brain_core.couchdb_projection_cli import (
+        _normalize_sha256_hashes,
+    )
+
+    assert _normalize_sha256_hashes([_SESSION, _SESSION]) == (_SESSION,)
+    with pytest.raises(ValueError):
+        _normalize_sha256_hashes(["raw-session-id"])
+
+
 def test_backfill_skips_current_session_before_any_model_call(monkeypatch) -> None:
     selection = FeedSelection(
         candidates=(_candidate(),),
