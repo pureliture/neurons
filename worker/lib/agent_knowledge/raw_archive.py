@@ -723,7 +723,9 @@ def main(argv: list[str] | None = None) -> int:
         machine_id=args.machine_id,
         home=home,
         strict=args.strict,
-        providers=args.provider,
+        # --limit 은 부분 스캔이다. 이때 소실 표시를 켜면 안 본 파일이 전부
+        # 소실로 몰린다(2026-12-03 에 --limit 1 로 7건이 잘못 표시됐다).
+        providers=None if args.limit is not None else args.provider,
     )
     print(
         f"observed={outcome.observed} objects={outcome.objects_created} "
