@@ -3,10 +3,10 @@
 ## 범위·revision
 
 - 테스트 branch: `test/pi-semantic-graph` (base `origin/main` `f168c359`)
-- 최신 구현 head: PR **#507** @ `a130109c35c82a0e63a0e6462c1127d396daef99`
+- 최신 구현 head: PR **#507** @ `04e6f291b8f7392fee98c99a1f3638747aded3aa`
   - PR: https://github.com/pureliture/neurons/pull/507 (`OPEN`, `MERGEABLE`, 미병합)
-  - 이전: `0704fbc1`(selection split) → `4461d667`(parser) → `a96e3d3c` → `e421e5f0`(invalid hash)
-  - `a130109c`은 `migration_cli --tool-evidence --session-id-hash` 필터와 dry-run `requested_sessions`/`missing_sessions` report를 추가한다.
+  - 이전: `a130109c`(repair filter) → `0704fbc1`(selection split) → `4461d667`(parser) → `a96e3d3c`
+  - `04e6f291`은 Codex `custom_tool_call` exec/input/optional result 파싱을 추가한다.
   - clean detached worktree `/tmp/neurons-pr507-revalidate`
 - 금지 준수: production 쓰기 없음, live import 없음, merge 없음, `beam-free` 없음, 구현 branch 수정 없음.
 
@@ -33,7 +33,7 @@ python tests/pi_semantic_graph_harness.py
 - `t_call_ref_tool_result`: `missing_provenance:call_ref`.
 - as_of는 real sqlite Ledger로 PASS.
 
-## 최신 head @ a130109c
+## 최신 head @ 04e6f291
 
 ```bash
 cd worker
@@ -66,7 +66,7 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 | session-scoped fact/event query | **PASS** |
 | as_of (`core_brain` schema) | **PASS** |
 | 구현 계약 | 14 passed |
-| PR Pi 테스트 | 171 passed |
+| PR Pi 테스트 | 183 passed |
 | graph/runtime 영향 | 74 passed |
 | `brain.query` filter tests | **6 passed** |
 
