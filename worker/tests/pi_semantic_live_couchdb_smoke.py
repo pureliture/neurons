@@ -64,6 +64,8 @@ def _session_report(candidate: Any, session_timeline: Any) -> dict[str, Any]:
         "session_id_hash": candidate.session_id_hash,
         "roles": {role: counts.get(role, 0) for role in ("prompt", "work", "response")},
         "tool_evidence_bundles": len(candidate.tool_evidence_bundles),
+        "tool_evidence_state": str(getattr(candidate, "tool_evidence_state", "")),
+        "work_unavailable": "work_unavailable" in session_timeline.gaps,
         "timeline_gaps": list(session_timeline.gaps),
     }
 
@@ -255,6 +257,7 @@ def main(argv: list[str] | None = None) -> int:
             _LimitedSessionStore(store, bounded),
             project=args.project,
             limit=max(1, min(int(args.limit), 5)),
+            require_tool_evidence=True,
         )
         def build_session_reports(candidates):
             session_timelines = []

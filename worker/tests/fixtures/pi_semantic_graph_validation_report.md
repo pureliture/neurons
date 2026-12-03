@@ -3,10 +3,10 @@
 ## 범위·revision
 
 - 테스트 branch: `test/pi-semantic-graph` (base `origin/main` `f168c359`)
-- 최신 구현 head: PR **#507** @ `4461d6676287216605e55487d3141c397642402f`
+- 최신 구현 head: PR **#507** @ `0704fbc1464b0a2f6945464f47f4cf7ba214230f`
   - PR: https://github.com/pureliture/neurons/pull/507 (`OPEN`, `MERGEABLE`, 미병합)
-  - 이전: `a96e3d3c` → `e421e5f0`(invalid hash) → `e9be38e7` → `8194ba4a` → `ea685e58`(session filter/call_ref) → `6db862db`
-  - `4461d667`은 chunk 전체 header block 파싱과 usable tool-evidence body 요구를 추가한다.
+  - 이전: `4461d667` → `a96e3d3c` → `e421e5f0`(invalid hash) → `9be38e7` → `8194ba4a` → `ea685e58`
+  - `0704fbc1`은 selection과 work availability를 분리한다. strict tool-evidence mode와 prompt/response-only mode가 별도다.
   - clean detached worktree `/tmp/neurons-pr507-revalidate`
 - 금지 준수: production 쓰기 없음, live import 없음, merge 없음, `beam-free` 없음, 구현 branch 수정 없음.
 
@@ -33,7 +33,7 @@ python tests/pi_semantic_graph_harness.py
 - `t_call_ref_tool_result`: `missing_provenance:call_ref`.
 - as_of는 real sqlite Ledger로 PASS.
 
-## 최신 head @ 4461d667
+## 최신 head @ 0704fbc1
 
 ```bash
 cd worker
@@ -66,7 +66,7 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 | session-scoped fact/event query | **PASS** |
 | as_of (`core_brain` schema) | **PASS** |
 | 구현 계약 | 14 passed |
-| PR Pi 테스트 | 168 passed |
+| PR Pi 테스트 | 169 passed |
 | graph/runtime 영향 | 74 passed |
 | `brain.query` filter tests | **6 passed** |
 
@@ -75,15 +75,16 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 - **필수 코드 수정 없음** — invalid hash는 MCP schema `pattern`, dispatch, `KnowledgeSearchService.brain_query`에서 `ValueError`로 거부된다. 빈 문자열은 허용한다.
 - **live CouchDB smoke 결과** — `kubectl port-forward svc/neurons-couchdb 15984:5984`와
    secret env로 read-only 실행했다. secret 값과 raw transcript body는 출력하지 않았다. `selection_status=FAIL`.
-   - tool-evidence selection: 28 sessions scanned, **0 selected**; 23 `tool_evidence_missing`, 3 `source_locator_missing`, 2 `no_user_turn`.
-   - prompt/response-only selection: **5 selected**, roles **prompt=8 / work=0 / response=33**.
+   - strict tool-evidence selection: 19 sessions scanned, **0 selected**; 14 `tool_evidence_body_missing`, 4 `tool_evidence_missing`, 1 `source_locator_missing`.
+   - prompt/response-only selection: **5 selected**, roles **prompt=11 / work=0 / response=30**.
      - `work_zero_sessions` 5건, `status=FAIL_WORK_MISSING`, `gap=work_missing`. work=0을 PASS로 처리하지 않는다.
+     - 각 세션 `tool_evidence_state=body_missing`, `work_unavailable=true`.
    - 기준 세션 `sha256:001d3a...fc8c523` (`workspace-stocks`):
-     - tool-evidence selection: `tool_evidence_body_missing`으로 제외.
-     - prompt/response-only selection: `prompt=2 / work=0 / response=7`, `tool_evidence_bundles=9`, `tool_evidence_body_missing` 9건, `status=FAIL`.
+     - strict: `tool_evidence_body_missing`으로 제외.
+     - prompt/response-only: `prompt=2 / work=0 / response=7`, `tool_evidence_bundles=9`, `tool_evidence_body_missing` 9건, `work_unavailable=true`, `status=FAIL`.
    - parser는 chunk header와 split merge를 처리해 `role_structure_missing`은 사라졌다. 남은 차단은 bundle body 부재다.
-   - assistant-only negative case가 선택되면 FAIL로 기록한다. 이번 실행은 0 selected라 negative case는 미선택.
-   - timelines 0(툴 evidence), query_items 0. 5세션 all-role 목표 미달.
+   - assistant-only negative case가 선택되면 FAIL로 기록한다. 이번 실행은 strict 0 selected / prompt-response 5 selected but work=0.
+   - timelines 5(prompt-response only), events 41, query_items 0. all-role 목표 미달.
 - **live Neo4j read** — `kubectl port-forward svc/neurons-neo4j 17687:7687`와 secret env로 read-only 실행.
    - `project=pi-lease-verify`, `query=lease`, `limit=3` → **3 facts**, evidence_refs `[1,1,1]`.
    - fact text/credential은 출력하지 않았다. `project=neurons`는 0 facts.
