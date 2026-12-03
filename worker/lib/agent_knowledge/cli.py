@@ -14,6 +14,7 @@ from .couchdb_source import historical_temporal_repair
 from .couchdb_source import migration_cli
 from .couchdb_source import temporal_evidence_inventory
 from .ledger import Ledger
+from . import raw_archive
 from .permission_audit import (
     DEFAULT_PERMISSION_AUDIT_STORE_URL,
     DEFAULT_TOKEN_REVIEW_URL,
@@ -130,6 +131,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "native-memory-sync": native_memory_write_runner.main,
     "session-memory-gc": session_memory_gc.main,
     "session-memory-stale-plan": session_memory_stale_plan.main,
+    "raw-archive-collect": raw_archive.main,
     "transcript-backfill": transcript_backfill.main,
     "transcript-memory-gc": transcript_memory_gc.main,
     "transcript-session-gc": transcript_session_gc.main,
