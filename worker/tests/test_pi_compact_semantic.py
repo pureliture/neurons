@@ -347,6 +347,27 @@ def test_extract_window_fails_public_safe_gate_without_leaking_text() -> None:
     assert "s3cr3t" not in str(exc.value)
 
 
+def test_prompt_describes_public_safe_output_and_keeps_exact_quote_verbatim() -> None:
+    source = "The raw transcript is unavailable"
+    window = _window(_record(4, source))
+    payload = _payload(quote=source, summary="Source conversation is unavailable")
+    result, client = _run(payload, window)
+    prompt = client.messages[0]
+    assert "Except for exact_quote, all output strings are public" in prompt
+    assert "Keep exact_quote verbatim" in prompt
+    assert result.entities[0].evidence[0].quote_sha256 == "sha256:" + hashlib.sha256(
+        source.encode()
+    ).hexdigest()
+    assert len(client.messages) == 1
+
+
+def test_unsafe_generated_fact_still_fails_closed() -> None:
+    payload = _payload()
+    payload["facts"][0]["fact_text"] = "The raw transcript is unavailable"
+    with pytest.raises(PiRpcError, match="pi rpc output failed public safety gate"):
+        _run(payload)
+
+
 def test_operation_id_is_stable_and_has_no_retry_counter() -> None:
     params = inspect.signature(extract_window).parameters
     assert "attempt" not in params and "attempt_seq" not in params

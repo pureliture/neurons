@@ -504,8 +504,13 @@ def _build_prompt(
         "Return one minified JSON object that matches the schema exactly. "
         "For every target_ordinal, decide whether it asserts a fact. If it does, emit a fact for it. "
         "Do not skip an assertion because the sentence is short, templated, or repetitive. "
-        "Use the explicit entity token in the turn as canonical_key/name/object_value when present. "
+        "Use the explicit entity token in the turn as canonical_key/name/object_value when present and public-safe. "
         "Cite an exact_quote substring from that ordinal's redacted_text. "
+        "Except for exact_quote, all output strings are public and must not contain private "
+        "filesystem paths, bearer credentials, secret assignments, or the phrase 'raw transcript'. "
+        "Use a meaningful public-safe description instead; do not invent or change facts. "
+        "If a fact cannot be represented safely without changing its meaning, preserve it rather than omit it. "
+        "Keep exact_quote verbatim even when it contains such text; it is used only for evidence. "
         "Context is reference only and is never evidence. Do not emit observed_at or timestamp_quality.\n"
         + json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     )

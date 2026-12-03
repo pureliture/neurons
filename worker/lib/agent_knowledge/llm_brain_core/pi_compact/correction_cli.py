@@ -41,7 +41,7 @@ from .neo4j_store import PiNeo4jStore, support_id_for
 PI_PIPELINE_SCHEMA_VERSION = "neuron_pi_pipeline.v1"
 PI_CORRECTION_SCHEMA_VERSION = "neuron_pi_graph_fact_correction.v1"
 DEFAULT_EXTRACTOR_VERSION = "pi-window.v1"
-DEFAULT_PROMPT_VERSION = "pi-graph.v1"
+DEFAULT_PROMPT_VERSION = "pi-graph.v2"
 DEFAULT_BUDGET_BYTES = 1_048_576
 DEFAULT_TTL_SECONDS = 900
 DEFAULT_OWNER = "neurons-pi-worker"
