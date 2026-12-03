@@ -1,6 +1,6 @@
 # Pi 시멘틱 그래프 계약
 
-상태: 목표 계약 및 검증 계획. 구현 후보는 [PR #507](https://github.com/pureliture/neurons/pull/507)의 `feat/pi-semantic-graph`, head `9da5c96ad60700416d5b120763e15c7a5cc53759`이다. 문서 브랜치 기준은 `origin/main`의 `2139121035d553489a27a02d8cecdd9e55903906`이며 구현 후보는 아직 merge되지 않았다. 이 문서의 목표는 운영 완료의 증거가 아니다.
+상태: 목표 계약 및 검증 계획. 구현 후보는 [PR #507](https://github.com/pureliture/neurons/pull/507)의 `feat/pi-semantic-graph`, head `5b351380600e19642b010d2d63f24887895b97e8`이다. 문서 브랜치 기준은 `origin/main`의 `2139121035d553489a27a02d8cecdd9e55903906`이며 구현 후보는 아직 merge되지 않았다. 최종 커밋은 package depth lint의 `PI_COMPACT_SUBPACKAGE_MODULES`에 `couchdb_backfill`, `couchdb_feed`, `timeline`을 추가한다. 이 문서의 목표는 운영 완료의 증거가 아니다.
 
 ## ADR: 목적과 경계
 
@@ -42,10 +42,10 @@ PR #507은 CouchDB feed/backfill, prompt/work/response timeline, PiSupport evide
 
 남은 차이는 다음과 같다.
 
-- session filter는 지원하지 않는다. 반환된 session provenance가 필터 지원을 뜻하지는 않는다. provider·시간 범위 등 목표 필터도 각각의 공개 계약과 동작 검증이 필요하다.
+- `brain.query`의 session filter는 지원하지 않는다. 반환된 session provenance가 필터 지원을 뜻하지는 않는다. provider·시간 범위 등 목표 필터도 각각의 공개 계약과 동작 검증이 필요하다.
 - `PiFact`에는 `role`, `action_kind`, `call_ref`, `outcome`이 노출되지 않는다. 현재 구분은 timeline 이벤트로 대체하며, timeline이 모든 호출과 결과의 정확한 연결이나 순서를 보장하지는 않는다.
 - 원천 chunk의 canonical role 구조가 없으면 `role_structure_missing`으로 제외한다. 역할을 추측하지 않는 안전한 동작이지만 정상 CouchDB 세션 전체를 조회한다는 목표에는 공백이다.
-- live CouchDB에서의 적재·조회, 실제 tool evidence 연결 및 시멘틱 품질은 미검증이다. 정적 코드와 fixture만으로 정상 세션 전체 커버리지를 주장하지 않는다.
+- live CouchDB/PG/Neo4j에서의 적재·조회, 실제 tool evidence 연결 및 시멘틱 품질은 미검증이다. 정적 코드와 fixture만으로 정상 세션 전체 커버리지를 주장하지 않는다.
 
 ## 운영 runbook
 
@@ -74,7 +74,8 @@ PR #507은 CouchDB feed/backfill, prompt/work/response timeline, PiSupport evide
 
 pilot의 합성 검증, 구현 branch 테스트, 실제 CouchDB readback 및 운영 적용은 서로 다른 증거다. 각각 revision, 환경, 실행 범위와 결과를 따로 기록한다. 아직 확인되지 않은 항목은 PASS로 승격하지 않는다.
 
-- 구현 PR #507의 head `9da5c96ad60700416d5b120763e15c7a5cc53759`: PR 보고에 따르면 Pi feed, timeline, resolver, adapter 및 관련 회귀의 focused tests 288개가 통과했다.
-- 별도 검증 보고: fixture 정성 질의 **15/15 PASS**. 이는 fixture 범위의 결과이며 live 데이터나 운영 적용의 PASS가 아니다. 이 문서 갱신에서 해당 검증을 재실행하지 않았다.
+- 구현 PR #507의 head `5b351380600e19642b010d2d63f24887895b97e8`: 보고된 PR Pi tests는 **152 passed**, graph/runtime tests는 **74 passed**다.
+- fixture 검증 보고: resolver lane **15/15 PASS**. `brain.query` lane은 **14/15 CONDITIONAL**, 나머지 `as_of` 사례는 **UNVERIFIED**다. 이는 fixture 범위의 결과이며 live 데이터나 운영 적용의 PASS가 아니다. 이 문서 갱신에서 해당 검증을 재실행하지 않았다.
+- CI: 해당 head의 [Tests run 47004129507](https://github.com/pureliture/neurons/actions/runs/47004129507)은 문서 갱신 시점에 진행 중이므로 결과는 미확정이다.
 - 기존 `origin/main` 기준 `pi-pilot --case all`: 합성 fake 환경의 모든 사례가 `ok`였다. 실제 CouchDB, 모델 또는 저장소의 end-to-end 증명은 아니다.
 - Live 검증: **미수행·미검증**. 구현 PR은 merge되지 않았으며 production backfill이나 live import의 성공을 주장하지 않는다.
