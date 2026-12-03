@@ -327,6 +327,65 @@ def test_backfill_projects_timeline_only_after_healthy_pipeline(monkeypatch) -> 
     assert report["scheduler"]["next_cursor"]
 
 
+def test_backfill_allows_timeline_with_partial_event_support(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {}, "gaps": ()},
+    )
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_SupportPg((1,)), store=store, client=object()
+    )
+
+    assert report["status"] == "ok"
+    assert store.staged == 1
+    assert store.promoted == 1
+
+
+def test_backfill_blocks_timeline_for_orphan_support(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {}, "gaps": ()},
+    )
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_SupportPg((3,)), store=store, client=object()
+    )
+
+    assert report["status"] == "failed"
+    assert "pi_timeline_support_orphan" in report["pi"]["gaps"]
+    assert store.staged == 0
+    assert store.promoted == 0
+
+
 def test_backfill_blocks_timeline_when_pg_support_missing(monkeypatch) -> None:
     selection = FeedSelection(
         candidates=(_candidate(),),
