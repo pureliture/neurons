@@ -20,6 +20,8 @@ from agent_knowledge.llm_brain_core.pi_compact.models import (
     EvidenceRef,
     SourceCursor,
     WindowLease,
+    stable_operation_id,
+    stable_pi_version_key,
 )
 from agent_knowledge.llm_brain_core.pi_compact.slicer import GENESIS_CURSOR_PREFIX_DIGEST
 from agent_knowledge.postgres_store.pgvector_store import (
@@ -47,6 +49,25 @@ EVIDENCE_FIELDS = {
 PREFIX_B = "sha256:" + "b" * 64
 PREFIX_D = "sha256:" + "d" * 64
 QUOTE_C = "sha256:" + "c" * 64
+
+
+def test_support_id_is_not_a_substitute_for_version_property_validation():
+    """Identity derivation ignores a claimed version property; readers must verify it."""
+    window = "sha256:" + "a" * 64
+    v1 = stable_pi_version_key("pi-window.v1", "pi-graph.v1")
+    v2 = stable_pi_version_key("pi-window.v1", "pi-graph.v2")
+    op1 = stable_operation_id(window, "pi-window.v1", "pi-graph.v1", "window")
+    op2 = stable_operation_id(window, "pi-window.v1", "pi-graph.v2", "window")
+    evidence = {
+        "source_ordinal": 1,
+        "redacted_utf8_start": 0,
+        "redacted_utf8_end": 3,
+        "quote_sha256": QUOTE_C,
+        "timestamp_quality": "missing",
+    }
+    support = pi_support_id(PROJECT, window, op1, "fact-a", {**evidence, "version_key": v1})
+    assert support != pi_support_id(PROJECT, window, op2, "fact-a", evidence)
+    assert support == pi_support_id(PROJECT, window, op1, "fact-a", {**evidence, "version_key": v2})
 
 
 @dataclass(frozen=True)
