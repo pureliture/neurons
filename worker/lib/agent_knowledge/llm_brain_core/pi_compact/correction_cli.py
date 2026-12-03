@@ -24,6 +24,7 @@ from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
 from . import contract, slicer
 from .extractor import PiRpcClient, PiRpcError, _PUBLIC_SAFE_FIELD_PATHS, extract_window
+from .report import safe_output_diagnostics
 from .models import (
     ExtractionWindow,
     GraphFactCandidate,
@@ -769,6 +770,10 @@ def run_pi_window_pipeline(
     except Exception as exc:
         report["status"] = "failed"
         report["reason_code"] = _safe_reason(exc)
+        if isinstance(exc, PiRpcError):
+            diagnostics = safe_output_diagnostics(getattr(exc, "output_diagnostics", None))
+            if diagnostics is not None:
+                report["output_diagnostics"] = diagnostics
         if (
             isinstance(exc, PiRpcError)
             and exc.reason_code == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value

@@ -6,6 +6,7 @@ import hashlib
 import io
 import inspect
 import json
+import queue
 from dataclasses import asdict
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -314,6 +315,24 @@ def test_extract_window_rejects_context_or_other_window_evidence() -> None:
     with pytest.raises(PiRpcError, match="outside the window"):
         _run(_payload(quote="Outside", ordinal=99))
 
+
+def test_invalid_output_diagnostics_do_not_retain_model_text() -> None:
+    class Client:
+        last_finish_reason = "length"
+
+        def prompt(self, message: str) -> str:
+            return "private synthetic output"
+
+    with pytest.raises(PiRpcError) as caught:
+        extract_window(_window(_record(4, "alpha beta")), client=Client(),
+                       extractor_version="v1", prompt_version="v1", operation_kind="initial")
+    diagnostics = caught.value.output_diagnostics
+    assert diagnostics["output_bytes"] == len(b"private synthetic output")
+    assert diagnostics["output_sha256"] == hashlib.sha256(b"private synthetic output").hexdigest()
+    assert diagnostics["finish_reason"] == "length"
+    assert diagnostics["elapsed_ms"] >= 0
+    assert "private synthetic output" not in repr(diagnostics)
+
 def test_extract_window_falls_back_on_ambiguous_quote() -> None:
     window = _window(_record(4, "alpha alpha beta"))
     result, _ = _run(window=window)
@@ -446,6 +465,17 @@ def test_rpc_client_sends_one_correlated_prompt_with_no_tools() -> None:
     }
 
 
+@pytest.mark.parametrize("reason, expected", [("length", "length"), ("private output", None)])
+def test_rpc_client_only_retains_known_finish_reasons(reason: str, expected: str | None) -> None:
+    records = _records()
+    records[2]["message"]["stopReason"] = reason
+    fake = _FakeProc(records)
+    client = PiRpcClient()
+    with patch("agent_knowledge.llm_brain_core.pi_compact.extractor.subprocess.Popen", return_value=fake):
+        client.prompt("synthetic prompt")
+    assert client.last_finish_reason == expected
+
+
 def test_rpc_client_fails_closed_on_failed_response() -> None:
     fake = _FakeProc(_records(success=False))
     with pytest.raises(PiRpcError, match="prompt command failed"):
@@ -466,7 +496,7 @@ def test_rpc_client_fails_closed_without_final_message_end() -> None:
     assert exc.value.reason_code == SafeReasonCode.PI_RPC_NO_FINAL_RESPONSE.value
 
 
-def test_rpc_client_extracts_text_from_mixed_message_update_blocks() -> None:
+def test_rpc_client_rejects_message_update_as_final_output() -> None:
     records = _records()
     records[2]["message"]["content"] = [
         {"type": "thinking", "thinking": "ignored-block"},
@@ -484,9 +514,54 @@ def test_rpc_client_extracts_text_from_mixed_message_update_blocks() -> None:
             },
         },
     )
-    text, _ = _prompt_with(_FakeProc(records))
-    assert text == '{"sessions":[]}'
-    assert "ignored-block" not in text
+    with pytest.raises(PiRpcError, match="no final assistant result") as exc:
+        _prompt_with(_FakeProc(records))
+    assert set(exc.value.output_diagnostics) == {"elapsed_ms"}
+
+
+def test_rpc_client_preserves_only_final_metadata_when_settle_aborts() -> None:
+    records = _records(aborted=True)
+    records[2]["message"]["stopReason"] = "length"
+    with pytest.raises(PiRpcError) as exc:
+        _prompt_with(_FakeProc(records))
+    info = exc.value.output_diagnostics
+    assert info["output_bytes"] == len(b'{"sessions":[]}')
+    assert info["output_sha256"] == hashlib.sha256(b'{"sessions":[]}').hexdigest()
+    assert info["finish_reason"] == "length"
+    assert "sessions" not in repr(info)
+
+
+def test_rpc_client_timeout_reports_elapsed_without_partial_text() -> None:
+    class EmptyQueue:
+        def put(self, value: object) -> None:
+            pass
+
+        def get(self, timeout: float) -> object:
+            raise queue.Empty
+
+    with patch("agent_knowledge.llm_brain_core.pi_compact.extractor.queue.SimpleQueue", return_value=EmptyQueue()):
+        with pytest.raises(PiRpcError, match="timed out") as exc:
+            _prompt_with(_FakeProc(_records()))
+    assert set(exc.value.output_diagnostics) == {"elapsed_ms"}
+
+
+def test_rpc_client_measures_utf8_final_and_discards_prior_final() -> None:
+    records = _records()
+    records[2]["message"]["content"] = [{"type": "text", "text": "한글"}]
+    records[2]["message"]["stopReason"] = "stop"
+    client = PiRpcClient()
+    with patch("agent_knowledge.llm_brain_core.pi_compact.extractor.subprocess.Popen", return_value=_FakeProc(records)):
+        assert client.prompt("synthetic") == "한글"
+    assert client.last_output_diagnostics["output_bytes"] == len("한글".encode("utf-8"))
+    assert client.last_output_diagnostics["output_sha256"] == hashlib.sha256("한글".encode("utf-8")).hexdigest()
+    assert client.last_output_diagnostics["finish_reason"] == "stop"
+
+    records.insert(-1, {"type": "message_end", "message": {"role": "assistant", "content": []}})
+    client = PiRpcClient()
+    with patch("agent_knowledge.llm_brain_core.pi_compact.extractor.subprocess.Popen", return_value=_FakeProc(records)):
+        with pytest.raises(PiRpcError, match="no final assistant result") as exc:
+            client.prompt("synthetic")
+    assert set(exc.value.output_diagnostics) == {"elapsed_ms"}
 
 
 def test_rpc_client_ignores_non_text_blocks_in_message_end() -> None:

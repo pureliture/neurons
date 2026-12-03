@@ -122,6 +122,22 @@ def test_public_safety_rules_are_aggregated_without_untrusted_values() -> None:
     assert "UNTRUSTED_VALUE" not in str(report)
 
 
+def test_output_diagnostics_reject_untrusted_fields_and_bad_fingerprints() -> None:
+    valid = {"output_bytes": 17, "output_sha256": "a" * 64, "elapsed_ms": 3,
+             "finish_reason": "length", "raw_output": "private synthetic output"}
+    sessions = [{"status": "failed", "output_diagnostics": valid},
+                {"status": "failed", "output_diagnostics": {**valid, "output_sha256": "secret"}}]
+    diagnostics = aggregate_pi_run_report(sessions).to_dict(**META)["pi"]["output_diagnostics"]
+    assert diagnostics == [{key: valid[key] for key in ("output_bytes", "output_sha256", "elapsed_ms", "finish_reason")}]
+    assert "private synthetic output" not in repr(diagnostics)
+
+
+def test_timeout_diagnostics_allow_elapsed_without_fabricated_output() -> None:
+    sessions = [{"status": "failed", "output_diagnostics": {"elapsed_ms": 10, "raw_output": "private synthetic output"}}]
+    diagnostics = aggregate_pi_run_report(sessions).to_dict(**META)["pi"]["output_diagnostics"]
+    assert diagnostics == [{"elapsed_ms": 10}]
+
+
 def test_all_ok_matches_legacy_report() -> None:
     sessions: list[dict[str, Any]] = [
         {

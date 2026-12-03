@@ -299,6 +299,8 @@ class PiRpcClient:
         self._timeout_seconds = max(1, int(timeout_seconds))
         self._passthrough_env_names = tuple(passthrough_env_names)
         self._next_request_id = 1
+        self.last_finish_reason: str | None = None
+        self.last_output_diagnostics: dict[str, Any] = {}
 
     @property
     def command(self) -> list[str]:
@@ -322,6 +324,19 @@ class PiRpcClient:
 
     def prompt(self, message: str) -> str:
         """Run exactly one prompt command; never retry inside this client."""
+        self.last_finish_reason = None
+        self.last_output_diagnostics = {}
+        started = time.monotonic()
+        try:
+            result = self._prompt(message)
+        except PiRpcError as exc:
+            self.last_output_diagnostics["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+            exc.output_diagnostics = dict(self.last_output_diagnostics)
+            raise
+        self.last_output_diagnostics["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+        return result
+
+    def _prompt(self, message: str) -> str:
         env = _child_env(self._passthrough_env_names)
         request_id = f"pi-extract-{self._next_request_id}"
         self._next_request_id += 1
@@ -388,9 +403,6 @@ class PiRpcClient:
                             event.get("delta"), str
                         ):
                             raise PiRpcError("pi rpc text delta was not text")
-                        event_text = _text_from_content_blocks(event.get("content"))
-                        if event_text is not None:
-                            final_text = event_text
                 elif kind == "response":
                     if record.get("id") != request_id or record.get("command") != "prompt":
                         continue
@@ -401,9 +413,23 @@ class PiRpcClient:
                         raise PiRpcError("pi rpc prompt was handled without a run")
                     response_ok = True
                 elif kind == "message_end":
+                    msg = record.get("message")
+                    if not isinstance(msg, Mapping) or msg.get("role") != "assistant":
+                        continue
+                    final_text = None
+                    self.last_finish_reason = None
+                    self.last_output_diagnostics.clear()
+                    reason = next((msg.get(k) for k in ("stopReason", "stop_reason", "finishReason", "finish_reason") if msg.get(k) is not None), None)
+                    if reason in ("stop", "length", "toolUse", "error", "aborted"):
+                        self.last_finish_reason = reason
+                        self.last_output_diagnostics["finish_reason"] = reason
                     text = _message_end_text(record)
                     if text is not None:
                         final_text = text
+                        encoded = text.encode("utf-8")
+                        self.last_output_diagnostics.update(
+                            output_bytes=len(encoded), output_sha256=hashlib.sha256(encoded).hexdigest()
+                        )
                 elif kind == "agent_settled":
                     if record.get("aborted") is not False:
                         raise PiRpcError("pi rpc agent settled aborted")
@@ -678,7 +704,7 @@ def _source_time(refs: Sequence[EvidenceRef]) -> tuple[str | None, str]:
     return first.observed_at, str(first.timestamp_quality)
 
 
-def extract_window(
+def _extract_window_impl(
     window: ExtractionWindow,
     *,
     client: PiPromptClient,
@@ -781,3 +807,36 @@ def extract_window(
         entities=tuple(entities),
         facts=tuple(facts),
     )
+
+
+def extract_window(
+    window: ExtractionWindow, *, client: PiPromptClient, extractor_version: str,
+    prompt_version: str, operation_kind: str, correction_id: str | None = None,
+) -> ExtractionResult:
+    """Attach bounded, content-free diagnostics to failed model responses."""
+    started = time.monotonic()
+    diagnostics: dict[str, Any] = {}
+
+    class _MeasuredClient:
+        def prompt(self, message: str) -> str:
+            text = client.prompt(message)
+            encoded = text.encode("utf-8")
+            diagnostics.update(output_bytes=len(encoded), output_sha256=hashlib.sha256(encoded).hexdigest())
+            reason = getattr(client, "last_finish_reason", None)
+            if reason in ("stop", "length", "toolUse", "error", "aborted"):
+                diagnostics["finish_reason"] = reason
+            return text
+
+    try:
+        return _extract_window_impl(
+            window, client=_MeasuredClient(), extractor_version=extractor_version,
+            prompt_version=prompt_version, operation_kind=operation_kind,
+            correction_id=correction_id,
+        )
+    except PiRpcError as exc:
+        existing = getattr(exc, "output_diagnostics", {})
+        if isinstance(existing, dict):
+            diagnostics.update(existing)
+        diagnostics["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+        exc.output_diagnostics = diagnostics
+        raise
