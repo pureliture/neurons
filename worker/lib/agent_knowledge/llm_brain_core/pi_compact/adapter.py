@@ -33,10 +33,12 @@ class PiNeo4jGraphMemoryAdapter:
         pg: Any,
         *,
         default_project: str = "",
+        version_key: str = "",
     ) -> None:
         self._store = store
         self._pg = pg
         self._default_project = str(default_project or "")
+        self._version_key = str(version_key or "")
 
     def _project(self, brain_id: str) -> str:
         return require_non_empty(
@@ -203,6 +205,7 @@ class PiNeo4jGraphMemoryAdapter:
             "as_of": as_of,
             "include_historical": include_historical,
             "limit": bounded,
+            "version_key": self._version_key,
         }
         event_kwargs: dict[str, Any] = {"limit": bounded}
         if session_id_hash:
@@ -262,6 +265,7 @@ class PiNeo4jGraphMemoryAdapter:
                 as_of=as_of,
                 include_historical=include_historical,
                 limit=max(1, min(len(wanted), 50)),
+                version_key=self._version_key,
             ):
                 if candidate.fact_id != fact_id or candidate.fact_id in seen:
                     continue

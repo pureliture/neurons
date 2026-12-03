@@ -37,6 +37,7 @@ from .models import (
     EvidenceRef,
     GraphFactCandidate as CanonicalGraphFactCandidate,
     stable_operation_id,
+    stable_pi_version_key,
 )
 from .timeline import PiEventCandidate, SessionTimeline, TimelineEvent
 
@@ -200,7 +201,7 @@ def _source_time(value: str, quality: str) -> datetime | None:
 
 _OP_STATE = """
 MATCH (o:PiOperation {project:$project, window_id:$window_id, operation_id:$operation_id})
-RETURN o.status AS status, o.lease_epoch AS lease_epoch
+RETURN o.status AS status, o.lease_epoch AS lease_epoch, o.version_key AS version_key
 """
 
 _STAGE_OPERATION = """
@@ -208,20 +209,22 @@ MERGE (o:PiOperation {project:$project, operation_id:$operation_id})
 SET o.window_id=$window_id, o.lease_epoch=$lease_epoch,
     o.session_id_hash=$session_id_hash, o.status='STAGED',
     o.extractor_version=$extractor_version, o.prompt_version=$prompt_version,
+    o.version_key=$version_key,
     o.operation_kind=$operation_kind, o.source_hash=$source_hash,
     o.source_locator_hash=$source_locator_hash, o.provider=$provider
 """
 
 _STAGE_ENTITIES = """
 UNWIND $entities AS row
-MERGE (e:PiEntity {project:$project, canonical_key:row.canonical_key})
+MERGE (e:PiEntity {project:$project, version_key:$version_key, canonical_key:row.canonical_key})
 SET e.name=row.name, e.entity_type=row.entity_type, e.summary=row.summary,
-    e.window_id=$window_id, e.operation_id=$operation_id
+    e.window_id=$window_id, e.operation_id=$operation_id,
+    e.version_key=$version_key
 """
 
 _STAGE_FACTS = """
 UNWIND $facts AS row
-MERGE (f:PiFact {project:$project, fact_id:row.fact_id})
+MERGE (f:PiFact {project:$project, version_key:$version_key, fact_id:row.fact_id})
 SET f.slot_key=row.slot_key, f.subject_key=row.subject_key,
     f.predicate=row.predicate, f.object_value=row.object_value,
     f.object_key=row.object_key, f.object_entity_key=row.object_entity_key,
@@ -230,13 +233,22 @@ SET f.slot_key=row.slot_key, f.subject_key=row.subject_key,
     f.prior_value_hint=row.prior_value_hint,
     f.asserted_at=row.asserted_at, f.timestamp_quality=row.timestamp_quality,
     f.window_id=$window_id, f.operation_id=$operation_id,
+    f.version_key=$version_key,
     f.status='STAGED', f.currentness='staged', f.conflict=false
+"""
+
+_CHECK_SUPPORT_VERSIONS = """
+UNWIND $support_ids AS sid
+MATCH (s:PiSupport {project:$project, support_id:sid})
+WHERE s.version_key IS NULL OR s.version_key <> $version_key
+RETURN count(s) AS conflicts
 """
 
 _STAGE_FACT_SUPPORTS = """
 UNWIND $fact_supports AS row
 MERGE (s:PiSupport {project:$project, support_id:row.support_id})
 SET s.window_id=row.window_id, s.operation_id=$operation_id,
+    s.version_key=$version_key,
     s.fact_id=row.fact_id, s.entity_key='', s.lease_epoch=$lease_epoch,
     s.session_id_hash=$session_id_hash,
     s.source_ordinal=row.source_ordinal,
@@ -246,7 +258,7 @@ SET s.window_id=row.window_id, s.operation_id=$operation_id,
     s.timestamp_quality=row.timestamp_quality, s.active=true, s.disputed=false,
     s.deactivated_by=''
 WITH s, row
-MATCH (f:PiFact {project:$project, fact_id:row.fact_id})
+MATCH (f:PiFact {project:$project, version_key:$version_key, fact_id:row.fact_id})
 MERGE (s)-[:SUPPORTS]->(f)
 """
 
@@ -254,6 +266,7 @@ _STAGE_ENTITY_SUPPORTS = """
 UNWIND $entity_supports AS row
 MERGE (s:PiSupport {project:$project, support_id:row.support_id})
 SET s.window_id=row.window_id, s.operation_id=$operation_id,
+    s.version_key=$version_key,
     s.fact_id='', s.entity_key=row.entity_key, s.lease_epoch=$lease_epoch,
     s.session_id_hash=$session_id_hash,
     s.source_ordinal=row.source_ordinal,
@@ -263,17 +276,17 @@ SET s.window_id=row.window_id, s.operation_id=$operation_id,
     s.timestamp_quality=row.timestamp_quality, s.active=true, s.disputed=false,
     s.deactivated_by=''
 WITH s, row
-MATCH (e:PiEntity {project:$project, canonical_key:row.entity_key})
+MATCH (e:PiEntity {project:$project, version_key:$version_key, canonical_key:row.entity_key})
 MERGE (s)-[:EVIDENCES]->(e)
 """
 
 _STAGED_FACTS = """
-MATCH (f:PiFact {project:$project, operation_id:$operation_id})
+MATCH (f:PiFact {project:$project, version_key:$version_key, operation_id:$operation_id})
 RETURN f AS fact
 """
 
 _CURRENT_FACTS = """
-MATCH (c:PiFact {project:$project, slot_key:$slot_key, currentness:'current'})
+MATCH (c:PiFact {project:$project, version_key:$version_key, slot_key:$slot_key, currentness:'current'})
 WHERE c.fact_id <> $fact_id
 RETURN c.fact_id AS fact_id, c.asserted_at AS asserted_at,
        c.timestamp_quality AS timestamp_quality, c.object_key AS object_key,
@@ -281,42 +294,45 @@ RETURN c.fact_id AS fact_id, c.asserted_at AS asserted_at,
 """
 
 _SET_FACT = """
-MATCH (f:PiFact {project:$project, fact_id:$fact_id})
+MATCH (f:PiFact {project:$project, version_key:$version_key, fact_id:$fact_id})
 SET f.currentness=$currentness, f.conflict=$conflict,
     f.supersedes=$supersedes, f.superseded_by=$superseded_by
 """
 
 _SET_PRIOR_HISTORY = """
-MATCH (c:PiFact {project:$project, fact_id:$fact_id})
+MATCH (c:PiFact {project:$project, version_key:$version_key, fact_id:$fact_id})
 SET c.currentness='history', c.superseded_by=$new_fact_id, c.conflict=false
 """
 
 _SET_PRIOR_CONFLICT = """
-MATCH (c:PiFact {project:$project, fact_id:$fact_id})
+MATCH (c:PiFact {project:$project, version_key:$version_key, fact_id:$fact_id})
 SET c.conflict=true
 """
 
 _DEACTIVATE_SUPERSEDED = """
 UNWIND $window_ids AS wid
-MATCH (s:PiSupport {project:$project, window_id:wid})
+MATCH (s:PiSupport {project:$project, version_key:$version_key, window_id:wid})
 SET s.active=false, s.superseded=true
 """
 
 _SET_OP_PROMOTED = """
-MATCH (o:PiOperation {project:$project, window_id:$window_id, operation_id:$operation_id})
+MATCH (o:PiOperation {project:$project, version_key:$version_key, window_id:$window_id, operation_id:$operation_id})
 SET o.status='PROMOTED'
 """
 
 _QUERY_CANDIDATES = """
 MATCH (o:PiOperation {project:$project, status:'PROMOTED'})
-WHERE $session_filter = '' OR o.session_id_hash = $session_filter
+WHERE ($session_filter = '' OR o.session_id_hash = $session_filter)
+  AND ($version_key = '' OR o.version_key = $version_key)
 MATCH (f:PiFact {project:$project, operation_id:o.operation_id})
 WHERE ($include_historical OR f.currentness IN ['current','conflict'])
   AND ($as_of IS NULL OR (f.asserted_at <> '' AND f.asserted_at <= $as_of))
   AND ($terms_empty OR any(term IN $terms WHERE f.search_text CONTAINS term))
+  AND ($version_key = '' OR f.version_key = $version_key)
 WITH f, o
 OPTIONAL MATCH (s:PiSupport {project:$project, fact_id:f.fact_id, active:true, disputed:false})
   -[:SUPPORTS]->(f)
+WHERE $version_key = '' OR s.version_key = $version_key
 WITH f, o, collect(s) AS raw_supports
 RETURN f AS fact, o.window_id AS window_id, o.lease_epoch AS lease_epoch,
        o.session_id_hash AS session_id_hash, o.provider AS provider,
@@ -538,6 +554,13 @@ class PiNeo4jStore:
             str(_field(window, "session_id_hash") or _field(lease, "session_id_hash") or ""),
             "session_id_hash",
         )
+        extractor_version = require_non_empty(
+            str(_field(result, "extractor_version") or ""), "extractor_version"
+        )
+        prompt_version = require_non_empty(
+            str(_field(result, "prompt_version") or ""), "prompt_version"
+        )
+        version_key = stable_pi_version_key(extractor_version, prompt_version)
 
         result_entities = tuple(_field(result, "entities", ()) or ())
         entities: list[dict[str, Any]] = []
@@ -618,6 +641,7 @@ class PiNeo4jStore:
             "project": project,
             "window_id": window_id,
             "operation_id": operation_id,
+            "version_key": version_key,
             "entities": entities,
             "facts": fact_payloads,
             "fact_supports": fact_supports,
@@ -632,13 +656,14 @@ class PiNeo4jStore:
             "project": project,
             "window_id": window_id,
             "operation_id": operation_id,
+            "version_key": version_key,
             "lease_epoch": lease_epoch,
             "session_id_hash": session_id_hash,
             "provider": str(_field(window, "provider") or ""),
             "source_hash": str(_field(window, "observed_source_revision") or ""),
             "source_locator_hash": str(_field(window, "source_locator_hash") or ""),
-            "extractor_version": str(_field(result, "extractor_version") or ""),
-            "prompt_version": str(_field(result, "prompt_version") or ""),
+            "extractor_version": extractor_version,
+            "prompt_version": prompt_version,
             "operation_kind": str(_field(result, "operation_kind") or ""),
             "entities": entities,
             "facts": fact_payloads,
@@ -704,6 +729,18 @@ class PiNeo4jStore:
 
     @staticmethod
     def _stage_tx(tx: Any, payload: dict[str, Any]) -> None:
+        support_ids = [
+            str(row.get("support_id") or "")
+            for row in (*payload.get("fact_supports", ()), *payload.get("entity_supports", ()))
+            if row.get("support_id")
+        ]
+        if support_ids:
+            conflict = tx.run(
+                _CHECK_SUPPORT_VERSIONS,
+                {**payload, "support_ids": support_ids},
+            ).single()
+            if conflict is not None and int(conflict.get("conflicts") or 0) > 0:
+                raise PiStoreError("pi support version conflict")
         tx.run(_STAGE_OPERATION, payload)
         if payload["entities"]:
             tx.run(_STAGE_ENTITIES, payload)
@@ -770,8 +807,12 @@ class PiNeo4jStore:
             raise PiOperationStateError("pi operation is not staged")
         if stored_epoch != payload["lease_epoch"]:
             raise PiStaleEpochError("pi operation epoch mismatch")
+        version_key = str(_field(state, "version_key") or "")
+        if not version_key:
+            raise PiOperationStateError("pi operation has no version key")
+        scoped = {**payload, "version_key": version_key}
 
-        staged = [row for row in tx.run(_STAGED_FACTS, payload)]
+        staged = [row for row in tx.run(_STAGED_FACTS, scoped)]
         for row in staged:
             fact_node = _field(row, "fact", row)
             if not isinstance(fact_node, Mapping):
@@ -784,7 +825,12 @@ class PiNeo4jStore:
                 dict(item)
                 for item in tx.run(
                     _CURRENT_FACTS,
-                    {"project": payload["project"], "slot_key": _field(fact, "slot_key") or "", "fact_id": fact_id},
+                    {
+                        "project": payload["project"],
+                        "version_key": version_key,
+                        "slot_key": _field(fact, "slot_key") or "",
+                        "fact_id": fact_id,
+                    },
                 )
             ]
             currentness, conflict, supersedes, superseded_by = (
@@ -794,6 +840,7 @@ class PiNeo4jStore:
                 _SET_FACT,
                 {
                     "project": payload["project"],
+                    "version_key": version_key,
                     "fact_id": fact_id,
                     "currentness": currentness,
                     "conflict": conflict,
@@ -806,6 +853,7 @@ class PiNeo4jStore:
                     _SET_PRIOR_HISTORY,
                     {
                         "project": payload["project"],
+                        "version_key": version_key,
                         "fact_id": supersedes,
                         "new_fact_id": fact_id,
                     },
@@ -813,17 +861,22 @@ class PiNeo4jStore:
             elif currentness == "conflict" and supersedes:
                 tx.run(
                     _SET_PRIOR_CONFLICT,
-                    {"project": payload["project"], "fact_id": supersedes},
+                    {
+                        "project": payload["project"],
+                        "version_key": version_key,
+                        "fact_id": supersedes,
+                    },
                 )
         if payload["superseded_window_ids"]:
             tx.run(
                 _DEACTIVATE_SUPERSEDED,
                 {
                     "project": payload["project"],
+                    "version_key": version_key,
                     "window_ids": list(payload["superseded_window_ids"]),
                 },
             )
-        tx.run(_SET_OP_PROMOTED, payload)
+        tx.run(_SET_OP_PROMOTED, scoped)
 
     def promote_operation(
         self,
@@ -911,6 +964,7 @@ class PiNeo4jStore:
         include_historical: bool = False,
         limit: int = 50,
         session_id_hash: str = "",
+        version_key: str = "",
     ) -> list[GraphFactCandidate]:
         terms = [
             public_safe_text(term, max_chars=120)
@@ -927,6 +981,7 @@ class PiNeo4jStore:
             "include_historical": bool(include_historical),
             "limit": max(1, min(_as_int(limit, "limit"), 100)),
             "session_filter": str(session_id_hash or ""),
+            "version_key": str(version_key or ""),
         }
         with self._session() as session:
             return session.execute_read(self._query_tx, payload)

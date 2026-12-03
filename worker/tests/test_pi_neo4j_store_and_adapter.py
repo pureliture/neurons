@@ -24,6 +24,7 @@ from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
     operation_id_for,
     support_id_for,
 )
+from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
 from agent_knowledge.postgres_store.pgvector_store import pi_support_id
 
 _PROJECT = "neurons"
@@ -35,6 +36,7 @@ _SUPPORT = "sha256:" + "1" * 64
 _LEASE_EPOCH = 7
 _AT_09 = "2026-11-28T09:00:00+00:00"
 _AT_10 = "2026-11-28T10:00:00+00:00"
+_VERSION_KEY = stable_pi_version_key("pi-1", "prompt-1")
 
 
 class _Result:
@@ -104,7 +106,11 @@ class _FakeDriver:
         if "RETURN f AS fact, o.window_id" in cypher:
             return self.candidates
         if "RETURN o.status AS status" in cypher:
-            return [{"status": self.op_status, "lease_epoch": self.op_epoch}]
+            return [{
+                "status": self.op_status,
+                "lease_epoch": self.op_epoch,
+                "version_key": _VERSION_KEY,
+            }]
         if "RETURN f AS fact" in cypher:
             return self.staged
         if "c.timestamp_quality AS timestamp_quality" in cypher:
@@ -244,6 +250,24 @@ def test_stage_writes_only_derived_properties_via_execute_write() -> None:
             assert name in params, f"missing Cypher parameter {name}"
 
 
+def test_stage_uses_version_scoped_fact_entity_and_support_identity() -> None:
+    driver = _FakeDriver()
+    store = PiNeo4jStore(driver=driver)
+    store.stage_operation(_lease(), _window(), _result(_fact(evidence=(_evidence(),))))
+
+    fact_queries = [c for c, _ in driver.calls if "MERGE (f:PiFact" in c]
+    entity_queries = [c for c, _ in driver.calls if "MERGE (e:PiEntity" in c]
+    support_queries = [c for c, _ in driver.calls if "MERGE (s)-[:SUPPORTS]->(f)" in c]
+    assert fact_queries and "version_key:$version_key" in fact_queries[0]
+    assert entity_queries and "version_key:$version_key" in entity_queries[0]
+    assert support_queries and "version_key:$version_key" in support_queries[0]
+    assert all(
+        params.get("version_key") == _VERSION_KEY
+        for cypher, params in driver.calls
+        if "$version_key" in cypher
+    )
+
+
 def test_stale_epoch_promotion_writes_nothing() -> None:
     driver = _FakeDriver(op_epoch=_LEASE_EPOCH + 1)
     store = PiNeo4jStore(driver=driver)
@@ -314,6 +338,27 @@ def test_query_only_reads_promoted_facts_with_final_evidence_shape() -> None:
         "support_id", "source_ordinal", "redacted_utf8_start", "redacted_utf8_end",
         "quote_sha256", "observed_at", "timestamp_quality",
     }
+
+
+def test_query_and_adapter_can_scope_to_version_key() -> None:
+    driver = _FakeDriver()
+    store = PiNeo4jStore(driver=driver)
+    store.query_fact_candidates(_PROJECT, "decision", version_key=_VERSION_KEY)
+    query_calls = [
+        params for cypher, params in driver.calls
+        if "RETURN f AS fact, o.window_id" in cypher
+    ]
+    assert query_calls and query_calls[0]["version_key"] == _VERSION_KEY
+
+    adapter = PiNeo4jGraphMemoryAdapter(
+        store, _VerifyPg(set()), default_project=_PROJECT, version_key=_VERSION_KEY
+    )
+    adapter.search_context(brain_id=_PROJECT, query="decision")
+    assert any(
+        params.get("version_key") == _VERSION_KEY
+        for cypher, params in driver.calls
+        if "RETURN f AS fact, o.window_id" in cypher
+    )
 
 
 class _VerifyPg:
