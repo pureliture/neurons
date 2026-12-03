@@ -543,3 +543,7 @@ def test_pi_rpc_error_reason_codes_are_stage_specific() -> None:
     assert _safe_reason(PiRpcError("pi rpc evidence ordinal is invalid")) == (
         SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value
     )
+    assert PiRpcError("pi rpc produced a tool call").reason_code == SafeReasonCode.PI_RPC_PROTOCOL.value
+    assert PiRpcError("pi rpc environment name is not allowed").reason_code == (
+        SafeReasonCode.PI_RPC_PRECONDITION_FAILED.value
+    )

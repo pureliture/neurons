@@ -287,6 +287,7 @@ class SafeReasonCode(StrEnum):
     UNAVAILABLE = "unavailable"
     FAILED = "failed"
     PI_RPC_PROCESS = "pi_rpc_process"
+    PI_RPC_PROTOCOL = "pi_rpc_protocol"
     PI_RPC_TIMEOUT = "pi_rpc_timeout"
     PI_RPC_STREAM_CLOSED = "pi_rpc_stream_closed"
     PI_RPC_DECLINED = "pi_rpc_declined"

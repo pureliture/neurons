@@ -148,6 +148,9 @@ _PI_RPC_REASON_RULES: tuple[tuple[str, str], ...] = (
     ("aborted", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
     ("could not start", SafeReasonCode.PI_RPC_PROCESS.value),
     ("no stdin/stdout", SafeReasonCode.PI_RPC_PROCESS.value),
+    ("tool call", SafeReasonCode.PI_RPC_PROTOCOL.value),
+    ("text delta", SafeReasonCode.PI_RPC_PROTOCOL.value),
+    ("environment name", SafeReasonCode.PI_RPC_PRECONDITION_FAILED.value),
     ("evidence", SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value),
     ("window", SafeReasonCode.PI_RPC_PRECONDITION_FAILED.value),
     ("json", SafeReasonCode.PI_RPC_INVALID_JSON.value),
@@ -159,7 +162,9 @@ def _pi_rpc_reason(message: str) -> str:
     for needle, reason in _PI_RPC_REASON_RULES:
         if needle in lowered:
             return reason
-    return SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+    if lowered.startswith("pi rpc output $"):
+        return SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+    return SafeReasonCode.FAILED.value
 
 
 class PiRpcError(RuntimeError):
