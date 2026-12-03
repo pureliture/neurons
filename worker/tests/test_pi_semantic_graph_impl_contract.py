@@ -405,3 +405,20 @@ def test_timeline_orders_and_links_work_without_fabricated_timestamps(monkeypatc
     assert ordinals.index(1) < ordinals.index(2) < ordinals.index(3)
     assert ordinals[-1] == 7, "untimed work must not be given a fabricated timestamp"
     assert len([event for event in session_timeline.events if event.role == "work"]) == 2
+
+
+def test_tool_evidence_repair_dry_run_reports_missing_target(tmp_path):
+    from agent_knowledge.couchdb_source.migration_cli import run_tool_evidence
+    from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
+
+    target = "sha256:001d3a1df61c8d05582d993034476e755ba5e17793595ca2db3c84849fc8c523"
+    report = run_tool_evidence(
+        store=InMemoryCouchDBSourceStore(),
+        roots={"codex": tmp_path},
+        providers=["codex"],
+        session_id_hashes=[target],
+    )
+    assert report["requested_sessions"] == 1
+    assert report["missing_sessions"] == [target]
+    assert report["bundles"] == 0
+    assert report["errors"] == 0
