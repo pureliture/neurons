@@ -76,6 +76,6 @@ pilot의 합성 검증, 구현 branch 테스트, 실제 CouchDB readback 및 운
 
 - 구현 PR #507의 head `5b351380600e19642b010d2d63f24887895b97e8`: 보고된 PR Pi tests는 **152 passed**, graph/runtime tests는 **74 passed**다.
 - fixture 검증 보고: resolver lane **15/15 PASS**. `brain.query` lane은 **14/15 CONDITIONAL**, 나머지 `as_of` 사례는 **UNVERIFIED**다. 이는 fixture 범위의 결과이며 live 데이터나 운영 적용의 PASS가 아니다. 이 문서 갱신에서 해당 검증을 재실행하지 않았다.
-- CI: 해당 head의 [Tests run 47004129507](https://github.com/pureliture/neurons/actions/runs/47004129507)은 문서 갱신 시점에 진행 중이므로 결과는 미확정이다.
+- CI: 해당 head의 [Tests run 47004129507](https://github.com/pureliture/neurons/actions/runs/47004129507)은 `worker pytest`를 포함한 모든 job이 PASS했다. PR #507의 mergeState는 확인 시점에 `CLEAN`이다. CI 환경의 성공은 실제 운영 CouchDB/PG/Neo4j 경로의 검증을 뜻하지 않는다.
 - 기존 `origin/main` 기준 `pi-pilot --case all`: 합성 fake 환경의 모든 사례가 `ok`였다. 실제 CouchDB, 모델 또는 저장소의 end-to-end 증명은 아니다.
 - Live 검증: **미수행·미검증**. 구현 PR은 merge되지 않았으며 production backfill이나 live import의 성공을 주장하지 않는다.
