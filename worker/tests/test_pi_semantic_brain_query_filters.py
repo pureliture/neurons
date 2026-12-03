@@ -97,18 +97,32 @@ def test_brain_query_session_filter_limits_timeline_lane():
     assert all(event.get("project") == "neurons" for event in events)
 
 
-def test_brain_query_rejects_invalid_session_hash():
-    dataset = load_query_set(DEFAULT_QUERY_SET)
-    graph = FixtureGraph(build_episodes(dataset), dataset)
+def test_brain_query_schema_exposes_session_filter():
+    from agent_knowledge.mcp_tools import BRAIN_QUERY_TOOL_NAME, list_admin_tools
 
-    with _service(graph) as service:
-        with pytest.raises(ValueError):
-            service.brain_query(
-                brain_id="/project/neurons",
-                query="lease",
-                limit=20,
-                session_id_hash="not-a-sha256-hash",
-            )
+    tools = {tool["name"]: tool for tool in list_admin_tools()}
+    schema = tools[BRAIN_QUERY_TOOL_NAME]["inputSchema"]["properties"]
+    assert schema["session_id_hash"]["pattern"] == r"^(sha256:[0-9a-f]{64})$"
+
+
+def test_brain_query_dispatch_rejects_invalid_session_hash():
+    from agent_knowledge.mcp_jsonrpc import _dispatch_brain_query_tool
+    from agent_knowledge.mcp_tools import BRAIN_QUERY_TOOL_NAME
+
+    class _Service:
+        def brain_query(self, **kwargs):
+            raise AssertionError("invalid hash must be rejected before service dispatch")
+
+    with pytest.raises(ValueError):
+        _dispatch_brain_query_tool(
+            BRAIN_QUERY_TOOL_NAME,
+            {
+                "brain_id": "/project/neurons",
+                "query": "lease",
+                "session_id_hash": "not-a-sha256-hash",
+            },
+            _Service(),
+        )
 
 
 def test_brain_query_excludes_fact_without_session_provenance():
