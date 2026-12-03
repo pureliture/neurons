@@ -214,6 +214,32 @@ def test_committed_cursor_emits_only_new_source_records() -> None:
     assert drained.next_cursor == result.next_cursor
 
 
+def test_v2_ordinal_start_treats_legacy_genesis_cursor_as_start() -> None:
+    records, attestation = _stream([(1, "A"), (2, "B")], start=1)
+    _index_offsets(records)
+
+    normalized = _slice(
+        records,
+        attestation,
+        cursor=SourceCursor(0, 0, GENESIS_CURSOR_PREFIX_DIGEST),
+    )
+    none_cursor = _slice(records, attestation)
+    start_cursor = _slice(
+        records,
+        attestation,
+        cursor=SourceCursor(
+            attestation.scanned_ordinal_start, 0, GENESIS_CURSOR_PREFIX_DIGEST
+        ),
+    )
+
+    assert attestation.scanned_ordinal_start == 1
+    assert not normalized.gaps
+    assert len(normalized.windows) == 1
+    assert [span.source_ordinal for span in normalized.windows[0].target_spans] == [1, 2]
+    assert normalized.windows[0].window_id == none_cursor.windows[0].window_id
+    assert normalized.windows[0].window_id == start_cursor.windows[0].window_id
+
+
 def test_compaction_ranges_are_grouped_when_under_budget() -> None:
     specs = [
         (0, "A"),
