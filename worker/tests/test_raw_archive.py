@@ -147,6 +147,12 @@ def test_s3_put_uses_conditional_header_and_sigv4(fake_s3) -> None:
     assert call["body"] == b"hello"
 
 
+def test_s3_ensure_bucket_tolerates_existing(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"PUT": 409}
+    _client(server).ensure_bucket()  # 예외가 나지 않아야 한다
+
+
 def test_s3_precondition_failure_means_already_present(fake_s3) -> None:
     server, handler = fake_s3
     handler.canned = {"PUT": 412}

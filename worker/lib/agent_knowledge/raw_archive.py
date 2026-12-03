@@ -713,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
         required["RAW_ARCHIVE_S3_ACCESS_KEY"],
         required["RAW_ARCHIVE_S3_SECRET_KEY"],
     )
+    objects.ensure_bucket()
     store = ArchiveStore(args.dsn, schema=args.schema)
     store.ensure_schema()
     outcome = collect(
