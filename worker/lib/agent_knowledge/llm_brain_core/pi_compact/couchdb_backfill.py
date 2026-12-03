@@ -116,6 +116,7 @@ def run_couchdb_pi_backfill(
     cursor: str = "",
     excluded_session_hashes: Sequence[str] = (),
     allowlist_session_hashes: Sequence[str] = (),
+    require_tool_evidence: bool = False,
     run_id: str = "",
     dry_run_select: bool = False,
     owner: str = DEFAULT_OWNER,
@@ -134,6 +135,7 @@ def run_couchdb_pi_backfill(
         cursor=cursor,
         excluded_session_hashes=excluded_session_hashes,
         allowlist_session_hashes=allowlist_session_hashes,
+        require_tool_evidence=require_tool_evidence,
     )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
     sessions: list[dict[str, Any]] = []
@@ -200,6 +202,18 @@ def run_couchdb_pi_backfill(
             "selection": {
                 "scanned_sessions": selection.scanned_sessions,
                 "eligible_sessions": len(selection.candidates),
+                "sessions": [
+                    {
+                        "session_ref": _safe_session_ref(candidate.session_id_hash),
+                        "project": candidate.project,
+                        "provider": candidate.provider,
+                        "user_turns": sum(1 for turn in candidate.turns if turn.role == "user"),
+                        "assistant_turns": sum(1 for turn in candidate.turns if turn.role == "assistant"),
+                        "tool_evidence_bundles": len(candidate.tool_evidence_bundles),
+                        "tool_evidence_state": candidate.tool_evidence_state,
+                    }
+                    for candidate in selection.candidates
+                ],
                 "excluded_sessions": len(selection.exclusions),
                 "exclusion_reasons": dict(sorted(exclusions.items())),
                 "truncated": selection.truncated,

@@ -355,10 +355,25 @@ def test_assistant_only_session_is_not_eligible() -> None:
     ]
 
 
-def test_session_without_tool_evidence_is_reported_separately() -> None:
+def test_session_without_tool_evidence_is_selected_with_work_unavailable() -> None:
     store, _ = _store_with_session(include_tool_evidence=False)
 
     selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    assert candidate.tool_evidence_state == "missing"
+    timeline = build_session_timeline(candidate, build_source_snapshot(candidate))
+    assert {event.role for event in timeline.events} == {"prompt", "response"}
+    assert "work_unavailable" in timeline.gaps
+
+
+def test_strict_tool_evidence_requirement_excludes_missing_bundles() -> None:
+    store, _ = _store_with_session(include_tool_evidence=False)
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=True
+    )
 
     assert selection.candidates == ()
     assert [item.reason_code for item in selection.exclusions] == [
@@ -453,6 +468,7 @@ def test_live_shape_split_parts_merge_and_keep_four_user_two_assistant() -> None
     assert roles.count("assistant") == 2
     assert candidate.turns[0].redacted_text == "u1u1 continuedu1 final"
     assert len(candidate.tool_evidence_bundles) == 9
+    assert candidate.tool_evidence_state == "available"
 
 
 def test_placeholder_tool_evidence_without_body_is_unusable() -> None:

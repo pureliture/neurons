@@ -129,6 +129,7 @@ class CouchSessionCandidate:
     observed_at_end: str
     turns: tuple[ParsedTurn, ...]
     tool_evidence_bundles: tuple[Mapping[str, Any], ...] = ()
+    tool_evidence_state: str = "available"
 
     @property
     def ordinal_start(self) -> int:
@@ -417,7 +418,7 @@ def iter_eligible_session_candidates(
     cursor: str | FeedCursor = "",
     excluded_session_hashes: Iterable[str] = (),
     allowlist_session_hashes: Iterable[str] = (),
-    require_tool_evidence: bool = True,
+    require_tool_evidence: bool = False,
 ) -> FeedSelection:
     """Select CouchDB sessions in deterministic ``(project, hash)`` order."""
 
@@ -533,13 +534,19 @@ def iter_eligible_session_candidates(
         bundles = _parse_tool_evidence_bundles(
             getattr(resolved, "tool_evidence_bundles", ())
         )
-        if require_tool_evidence:
-            if not bundles:
-                exclude(EXCLUSION_TOOL_EVIDENCE_MISSING)
-                continue
-            if not _has_usable_tool_evidence(bundles):
-                exclude(EXCLUSION_TOOL_EVIDENCE_BODY_MISSING)
-                continue
+        if not bundles:
+            tool_evidence_state = "missing"
+        elif not _has_usable_tool_evidence(bundles):
+            tool_evidence_state = "body_missing"
+        else:
+            tool_evidence_state = "available"
+        if require_tool_evidence and tool_evidence_state != "available":
+            exclude(
+                EXCLUSION_TOOL_EVIDENCE_MISSING
+                if tool_evidence_state == "missing"
+                else EXCLUSION_TOOL_EVIDENCE_BODY_MISSING
+            )
+            continue
 
         session_doc_id = str(document.get("_id") or "")
         session_meta = (
@@ -566,6 +573,7 @@ def iter_eligible_session_candidates(
             observed_at_end=observed_end,
             turns=turns,
             tool_evidence_bundles=bundles,
+            tool_evidence_state=tool_evidence_state,
         )
         candidates.append(candidate)
         last = FeedCursor(project=session_project, session_id_hash=session_hash)

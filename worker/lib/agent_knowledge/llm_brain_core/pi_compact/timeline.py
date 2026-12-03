@@ -242,6 +242,8 @@ def build_session_timeline(
     )
     events.extend(work)
     events.sort(key=lambda event: event.ordering_key())
+    if candidate.tool_evidence_state != "available":
+        gaps.append("work_unavailable")
     return SessionTimeline(
         project=candidate.project,
         provider=attestation.provider,

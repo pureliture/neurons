@@ -46,11 +46,12 @@ only when:
    carry a role. A chunk with only system metadata is `no_dialogue_turns`; any
    other malformed role structure is `role_structure_missing`;
 8. the merged turns contain at least one `user` turn (`no_user_turn` otherwise);
-9. the active revision contains at least one **usable** `tool_evidence_bundle`
-   whose body carries a `### <index> <category>/<outcome>` work block.
-   Absent bundles are `tool_evidence_missing`; placeholder documents without a
-   body are `tool_evidence_body_missing`. This is the default G1 requirement so
-   a selected session can produce prompt, work, and response events.
+9. tool evidence is optional by default. If bundles are absent or carry no
+   `### <index> <category>/<outcome>` work block, the session is still selected
+   for prompt/response, with `tool_evidence_state` `missing`/`body_missing` and a
+   `work_unavailable` timeline gap. `--require-tool-evidence` restores the
+   strict G1 behavior and excludes with `tool_evidence_missing` or
+   `tool_evidence_body_missing`.
 
 Roles are never guessed. The three exclusion reasons are reported separately so
 an assistant-only/system-only session is not conflated with a malformed chunk.
@@ -237,6 +238,15 @@ The CouchDB report carries `selection`, `scheduler.next_cursor`, and
   cases also pass) on both `resolver` and `brain_query` backends.
 - Baseline `origin/main`: fails the acceptance set.
 - Implementation contract test: `14 passed`.
+- **Live CouchDB finding**: target `001d3a…` parses as 2 user / 7 assistant
+  turns; its 9 tool-evidence documents are metadata-only, so the default
+  selection keeps it with `tool_evidence_state=body_missing` and
+  `work_unavailable`. Work events require repaired/ingested bundle bodies.
+- **Repair feasibility**: `migration_cli --tool-evidence` re-parses provider
+  source roots (`extract_tool_evidence`) and can rebuild bundle bodies when the
+  raw source files still exist. It does not reconstruct from conversation
+  chunks. Its `--dry-run` uses an in-memory store; any live repair is a
+  production write and needs separate approval.
 - **Not verified**: live CouchDB readback, PG `pi_window_operations` commit,
   Neo4j promotion, real model extraction quality. Do not treat fixture PASS as
   production readiness.

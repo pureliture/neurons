@@ -169,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--run-id", default="")
     parser.add_argument("--dry-run-select", action="store_true")
+    parser.add_argument("--require-tool-evidence", action="store_true")
     parser.add_argument("--pi-owner", default="")
     parser.add_argument("--pg-dsn", default="")
     parser.add_argument("--neo4j-uri", default="")
@@ -215,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
                     cursor=str(args.pi_cursor or ""),
                     excluded_session_hashes=excluded,
                     allowlist_session_hashes=allowlist,
+                    require_tool_evidence=bool(args.require_tool_evidence),
                     run_id=str(args.run_id or ""),
                     dry_run_select=True,
                 )
@@ -239,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
                 cursor=str(args.pi_cursor or ""),
                 excluded_session_hashes=excluded,
                 allowlist_session_hashes=allowlist,
+                require_tool_evidence=bool(args.require_tool_evidence),
                 run_id=str(args.run_id or ""),
                 owner=str(args.pi_owner or ""),
                 budget_bytes=int(args.pi_budget_bytes),
