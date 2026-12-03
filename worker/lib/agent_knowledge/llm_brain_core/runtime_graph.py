@@ -14,11 +14,53 @@ GRAPH_BACKEND_UNAVAILABLE_MESSAGE = (
     "graph backend is not configured; graph projection cannot be performed"
 )
 GRAPH_BACKEND_UNAVAILABLE_REASON = "graph_backend_unavailable"
+PI_GRAPH_UNAVAILABLE_MESSAGE = (
+    "Pi graph backend is not configured; Pi semantic recall is unavailable"
+)
+PI_GRAPH_UNAVAILABLE_REASON = "pi_graph_backend_unavailable"
+_PI_GRAPH_ENV = "LLM_BRAIN_PI_GRAPH_ENABLED"
+_PI_DSN_ENV_NAMES = ("NEURON_LBRAIN_PGVECTOR_DSN", "LLM_BRAIN_PGVECTOR_DSN")
+_PI_NEO4J_URI_ENV_NAMES = ("LLM_BRAIN_NEO4J_URI", "NEO4J_URI")
 
 
 def graph_env_enabled(environ: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
     return str(env.get("LLM_BRAIN_GRAPH_ENABLED", "")).lower() in _TRUTHY
+
+
+def pi_graph_env_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    return str(env.get(_PI_GRAPH_ENV, "")).lower() in _TRUTHY
+
+
+def _build_pi_graph_adapter(env: Mapping[str, str]) -> GraphMemoryAdapter:
+    """Build the derived Pi graph adapter; failure is static and public-safe."""
+
+    uri = next(
+        (str(env.get(name, "")).strip() for name in _PI_NEO4J_URI_ENV_NAMES if env.get(name)),
+        "",
+    )
+    dsn = next(
+        (str(env.get(name, "")).strip() for name in _PI_DSN_ENV_NAMES if env.get(name)),
+        "",
+    )
+    if not uri or not dsn:
+        return UnavailableGraphMemoryAdapter(PI_GRAPH_UNAVAILABLE_REASON)
+    try:
+        from ..postgres_store.pgvector_store import PgVectorStore
+        from .pi_compact.adapter import PiNeo4jGraphMemoryAdapter
+        from .pi_compact.neo4j_store import PiNeo4jStore
+
+        store = PiNeo4jStore(
+            uri=uri,
+            user=str(env.get("LLM_BRAIN_NEO4J_USER", "neo4j") or "neo4j"),
+            password=str(env.get("LLM_BRAIN_NEO4J_PASSWORD", "") or ""),
+            database=str(env.get("LLM_BRAIN_NEO4J_DATABASE", "") or "") or None,
+        )
+        pg = PgVectorStore(dsn=dsn)
+        return PiNeo4jGraphMemoryAdapter(store=store, pg=pg)
+    except Exception:
+        return UnavailableGraphMemoryAdapter(PI_GRAPH_UNAVAILABLE_REASON)
 
 
 def build_graph_adapter_from_env(
@@ -45,6 +87,17 @@ def build_graph_adapter_from_env(
         raise ValueError("graph is required but not enabled")
 
     env = os.environ if environ is None else environ
+    if enable is False and not require:
+        return NullGraphMemoryAdapter()
+    pi_enabled = pi_graph_env_enabled(env)
+    if pi_enabled:
+        adapter = _build_pi_graph_adapter(env)
+        if not isinstance(adapter, UnavailableGraphMemoryAdapter):
+            return adapter
+        if require:
+            raise RuntimeError(PI_GRAPH_UNAVAILABLE_MESSAGE)
+        return adapter
+
     should_enable = require or (graph_env_enabled(env) if enable is None else bool(enable))
 
     if require:

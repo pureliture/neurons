@@ -1,0 +1,445 @@
+"""Pi timeline store + CouchDB backfill orchestration tests; no live services."""
+
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+
+from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+    CouchSessionCandidate,
+    FeedCursor,
+    FeedExclusion,
+    FeedSelection,
+    ParsedTurn,
+)
+from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
+from agent_knowledge.llm_brain_core.pi_compact.timeline import (
+    SessionTimeline,
+    TimelineEvent,
+    stable_event_id,
+)
+
+
+def _hash(label: str) -> str:
+    return "sha256:" + hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+_SESSION = _hash("session")
+_PROJECT = "neurons"
+_CONTENT = _hash("content")
+
+
+class _Result:
+    def __init__(self, rows: list[dict]) -> None:
+        self._rows = rows
+
+    def single(self):
+        return self._rows[0] if self._rows else None
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _Tx:
+    def __init__(self, driver: "_FakeDriver") -> None:
+        self._driver = driver
+
+    def run(self, cypher: str, params: dict | None = None) -> _Result:
+        self._driver.calls.append((cypher, dict(params or {})))
+        return _Result(self._driver.response(cypher))
+
+
+class _Session:
+    def __init__(self, driver: "_FakeDriver") -> None:
+        self._driver = driver
+
+    def __enter__(self) -> "_Session":
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+    def execute_write(self, fn, *args):
+        return fn(_Tx(self._driver), *args)
+
+    def execute_read(self, fn, *args):
+        return fn(_Tx(self._driver), *args)
+
+
+class _FakeDriver:
+    def __init__(self, *, current: int = 0, events: tuple[dict, ...] = ()) -> None:
+        self.current = current
+        self.events = list(events)
+        self.calls: list[tuple[str, dict]] = []
+
+    def session(self, **kwargs):
+        return _Session(self)
+
+    def response(self, cypher: str) -> list[dict]:
+        if "RETURN count(s) AS current" in cypher:
+            return [{"current": self.current}]
+        if "RETURN e AS event" in cypher:
+            return [{"event": event} for event in self.events]
+        return []
+
+
+def _timeline() -> SessionTimeline:
+    prompt = TimelineEvent(
+        event_id=stable_event_id(
+            project=_PROJECT,
+            session_id_hash=_SESSION,
+            role="prompt",
+            ordinal=1,
+            content_hash=_CONTENT,
+        ),
+        session_id_hash=_SESSION,
+        project=_PROJECT,
+        provider="codex",
+        role="prompt",
+        ordinal=1,
+        observed_at=None,
+        timestamp_quality="missing",
+        content_hash=_CONTENT,
+    )
+    response = TimelineEvent(
+        event_id=stable_event_id(
+            project=_PROJECT,
+            session_id_hash=_SESSION,
+            role="response",
+            ordinal=2,
+            content_hash=_CONTENT,
+        ),
+        session_id_hash=_SESSION,
+        project=_PROJECT,
+        provider="codex",
+        role="response",
+        ordinal=2,
+        observed_at=None,
+        timestamp_quality="missing",
+        content_hash=_CONTENT,
+    )
+    work = TimelineEvent(
+        event_id=stable_event_id(
+            project=_PROJECT,
+            session_id_hash=_SESSION,
+            role="work",
+            ordinal=1,
+            content_hash=_CONTENT,
+        ),
+        session_id_hash=_SESSION,
+        project=_PROJECT,
+        provider="codex",
+        role="work",
+        ordinal=1,
+        observed_at=None,
+        timestamp_quality="missing",
+        content_hash=_CONTENT,
+        work_kind="test",
+        tool_name="shell",
+        outcome="failed",
+        command_summary="pytest -q",
+        summary="3 failed",
+        search_text="test failed shell pytest -q 3 failed",
+    )
+    return SessionTimeline(
+        project=_PROJECT,
+        provider="codex",
+        session_id_hash=_SESSION,
+        source_hash=_hash("source"),
+        source_locator_hash=_hash("locator"),
+        observed_at_start="2026-01-01T00:00:00Z",
+        observed_at_end="2026-01-01T00:10:00Z",
+        events=(prompt, response, work),
+    )
+
+
+def test_stage_timeline_writes_structural_nodes_and_next_pairs() -> None:
+    driver = _FakeDriver()
+    store = PiNeo4jStore(driver=driver)
+
+    store.stage_session_timeline(_timeline())
+
+    labels = " ".join(cypher for cypher, _ in driver.calls)
+    assert "PiSession" in labels
+    assert "PiEvent" in labels
+    assert "NEXT" in labels
+    stage_call = next(call for call in driver.calls if "UNWIND $events" in call[0])
+    params = stage_call[1]
+    assert len(params["events"]) == 3
+    assert all("redacted_text" not in event for event in params["events"])
+    assert params["pairs"] == [[_timeline().events[0].event_id, _timeline().events[1].event_id]]
+
+
+def test_promote_timeline_runs_fact_attachment() -> None:
+    driver = _FakeDriver()
+    store = PiNeo4jStore(driver=driver)
+
+    store.promote_session_timeline(_PROJECT, _SESSION)
+
+    cyphers = [cypher for cypher, _ in driver.calls]
+    assert any("SET s.status='PROMOTED'" in cypher for cypher in cyphers)
+    assert any("PiSupport" in cypher and "PiFact" in cypher for cypher in cyphers)
+
+
+def test_session_timeline_current_short_circuits() -> None:
+    store = PiNeo4jStore(driver=_FakeDriver(current=1))
+
+    assert store.session_timeline_is_current(_PROJECT, _SESSION, _hash("source")) is True
+
+
+def test_query_event_candidates_parses_structural_rows() -> None:
+    event = {
+        "event_id": _hash("event"),
+        "project": _PROJECT,
+        "session_id_hash": _SESSION,
+        "provider": "codex",
+        "role": "work",
+        "ordinal": 2,
+        "observed_at": "2026-01-01T00:05:00Z",
+        "timestamp_quality": "exact_turn_ts",
+        "content_hash": _CONTENT,
+        "work_kind": "edit",
+        "tool_name": "apply_patch",
+        "outcome": "ok",
+        "command_summary": "edited worker.py",
+        "summary": "edit applied",
+        "fact_ids": [_hash("fact")],
+        "fact_texts": ["worker.py changed"],
+    }
+    driver = _FakeDriver(events=(event,))
+    store = PiNeo4jStore(driver=driver)
+
+    rows = store.query_event_candidates(
+        _PROJECT, "edit", limit=5, session_id_hash=_SESSION
+    )
+
+    assert len(rows) == 1
+    assert rows[0].role == "work"
+    assert rows[0].fact_texts == ("worker.py changed",)
+    query_call = next(call for call in driver.calls if "RETURN e AS event" in call[0])
+    assert query_call[1]["session_filter"] == _SESSION
+
+
+def _candidate() -> CouchSessionCandidate:
+    turns = (
+        ParsedTurn(
+            ordinal=1,
+            role="user",
+            redacted_text="hello",
+            observed_at=None,
+            timestamp_quality="missing",
+            part_index=1,
+            part_count=1,
+            chunk_id="chunk_1",
+            chunk_body_hash=_CONTENT,
+        ),
+        ParsedTurn(
+            ordinal=2,
+            role="assistant",
+            redacted_text="hi",
+            observed_at=None,
+            timestamp_quality="missing",
+            part_index=1,
+            part_count=1,
+            chunk_id="chunk_1",
+            chunk_body_hash=_CONTENT,
+        ),
+    )
+    return CouchSessionCandidate(
+        project=_PROJECT,
+        provider="codex",
+        session_id_hash=_SESSION,
+        source_hash=_hash("source"),
+        source_locator_hash=_hash("locator"),
+        session_doc_id="transcript_session:" + _SESSION,
+        observed_at_start="2026-01-01T00:00:00Z",
+        observed_at_end="2026-01-01T00:10:00Z",
+        turns=turns,
+    )
+
+
+class _TimelineStore:
+    def __init__(self, *, current: bool = False, fail: bool = False) -> None:
+        self.current = current
+        self.fail = fail
+        self.staged = 0
+        self.promoted = 0
+
+    def session_timeline_is_current(self, *args) -> bool:
+        return self.current
+
+    def stage_session_timeline(self, timeline) -> None:
+        if self.fail:
+            raise RuntimeError("boom")
+        self.staged += 1
+
+    def promote_session_timeline(self, *args) -> None:
+        self.promoted += 1
+
+
+def test_backfill_projects_timeline_only_after_healthy_pipeline(monkeypatch) -> None:
+    candidate = _candidate()
+    selection = FeedSelection(
+        candidates=(candidate,),
+        exclusions=(FeedExclusion(session_id_hash=_hash("bad"), project=_PROJECT, reason_code="source_unresolved"),),
+        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        truncated=False,
+        scanned_sessions=2,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {"windows_promoted": 1}, "gaps": ()},
+    )
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=object(), store=store, client=object(), limit=10
+    )
+
+    assert report["status"] == "ok"
+    assert report["selection"]["eligible_sessions"] == 1
+    assert report["selection"]["excluded_sessions"] == 1
+    assert report["selection"]["exclusion_reasons"] == {"source_unresolved": 1}
+    assert report["pi"]["timeline"]["events"] == 2
+    assert store.staged == 1
+    assert store.promoted == 1
+    assert report["scheduler"]["next_cursor"]
+
+
+def test_dry_run_select_returns_selection_without_pipeline_or_writes(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    def _must_not_run(**kwargs):
+        raise AssertionError("dry-run must not invoke the pipeline")
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _must_not_run)
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=None,
+        store=None,
+        client=None,
+        run_id="pilot-2026-12-03",
+        dry_run_select=True,
+    )
+
+    assert report["status"] == "ok"
+    assert report["dry_run"] is True
+    assert report["mutation_performed"] is False
+    assert report["run_ref"] == "pilot-2026-12-03"
+    assert report["selection"]["eligible_sessions"] == 1
+    assert report["selection"]["next_cursor"]
+
+
+def test_cli_session_hash_normalization_rejects_raw_values() -> None:
+    from agent_knowledge.llm_brain_core.couchdb_projection_cli import (
+        _normalize_sha256_hashes,
+    )
+
+    assert _normalize_sha256_hashes([_SESSION, _SESSION]) == (_SESSION,)
+    with pytest.raises(ValueError):
+        _normalize_sha256_hashes(["raw-session-id"])
+
+
+def test_backfill_skips_current_session_before_any_model_call(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    def _must_not_run(**kwargs):
+        raise AssertionError("pipeline must not run for a current session")
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _must_not_run)
+    store = _TimelineStore(current=True)
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=object(), store=store, client=object()
+    )
+
+    assert report["status"] == "ok"
+    assert store.staged == 0
+    assert store.promoted == 0
+
+
+def test_backfill_skips_timeline_for_failed_pipeline(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "failed", "reason_code": "DatabaseError", "counts": {}, "gaps": ()},
+    )
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=object(), store=store, client=object()
+    )
+
+    assert report["status"] == "failed"
+    assert store.staged == 0
+    assert store.promoted == 0
+
+
+def test_backfill_marks_partial_when_timeline_projection_fails(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {}, "gaps": ()},
+    )
+    store = _TimelineStore(fail=True)
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=object(), store=store, client=object()
+    )
+
+    assert report["status"] == "failed"  # zero healthy sessions after partial
+    assert "pi_timeline_projection_failed" in report["pi"]["gaps"]

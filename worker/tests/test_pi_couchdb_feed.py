@@ -1,0 +1,607 @@
+"""CouchDB -> Pi feeder contract tests; no live store, model, or network."""
+
+from __future__ import annotations
+
+import hashlib
+
+import pytest
+
+from agent_knowledge.couchdb_source.document_model import (
+    build_conversation_chunk_document,
+    build_tool_evidence_bundle_document,
+    build_transcript_session_document,
+    sha256_hash,
+)
+from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
+from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+    EXCLUSION_EXPLICIT,
+    EXCLUSION_NO_DIALOGUE_TURNS,
+    EXCLUSION_NO_USER_TURN,
+    EXCLUSION_NOT_ALLOWLISTED,
+    EXCLUSION_ROLE_STRUCTURE_MISSING,
+    EXCLUSION_TOOL_EVIDENCE_BODY_MISSING,
+    EXCLUSION_TOOL_EVIDENCE_MISSING,
+    EXCLUSION_STATUS,
+    FeedCursor,
+    build_source_snapshot,
+    iter_eligible_session_candidates,
+)
+from agent_knowledge.llm_brain_core.pi_compact import slicer
+from agent_knowledge.llm_brain_core.pi_compact.correction_cli import load_source_snapshot
+from agent_knowledge.llm_brain_core.pi_compact.timeline import build_session_timeline
+from agent_knowledge.session_memory.transcript_model import TranscriptChunk, TranscriptSession
+
+
+def _hash(label: str) -> str:
+    return "sha256:" + hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def _chunk_body(session_hash: str, start: int, turns: list[tuple[str, str]]) -> str:
+    lines = [f"session_id_hash: {session_hash}", f"turn_start_index: {start}"]
+    for role, text in turns:
+        lines.append("")
+        lines.append(f"{role}: {text}")
+    return "\n".join(lines)
+
+
+def _store_with_session(
+    *,
+    project: str = "neurons",
+    provider: str = "codex",
+    label: str = "s1",
+    turns: list[tuple[str, str]] | None = None,
+    source_status: str = "source_locator_private_spool_only",
+    include_tool_evidence: bool = True,
+) -> tuple[InMemoryCouchDBSourceStore, str]:
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash(f"{provider}:{label}")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider=provider,
+                project=project,
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_status=source_status,
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:10:00Z",
+            )
+        )
+    )
+    turns = turns or [("user", "hello"), ("assistant", "hi")]
+    chunk = TranscriptChunk.from_text(
+        chunk_id="chunk_1",
+        session_id_hash=session_hash,
+        provider=provider,
+        project=project,
+        turn_start_index=1,
+        turn_end_index=len(turns),
+        text=_chunk_body(session_hash, 1, turns),
+        observed_at_start="2026-01-01T00:00:00Z",
+        observed_at_end="2026-01-01T00:10:00Z",
+    )
+    store.put(build_conversation_chunk_document(chunk=chunk))
+    if include_tool_evidence:
+        store.put(
+            build_tool_evidence_bundle_document(
+                session_id_hash=session_hash,
+                provider=provider,
+                project=project,
+                part_index=1,
+                part_count=1,
+                evidence_index_start=1,
+                evidence_index_end=1,
+                record_content_hashes=[_hash(f"evidence:{label}")],
+                body=(
+                    "### 1 test/passed\n"
+                    "- tool: shell\n"
+                    "- command: pytest -q\n"
+                    "- result: 1 passed\n"
+                ),
+                observed_at_start="2026-01-01T00:05:00Z",
+                source_locator_hash=_hash(f"/private/{label}-evidence.jsonl"),
+            )
+        )
+    return store, session_hash
+
+
+def test_selects_structured_session_and_builds_canonical_snapshot() -> None:
+    store, session_hash = _store_with_session()
+
+    selection = iter_eligible_session_candidates(store, limit=10)
+
+    assert selection.exclusions == ()
+    assert selection.scanned_sessions == 1
+    assert len(selection.candidates) == 1
+    candidate = selection.candidates[0]
+    assert candidate.session_id_hash == session_hash
+    assert [turn.role for turn in candidate.turns] == ["user", "assistant"]
+    assert repr(candidate).find("hello") == -1
+
+    snapshot = build_source_snapshot(candidate)
+    attestation, records = load_source_snapshot(snapshot)
+    assert attestation.stream_complete is True
+    assert attestation.emitted_turn_records == 2
+    assert [record.role for record in records] == ["user", "assistant"]
+    assert snapshot["source_lane"] == "couchdb"
+    assert "hello" not in repr(attestation)
+
+    sliced = slicer.slice_source_stream(
+        records=records,
+        attestation=attestation,
+        project=candidate.project,
+        provider=candidate.provider,
+        session_id_hash=candidate.session_id_hash,
+        source_locator_hash=candidate.source_locator_hash,
+        redaction_version=attestation.redaction_version,
+        committed_cursor=None,
+        budget_bytes=100_000,
+    )
+    assert sliced.gaps == ()
+    assert len(sliced.windows) == 1
+
+
+def test_unstructured_pi_wire_chunk_is_excluded_not_guessed() -> None:
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash("pi:raw")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="pi",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                source_locator_hash=_hash("/private/pi.jsonl"),
+            )
+        )
+    )
+    chunk = TranscriptChunk.from_text(
+        chunk_id="chunk_raw",
+        session_id_hash=session_hash,
+        provider="pi",
+        project="neurons",
+        turn_start_index=1,
+        turn_end_index=1,
+        text="user text without canonical role structure",
+        observed_at_start="2026-01-01T00:00:00Z",
+    )
+    store.put(build_conversation_chunk_document(chunk=chunk))
+
+    selection = iter_eligible_session_candidates(store, limit=10)
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_ROLE_STRUCTURE_MISSING
+    ]
+
+
+def test_explicit_and_source_status_exclusions_are_reported() -> None:
+    store, session_hash = _store_with_session(label="explicit")
+    second, second_hash = _store_with_session(label="abandoned", source_status="abandoned")
+    for doc_id, doc in second._docs.items():  # test-only store inspection
+        store._docs[doc_id] = doc
+
+    selection = iter_eligible_session_candidates(
+        store, limit=10, excluded_session_hashes=[session_hash]
+    )
+
+    reasons = {item.session_id_hash: item.reason_code for item in selection.exclusions}
+    assert reasons[session_hash] == EXCLUSION_EXPLICIT
+    assert reasons[second_hash] == EXCLUSION_STATUS
+    assert selection.candidates == ()
+
+
+def test_cursor_resume_returns_the_next_session() -> None:
+    store, first_hash = _store_with_session(label="a")
+    second, second_hash = _store_with_session(label="b")
+    for doc_id, doc in second._docs.items():
+        store._docs[doc_id] = doc
+
+    expected = sorted([first_hash, second_hash])
+    first_page = iter_eligible_session_candidates(store, limit=1)
+    assert [item.session_id_hash for item in first_page.candidates] == [expected[0]]
+    assert first_page.truncated is True
+
+    token = first_page.next_cursor.token()
+    assert FeedCursor.from_token(token) == first_page.next_cursor
+    second_page = iter_eligible_session_candidates(store, limit=1, cursor=token)
+    assert [item.session_id_hash for item in second_page.candidates] == [expected[1]]
+    assert second_page.next_cursor.session_id_hash == expected[1]
+
+
+def test_tool_evidence_becomes_work_event_without_prompt_text() -> None:
+    store, session_hash = _store_with_session(include_tool_evidence=False)
+    body = (
+        "### 1 test/failed\n"
+        "- tool: shell\n"
+        "- command: pytest -q\n"
+        "- result: 3 failed\n"
+    )
+    store.put(
+        build_tool_evidence_bundle_document(
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            part_index=1,
+            part_count=1,
+            evidence_index_start=1,
+            evidence_index_end=1,
+            record_content_hashes=[_hash("evidence-1")],
+            body=body,
+            observed_at_start="2026-01-01T00:05:00Z",
+            source_locator_hash=_hash("/private/evidence.jsonl"),
+        )
+    )
+    candidate = iter_eligible_session_candidates(store, limit=1).candidates[0]
+    assert len(candidate.tool_evidence_bundles) == 1
+
+    timeline = build_session_timeline(candidate, build_source_snapshot(candidate))
+
+    roles = [event.role for event in timeline.events]
+    assert roles.count("prompt") == 1
+    assert roles.count("response") == 1
+    work = [event for event in timeline.events if event.role == "work"]
+    assert len(work) == 1
+    assert work[0].work_kind == "test"
+    assert work[0].outcome == "failed"
+    assert work[0].tool_name == "shell"
+    assert work[0].call_ref == work[0].event_id
+    assert "pytest -q" in work[0].command_summary
+    prompt = next(event for event in timeline.events if event.role == "prompt")
+    assert prompt.summary == ""
+    assert "hello" not in repr(prompt)
+    assert timeline.gaps == ()
+
+
+def _store_with_raw_body(body: str, *, label: str = "raw") -> InMemoryCouchDBSourceStore:
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash(f"codex:{label}")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+            )
+        )
+    )
+    store.put(
+        build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_1",
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                turn_start_index=1,
+                turn_end_index=1,
+                text=body,
+            )
+        )
+    )
+    return store
+
+
+def test_system_observed_block_is_skipped_before_roles() -> None:
+    session_hash = _hash("codex:system")
+    body = (
+        f"session_id_hash: {session_hash}\n"
+        "turn_start_index: 1\n\n"
+        "system_observed: model=codex; cwd=/workspace\n\n"
+        "user: hello\n\n"
+        "assistant: hi"
+    )
+    selection = iter_eligible_session_candidates(
+        _store_with_raw_body(body, label="system"),
+        limit=1,
+        require_tool_evidence=False,
+    )
+
+    assert selection.exclusions == ()
+    assert [turn.role for turn in selection.candidates[0].turns] == [
+        "user",
+        "assistant",
+    ]
+
+
+def test_system_observed_only_is_excluded_not_promoted_to_a_role() -> None:
+    session_hash = _hash("codex:system-only")
+    body = (
+        f"session_id_hash: {session_hash}\n"
+        "turn_start_index: 1\n\n"
+        "system_observed: model=codex; cwd=/workspace"
+    )
+    selection = iter_eligible_session_candidates(
+        _store_with_raw_body(body, label="system-only"), limit=1
+    )
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_NO_DIALOGUE_TURNS
+    ]
+
+
+def test_non_role_prefix_is_rejected() -> None:
+    session_hash = _hash("codex:bad-role")
+    body = (
+        f"session_id_hash: {session_hash}\n"
+        "turn_start_index: 1\n\n"
+        "system: not-a-role\n\n"
+        "user: hello"
+    )
+    selection = iter_eligible_session_candidates(
+        _store_with_raw_body(body, label="bad-role"),
+        limit=1,
+        require_tool_evidence=False,
+    )
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_ROLE_STRUCTURE_MISSING
+    ]
+
+
+def test_assistant_only_session_is_not_eligible() -> None:
+    store, _ = _store_with_session(turns=[("assistant", "only a response")])
+
+    selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_NO_USER_TURN
+    ]
+
+
+def test_session_without_tool_evidence_is_selected_with_work_unavailable() -> None:
+    store, _ = _store_with_session(include_tool_evidence=False)
+
+    selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    assert candidate.tool_evidence_state == "missing"
+    timeline = build_session_timeline(candidate, build_source_snapshot(candidate))
+    assert {event.role for event in timeline.events} == {"prompt", "response"}
+    assert "work_unavailable" in timeline.gaps
+
+
+def test_strict_tool_evidence_requirement_excludes_missing_bundles() -> None:
+    store, _ = _store_with_session(include_tool_evidence=False)
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=True
+    )
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
+
+
+def _split_body(session_hash: str, *, part_index: int, part_count: int, text: str) -> str:
+    return (
+        f"session_id_hash: {session_hash}\n"
+        "turn_start_index: 1\n"
+        f"turn_part_index: {part_index}\n"
+        f"turn_part_count: {part_count}\n"
+        "char_start: 0\n"
+        "char_end: 3913\n\n"
+        f"{text}"
+    )
+
+
+def _store_with_live_shape() -> tuple[InMemoryCouchDBSourceStore, str]:
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash("codex:live-001d3a")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                source_locator_hash=_hash("/private/live-001d3a.jsonl"),
+            )
+        )
+    )
+    bodies = [
+        _split_body(session_hash, part_index=1, part_count=3, text="user: u1"),
+        _split_body(session_hash, part_index=2, part_count=3, text="u1 continued"),
+        _split_body(session_hash, part_index=3, part_count=3, text="u1 final"),
+        (
+            f"session_id_hash: {session_hash}\nturn_start_index: 2\n\n"
+            "assistant: a2\n\nuser: u3\n\nassistant: a4"
+        ),
+        f"session_id_hash: {session_hash}\nturn_start_index: 5\n\nuser: u5\n\nuser: u6",
+    ]
+    for index, body in enumerate(bodies, start=1):
+        store.put(
+            build_conversation_chunk_document(
+                chunk=TranscriptChunk(
+                    chunk_id=f"chunk_{index}",
+                    session_id_hash=session_hash,
+                    provider="codex",
+                    project="neurons",
+                    turn_start_index=1,
+                    turn_end_index=6,
+                    redacted_text=body,
+                    content_hash=_hash(f"chunk:{index}"),
+                )
+            )
+        )
+    for index in range(1, 10):
+        store.put(
+            build_tool_evidence_bundle_document(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                part_index=index,
+                part_count=9,
+                evidence_index_start=index,
+                evidence_index_end=index,
+                record_content_hashes=[_hash(f"evidence:{index}")],
+                body=(
+                    f"### {index} test/passed\n"
+                    "- tool: shell\n"
+                    "- command: pytest -q\n"
+                    "- result: 1 passed\n"
+                ),
+                observed_at_start="2026-01-01T00:05:00Z",
+                source_locator_hash=_hash("/private/live-evidence.jsonl"),
+            )
+        )
+    return store, session_hash
+
+
+def test_live_shape_split_parts_merge_and_keep_four_user_two_assistant() -> None:
+    store, _ = _store_with_live_shape()
+
+    selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    roles = [turn.role for turn in candidate.turns]
+    assert roles.count("user") == 4
+    assert roles.count("assistant") == 2
+    assert candidate.turns[0].redacted_text == "u1u1 continuedu1 final"
+    assert len(candidate.tool_evidence_bundles) == 9
+    assert candidate.tool_evidence_state == "available"
+
+
+def test_placeholder_tool_evidence_without_body_is_unusable() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        _has_usable_tool_evidence,
+    )
+
+    assert _has_usable_tool_evidence([]) is False
+    assert _has_usable_tool_evidence([{"body": ""}]) is False
+    assert _has_usable_tool_evidence([{"body": "### 1 test/passed\n- tool: shell"}]) is True
+
+
+def test_v2_document_transcript_is_parsed_as_roles() -> None:
+    session_hash = _hash("codex:v2")
+    body = (
+        "---\n"
+        "schema_version: agent_knowledge_document.v2\n"
+        "result_type: conversation_chunk\n"
+        "turn_start_index: 10\n"
+        "turn_end_index: 11\n"
+        "part_index: 1\n"
+        "part_count: 1\n"
+        "---\n"
+        "# Conversation Chunk\n"
+        "## Transcript\n"
+        '{"type":"response_item","timestamp":"2026-01-01T00:00:10Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}\n'
+        '{"type":"response_item","timestamp":"2026-01-01T00:00:11Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}}\n'
+        '{"type":"response_item","timestamp":"2026-01-01T00:00:12Z","payload":{"type":"custom_tool_call","name":"exec","call_id":"x1","input":"pytest -q"}}\n'
+        '{"type":"response_item","timestamp":"2026-01-01T00:00:13Z","payload":{"type":"custom_tool_call_output","call_id":"x1","output":"3 passed"}}\n'
+    )
+    selection = iter_eligible_session_candidates(
+        _store_with_raw_body(body, label="v2"), limit=1, require_tool_evidence=False
+    )
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    assert [(turn.ordinal, turn.role, turn.redacted_text) for turn in candidate.turns] == [
+        (1, "user", "hello"),
+        (2, "assistant", "hi"),
+    ]
+    assert len(candidate.source_work_events) == 1
+    timeline = build_session_timeline(candidate, build_source_snapshot(candidate))
+    assert {event.role for event in timeline.events} == {"prompt", "response", "work"}
+    assert next(event for event in timeline.events if event.role == "work").call_ref
+
+
+def test_incomplete_split_group_is_skipped_with_gap() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        ParsedTurn,
+        _merge_split_turns,
+    )
+
+    complete = ParsedTurn(1, "user", "a", None, "missing", 1, 2, "c1", _hash("c1"))
+    complete_tail = ParsedTurn(1, "", "b", None, "missing", 2, 2, "c1", _hash("c1"))
+    incomplete = ParsedTurn(2, "user", "c", None, "missing", 2, 3, "c2", _hash("c2"))
+    merged, skipped = _merge_split_turns([complete, complete_tail, incomplete])
+
+    assert [turn.ordinal for turn in merged] == [1]
+    assert merged[0].redacted_text == "ab"
+    assert skipped == (2,)
+
+
+def test_work_event_accepts_empty_result_line() -> None:
+    store, session_hash = _store_with_session(include_tool_evidence=False)
+    store.put(
+        build_tool_evidence_bundle_document(
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            part_index=1,
+            part_count=1,
+            evidence_index_start=1,
+            evidence_index_end=1,
+            record_content_hashes=[_hash("empty-result")],
+            body="### 1 live_proof/pass\n- tool: exec\n- command: true\n- result:\n",
+            observed_at_start="2026-01-01T00:05:00Z",
+            source_locator_hash=_hash("/private/empty-result.jsonl"),
+        )
+    )
+    candidate = iter_eligible_session_candidates(store, limit=1).candidates[0]
+    timeline = build_session_timeline(candidate, build_source_snapshot(candidate))
+
+    work = [event for event in timeline.events if event.role == "work"]
+    assert len(work) == 1
+    assert work[0].work_kind == "live_proof"
+    assert timeline.gaps == ()
+
+
+def test_selected_smoke_session_has_prompt_work_and_response() -> None:
+    store, _ = _store_with_session()
+
+    selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    timeline = build_session_timeline(candidate, build_source_snapshot(candidate))
+    roles = [event.role for event in timeline.events]
+    assert roles.count("prompt") >= 1
+    assert roles.count("work") >= 1
+    assert roles.count("response") >= 1
+
+
+def test_allowlist_selects_only_requested_session_hashes() -> None:
+    store, first_hash = _store_with_session(label="a")
+    second, second_hash = _store_with_session(label="b")
+    for doc_id, doc in second._docs.items():
+        store._docs[doc_id] = doc
+
+    selection = iter_eligible_session_candidates(
+        store, limit=10, allowlist_session_hashes=[first_hash]
+    )
+
+    assert [item.session_id_hash for item in selection.candidates] == [first_hash]
+    assert selection.exclusions == ()
+
+
+def test_markdown_blank_lines_inside_a_turn_do_not_break_parsing() -> None:
+    store, _ = _store_with_session(
+        turns=[("user", "first line\n\nsecond paragraph"), ("assistant", "done")]
+    )
+
+    selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    assert candidate.turns[0].redacted_text == "first line\n\nsecond paragraph"
+    assert candidate.turns[1].redacted_text == "done"
+
+
+def test_invalid_cursor_is_rejected_without_echoing_input() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import CouchFeedError
+
+    with pytest.raises(CouchFeedError) as excinfo:
+        FeedCursor.from_token("not-a-cursor")
+    assert excinfo.value.reason_code == "pi_cursor_invalid"
+    assert "not-a-cursor" not in str(excinfo.value)

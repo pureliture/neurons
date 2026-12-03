@@ -115,6 +115,8 @@ PI_COMPACT_SUBPACKAGE_MODULES = frozenset({
     "contract",
     "correction",
     "correction_cli",
+    "couchdb_backfill",
+    "couchdb_feed",
     "extractor",
     "models",
     "neo4j_store",
@@ -122,6 +124,7 @@ PI_COMPACT_SUBPACKAGE_MODULES = frozenset({
     "pilot_runner",
     "report",
     "slicer",
+    "timeline",
 })
 
 

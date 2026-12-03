@@ -65,8 +65,10 @@ from .session_memory.brain_query import (
 from .session_memory.brain_read_model import LegacyLedgerBrainReadModel, PgStewardBrainReadModel, build_semantic_recall
 from .llm_brain_core.graph_first_resolver import (
     SOURCE_SESSION_GRAPH,
+    is_session_graph_event,
     is_session_graph_fact,
     session_graph_fact_card,
+    session_graph_timeline_card,
 )
 
 
@@ -953,6 +955,22 @@ class _SessionCardCache:
     def __getattr__(self, name: str):
         # 캐시하지 않는 read-model 메서드는 감싼 모델로 그대로 위임한다.
         return getattr(self._read_model, name)
+
+
+_SESSION_ID_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+
+
+def _validate_session_id_hash(value: str) -> str:
+    text = str(value or "")
+    if text and _SESSION_ID_HASH_RE.fullmatch(text) is None:
+        raise ValueError("session_id_hash must be sha256:<64hex>")
+    return text
+
+
+def _session_graph_card_session(card: Mapping[str, Any]) -> str:
+    typed = card.get("typed_payload")
+    typed = typed if isinstance(typed, Mapping) else {}
+    return str(card.get("session_id_hash") or typed.get("session_id_hash") or "")
 
 
 class KnowledgeSearchService:
@@ -2155,8 +2173,10 @@ class KnowledgeSearchService:
         query: str,
         limit: int,
         as_of: str = "",
+        session_id_hash: str = "",
     ) -> tuple[list[dict[str, Any]], str]:
         """Read only PG-verified Pi facts; a graph/PG error exposes no candidate."""
+        session_id_hash = _validate_session_id_hash(session_id_hash)
         search = getattr(self.graph_adapter, "search_context", None)
         if not callable(search):
             return [], "unavailable"
@@ -2167,6 +2187,8 @@ class KnowledgeSearchService:
         }
         if as_of:
             arguments["as_of"] = as_of
+        if session_id_hash:
+            arguments["session_id_hash"] = session_id_hash
         try:
             parameters = inspect.signature(search).parameters
             accepts_kwargs = any(
@@ -2186,11 +2208,20 @@ class KnowledgeSearchService:
             return [], "error" if status == "error" else "unavailable"
         cards: list[dict[str, Any]] = []
         for episode in getattr(result, "episodes", ()) or ():
-            if not is_session_graph_fact(episode):
+            if is_session_graph_fact(episode):
+                card = session_graph_fact_card(episode, as_of=as_of)
+            elif is_session_graph_event(episode):
+                card = session_graph_timeline_card(episode, as_of=as_of)
+            else:
                 continue
-            card = session_graph_fact_card(episode, as_of=as_of)
             if card is not None:
                 cards.append(card)
+        if session_id_hash:
+            cards = [
+                card
+                for card in cards
+                if _session_graph_card_session(card) == session_id_hash
+            ]
         return cards, "verified"
 
     def _with_session_graph(
@@ -2201,19 +2232,55 @@ class KnowledgeSearchService:
         query: str,
         limit: int,
         as_of: str = "",
+        session_id_hash: str = "",
     ) -> dict[str, Any]:
         cards, status = self._session_graph_facts(
-            brain_id=brain_id, query=query, limit=limit, as_of=as_of
+            brain_id=brain_id,
+            query=query,
+            limit=limit,
+            as_of=as_of,
+            session_id_hash=session_id_hash,
         )
         facts: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = []
         for card in cards:
             typed = card.get("typed_payload") or {}
+            if card.get("card_type") == "session_event":
+                events.append(
+                    {
+                        "source": SOURCE_SESSION_GRAPH,
+                        "authority_source": card.get("authority_source"),
+                        "memory_id": card.get("memory_id"),
+                        "event_id": typed.get("event_id"),
+                        "project": typed.get("project"),
+                        "session_id_hash": typed.get("session_id_hash"),
+                        "provider": typed.get("provider"),
+                        "role": typed.get("role"),
+                        "action_kind": typed.get("action_kind"),
+                        "ordinal": typed.get("ordinal"),
+                        "observed_at": typed.get("observed_at"),
+                        "timestamp_quality": typed.get("timestamp_quality"),
+                        "work_kind": typed.get("work_kind"),
+                        "call_ref": typed.get("call_ref"),
+                        "tool_name": typed.get("tool_name"),
+                        "outcome": typed.get("outcome"),
+                        "command_summary": typed.get("command_summary"),
+                        "summary": card.get("summary"),
+                        "fact_ids": typed.get("fact_ids"),
+                        "fact_texts": typed.get("fact_texts"),
+                    }
+                )
+                continue
             facts.append(
                 {
                     "source": SOURCE_SESSION_GRAPH,
                     "authority_source": card.get("authority_source"),
                     "memory_id": card.get("memory_id"),
                     "fact_id": typed.get("fact_id"),
+                    "project": typed.get("project"),
+                    "session_id_hash": typed.get("session_id_hash"),
+                    "provider": typed.get("provider"),
+                    "source_hash": typed.get("source_hash"),
                     "window_id": typed.get("window_id"),
                     "operation_id": typed.get("operation_id"),
                     "fact_text": card.get("summary"),
@@ -2230,8 +2297,10 @@ class KnowledgeSearchService:
                 }
             )
         ensure_public_safe(facts, "brain.query session_graph")
+        ensure_public_safe(events, "brain.query session_graph_events")
         response = dict(result)
         response["session_graph"] = facts
+        response["session_graph_events"] = events
         audit = dict(response.get("audit") or {})
         audit["session_graph_status"] = status
         response["audit"] = audit
@@ -2306,9 +2375,11 @@ class KnowledgeSearchService:
         as_of: str = "",
         date_from: str = "",
         date_to: str = "",
+        session_id_hash: str = "",
     ) -> dict:
         from .llm_brain_core.temporal import parse_temporal_selector
 
+        session_id_hash = _validate_session_id_hash(session_id_hash)
         selector = parse_temporal_selector(
             as_of=as_of,
             date_from=date_from,
@@ -2338,6 +2409,7 @@ class KnowledgeSearchService:
                 query=query,
                 limit=limit,
                 as_of=as_of,
+                session_id_hash=session_id_hash,
             )
         read_model = (
             PgStewardBrainReadModel(self.pgvector_store)
@@ -2394,7 +2466,12 @@ class KnowledgeSearchService:
                 audit["native_memory_error_type"] = semantic_failure_type
             result["audit"] = audit
         return self._with_session_graph(
-            result, brain_id=brain_id, query=query, limit=limit, as_of=as_of
+            result,
+            brain_id=brain_id,
+            query=query,
+            limit=limit,
+            as_of=as_of,
+            session_id_hash=session_id_hash,
         )
 
     def _brain_query_index_search(self, query: str, brain_id: str) -> list[dict]:

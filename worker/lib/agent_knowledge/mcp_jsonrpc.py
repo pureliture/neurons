@@ -1026,14 +1026,23 @@ def _dispatch_brain_query_tool(tool_name: str, arguments: dict, service: Knowled
         date_to=date_to,
         route="temporal_work_recall",
     )
-    result = service.brain_query(
-        brain_id=brain_id,
-        query=query,
-        limit=_bounded_limit(arguments.get("limit"), default=8, maximum=10),
-        as_of=as_of,
-        date_from=date_from,
-        date_to=date_to,
-    )
+    resolve_kwargs: dict[str, Any] = {
+        "brain_id": brain_id,
+        "query": query,
+        "limit": _bounded_limit(arguments.get("limit"), default=8, maximum=10),
+        "as_of": as_of,
+        "date_from": date_from,
+        "date_to": date_to,
+    }
+    if "session_id_hash" in arguments and arguments["session_id_hash"] is not None:
+        session_id_hash = arguments["session_id_hash"]
+        if (
+            not isinstance(session_id_hash, str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", session_id_hash) is None
+        ):
+            raise ValueError(f"{tool_name} session_id_hash must be a sha256 hash")
+        resolve_kwargs["session_id_hash"] = session_id_hash
+    result = service.brain_query(**resolve_kwargs)
     return _tool_result(result)
 
 
@@ -1075,6 +1084,14 @@ def _dispatch_brain_resolve_tool(tool_name: str, arguments: dict, service: Knowl
         "cursor": arguments.get("cursor"),
         "include_historical": False,
     }
+    if "session_id_hash" in arguments and arguments["session_id_hash"] is not None:
+        session_id_hash = arguments["session_id_hash"]
+        if (
+            not isinstance(session_id_hash, str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", session_id_hash) is None
+        ):
+            raise ValueError(f"{tool_name} session_id_hash must be a sha256 hash")
+        resolve_kwargs["session_id_hash"] = session_id_hash
     if memory_id is not None:
         resolve_kwargs["memory_id"] = memory_id
 
