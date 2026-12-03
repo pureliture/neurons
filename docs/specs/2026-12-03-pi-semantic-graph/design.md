@@ -2,10 +2,10 @@
 
 Status: implementation branch `feat/pi-semantic-graph` (no production writes).
 
-**Verification status: fixture-based read lane PASS (15/15 acceptance, 5/15 on
-baseline). Live CouchDB readback, PG commit, Neo4j promotion, and real Pi model
-extraction quality are UNVERIFIED.** This document is the read-lane contract,
-not evidence of production completeness.
+**Verification status: fixture-based read lane PASS (16/16 acceptance on both
+resolver and `brain.query` backends; baseline fails). Live CouchDB readback, PG
+commit, Neo4j promotion, and real Pi model extraction quality are UNVERIFIED.**
+This document is the read-lane contract, not evidence of production completeness.
 
 Scope: CouchDB-loaded sessions only. The retired Episodic/Graphiti graph is not
 read or restored.
@@ -220,9 +220,10 @@ The CouchDB report carries `selection`, `scheduler.next_cursor`, and
 ## Verification contract
 
 - Fixture harness: `neurons-pi-semantic-graph-tests/worker/tests/pi_semantic_graph_harness.py`
-  against this revision: `overall=PASS`, acceptance `15/15`, gap `9`.
-- Baseline `origin/main`: acceptance `5/15`.
-- Implementation contract test: `13 passed`.
+  against this revision: `overall=PASS`, acceptance `16/16`, gap `4` (all gap
+  cases also pass) on both `resolver` and `brain_query` backends.
+- Baseline `origin/main`: fails the acceptance set.
+- Implementation contract test: `14 passed`.
 - **Not verified**: live CouchDB readback, PG `pi_window_operations` commit,
   Neo4j promotion, real model extraction quality. Do not treat fixture PASS as
   production readiness.
