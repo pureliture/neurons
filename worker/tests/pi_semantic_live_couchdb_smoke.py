@@ -76,6 +76,7 @@ def _target_report(
     feed_module: Any,
     timeline_module: Any,
     doc_type: str,
+    require_tool_evidence: bool,
 ) -> dict[str, Any]:
     from agent_knowledge.couchdb_source.source_revision import (
         resolve_active_source_revision,
@@ -112,6 +113,7 @@ def _target_report(
         _LimitedSessionStore(store, docs),
         project=project,
         limit=1,
+        require_tool_evidence=require_tool_evidence,
     )
     if not selection.candidates:
         return {
@@ -130,6 +132,7 @@ def _target_report(
     session_timeline = timeline_module.build_session_timeline(candidate, snapshot)
     report = _session_report(candidate, session_timeline)
     report.update(source_counts)
+    report["mode"] = "tool_evidence" if require_tool_evidence else "prompt_response_only"
     report["status"] = (
         "PASS"
         if report["tool_evidence_bundles"] > 0
@@ -253,13 +256,17 @@ def main(argv: list[str] | None = None) -> int:
             project=args.project,
             limit=max(1, min(int(args.limit), 5)),
         )
-        timelines = []
-        session_reports = []
-        for candidate in selection.candidates:
-            snapshot = couchdb_feed.build_source_snapshot(candidate)
-            session_timeline = timeline.build_session_timeline(candidate, snapshot)
-            timelines.append(session_timeline)
-            session_reports.append(_session_report(candidate, session_timeline))
+        def build_session_reports(candidates):
+            session_timelines = []
+            reports = []
+            for candidate in candidates:
+                snapshot = couchdb_feed.build_source_snapshot(candidate)
+                session_timeline = timeline.build_session_timeline(candidate, snapshot)
+                session_timelines.append(session_timeline)
+                reports.append(_session_report(candidate, session_timeline))
+            return session_timelines, reports
+
+        timelines, session_reports = build_session_reports(selection.candidates)
         events = [event for session_timeline in timelines for event in session_timeline.events]
         role_complete = all(
             all(report["roles"][role] > 0 for role in ("prompt", "work", "response"))
@@ -273,6 +280,41 @@ def main(argv: list[str] | None = None) -> int:
             for report in session_reports
         )
         selection_status = "PASS" if role_complete and bundles_present and not assistant_only_selected else "FAIL"
+
+        prompt_response_selection = couchdb_feed.iter_eligible_session_candidates(
+            _LimitedSessionStore(store, bounded),
+            project=args.project,
+            limit=max(1, min(int(args.limit), 5)),
+            require_tool_evidence=False,
+        )
+        pr_timelines, pr_reports = build_session_reports(prompt_response_selection.candidates)
+        pr_work_zero = [
+            report["session_id_hash"]
+            for report in pr_reports
+            if report["roles"]["work"] == 0
+        ]
+        pr_prompt_ok = all(report["roles"]["prompt"] > 0 for report in pr_reports) if pr_reports else False
+        pr_response_ok = all(report["roles"]["response"] > 0 for report in pr_reports) if pr_reports else False
+        pr_status = "PASS" if pr_reports and pr_prompt_ok and pr_response_ok and not pr_work_zero else "FAIL_WORK_MISSING"
+        prompt_response_block = {
+            "status": pr_status,
+            "gap": "" if pr_status == "PASS" else "work_missing",
+            "sessions_selected": len(prompt_response_selection.candidates),
+            "sessions_scanned": prompt_response_selection.scanned_sessions,
+            "sessions": pr_reports,
+            "work_zero_sessions": pr_work_zero,
+            "roles": {
+                role: sum(report["roles"][role] for report in pr_reports)
+                for role in ("prompt", "work", "response")
+            },
+            "exclusions": [
+                {"reason_code": reason, "count": count}
+                for reason, count in sorted(
+                    Counter(item.reason_code for item in prompt_response_selection.exclusions).items()
+                )
+            ],
+        }
+
         target = _target_report(
             store,
             session_id_hash=args.target_session_hash,
@@ -280,6 +322,16 @@ def main(argv: list[str] | None = None) -> int:
             feed_module=couchdb_feed,
             timeline_module=timeline,
             doc_type=SourceDocType.TRANSCRIPT_SESSION,
+            require_tool_evidence=True,
+        )
+        target_prompt_response = _target_report(
+            store,
+            session_id_hash=args.target_session_hash,
+            project=args.target_project,
+            feed_module=couchdb_feed,
+            timeline_module=timeline,
+            doc_type=SourceDocType.TRANSCRIPT_SESSION,
+            require_tool_evidence=False,
         )
         adapter = PiNeo4jGraphMemoryAdapter(store=_timeline_store(events), pg=object())
         resolver = GraphFirstResolver(_ResolverStore(), adapter)
@@ -293,7 +345,9 @@ def main(argv: list[str] | None = None) -> int:
             "sessions_scanned": selection.scanned_sessions,
             "selection_status": selection_status,
             "sessions": session_reports,
+            "prompt_response_selection": prompt_response_block,
             "target_session": target,
+            "target_session_prompt_response": target_prompt_response,
             "exclusions": [
                 {"reason_code": reason, "count": count}
                 for reason, count in sorted(

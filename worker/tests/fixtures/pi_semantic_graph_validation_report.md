@@ -75,11 +75,15 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 - **필수 코드 수정 없음** — invalid hash는 MCP schema `pattern`, dispatch, `KnowledgeSearchService.brain_query`에서 `ValueError`로 거부된다. 빈 문자열은 허용한다.
 - **live CouchDB smoke 결과** — `kubectl port-forward svc/neurons-couchdb 15984:5984`와
    secret env로 read-only 실행했다. secret 값과 raw transcript body는 출력하지 않았다. `selection_status=FAIL`.
-   - 일반 selection: 28 sessions scanned, **0 selected**; 23 `tool_evidence_missing`, 3 `source_locator_missing`, 2 `no_user_turn`.
-   - 기준 세션 `sha256:001d3a...fc8c523` (`workspace-stocks`): `conversation_chunks=5`, `tool_evidence_bundles=9`, 그러나 `tool_evidence_body_missing`으로 제외.
-   - parser는 이제 chunk header를 읽고 `role_structure_missing`은 사라졌다. 남은 차단은 bundle body 부재다.
+   - tool-evidence selection: 28 sessions scanned, **0 selected**; 23 `tool_evidence_missing`, 3 `source_locator_missing`, 2 `no_user_turn`.
+   - prompt/response-only selection: **5 selected**, roles **prompt=8 / work=0 / response=33**.
+     - `work_zero_sessions` 5건, `status=FAIL_WORK_MISSING`, `gap=work_missing`. work=0을 PASS로 처리하지 않는다.
+   - 기준 세션 `sha256:001d3a...fc8c523` (`workspace-stocks`):
+     - tool-evidence selection: `tool_evidence_body_missing`으로 제외.
+     - prompt/response-only selection: `prompt=2 / work=0 / response=7`, `tool_evidence_bundles=9`, `tool_evidence_body_missing` 9건, `status=FAIL`.
+   - parser는 chunk header와 split merge를 처리해 `role_structure_missing`은 사라졌다. 남은 차단은 bundle body 부재다.
    - assistant-only negative case가 선택되면 FAIL로 기록한다. 이번 실행은 0 selected라 negative case는 미선택.
-   - timelines 0, events 0, prompt/work/response 0, query_items 0. 5세션 목표 미달.
+   - timelines 0(툴 evidence), query_items 0. 5세션 all-role 목표 미달.
 - **live Neo4j read** — `kubectl port-forward svc/neurons-neo4j 17687:7687`와 secret env로 read-only 실행.
    - `project=pi-lease-verify`, `query=lease`, `limit=3` → **3 facts**, evidence_refs `[1,1,1]`.
    - fact text/credential은 출력하지 않았다. `project=neurons`는 0 facts.
@@ -93,4 +97,4 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 
 - **최신 head @ a96e3d3c: PASS (조건부)** — resolver/brain_query 16/16, call_ref, session filter(schema/dispatch/service 포함), as_of, timeline ordering 모두 PASS. 필수 코드 수정 없음.
 - **PR merge 승인 아님**: live CouchDB는 28세션 중 0 selected, 기준 세션도 `tool_evidence_body_missing`; live Neo4j read만 PASS.
-- **필요한 live 수정**: 기준 세션 bundle docs에 `### … category/outcome` body가 없다. ingest/backfill에서 bundle body를 복원하거나 selection 계약을 조정해야 한다. 역할 추측은 금지.
+- **필요한 live 수정**: 기준 세션 bundle docs에 `### … category/outcome` body가 없다. prompt/response-only selection에서 5세션 prompt/response는 확인됐지만 work=0이다. ingest/backfill에서 bundle body를 복원해야 work lane이 PASS한다. 역할 추측은 금지.
