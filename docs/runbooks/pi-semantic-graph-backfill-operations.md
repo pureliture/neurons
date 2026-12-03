@@ -38,7 +38,7 @@
 | session filter | `brain.resolve` 지원 / `brain.query` 확인 필요 | 부분 |
 | PiFact `role`/`action_kind`/`call_ref`/`outcome` | 의도적 미보유 (timeline 소유), `call_ref`는 timeline에도 없음 | 설계상 분리 |
 | `role_structure_missing` | 세션 제외 | 미커버 |
-| CI | run `47004129507` pending | 미완료 |
+| CI | run `47004129507` PASS (worker pytest 포함 전체 check) | 완료 |
 | graph-trigger replicas | 0 (사용자 제공) | 변경 금지 |
 
 **운영 판정: 검증 PASS 전 NO-GO.** 구현 PR 존재, 288/152/74 tests, resolver 15/15, brain.query 14/15 CONDITIONAL은 운영 준비의 증거가 아니다. 남은 gate는 live CouchDB→Pi→PG/Neo4j, 20-session pilot, promotion, rollback이다.
@@ -83,7 +83,7 @@
 
 ### A. 사전 확인 — 읽기 전용
 
-1. 구현 PR #507의 handoff revision `9da5c96`(288 focused tests)과 최종 확인 head `5b35138`(PR Pi 152 + graph/runtime 74, resolver 15/15, brain.query 14/15 CONDITIONAL)를 대조하고, CI run `47004129507`과 실제 배포 image SHA를 확인한다. live CouchDB→Pi→PG/Neo4j 검증이 없으면 pilot/write 단계로 진행하지 않는다. 소스 테스트가 검증하지 않은 runtime image로 실행하지 않는다.
+1. 구현 PR #507의 handoff revision `9da5c96`(288 focused tests)과 최종 확인 head `5b35138`(PR Pi 152 + graph/runtime 74, resolver 15/15, brain.query 14/15 CONDITIONAL)를 대조하고, CI run `47004129507` PASS와 실제 배포 image SHA를 확인한다. live CouchDB→Pi→PG/Neo4j 검증이 없으면 pilot/write 단계로 진행하지 않는다. 소스 테스트가 검증하지 않은 runtime image로 실행하지 않는다.
 2. CouchDB selector가 정상/영구 격리/보류 상태를 구별하는지, pagination이 끝까지 진행되는지 확인한다. selector 전체 스캔은 제한된 페이지와 명시적 project·세션 범위를 써야 한다. `role_structure_missing` 건수와 원인을 별도로 기록한다.
 3. graph-trigger가 계속 0인지 올바른 Kubernetes context에서 읽기 전용으로 확인한다. Pi 백필 writer는 별도 one-shot Job/CLI여야 하며, production trigger replica를 변경하지 않는다.
 4. model endpoint·계정의 현재 사용 한도, 요청 제한, 예상 호출 수 및 비용 여부를 확인한다. 비용 또는 현재 한도를 확인할 수 없으면 실행 승인을 받지 않는다.
@@ -175,7 +175,7 @@
 
 ### Gate
 
-- **G0 — 구현/검증**: PR #507의 handoff `9da5c96`에서 288 focused tests, 최종 확인 head `5b35138`에서 PR Pi 152 + graph/runtime 74, resolver 15/15 PASS, brain.query 14/15 CONDITIONAL을 확인했다. CI run `47004129507`은 pending이다. live CouchDB→Pi→PG/Neo4j 검증이 없으므로 G0는 **PARTIAL / NO-GO**다. live PASS 전에는 G1으로 넘어가지 않는다.
+- **G0 — 구현/검증**: PR #507의 handoff `9da5c96`에서 288 focused tests, 최종 확인 head `5b35138`에서 PR Pi 152 + graph/runtime 74, resolver 15/15 PASS, brain.query 14/15 CONDITIONAL을 확인했다. CI run `47004129507`은 worker pytest를 포함해 전체 PASS이고 PR #507 mergeState는 CLEAN이다. 그래도 live CouchDB→Pi→PG/Neo4j 검증이 없으므로 G0는 **PARTIAL / NO-GO**다. live PASS 전에는 G1으로 넘어가지 않는다.
 - **G1 — 선택**: read-only dry-run-select, 긍정 allowlist, pending-only, run-id fingerprint, selector 수렴성을 동일 manifest에서 검증한다. 현재 구현에 이 네 가지가 없으므로 **BLOCKED**다. `--pi-limit`/`--pi-cursor`/`--pi-excluded-hashes`로 대체하지 않는다.
 - **G2 — 격리·복원**: G0 live PASS와 G1 PASS 후에만 시작한다. isolated Neo4j/PG 대상과 복원 rehearsal, log redaction, model quota/cost 확인을 통과한다.
 - **G3 — 20-session pilot**: G2 PASS와 production write/live import에 대한 별도 명시 승인 후에만 실행하고, 첫 오류에서 멈춘다.
@@ -201,7 +201,7 @@
 
 ## 10. 현재 남은 Blocker
 
-1. **live CouchDB→Pi→PG/Neo4j 미검증 (최우선 NO-GO).** PR #507의 최종 확인 head는 `5b35138`이고, resolver 15/15 PASS·brain.query 14/15 CONDITIONAL(`as_of` 1건 UNVERIFIED)·PR Pi 152 + graph/runtime 74 tests가 보고됐다. CI run `47004129507`은 pending이다. live end-to-end PASS와 promotion/rollback 검증이 필요하다.
+1. **live CouchDB→Pi→PG/Neo4j 미검증 (최우선 NO-GO).** PR #507의 최종 확인 head는 `5b35138`이고, resolver 15/15 PASS·brain.query 14/15 CONDITIONAL(`as_of` 1건 UNVERIFIED)·PR Pi 152 + graph/runtime 74 tests가 보고됐다. CI run `47004129507`은 worker pytest를 포함해 전체 PASS이고 mergeState는 CLEAN이다. 남은 blocker는 live end-to-end PASS, 20-session pilot, promotion, rollback 검증이다.
 2. **G1 통제 미구현.** 긍정 allowlist, Pi checkpoint 기준 `pending-only`, 안정 `run-id`, 순수 읽기 `dry-run-select`가 없다. `--pi-excluded-hashes`/`--pi-limit`/`--pi-cursor`는 대체가 아니다.
 3. **session filter 지원 범위 제한.** `brain.resolve`/GraphFirstResolver는 `session_id_hash`를 지원하지만 `brain.query` 등 다른 조회 경로는 별도 확인이 필요하다. 미지원 경로는 explicit unsupported로 반환해야 하며, 이 범위가 닫히기 전에는 full query acceptance를 PASS할 수 없다.
 4. **PiFact turn-envelope 미보유 + `call_ref` 부재.** PiFact는 `role`/`action_kind`/`call_ref`/`outcome`을 의도적으로 갖지 않고 timeline event lane이 소유한다. 다만 `call_ref`는 timeline card에도 아직 없다. PiFact 단독 결과를 prompt/work/response 구분이나 tool outcome PASS로 쓰지 않는다.
@@ -216,7 +216,7 @@
 각 run은 제한된 private evidence 저장소에 아래 항목을 남긴다. 보고서에는 개인 식별자나 source body를 복사하지 않는다.
 
 - run-id, manifest digest, 승인 기록 참조, code SHA, image digest
-- 구현 PR number/head SHA, 288(handoff), 152 Pi + 74 graph/runtime, resolver 15/15, brain.query 14/15 CONDITIONAL, CI run `47004129507`, live CouchDB→Pi→PG/Neo4j 검증 결과를 별도 항목으로 기록
+- 구현 PR number/head SHA, 288(handoff), 152 Pi + 74 graph/runtime, resolver 15/15, brain.query 14/15 CONDITIONAL, CI run `47004129507` PASS, live CouchDB→Pi→PG/Neo4j 검증 결과를 별도 항목으로 기록
 - project/provider 범위, selector/allowlist version, dry-run digest, 후보·선택·보류·영구 제외 집계, `role_structure_missing` 건수
 - backup IDs와 isolated restore 결과, target fingerprint
 - 처리/실패/중복/재사용/보류 window 집계, model RPC·지연·rate-limit 집계
