@@ -1,6 +1,6 @@
 # Pi 시멘틱 그래프 계약
 
-상태: 목표 계약 및 검증 계획. 아래 공백 해소 계약은 확정된 요구사항이며 구현·검증 완료를 뜻하지 않는다. 확인된 구현 후보는 [PR #507](https://github.com/pureliture/neurons/pull/507)의 `feat/pi-semantic-graph`, head `5b351380600e19642b010d2d63f24887895b97e8`이다. 문서 브랜치 기준은 `origin/main`의 `2139121035d553489a27a02d8cecdd9e55903906`이며 구현 후보는 아직 merge되지 않았다. 최종 확인 커밋은 package depth lint의 `PI_COMPACT_SUBPACKAGE_MODULES`에 `couchdb_backfill`, `couchdb_feed`, `timeline`을 추가한다. 이 문서의 목표는 운영 완료의 증거가 아니다.
+상태: 목표 계약 및 검증 계획. 확인된 구현 후보는 [PR #507](https://github.com/pureliture/neurons/pull/507)의 `feat/pi-semantic-graph`, head `a130109c35c82a0e63a0e6462c1127d396daef99`이다. 문서 브랜치 기준은 `origin/main`의 `2139121035d553489a27a02d8cecdd9e55903906`이며 구현 후보는 아직 merge되지 않았다. fixture와 제한된 live read 결과는 아래와 같이 구분하며, 전체 목표나 운영 적용의 완료를 뜻하지 않는다.
 
 ## ADR: 목적과 경계
 
@@ -36,7 +36,7 @@ legacy Episodic은 이 목표의 입력, fallback, 결과 근거 또는 성공 �
 
 `brain.resolve` 및 recall의 목표 입력은 자연어 질의와 project 범위이며, 필요할 때 session, provider, 시간 범위 또는 `as_of`, 현재/과거 상태 및 결과 제한을 지정한다. 지원하지 않는 필터는 무시하지 않고 명시적으로 알린다. 결과는 관련 fact와 작업 맥락, 사용자 요청·에이전트 작업·응답의 구분, 유효한 evidence 참조, session/project/provider/시점 provenance, 현재성·충돌·시간 불확실성을 표시한다. 결과가 없거나 evidence를 검증할 수 없으면 그 상태를 드러내고 추정으로 채우지 않는다.
 
-`brain.query`에도 `brain.resolve`와 동일한 `session_id_hash` 필터를 추가한다. 빈 값은 필터 미적용이며 지정값은 `sha256:` 뒤 소문자 16진수 64자리 형식을 검증한다. 필터가 지정되면 일치하는 session provenance가 확인된 항목만 반환하고 provenance가 없거나 다른 항목은 제외한다. 이 동작은 목표 계약이며 아래 기준 revision에서의 구현 완료를 뜻하지 않는다.
+`brain.query`와 `brain.resolve`는 동일한 `session_id_hash` 필터 계약을 따른다. 빈 값은 필터 미적용이며 지정값은 `sha256:` 뒤 소문자 16진수 64자리 형식을 검증한다. 필터가 지정되면 일치하는 session provenance가 확인된 항목만 반환하고 provenance가 없거나 다른 항목은 제외한다.
 
 기존 PiFact role 질의 5개는 `PiTimelineEvent`로 라우팅한다. 역할·작업·호출·결과 질의는 timeline에서 답하고, 의미상의 사실 질의는 PiFact lane을 사용한다. lane을 바꾸더라도 원천과 evidence를 보존하며, 실제 순서나 결과가 불명인 경우 이를 표시한다.
 
@@ -48,10 +48,10 @@ PR #507은 CouchDB feed/backfill, prompt/work/response timeline, PiSupport evide
 
 남은 차이는 다음과 같다.
 
-- 기준 revision에서 `brain.query`의 session filter는 지원하지 않는다. 위와 동일한 검증·제외 계약의 구현과 테스트가 남았다. provider·시간 범위 등 목표 필터도 각각의 공개 계약과 동작 검증이 필요하다.
-- `PiFact`에 역할 필드를 추가하지 않는 것은 확정 계약이다. 다섯 role 질의의 timeline 라우팅과 `call_ref` 연결은 구현 및 검증이 필요하며, 현재 timeline이 모든 호출과 결과의 정확한 연결이나 순서를 보장하지는 않는다.
+- session filter와 timeline 라우팅·`call_ref`/`NEXT`/`as_of`는 아래 fixture 검증 결과에 한해 PASS다. provider·시간 범위 등 다른 목표 필터와 실제 work evidence의 연결은 각각 별도 검증이 필요하다.
+- `PiFact`에 역할 필드를 추가하지 않는 것은 확정 계약이다. timeline은 근거가 없는 호출·결과의 연결이나 순서를 보장하지 않는다.
 - 원천 chunk의 canonical role 구조가 없으면 `role_structure_missing`으로 제외한다. 역할을 추측하지 않고 원천에 근거한 re-import 또는 ledger repair 대상으로 남긴다. 복구와 재처리 완료 전까지 정상 세션 전체 조회에는 공백이 있다.
-- live CouchDB/PG/Neo4j에서의 적재·조회, 실제 tool evidence 연결 및 시멘틱 품질은 미검증이다. 정적 코드와 fixture만으로 정상 세션 전체 커버리지를 주장하지 않는다.
+- 제한된 live read에서 prompt/response fallback과 Neo4j fact 조회는 PASS했지만, work는 `FAIL_WORK_MISSING`이다. 실제 tool evidence 연결과 전체 시멘틱 품질은 미검증이며 전체 커버리지를 주장하지 않는다.
 
 ## 운영 runbook
 
@@ -59,10 +59,16 @@ PR #507은 CouchDB feed/backfill, prompt/work/response timeline, PiSupport evide
 
 1. 대상 source revision, 정상/영구 격리 판정, project·provider·session 범위, redaction 및 증거 접근 정책을 확인한다. 미확인 항목은 보류한다.
 2. 격리된 synthetic pilot에서 사용자 요청 → tool call/명령/편집 → tool 결과 → 응답의 연결과 재시도·실패 경계를 검사한다. 기존 `pi-pilot`은 in-memory fake 기반이므로 실제 CouchDB, Pi 모델, PG 또는 Neo4j의 end-to-end 증명이 아니다.
-3. live 검증에 앞서 G1 selector의 allowlist, run-id, dry-run-select 계약을 확인한다. dry-run 선택 결과가 승인된 대상과 정확히 일치하는지 검증하고 pending-only로 완료된 source revision을 재처리하지 않는다. 이 selector의 구현·운영 검증 전에는 제공되는 CLI 옵션이나 실행 결과로 간주하지 않는다.
+3. live 검증에 앞서 G1 selector의 session allowlist, run-id, dry-run-select와 `--require-tool-evidence` 계약을 확인한다. dry-run 선택 결과가 승인된 대상과 정확히 일치하는지 검증하고 pending-only로 완료된 source revision을 재처리하지 않는다. 기본 prompt/response fallback과 tool evidence 필수 G1 선택을 구분한다.
 4. G1을 통과한 뒤 승인된 정상 세션 5개에 대해 먼저 read-only로 source와 선택·provenance를 확인한다. 미확인 또는 격리 대상은 보류한다. 그 다음 별도 승인된 격리 pilot에서만 쓰기·조회와 evidence를 검증한다. read-only 점검은 pilot 성공이나 live import의 증거가 아니다.
 5. 이후 승인된 범위에서만 backfill하며 각 window의 checkpoint, commit, 승격과 조회 결과를 확인한다. 누락된 source, evidence 불일치, 실패·분쟁 support, lease 또는 PG 검증 오류는 성공으로 처리하지 않는다. 동일 조건의 재실행으로 중복이나 누락이 생기지 않는지도 확인한다.
 6. pilot의 정성 수용을 통과하고 운영자가 범위를 승인한 뒤 단계적으로 확대한다. 실패 시 새 처리와 Pi 조회 노출을 중지하고 이전에 검증된 읽기 경로로 되돌린다. source와 checkpoint를 보존하고 영향 범위 및 미완료 window를 기록한다. 그래프 삭제나 checkpoint 되감기는 별도 복구 계획과 승인 없이 실행하지 않는다. legacy Episodic으로 되돌리지 않는다.
+
+### Work evidence 복구 조건
+
+조회한 bundle이 metadata만 갖거나 body가 없으면 `work=0`은 성공이 아니라 `FAIL_WORK_MISSING`/`work_unavailable`이다. conversation chunk의 prompt/response만으로 tool 결과를 복원하거나 역할을 추측하지 않는다. 복구에는 대상 session에 대응하는 접근 가능한 provider 원천 또는 검증 가능한 tool evidence를 가진 ledger/source가 필요하다. 확인된 host에는 해당 provider 원천이 없고, 조회한 PG ledger의 transcript/tool tables는 비어 있어 그 관찰만으로 복구할 수 없다.
+
+원천이 확보되면 대상 session과 source revision, redaction 및 provenance를 확인하고 session 한정 repair dry-run의 선택·누락 결과를 검토한다. 실제 re-import/ledger repair, CouchDB 등의 production 쓰기 및 후속 격리 pilot은 범위와 rollback을 확정한 별도 승인 후에만 수행한다. 복구 후에는 유효한 tool call/result/failure evidence와 조회 연결을 다시 검증해야 work를 PASS로 바꿀 수 있다. 원천이 없거나 승인·검증이 미완료면 gap을 유지한다.
 
 ## 검증과 수용
 
@@ -83,8 +89,10 @@ PR #507은 CouchDB feed/backfill, prompt/work/response timeline, PiSupport evide
 
 pilot의 합성 검증, 구현 branch 테스트, 실제 CouchDB readback 및 운영 적용은 서로 다른 증거다. 각각 revision, 환경, 실행 범위와 결과를 따로 기록한다. 아직 확인되지 않은 항목은 PASS로 승격하지 않는다.
 
-- 구현 PR #507의 head `5b351380600e19642b010d2d63f24887895b97e8`: 보고된 PR Pi tests는 **152 passed**, graph/runtime tests는 **74 passed**다.
-- fixture 검증 보고: resolver lane **15/15 PASS**. `brain.query` lane은 **14/15 CONDITIONAL**, 나머지 `as_of` 사례는 **UNVERIFIED**다. 이는 fixture 범위의 결과이며 live 데이터나 운영 적용의 PASS가 아니다. 이 문서 갱신에서 해당 검증을 재실행하지 않았다.
-- CI: 해당 head의 [Tests run 47004129507](https://github.com/pureliture/neurons/actions/runs/47004129507)은 `worker pytest`를 포함한 모든 job이 PASS했다. PR #507의 mergeState는 확인 시점에 `CLEAN`이다. CI 환경의 성공은 실제 운영 CouchDB/PG/Neo4j 경로의 검증을 뜻하지 않는다.
+- 구현 PR #507의 head `a130109c35c82a0e63a0e6462c1127d396daef99`: 보고된 fixture 검증은 resolver와 `brain.query` 각각 **16/16 PASS**, `call_ref`/`NEXT`/`as_of` **PASS**다. 이 문서 갱신에서 해당 검증을 재실행하지 않았다.
+- CI: 해당 head의 [Tests run 47014688330](https://github.com/pureliture/neurons/actions/runs/47014688330)은 `worker pytest`를 포함한 모든 job이 PASS했고 PR #507 mergeState는 확인 시점에 `CLEAN`이다. CI 환경의 성공은 실제 운영 경로 전체의 검증을 뜻하지 않는다.
+- Atlas live read 보고: CouchDB prompt/response fallback은 **PASS**다. 제한된 5세션에서 prompt 11, response 30을 확인했고 그중 대상 세션 하나는 prompt 2, response 7이었다. 이는 해당 fallback read 범위의 결과다.
+- 같은 live work 검증은 **FAIL_WORK_MISSING**이다. 조회한 `tool_evidence_bundle` 표본 1,000개 모두 body가 null이었고 대상 provider 원천은 확인된 host에 없었다. 이는 전체 데이터의 부재를 증명하지 않지만 해당 검증 범위의 work 성공을 막는다.
+- 별도의 live Neo4j read는 확인 대상의 fact 3건으로 **PASS**했다. 조회한 PG `neuron_ledger`의 transcript/tool tables는 0 rows였다. 이 결과는 CouchDB→Pi 전체 적재나 work lane의 PASS가 아니다.
 - 기존 `origin/main` 기준 `pi-pilot --case all`: 합성 fake 환경의 모든 사례가 `ok`였다. 실제 CouchDB, 모델 또는 저장소의 end-to-end 증명은 아니다.
-- 새 공백 해소 계약 및 live 검증: **미검증**. G1 selector, 5세션 read-only 및 격리 pilot은 별도 단계이며 Atlas 결과를 확인하기 전에는 PASS로 기록하지 않는다. 구현 PR은 merge되지 않았으며 production backfill이나 live import의 성공을 주장하지 않는다.
+- G1과 격리 pilot은 별도 단계다. 제한된 read 결과와 fixture 결과를 pilot 또는 production backfill/live import의 성공으로 승격하지 않는다. Work는 원천 복구와 재검증 전까지 **FAIL/gap**이다.
