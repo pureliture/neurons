@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 from .._util import public_safe_text
 from .couchdb_feed import (
@@ -81,11 +81,29 @@ def _pipeline_report(
     return rendered
 
 
+def _timeline_support_gaps(
+    pg: Any, candidate: CouchSessionCandidate, timeline: SessionTimeline
+) -> tuple[str, ...]:
+    checker = getattr(pg, "promoted_pi_support_ordinals", None)
+    if not callable(checker):
+        return ("pi_timeline_support_gate_unavailable",)
+    try:
+        raw = cast(Any, checker(candidate.project, candidate.session_id_hash)) or ()
+        supported = {int(value) for value in raw}
+    except Exception:
+        return ("pi_timeline_support_gate_failed",)
+    for event in timeline.events:
+        if event.role in ("prompt", "response") and event.ordinal not in supported:
+            return ("pi_timeline_support_missing",)
+    return ()
+
+
 def _project_timeline(
     *,
     candidate: CouchSessionCandidate,
     snapshot: Mapping[str, Any],
     store: Any,
+    pg: Any,
 ) -> tuple[str, SessionTimeline | None, str]:
     if not hasattr(store, "stage_session_timeline"):
         return "skipped", None, "pi_timeline_store_unavailable"
@@ -95,6 +113,9 @@ def _project_timeline(
         ):
             return "duplicate", None, ""
         timeline = build_session_timeline(candidate, snapshot)
+        gaps = _timeline_support_gaps(pg, candidate, timeline)
+        if gaps:
+            return "failed", None, gaps[0]
         store.stage_session_timeline(timeline)
         store.promote_session_timeline(
             candidate.project, candidate.session_id_hash
@@ -178,7 +199,7 @@ def run_couchdb_pi_backfill(
         )
         if str(report.get("status") or "") in _HEALTHY:
             status, timeline, reason = _project_timeline(
-                candidate=candidate, snapshot=snapshot, store=store
+                candidate=candidate, snapshot=snapshot, store=store, pg=pg
             )
             report["timeline_status"] = status
             if timeline is not None:

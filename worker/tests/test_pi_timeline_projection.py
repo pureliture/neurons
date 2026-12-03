@@ -282,6 +282,16 @@ class _TimelineStore:
         self.promoted += 1
 
 
+class _SupportPg:
+    def __init__(self, ordinals: tuple[int, ...] = (1, 2)) -> None:
+        self.ordinals = set(ordinals)
+
+    def promoted_pi_support_ordinals(
+        self, project: str, session_id_hash: str
+    ) -> set[int]:
+        return set(self.ordinals)
+
+
 def test_backfill_projects_timeline_only_after_healthy_pipeline(monkeypatch) -> None:
     candidate = _candidate()
     selection = FeedSelection(
@@ -304,7 +314,7 @@ def test_backfill_projects_timeline_only_after_healthy_pipeline(monkeypatch) -> 
     store = _TimelineStore()
 
     report = couchdb_backfill.run_couchdb_pi_backfill(
-        source_store=object(), pg=object(), store=store, client=object(), limit=10
+        source_store=object(), pg=_SupportPg(), store=store, client=object(), limit=10
     )
 
     assert report["status"] == "ok"
@@ -315,6 +325,36 @@ def test_backfill_projects_timeline_only_after_healthy_pipeline(monkeypatch) -> 
     assert store.staged == 1
     assert store.promoted == 1
     assert report["scheduler"]["next_cursor"]
+
+
+def test_backfill_blocks_timeline_when_pg_support_missing(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {}, "gaps": ()},
+    )
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_SupportPg(()), store=store, client=object()
+    )
+
+    assert report["status"] == "failed"
+    assert "pi_timeline_support_missing" in report["pi"]["gaps"]
+    assert store.staged == 0
+    assert store.promoted == 0
 
 
 def test_dry_run_select_returns_selection_without_pipeline_or_writes(monkeypatch) -> None:
@@ -383,7 +423,7 @@ def test_backfill_skips_current_session_before_any_model_call(monkeypatch) -> No
     store = _TimelineStore(current=True)
 
     report = couchdb_backfill.run_couchdb_pi_backfill(
-        source_store=object(), pg=object(), store=store, client=object()
+        source_store=object(), pg=_SupportPg(), store=store, client=object()
     )
 
     assert report["status"] == "ok"
@@ -412,7 +452,7 @@ def test_backfill_skips_timeline_for_failed_pipeline(monkeypatch) -> None:
     store = _TimelineStore()
 
     report = couchdb_backfill.run_couchdb_pi_backfill(
-        source_store=object(), pg=object(), store=store, client=object()
+        source_store=object(), pg=_SupportPg(), store=store, client=object()
     )
 
     assert report["status"] == "failed"
@@ -441,7 +481,7 @@ def test_backfill_marks_partial_when_timeline_projection_fails(monkeypatch) -> N
     store = _TimelineStore(fail=True)
 
     report = couchdb_backfill.run_couchdb_pi_backfill(
-        source_store=object(), pg=object(), store=store, client=object()
+        source_store=object(), pg=_SupportPg(), store=store, client=object()
     )
 
     assert report["status"] == "failed"  # zero healthy sessions after partial

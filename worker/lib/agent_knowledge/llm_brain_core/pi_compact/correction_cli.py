@@ -296,6 +296,50 @@ class PiPgAuthorityAdapter:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 
+    def promoted_pi_support_ordinals(
+        self, project: str, session_id_hash: str
+    ) -> set[int]:
+        """Return source ordinals with committed, promoted, non-disputed support.
+
+        Timeline promotion is allowed only when every prompt/response event has
+        at least one durable PG support row.  The join follows the same
+        operation/session identity used by the receipt loader.
+        """
+        scope = getattr(self._store, "_scope", None)
+        if scope is None:
+            raise PiPipelineError("pi pg store has no durable receipt scope")
+        with scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT DISTINCT (s.evidence_json->>'source_ordinal')::int AS ordinal
+                      FROM pi_fact_supports s
+                      JOIN pi_window_operations o
+                        ON o.project = s.project
+                       AND o.operation_id = s.operation_id
+                      JOIN pi_extraction_outputs x
+                        ON x.project = s.project
+                       AND x.operation_id = s.operation_id
+                     WHERE s.project = %s
+                       AND x.session_id_hash = %s
+                       AND s.disputed_at IS NULL
+                       AND o.state = 'committed'
+                       AND o.promoted_at IS NOT NULL
+                    """,
+                    (project, session_id_hash),
+                )
+                rows = cur.fetchall()
+        ordinals: set[int] = set()
+        for row in rows or ():
+            value = _row_value(row, "ordinal", 0)
+            if value is None:
+                continue
+            try:
+                ordinals.add(int(value))
+            except (TypeError, ValueError):
+                continue
+        return ordinals
+
     def load_unpromoted_pi_operations(
         self, project: str, session_id_hash: str
     ) -> tuple[Any, ...]:
