@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import errno
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -51,15 +52,20 @@ class CollectorError(RawArchiveError):
     """수집 계약 위반."""
 
 
-def _read_exact(path: Path, max_bytes: int) -> bytes:
+def _read_exact(path: Path, max_bytes: int) -> tuple[bytes, os.stat_result]:
+    """바이트와 그 바이트를 읽을 때의 stat 을 함께 돌려준다.
+
+    읽은 뒤에 다시 stat 하면 그 사이 파일이 바뀌었을 때 해시는 옛 바이트, mtime 은
+    새 시각이 되어 서로 맞지 않는 기록이 남는다. stat 은 읽기 직전 한 번만 한다.
+    """
     try:
-        size = path.stat().st_size
+        stat = path.stat()
     except OSError as exc:
         raise CollectorError(f"stat failed: {exc}") from exc
-    if size > max_bytes:
-        raise CollectorError(f"file too large: {size} > {max_bytes}")
+    if stat.st_size > max_bytes:
+        raise CollectorError(f"file too large: {stat.st_size} > {max_bytes}")
     try:
-        return path.read_bytes()
+        return path.read_bytes(), stat
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             raise CollectorError("file disappeared during collection") from exc
@@ -89,7 +95,7 @@ def collect(
         outcome.observed += 1
         relative = str(item.identity.source_path)
         try:
-            data = _read_exact(item.path, max_file_bytes)
+            data, stat = _read_exact(item.path, max_file_bytes)
         except CollectorError as exc:
             outcome.errors.append(CollectError(relative, str(exc)))
             if strict:
@@ -104,10 +110,9 @@ def collect(
             outcome.skipped_unchanged += 1
             continue
 
+        obj = RawObject(digest, len(data))
         try:
-            created = store.put_if_absent(
-                RawObject(digest, len(data)).key, data, media_type=""
-            )
+            created = store.put_if_absent(obj.key, data, media_type=obj.media_type)
         except ObjectStoreError as exc:
             outcome.errors.append(CollectError(relative, f"store: {exc}"))
             if strict:
@@ -117,11 +122,7 @@ def collect(
         if created:
             outcome.objects_created += 1
 
-        try:
-            stat = item.path.stat()
-            modified_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
-        except OSError:
-            modified_at = None
+        modified_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
 
         snapshot = SourceSnapshot(
             identity=item.identity,

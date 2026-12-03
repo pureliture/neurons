@@ -134,8 +134,14 @@ class SourceSnapshot:
             raise RawArchiveError("revision must be >= 1")
         if self.observed_at.tzinfo is None:
             raise RawArchiveError("observed_at must be timezone-aware")
+        if self.modified_at is not None and self.modified_at.tzinfo is None:
+            raise RawArchiveError("modified_at must be timezone-aware")
 
     @property
-    def snapshot_id(self) -> str:
-        payload = f"{self.identity.fingerprint}\x00{self.content_sha256}".encode("utf-8")
-        return hashlib.sha256(payload).hexdigest()[:32]
+    def key(self) -> tuple[str, int]:
+        """스냅샷의 정체는 (파일, 개정번호)다.
+
+        내용 해시만으로 정체를 만들면 파일이 A→B→A 로 되돌아갈 때 이전 A 스냅샷과
+        키가 충돌해 조용히 덮어쓰게 된다(2026-12-03 스키마 리뷰에서 확인).
+        """
+        return (self.identity.fingerprint, self.revision)

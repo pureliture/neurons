@@ -24,6 +24,7 @@ from agent_knowledge.raw_archive.models import (
     RawArchiveError,
     RawObject,
     SourceIdentity,
+    SourceSnapshot,
     object_key,
     sha256_hex,
 )
@@ -35,6 +36,7 @@ from agent_knowledge.raw_archive.object_store import (
 from agent_knowledge.raw_archive.repository import (
     SCHEMA_SQL,
     InMemoryArchiveRepository,
+    RepositoryError,
 )
 
 FIXED_NOW = datetime(2026, 12, 3, 1, 0, tzinfo=timezone.utc)
@@ -278,6 +280,72 @@ def test_oversized_file_is_rejected_without_reading(tmp_path: Path) -> None:
     assert outcome.failed == 1
     assert store.put_calls == 0
     assert "file too large" in outcome.errors[0].reason
+
+
+def test_file_returning_to_previous_content_keeps_every_revision(tmp_path: Path) -> None:
+    """A -> B -> A 로 되돌아가도 세 스냅샷이 모두 남아야 한다.
+
+    처음에는 스냅샷 키를 내용 해시로 만들어서 세 번째 관측이 첫 번째를 덮어썼다
+    (2026-12-03 스키마 리뷰에서 재현). 정체를 (파일, 개정번호)로 바꾼 뒤의 회귀 테스트다.
+    """
+    path = tmp_path / ".claude/projects/p/s1.jsonl"
+    locators = [Locator("claude", ".claude/projects/*/*.jsonl")]
+    store = InMemoryObjectStore()
+    repo = InMemoryArchiveRepository()
+
+    _write(path, b"AAA\n")
+    collect(discovered=list(discover(home=tmp_path, machine_id="m1", locators=locators)),
+            store=store, repository=repo, now=FIXED_NOW)
+    _write(path, b"BBB\n")
+    collect(discovered=list(discover(home=tmp_path, machine_id="m1", locators=locators)),
+            store=store, repository=repo, now=FIXED_NOW)
+    _write(path, b"AAA\n")
+    outcome = collect(
+        discovered=list(discover(home=tmp_path, machine_id="m1", locators=locators)),
+        store=store, repository=repo, now=FIXED_NOW,
+    )
+
+    fingerprint = next(iter(repo.snapshots))[0]
+    revisions = [s.revision for s in repo.snapshots_for_source(fingerprint)]
+    contents = [repo.snapshot(fingerprint, r).content_sha256 for r in revisions]
+
+    assert outcome.snapshots_created == 1
+    assert revisions == [1, 2, 3]
+    assert contents[0] == contents[2] != contents[1]
+
+
+def test_repository_rejects_object_attribute_mismatch() -> None:
+    repo = InMemoryArchiveRepository()
+    digest = "c" * 64
+    assert repo.record_object(RawObject(digest, 10)) is True
+    assert repo.record_object(RawObject(digest, 10)) is False
+    with pytest.raises(RepositoryError):
+        repo.record_object(RawObject(digest, 11))
+
+
+def test_collector_records_media_type_consistently(tmp_path: Path) -> None:
+    _write(tmp_path / ".claude/projects/p/s1.jsonl", b"x\n")
+    store = InMemoryObjectStore()
+    repo = InMemoryArchiveRepository()
+    collect(
+        discovered=list(
+            discover(home=tmp_path, machine_id="m1",
+                     locators=[Locator("claude", ".claude/projects/*/*.jsonl")])
+        ),
+        store=store, repository=repo, now=FIXED_NOW,
+    )
+    stored = next(iter(repo.objects.values()))
+    assert stored.media_type == "application/octet-stream"
+
+
+def test_snapshot_and_modified_at_require_timezone() -> None:
+    naive = datetime(2026, 12, 3, 1, 0)
+    with pytest.raises(RawArchiveError):
+        SourceSnapshot(identity=_identity(), content_sha256="a" * 64, size_bytes=1,
+                       observed_at=naive, revision=1)
+    with pytest.raises(RawArchiveError):
+        SourceSnapshot(identity=_identity(), content_sha256="a" * 64, size_bytes=1,
+                       observed_at=FIXED_NOW, revision=1, modified_at=naive)
 
 
 def test_schema_sql_declares_immutable_raw_tables() -> None:
