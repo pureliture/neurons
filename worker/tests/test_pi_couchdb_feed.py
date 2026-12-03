@@ -481,6 +481,56 @@ def test_placeholder_tool_evidence_without_body_is_unusable() -> None:
     assert _has_usable_tool_evidence([{"body": "### 1 test/passed\n- tool: shell"}]) is True
 
 
+def test_v2_document_transcript_is_parsed_as_roles() -> None:
+    session_hash = _hash("codex:v2")
+    body = (
+        "---\n"
+        "schema_version: agent_knowledge_document.v2\n"
+        "result_type: conversation_chunk\n"
+        "turn_start_index: 10\n"
+        "turn_end_index: 11\n"
+        "part_index: 1\n"
+        "part_count: 1\n"
+        "---\n"
+        "# Conversation Chunk\n"
+        "## Transcript\n"
+        '{"type":"response_item","timestamp":"2026-01-01T00:00:10Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}\n'
+        '{"type":"response_item","timestamp":"2026-01-01T00:00:11Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}}\n'
+        '{"type":"response_item","timestamp":"2026-01-01T00:00:12Z","payload":{"type":"custom_tool_call","name":"exec","call_id":"x1","input":"pytest -q"}}\n'
+        '{"type":"response_item","timestamp":"2026-01-01T00:00:13Z","payload":{"type":"custom_tool_call_output","call_id":"x1","output":"3 passed"}}\n'
+    )
+    selection = iter_eligible_session_candidates(
+        _store_with_raw_body(body, label="v2"), limit=1, require_tool_evidence=False
+    )
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    assert [(turn.ordinal, turn.role, turn.redacted_text) for turn in candidate.turns] == [
+        (1, "user", "hello"),
+        (2, "assistant", "hi"),
+    ]
+    assert len(candidate.source_work_events) == 1
+    timeline = build_session_timeline(candidate, build_source_snapshot(candidate))
+    assert {event.role for event in timeline.events} == {"prompt", "response", "work"}
+    assert next(event for event in timeline.events if event.role == "work").call_ref
+
+
+def test_incomplete_split_group_is_skipped_with_gap() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        ParsedTurn,
+        _merge_split_turns,
+    )
+
+    complete = ParsedTurn(1, "user", "a", None, "missing", 1, 2, "c1", _hash("c1"))
+    complete_tail = ParsedTurn(1, "", "b", None, "missing", 2, 2, "c1", _hash("c1"))
+    incomplete = ParsedTurn(2, "user", "c", None, "missing", 2, 3, "c2", _hash("c2"))
+    merged, skipped = _merge_split_turns([complete, complete_tail, incomplete])
+
+    assert [turn.ordinal for turn in merged] == [1]
+    assert merged[0].redacted_text == "ab"
+    assert skipped == (2,)
+
+
 def test_work_event_accepts_empty_result_line() -> None:
     store, session_hash = _store_with_session(include_tool_evidence=False)
     store.put(
@@ -532,8 +582,7 @@ def test_allowlist_selects_only_requested_session_hashes() -> None:
     )
 
     assert [item.session_id_hash for item in selection.candidates] == [first_hash]
-    reasons = {item.session_id_hash: item.reason_code for item in selection.exclusions}
-    assert reasons[second_hash] == EXCLUSION_NOT_ALLOWLISTED
+    assert selection.exclusions == ()
 
 
 def test_markdown_blank_lines_inside_a_turn_do_not_break_parsing() -> None:

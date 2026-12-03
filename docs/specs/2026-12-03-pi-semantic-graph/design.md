@@ -337,6 +337,27 @@ Read-only dry-run on the latest local Codex session
 - The older target `001d3a…` remains `source_unavailable` for repair; its
   provider source is absent on this host.
 
+## v2 document support (live)
+
+CouchDB `conversation_chunk` documents may be
+`agent_knowledge_document.v2`: YAML front matter plus a `## Transcript`
+section carrying raw Codex JSONL records. The feeder detects this schema and:
+
+- parses `response_item` / `message` records into user/assistant turns;
+- parses `custom_tool_call`/`function_call` and their outputs into source
+  `work` events (call_ref, tool name, command, outcome, bounded summary);
+- assigns unique ordinals across chunk parts (v2 `part_index` is a chunk
+  partition, not a turn partition), so parts are not double-counted;
+- uses these source work events when no tool-evidence bundle body exists.
+
+Live read-only check (project `atlas`, session `09716e…`, 59 v2 chunks):
+**prompt 27 / work 154 / response 67**, gaps `[]`. No CouchDB write was made.
+
+Scoped repair (`migration_cli --dry-run --tool-evidence --provider codex
+--session-id-hash <hash>`) now filters Codex source files by a bounded
+`session_meta` peek and ignores unrelated parse failures; for the local
+`09716e…` source it plans **5 bundles**, `errors=0`.
+
 ## Non-goals / known limits
 
 - No legacy Episodic graph restore.

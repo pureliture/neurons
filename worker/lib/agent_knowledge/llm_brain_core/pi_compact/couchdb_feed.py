@@ -26,7 +26,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -118,6 +118,19 @@ class ParsedTurn:
 
 
 @dataclass(frozen=True)
+class ParsedWork:
+    """A tool call/output recovered from a v2 chunk transcript."""
+
+    ordinal: int
+    call_ref: str
+    tool_name: str
+    command: str = field(default="", repr=False)
+    outcome: str = "info"
+    summary: str = field(default="", repr=False)
+    observed_at: str | None = None
+
+
+@dataclass(frozen=True)
 class CouchSessionCandidate:
     project: str
     provider: str
@@ -130,6 +143,8 @@ class CouchSessionCandidate:
     turns: tuple[ParsedTurn, ...]
     tool_evidence_bundles: tuple[Mapping[str, Any], ...] = ()
     tool_evidence_state: str = "available"
+    turn_gaps: tuple[str, ...] = ()
+    source_work_events: tuple[ParsedWork, ...] = ()
 
     @property
     def ordinal_start(self) -> int:
@@ -197,6 +212,154 @@ class FeedSelection:
     scanned_sessions: int
 
 
+def _v2_front_matter(body: str) -> dict[str, str]:
+    if not body.startswith("---\n"):
+        return {}
+    end = body.find("\n---\n", 4)
+    if end < 0:
+        return {}
+    values: dict[str, str] = {}
+    for line in body[4:end].splitlines():
+        key, sep, value = line.partition(": ")
+        if sep:
+            values[key.strip()] = value.strip()
+    return values
+
+
+def _parse_v2_chunk(
+    document: Mapping[str, Any], body: str, front: Mapping[str, str]
+) -> tuple[ParsedTurn, ...]:
+    """Parse a v2 document whose ``## Transcript`` carries raw Codex JSONL."""
+
+    if front.get("schema_version") != "agent_knowledge_document.v2":
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    if front.get("result_type") != "conversation_chunk":
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    marker = "## Transcript"
+    index = body.find(marker)
+    if index < 0:
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    try:
+        start_ordinal = int(front.get("turn_start_index") or "0")
+    except ValueError as exc:
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING) from exc
+    turns: list[ParsedTurn] = []
+    for line in body[index + len(marker) :].splitlines():
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            record = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(record, dict) or record.get("type") != "response_item":
+            continue
+        payload = record.get("payload")
+        if not isinstance(payload, dict) or payload.get("type") != "message":
+            continue
+        role = str(payload.get("role") or "")
+        if role not in ("user", "assistant"):
+            continue
+        content = payload.get("content")
+        parts: list[str] = []
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+        message = "".join(parts)
+        if not message:
+            continue
+        observed_at = str(record.get("timestamp") or "")
+        quality = "exact_turn_ts" if observed_at else "missing"
+        turns.append(
+            _turn(
+                document,
+                ordinal=start_ordinal + len(turns),
+                role=role,
+                text=message,
+                part_index=1,
+                part_count=1,
+                observed_at=observed_at if quality == "exact_turn_ts" else None,
+            )
+        )
+    return tuple(turns)
+
+
+def _is_v2_body(body: str) -> bool:
+    return _v2_front_matter(body).get("schema_version") == "agent_knowledge_document.v2"
+
+
+def _parse_v2_work(
+    document: Mapping[str, Any], body: str, front: Mapping[str, str]
+) -> tuple[ParsedWork, ...]:
+    marker = "## Transcript"
+    index = body.find(marker)
+    if index < 0:
+        return ()
+    try:
+        start_ordinal = int(front.get("turn_start_index") or "0")
+    except ValueError:
+        return ()
+    session_hash = str(document.get("session_id_hash") or "")
+    calls: list[dict[str, Any]] = []
+    outputs: dict[str, str] = {}
+    for line in body[index + len(marker) :].splitlines():
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            record = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        payload_type = payload.get("type")
+        if payload_type in ("custom_tool_call", "function_call"):
+            calls.append({"record": record, "payload": payload})
+        elif payload_type in ("custom_tool_call_output", "function_call_output"):
+            call_id = str(payload.get("call_id") or "")
+            if call_id:
+                output = payload.get("output")
+                if isinstance(output, list):
+                    output = "".join(
+                        str(item.get("text") or "") if isinstance(item, dict) else str(item)
+                        for item in output
+                    )
+                outputs[call_id] = str(output or "")
+    works: list[ParsedWork] = []
+    for index, entry in enumerate(calls):
+        payload = entry["payload"]
+        call_id = str(payload.get("call_id") or "")
+        if not call_id:
+            continue
+        if payload.get("type") == "custom_tool_call":
+            command = str(payload.get("input") or "")
+        else:
+            try:
+                args = json.loads(payload.get("arguments") or "{}")
+            except (TypeError, ValueError):
+                args = {}
+            command = str(args.get("cmd") or args.get("command") or args.get("input") or "")
+        output = outputs.get(call_id, "")
+        lowered = output.lower()
+        outcome = "error" if ("error" in lowered or "failed" in lowered or "traceback" in lowered) else "info"
+        works.append(
+            ParsedWork(
+                ordinal=start_ordinal + index,
+                call_ref=sha256_hash(f"call:{session_hash}:{call_id}"),
+                tool_name=str(payload.get("name") or payload.get("type") or "unknown"),
+                command=command,
+                outcome=outcome,
+                summary=output[:1024],
+                observed_at=str(entry["record"].get("timestamp") or "") or None,
+            )
+        )
+    return tuple(works)
+
+
 def _parse_chunk(
     document: Mapping[str, Any],
 ) -> tuple[ParsedTurn, ...]:
@@ -205,6 +368,9 @@ def _parse_chunk(
     body = document.get("body")
     if not isinstance(body, str) or not body:
         raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    front = _v2_front_matter(body)
+    if front.get("schema_version") == "agent_knowledge_document.v2":
+        return _parse_v2_chunk(document, body, front)
     expected = str(document.get("session_id_hash") or "")
     session_match = _SESSION_LINE_RE.search(body)
     if session_match is None or session_match.group("hash") != expected:
@@ -308,10 +474,14 @@ def _turn(
     text: str,
     part_index: int,
     part_count: int,
+    observed_at: str | None = None,
 ) -> ParsedTurn:
     if not text:
         raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
-    observed_at, quality = _chunk_time(document, part_count=part_count)
+    if observed_at is not None:
+        quality = "exact_turn_ts"
+    else:
+        observed_at, quality = _chunk_time(document, part_count=part_count)
     body_hash = str(document.get("content_hash") or "")
     if not _is_hash(body_hash):
         body_hash = sha256_hash(str(document.get("body") or ""))
@@ -355,24 +525,33 @@ def _chunk_time(
     return value, "exact_turn_ts"
 
 
-def _merge_split_turns(turns: Iterable[ParsedTurn]) -> tuple[ParsedTurn, ...]:
-    """Concatenate split-turn parts and reject incomplete part sets."""
+def _merge_split_turns(
+    turns: Iterable[ParsedTurn],
+) -> tuple[tuple[ParsedTurn, ...], tuple[int, ...]]:
+    """Concatenate complete split groups; skip incomplete groups."""
 
     by_ordinal: dict[int, list[ParsedTurn]] = {}
     for turn in turns:
         by_ordinal.setdefault(turn.ordinal, []).append(turn)
     merged: list[ParsedTurn] = []
+    incomplete: list[int] = []
     for ordinal in sorted(by_ordinal):
         parts = sorted(by_ordinal[ordinal], key=lambda item: item.part_index)
         indexes = [part.part_index for part in parts]
         counts = {part.part_count for part in parts}
-        if not indexes or indexes[0] != 1 or indexes != list(range(1, len(parts) + 1)):
-            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
-        if len(counts) != 1 or counts.pop() != len(parts):
-            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        if (
+            not indexes
+            or indexes[0] != 1
+            or indexes != list(range(1, len(parts) + 1))
+            or len(counts) != 1
+            or counts.pop() != len(parts)
+        ):
+            incomplete.append(ordinal)
+            continue
         role = next((part.role for part in parts if part.role), "")
         if not role:
-            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            incomplete.append(ordinal)
+            continue
         first = parts[0]
         merged.append(
             ParsedTurn(
@@ -389,7 +568,7 @@ def _merge_split_turns(turns: Iterable[ParsedTurn]) -> tuple[ParsedTurn, ...]:
                 ),
             )
         )
-    return tuple(merged)
+    return tuple(merged), tuple(incomplete)
 
 
 def _parse_tool_evidence_bundles(
@@ -441,7 +620,26 @@ def iter_eligible_session_candidates(
     scanned = 0
     truncated = False
     last = position
-    for document in store.iter_by_type(SourceDocType.TRANSCRIPT_SESSION):
+    if allowlist:
+        def _documents():
+            for wanted_hash in sorted(allowlist):
+                if (last.project, wanted_hash) <= (last.project, last.session_id_hash):
+                    continue
+                try:
+                    found = store.find_by_session(
+                        session_id_hash=wanted_hash,
+                        doc_type=SourceDocType.TRANSCRIPT_SESSION,
+                    )
+                except (AttributeError, TypeError, ValueError):
+                    found = ()
+                for document in found or ():
+                    yield document
+                    break
+
+        documents = _documents()
+    else:
+        documents = store.iter_by_type(SourceDocType.TRANSCRIPT_SESSION)
+    for document in documents:
         if not isinstance(document, Mapping):
             continue
         if _is_revision_copy(document):
@@ -503,14 +701,41 @@ def iter_eligible_session_candidates(
             exclude(EXCLUSION_SOURCE_REVISION_MISSING)
             continue
         if not _is_hash(source_locator_hash):
-            exclude(EXCLUSION_SOURCE_LOCATOR_MISSING)
-            continue
+            source_locator_hash = sha256_hash(f"couchdb-session:{session_hash}")
 
         parsed: list[ParsedTurn] = []
+        source_work: list[ParsedWork] = []
         parse_failed_reason = ""
-        for chunk in getattr(resolved, "conversation_chunks", ()):
+        v2_mode = False
+        next_v2_ordinal = 1
+        chunks = sorted(
+            getattr(resolved, "conversation_chunks", ()),
+            key=lambda chunk: (
+                int(chunk.get("turn_start_index") or 0),
+                int(chunk.get("part_index") or 1),
+                str(chunk.get("_id") or ""),
+            ),
+        )
+        for chunk in chunks:
             try:
-                parsed.extend(_parse_chunk(chunk))
+                chunk_body = chunk.get("body")
+                if isinstance(chunk_body, str) and _is_v2_body(chunk_body):
+                    v2_mode = True
+                    for turn in _parse_chunk(chunk):
+                        parsed.append(
+                            replace(
+                                turn,
+                                ordinal=next_v2_ordinal,
+                                part_index=1,
+                                part_count=1,
+                            )
+                        )
+                        next_v2_ordinal += 1
+                    source_work.extend(
+                        _parse_v2_work(chunk, chunk_body, _v2_front_matter(chunk_body))
+                    )
+                else:
+                    parsed.extend(_parse_chunk(chunk))
             except CouchFeedError as exc:
                 parse_failed_reason = exc.reason_code
                 break
@@ -520,13 +745,12 @@ def iter_eligible_session_candidates(
         if not parsed:
             exclude(EXCLUSION_NO_CHUNKS)
             continue
-        try:
-            turns = _merge_split_turns(parsed)
-        except CouchFeedError:
-            exclude(EXCLUSION_ROLE_STRUCTURE_MISSING)
-            continue
+        if v2_mode:
+            turns, incomplete_ordinals = tuple(parsed), ()
+        else:
+            turns, incomplete_ordinals = _merge_split_turns(parsed)
         if not turns:
-            exclude(EXCLUSION_NO_CHUNKS)
+            exclude(EXCLUSION_ROLE_STRUCTURE_MISSING)
             continue
         if not any(turn.role == "user" for turn in turns):
             exclude(EXCLUSION_NO_USER_TURN)
@@ -534,7 +758,9 @@ def iter_eligible_session_candidates(
         bundles = _parse_tool_evidence_bundles(
             getattr(resolved, "tool_evidence_bundles", ())
         )
-        if not bundles:
+        if source_work:
+            tool_evidence_state = "available"
+        elif not bundles:
             tool_evidence_state = "missing"
         elif not _has_usable_tool_evidence(bundles):
             tool_evidence_state = "body_missing"
@@ -574,6 +800,8 @@ def iter_eligible_session_candidates(
             turns=turns,
             tool_evidence_bundles=bundles,
             tool_evidence_state=tool_evidence_state,
+            turn_gaps=tuple("split_turn_incomplete" for _ in incomplete_ordinals),
+            source_work_events=tuple(source_work),
         )
         candidates.append(candidate)
         last = FeedCursor(project=session_project, session_id_hash=session_hash)

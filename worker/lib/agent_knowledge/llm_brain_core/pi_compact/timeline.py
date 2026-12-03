@@ -234,14 +234,55 @@ def build_session_timeline(
                 content_hash=content_hash,
             )
         )
+    source_work = [
+        TimelineEvent(
+            event_id=stable_event_id(
+                project=candidate.project,
+                session_id_hash=candidate.session_id_hash,
+                role="work",
+                ordinal=item.ordinal,
+                content_hash=hashlib.sha256(
+                    "\x1f".join(
+                        (item.call_ref, item.tool_name, item.command, item.outcome, item.summary)
+                    ).encode("utf-8")
+                ).hexdigest().join(("sha256:", "")),
+            ),
+            session_id_hash=candidate.session_id_hash,
+            project=candidate.project,
+            provider=attestation.provider,
+            role="work",
+            ordinal=item.ordinal,
+            observed_at=item.observed_at,
+            timestamp_quality="exact_turn_ts" if item.observed_at else "missing",
+            content_hash="sha256:"
+            + hashlib.sha256(
+                "\x1f".join(
+                    (item.call_ref, item.tool_name, item.command, item.outcome, item.summary)
+                ).encode("utf-8")
+            ).hexdigest(),
+            work_kind="tool_call",
+            call_ref=item.call_ref,
+            tool_name=item.tool_name,
+            outcome=item.outcome,
+            command_summary=item.command,
+            summary=item.summary,
+            search_text=_bounded(
+                " ".join((item.tool_name, item.command, item.outcome, item.summary)),
+                limit=4096,
+            ),
+        )
+        for item in candidate.source_work_events
+    ]
     work, gaps = _tool_events(
         project=candidate.project,
         provider=attestation.provider,
         session_id_hash=candidate.session_id_hash,
         bundles=candidate.tool_evidence_bundles,
     )
+    events.extend(source_work)
     events.extend(work)
     events.sort(key=lambda event: event.ordering_key())
+    gaps.extend(candidate.turn_gaps)
     if candidate.tool_evidence_state != "available":
         gaps.append("work_unavailable")
     return SessionTimeline(
