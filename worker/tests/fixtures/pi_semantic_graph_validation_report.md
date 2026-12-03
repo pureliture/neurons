@@ -3,9 +3,10 @@
 ## 범위·revision
 
 - 테스트 branch: `test/pi-semantic-graph` (base `origin/main` `f168c359`)
-- 최신 구현 head: PR **#507** @ `e9be38e77d21cdc2901d58dd110f85b885de6c81`
+- 최신 구현 head: PR **#507** @ `e421e5f0321771b08f1e40e1fd3291fbe643994d`
   - PR: https://github.com/pureliture/neurons/pull/507 (`OPEN`, `MERGEABLE`, 미병합)
-  - 이전: `8194ba4a`(docs) → `ea685e58`(session filter/call_ref) → `6db862db` → `e54953c2` → `9da5c96a`
+  - 이전: `e9be38e7`(docs) → `8194ba4a`(docs) → `ea685e58`(session filter/call_ref) → `6db862db` → `e54953c2` → `9da5c96a`
+  - `e421e5f0`은 invalid hash 서비스 검증과 `system_observed` chunk skip을 추가한다.
   - clean detached worktree `/tmp/neurons-pr507-revalidate`
 - 금지 준수: production 쓰기 없음, live import 없음, merge 없음, `beam-free` 없음, 구현 branch 수정 없음.
 
@@ -15,7 +16,7 @@
 | --- | --- |
 | `worker/tests/fixtures/pi_semantic_graph_queries.json` | 20 질의(acceptance 16, gap 4). PiFact role/action 5개를 timeline lane으로 재매핑. `t_call_ref_tool_result` 추가. |
 | `worker/tests/pi_semantic_graph_harness.py` | real sqlite `Ledger`로 `brain.query` temporal 경로 실행. resolver/brain_query session filter. timeline `call_ref`/명시 필드 검증. |
-| `worker/tests/test_pi_semantic_brain_query_filters.py` | `brain.query` schema/dispatch invalid hash + 정상 fact/event + missing provenance 5 케이스. |
+| `worker/tests/test_pi_semantic_brain_query_filters.py` | `brain.query` schema/dispatch/service invalid hash + 정상 fact/event + missing provenance 6 케이스. |
 | `worker/tests/test_pi_semantic_graph_impl_contract.py` | timeline work의 call/result 동일 이벤트 연결, ordering, untimed timestamp 비날조 test. |
 | `worker/tests/pi_semantic_live_couchdb_smoke.py` | CouchDB read-only 5세션 feed/timeline/query smoke runner. secret 미출력, env 없으면 blocked. |
 
@@ -31,7 +32,7 @@ python tests/pi_semantic_graph_harness.py
 - `t_call_ref_tool_result`: `missing_provenance:call_ref`.
 - as_of는 real sqlite Ledger로 PASS.
 
-## 최신 head @ e9be38e7
+## 최신 head @ e421e5f0
 
 ```bash
 cd worker
@@ -53,7 +54,7 @@ PI_SEMANTIC_IMPL=1 \
 PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
 python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
   tests/test_pi_semantic_brain_query_filters.py -q
-# 5 passed
+# 6 passed
 ```
 
 | 항목 | 결과 |
@@ -64,13 +65,13 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 | session-scoped fact/event query | **PASS** |
 | as_of (`core_brain` schema) | **PASS** |
 | 구현 계약 | 14 passed |
-| PR Pi 테스트 | 159 passed |
+| PR Pi 테스트 | 163 passed |
 | graph/runtime 영향 | 74 passed |
-| `brain.query` filter tests | **5 passed** |
+| `brain.query` filter tests | **6 passed** |
 
 ## 남은 gap / 필요한 코드 수정
 
-- **필수 코드 수정 없음** — invalid hash는 MCP schema `pattern`과 dispatch에서 `ValueError`로 거부된다. 서비스 내부 호출은 공개 검증 경계가 아니므로 테스트를 dispatch 경계로 교정했다.
+- **필수 코드 수정 없음** — invalid hash는 MCP schema `pattern`, dispatch, `KnowledgeSearchService.brain_query`에서 `ValueError`로 거부된다. 빈 문자열은 허용한다.
 - **live CouchDB 접근 없음** — 현재 세션에 `COUCHDB_URL`, `COUCHDB_DB`,
    `COUCHDB_USER`, `COUCHDB_PASSWORD`가 없다. `pi_semantic_live_couchdb_smoke.py`는
    env names만 검사하고 secret을 출력하지 않으며, 현재 `blocked`.
@@ -83,6 +84,6 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 
 ## 판정
 
-- **최신 head @ e9be38e7: PASS (조건부)** — resolver/brain_query 16/16, call_ref, session filter(schema/dispatch 포함), as_of, timeline ordering 모두 PASS. 필수 코드 수정 없음.
+- **최신 head @ e421e5f0: PASS (조건부)** — resolver/brain_query 16/16, call_ref, session filter(schema/dispatch/service 포함), as_of, timeline ordering 모두 PASS. 필수 코드 수정 없음.
 - **PR merge 승인 아님**: live CouchDB/PG/Neo4j·실제 모델 추출 품질은 미검증.
 - live smoke는 read-only 접근 정보 부재로 `blocked`. Atlas 제공 후 5세션 smoke를 실행한다.

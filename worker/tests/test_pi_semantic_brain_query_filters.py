@@ -154,3 +154,17 @@ def test_brain_query_excludes_fact_without_session_provenance():
     fact_ids = {fact.get("fact_id") for fact in (result.get("session_graph") or [])}
     assert "pi_fact:missing-session-provenance" not in fact_ids
     assert source.payload["fact_id"] in fact_ids
+
+
+def test_brain_query_service_rejects_invalid_session_hash():
+    dataset = load_query_set(DEFAULT_QUERY_SET)
+    graph = FixtureGraph(build_episodes(dataset), dataset)
+
+    with _service(graph) as service:
+        with pytest.raises(ValueError):
+            service.brain_query(
+                brain_id="/project/neurons",
+                query="lease",
+                limit=20,
+                session_id_hash="not-a-sha256-hash",
+            )
