@@ -291,7 +291,7 @@ def test_timeline_resolver_returns_prompt_work_response_items():
     dataset = load_query_set(DEFAULT_QUERY_SET)
     store = FixtureTimelineStore(build_timeline_events(dataset), dataset)
     query = next(item for item in dataset["queries"] if item["id"] == "t_user_prompt_neurons")
-    result = _resolve_timeline(query, store)
+    result = _resolve_timeline(query, store, dataset)
     assert result["items"], "GraphFirstResolver dropped PiTimelineEvent candidates"
     item = result["items"][0]
     payload = item.get("typed_payload") or {}

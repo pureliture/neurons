@@ -117,6 +117,11 @@ def _sessions_by_hash(dataset: Mapping[str, Any]) -> dict[str, Mapping[str, Any]
     }
 
 
+def _session_hash(dataset: Mapping[str, Any], session_id: Any) -> str:
+    session = _session_index(dataset).get(str(session_id or ""))
+    return str(session["session_id_hash"]) if session is not None else ""
+
+
 def _expected_session_hashes(
     dataset: Mapping[str, Any], session_ids: Sequence[Any]
 ) -> set[str]:
@@ -300,6 +305,7 @@ class FixtureGraph:
         limit: int,
         as_of: str = "",
         include_historical: bool = False,
+        session_id_hash: str = "",
         **_: Any,
     ) -> SimpleNamespace:
         self.kwargs = {
@@ -314,6 +320,10 @@ class FixtureGraph:
             episode
             for episode in self.episodes
             if str(episode.payload.get("project") or "") == project
+            and (
+                not session_id_hash
+                or str(episode.payload.get("session_id_hash") or "") == session_id_hash
+            )
         ]
         tokens = self.query_tokens.get(query) or []
         if tokens:
@@ -417,7 +427,13 @@ class FixtureTimelineStore:
         return ()
 
     def query_event_candidates(
-        self, project: str, query: str, *, limit: int = 10, roles: Sequence[str] = ()
+        self,
+        project: str,
+        query: str,
+        *,
+        limit: int = 10,
+        roles: Sequence[str] = (),
+        session_id_hash: str = "",
     ):
         if query == "*":
             selected = [event for event in self.events if event.project == project]
@@ -430,6 +446,10 @@ class FixtureTimelineStore:
                 event
                 for event in self.events
                 if event.project == project
+                and (
+                    not session_id_hash
+                    or event.session_id_hash == session_id_hash
+                )
                 and any(token in event.search_text.casefold() for token in lowered)
             ]
         if roles:
@@ -483,7 +503,9 @@ def resolver_supports_session_filter() -> bool:
     )
 
 
-def _resolve_resolver(query: Mapping[str, Any], graph: FixtureGraph) -> dict[str, Any]:
+def _resolve_resolver(
+    query: Mapping[str, Any], graph: FixtureGraph, dataset: Mapping[str, Any]
+) -> dict[str, Any]:
     GraphFirstResolver = _load_impl()
     resolver = GraphFirstResolver(_Store(), graph)
     kwargs: dict[str, Any] = {
@@ -495,10 +517,14 @@ def _resolve_resolver(query: Mapping[str, Any], graph: FixtureGraph) -> dict[str
         kwargs["as_of"] = str(query["as_of"])
     if query.get("include_historical"):
         kwargs["include_historical"] = True
+    if query.get("session_filter"):
+        kwargs["session_id_hash"] = _session_hash(dataset, query["session_filter"])
     return resolver.resolve(**kwargs)
 
 
-def _resolve_timeline(query: Mapping[str, Any], store: FixtureTimelineStore) -> dict[str, Any]:
+def _resolve_timeline(
+    query: Mapping[str, Any], store: FixtureTimelineStore, dataset: Mapping[str, Any]
+) -> dict[str, Any]:
     from agent_knowledge.llm_brain_core.graph_first_resolver import GraphFirstResolver
     from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
 
@@ -513,6 +539,8 @@ def _resolve_timeline(query: Mapping[str, Any], store: FixtureTimelineStore) -> 
         kwargs["as_of"] = str(query["as_of"])
     if query.get("include_historical"):
         kwargs["include_historical"] = True
+    if query.get("session_filter"):
+        kwargs["session_id_hash"] = _session_hash(dataset, query["session_filter"])
     return resolver.resolve(**kwargs)
 
 
@@ -1085,9 +1113,9 @@ def run_query_set(
             if backend == "brain_query":
                 result = _resolve_brain_query(query, graph, timeline_store)
             elif query.get("lane") == "timeline":
-                result = _resolve_timeline(query, timeline_store)
+                result = _resolve_timeline(query, timeline_store, dataset)
             else:
-                result = _resolve_resolver(query, graph)
+                result = _resolve_resolver(query, graph, dataset)
         except Exception as exc:  # keep raw messages out of the report
             cases.append(
                 _case(
