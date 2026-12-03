@@ -957,6 +957,16 @@ class _SessionCardCache:
         return getattr(self._read_model, name)
 
 
+_SESSION_ID_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+
+
+def _validate_session_id_hash(value: str) -> str:
+    text = str(value or "")
+    if text and _SESSION_ID_HASH_RE.fullmatch(text) is None:
+        raise ValueError("session_id_hash must be sha256:<64hex>")
+    return text
+
+
 def _session_graph_card_session(card: Mapping[str, Any]) -> str:
     typed = card.get("typed_payload")
     typed = typed if isinstance(typed, Mapping) else {}
@@ -2166,6 +2176,7 @@ class KnowledgeSearchService:
         session_id_hash: str = "",
     ) -> tuple[list[dict[str, Any]], str]:
         """Read only PG-verified Pi facts; a graph/PG error exposes no candidate."""
+        session_id_hash = _validate_session_id_hash(session_id_hash)
         search = getattr(self.graph_adapter, "search_context", None)
         if not callable(search):
             return [], "unavailable"
@@ -2368,6 +2379,7 @@ class KnowledgeSearchService:
     ) -> dict:
         from .llm_brain_core.temporal import parse_temporal_selector
 
+        session_id_hash = _validate_session_id_hash(session_id_hash)
         selector = parse_temporal_selector(
             as_of=as_of,
             date_from=date_from,

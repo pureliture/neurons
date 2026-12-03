@@ -6,7 +6,10 @@ import hashlib
 
 import pytest
 
-from agent_knowledge.knowledge_search_service import KnowledgeSearchService
+from agent_knowledge.knowledge_search_service import (
+    KnowledgeSearchService,
+    _validate_session_id_hash,
+)
 from agent_knowledge.llm_brain_core.graph import GraphMemoryResult
 from agent_knowledge.llm_brain_core.pi_compact.adapter import (
     PiNeo4jGraphMemoryAdapter,
@@ -89,6 +92,21 @@ def test_dispatch_passes_and_validates_session_filter() -> None:
                 "session_id_hash": "not-a-hash",
             },
             _Service(),
+        )
+
+
+def test_brain_query_rejects_invalid_session_hash_but_allows_empty() -> None:
+    assert _validate_session_id_hash("") == ""
+    with pytest.raises(ValueError):
+        _validate_session_id_hash("not-a-sha256-hash")
+
+    service = object.__new__(KnowledgeSearchService)
+    with pytest.raises(ValueError):
+        KnowledgeSearchService.brain_query(
+            service,
+            brain_id=f"/project/{_PROJECT}",
+            query="lease",
+            session_id_hash="not-a-sha256-hash",
         )
 
 
