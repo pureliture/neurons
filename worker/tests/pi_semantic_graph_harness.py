@@ -26,6 +26,7 @@ import hashlib
 import inspect
 import json
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -338,7 +339,7 @@ class FixtureGraph:
             ]
         else:
             selected = []
-        if not include_historical:
+        if not include_historical and not as_of:
             selected = [
                 episode
                 for episode in selected
@@ -403,6 +404,7 @@ def build_timeline_events(dataset: Mapping[str, Any]) -> list[SimpleNamespace]:
                         else ""
                     ),
                     outcome=str(turn.get("outcome") or ("success" if role == "work" else "")),
+                    call_ref=str(turn.get("call_ref") or ""),
                     command_summary=text if role == "work" else "",
                     summary=text if role == "work" else "",
                     search_text=search_text,
@@ -493,6 +495,17 @@ def _load_impl():
     return GraphFirstResolver
 
 
+def brain_query_supports_session_filter() -> bool:
+    from agent_knowledge.knowledge_search_service import KnowledgeSearchService
+
+    parameters = inspect.signature(KnowledgeSearchService.brain_query).parameters
+    if "session_id_hash" in parameters:
+        return True
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+
+
 def resolver_supports_session_filter() -> bool:
     GraphFirstResolver = _load_impl()
     parameters = inspect.signature(GraphFirstResolver.resolve).parameters
@@ -545,7 +558,11 @@ def _resolve_timeline(
 
 
 def _resolve_brain_query(
-    query: Mapping[str, Any], graph: FixtureGraph, timeline_store: FixtureTimelineStore
+    query: Mapping[str, Any],
+    graph: FixtureGraph,
+    timeline_store: FixtureTimelineStore,
+    ledger: Any,
+    dataset: Mapping[str, Any],
 ) -> dict[str, Any]:
     from agent_knowledge.knowledge_search_service import KnowledgeSearchService
 
@@ -556,7 +573,7 @@ def _resolve_brain_query(
     else:
         adapter = graph
     service = KnowledgeSearchService(
-        ledger=_Ledger(),
+        ledger=ledger,
         retired_index_bridge=None,
         dataset_ids=[],
         graph_adapter=adapter,
@@ -568,6 +585,8 @@ def _resolve_brain_query(
     }
     if query.get("as_of"):
         kwargs["as_of"] = str(query["as_of"])
+    if query.get("session_filter"):
+        kwargs["session_id_hash"] = _session_hash(dataset, query["session_filter"])
     return service.brain_query(**kwargs)
 
 
@@ -706,7 +725,9 @@ def _check_required_fields(
         if value is None and field_name in {"call_ref", "outcome"}:
             value = _first(supports[0] if supports else {}, aliases)
         if value is None and field_name == "call_ref":
-            if _first(merged, ("tool_name", "command_summary")) is not None:
+            if not expected.get("explicit_call_ref") and _first(
+                merged, ("tool_name", "command_summary")
+            ) is not None:
                 continue
         if value is None:
             reasons.append(f"missing_provenance:{field_name}")
@@ -777,9 +798,10 @@ def _check_supports(
         call_ref = _first(merged, _PROVENANCE_ALIASES["call_ref"])
         if not call_ref:
             call_ref = _first(supports[0], _PROVENANCE_ALIASES["call_ref"])
-        if str(call_ref or "") not in expected_calls and _first(
-            merged, ("tool_name", "command_summary")
-        ) is None:
+        if str(call_ref or "") not in expected_calls and (
+            expected.get("explicit_call_ref")
+            or _first(merged, ("tool_name", "command_summary")) is None
+        ):
             reasons.append("call_ref_mismatch")
     expected_outcomes = {str(value) for value in expected.get("outcomes") or []}
     if expected_outcomes:
@@ -1079,7 +1101,18 @@ def run_query_set(
     graph = FixtureGraph(episodes, dataset)
     timeline_store = FixtureTimelineStore(build_timeline_events(dataset), dataset)
     cases: list[dict[str, Any]] = []
-    session_filter_supported = resolver_supports_session_filter() if backend == "resolver" else False
+    session_filter_supported = (
+        resolver_supports_session_filter()
+        if backend == "resolver"
+        else brain_query_supports_session_filter()
+    )
+    brain_ledger: Any | None = None
+    ledger_temp: tempfile.TemporaryDirectory[str] | None = None
+    if backend == "brain_query":
+        from agent_knowledge.ledger import Ledger
+
+        ledger_temp = tempfile.TemporaryDirectory(prefix="pi-semantic-ledger-")
+        brain_ledger = Ledger(Path(ledger_temp.name) / "ledger.sqlite3")
     for query in dataset.get("queries", []):
         if query.get("session_filter") and not session_filter_supported:
             cases.append(
@@ -1095,23 +1128,11 @@ def run_query_set(
                 )
             )
             continue
-        if backend == "brain_query" and query.get("as_of"):
-            cases.append(
-                _case(
-                    query,
-                    "UNVERIFIED",
-                    ["as_of_core_brain_not_exercised_in_fixture"],
-                    [],
-                    {"graph_status": "not_queried"},
-                    notes=[
-                        "The fixture ledger has no core_brain schema; as_of is validated on the resolver lane instead."
-                    ],
-                )
-            )
-            continue
         try:
             if backend == "brain_query":
-                result = _resolve_brain_query(query, graph, timeline_store)
+                result = _resolve_brain_query(
+                    query, graph, timeline_store, brain_ledger, dataset
+                )
             elif query.get("lane") == "timeline":
                 result = _resolve_timeline(query, timeline_store, dataset)
             else:
@@ -1134,6 +1155,8 @@ def run_query_set(
     gaps = [case for case in cases if not case["acceptance"]]
     acceptance_failures = [case for case in acceptance if case["status"] == "FAIL"]
     acceptance_unverified = [case for case in acceptance if case["status"] == "UNVERIFIED"]
+    if ledger_temp is not None:
+        ledger_temp.cleanup()
     if acceptance_failures:
         overall = "FAIL"
     elif acceptance_unverified:

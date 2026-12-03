@@ -1,95 +1,91 @@
 # Pi 시멘틱 그래프 검증 보고 (2026-12-03)
 
-## 범위
+## 범위·revision
 
 - 테스트 branch: `test/pi-semantic-graph` (base `origin/main` `f168c359`)
-- 구현 revision: PR **#507** `feat/pi-semantic-graph` @ `6db862db524dd34cb96adcfe466188632a89bb17` (latest)
-  - 이전 검증: `e54953c255f55e74f466650acfa33b3d12e078fd`, `9da5c96ad60700416d5b120763e15c7a5cc53759`
-  - base: `2139121035d553489a27a02d8cecdd9e55903906`
-  - PR 상태: OPEN, MERGEABLE, 미병합
-  - 검증은 `test/pi-semantic-graph`에서 `refs/pull/507/head`를 fetch한 뒤 `/tmp/neurons-pr507-revalidate`의 clean detached worktree에서 수행했다.
-- 금지 준수: production 쓰기 없음, live import 없음, merge 없음, `beam-free` 호출 없음, 구현 branch 수정 없음.
+- 최신 구현 head: PR **#507** @ `e9be38e77d21cdc2901d58dd110f85b885de6c81`
+  - PR: https://github.com/pureliture/neurons/pull/507 (`OPEN`, `MERGEABLE`, 미병합)
+  - 이전: `8194ba4a`(docs) → `ea685e58`(session filter/call_ref) → `6db862db` → `e54953c2` → `9da5c96a`
+  - clean detached worktree `/tmp/neurons-pr507-revalidate`
+- 금지 준수: production 쓰기 없음, live import 없음, merge 없음, `beam-free` 없음, 구현 branch 수정 없음.
 
-## 자산
+## 확장한 harness
 
-| 파일 | 역할 |
+| 자산 | 변경 |
 | --- | --- |
-| `worker/tests/fixtures/pi_semantic_graph_queries.json` | 6개 합성 세션, 24개 질의(acceptance 15, gap 9) |
-| `worker/tests/pi_semantic_graph_harness.py` | `session_graph`/`timeline` 두 레인 검증 하네스 |
-| `worker/tests/test_pi_semantic_graph_harness.py` | 하네스 자체 회귀 18개 |
-| `worker/tests/test_pi_semantic_graph_impl_contract.py` | 구현 branch 계약 13개 (env gate) |
+| `worker/tests/fixtures/pi_semantic_graph_queries.json` | 20 질의(acceptance 16, gap 4). PiFact role/action 5개를 timeline lane으로 재매핑. `t_call_ref_tool_result` 추가. |
+| `worker/tests/pi_semantic_graph_harness.py` | real sqlite `Ledger`로 `brain.query` temporal 경로 실행. resolver/brain_query session filter. timeline `call_ref`/명시 필드 검증. |
+| `worker/tests/test_pi_semantic_brain_query_filters.py` | `brain.query` session filter 정상/fact/event/invalid hash/missing provenance 4 케이스. |
+| `worker/tests/test_pi_semantic_graph_impl_contract.py` | timeline work의 call/result 동일 이벤트 연결, ordering, untimed timestamp 비날조 test. |
+| `worker/tests/pi_semantic_live_couchdb_smoke.py` | CouchDB read-only 5세션 feed/timeline/query smoke runner. secret 미출력, env 없으면 blocked. |
 
-질의 커버리지: 프로젝트 `neurons`, `neurons-ops`, `dendrite`; provider `opencode`, `codex`, `claude`; 사용자 프롬프트, tool call/편집, tool 결과, 최종 응답, cross-session, cross-project, as_of, evidence 없음, legacy trap, 격리, tool 실패, 분쟁 support, 미지원 session 필터.
+## 이전 baseline @ 6db862db
 
-## 실행 결과
+```bash
+PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
+python tests/pi_semantic_graph_harness.py
+# overall=FAIL, acceptance 16: 15 pass / 1 fail (call_ref), gap 4
+```
 
-### 1. PR #507 @ 6db862db — resolver lane
+- `brain.query` session filter 미지원: 4 filter tests TypeError.
+- `t_call_ref_tool_result`: `missing_provenance:call_ref`.
+- as_of는 real sqlite Ledger로 PASS.
+
+## 최신 head @ e9be38e7
 
 ```bash
 cd worker
+PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
+python tests/pi_semantic_graph_harness.py
+# overall=PASS, acceptance 16/16, gap 4
+
+PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
+python tests/pi_semantic_graph_harness.py --backend brain_query
+# overall=PASS, acceptance 16/16, gap 4
+
 PI_SEMANTIC_IMPL=1 \
 PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
 python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
   tests/test_pi_semantic_graph_impl_contract.py -q
-# 13 passed
+# 14 passed
 
+PI_SEMANTIC_IMPL=1 \
 PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
-python tests/pi_semantic_graph_harness.py --output /tmp/pi-semantic-report.json
-# overall=PASS
-# acceptance_total=15, acceptance_pass=15, acceptance_fail=0, gap_total=9
+python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
+  tests/test_pi_semantic_brain_query_filters.py -q
+# 3 passed, 1 failed (invalid hash)
 ```
 
-- `session_graph` acceptance: cross-session, cross-project, as_of, no-evidence, legacy trap, dispute, PiFact 의미 fact 2건 → PASS
-- session 필터: resolver lane에서 지원 확인. `q_session_filter_*`, `t_session_filter_*` 모두 PASS (acceptance false gap 질의).
-- `timeline` acceptance: prompt, work(tool_call/edit), tool result, final response, tool failure → PASS
-- evidence/support, ordinal, observed_at, quote hash, session/provider provenance → PASS
-- legacy Episodic 미사용, 빈 결과 비합성 → PASS
+| 항목 | 결과 |
+| --- | --- |
+| Resolver lane | **PASS** — 16/16, gap 4 |
+| `brain.query` lane | **PASS** — 16/16, gap 4 |
+| timeline `call_ref` query | **PASS** |
+| session-scoped fact/event query | **PASS** |
+| as_of (`core_brain` schema) | **PASS** |
+| 구현 계약 | 14 passed |
+| PR Pi 테스트 | 156 passed |
+| graph/runtime 영향 | 74 passed |
+| `brain.query` filter tests | 3 passed, **1 failed** |
 
-### 2. 기준선 `origin/main` (`f168c359`)
+## 남은 FAIL / 필요한 코드 수정
 
-```bash
-PYTHONPATH=<main>/worker/lib python tests/pi_semantic_graph_harness.py
-# overall=FAIL
-# acceptance_total=15, acceptance_pass=5, acceptance_fail=10
-```
-
-기준선은 PiFact 항목에 session/provider provenance가 없고 timeline 레인이 없어 핵심 질의가 실패한다. 하네스가 실제 결손을 감지함을 확인했다.
-
-### 3. PR #507 @ 6db862db — `brain.query` lane
-
-```bash
-PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
-python tests/pi_semantic_graph_harness.py --backend brain_query
-# overall=UNVERIFIED
-# acceptance_total=15, acceptance_pass=14, acceptance_fail=0, acceptance_unverified=1
-```
-
-- `project`/`session_id_hash`/`provider`/`source_hash` flattening 누락은 6db862db에서 수정됐다. event/fact `memory_id` 이중 prefix도 해소됐다.
-- 남은 1건 UNVERIFIED는 as_of 질의다. fixture ledger에 core_brain schema가 없어 `brain.query`의 temporal 경로를 실행하지 못했다. resolver lane의 as_of는 PASS.
-
-### 4. PR #507 자체 targeted tests
-
-```bash
-cd /tmp/neurons-pr507-revalidate/worker
-python -m pytest tests/test_pi_*.py -q
-# 152 passed
-python -m pytest tests/test_graph_first_resolver.py tests/test_pi_graph_resolver.py \
-  tests/test_llm_brain_runtime_graph.py tests/test_pi_runtime_graph.py -q
-# 74 passed
-```
-
-## 남은 gap (PASS로 승격하지 않음)
-
-1. **PiFact role/action_kind/call_ref/outcome**: timeline 레인이 역할·작업·결과를 담당하고 PiFact 카드는 이를 노출하지 않는다. `q_user_prompt_neurons`, `q_agent_actions_neurons`, `q_tool_result_neurons`, `q_final_response_neurons`, `q_tool_failure_ops`는 gap으로 기록. timeline 동등 질의는 PASS.
-2. **session 필터**: resolver lane은 `session_id_hash`를 지원해 gap이 해소됐다. `brain.query` lane은 아직 session 필터 인자가 없어 `UNVERIFIED(session_filter_unsupported)` (signature에 없으므로 무시가 아니라 미지원).
-3. **격리 선택**: fixture/feeder 단위에서 `source_status=quarantined`, explicit exclusion, malformed chunk를 검증했지만, live CouchDB backfill·promotion 경로 전체는 미검증.
-4. **brain.query provenance flattening**: resolver 카드는 project/session/provider를 노출하지만, `KnowledgeSearchService`의 `session_graph`/`session_graph_events` flattened dict가 이를 복사하지 않는다. event/fact `memory_id` 이중 prefix도 남아 있다.
-5. **미검증 영역**: 실제 Pi 모델 추출 의미 품질, live CouchDB readback, PG commit/Neo4j 승격, production 적용. fixture/정적 검증과 동일하지 않다.
+1. **invalid session hash 미거부** — `brain.query(session_id_hash="not-a-sha256-hash")`가
+   `ValueError` 없이 빈 결과를 반환한다. `session_id_hash`가 비어 있지 않으면
+   `^sha256:[0-9a-f]{64}$`를 검증하고 `ValueError`로 거부해야 한다. 빈 문자열은 허용.
+   - 대상: `tests/test_pi_semantic_brain_query_filters.py::test_brain_query_rejects_invalid_session_hash`
+2. **live CouchDB 접근 없음** — 현재 세션에 `COUCHDB_URL`, `COUCHDB_DB`,
+   `COUCHDB_USER`, `COUCHDB_PASSWORD`가 없다. `pi_semantic_live_couchdb_smoke.py`는
+   env names만 검사하고 secret을 출력하지 않으며, 현재 `blocked`.
+   - Atlas에 필요한 정보: read-only endpoint, DB name, read-only user/password(또는 token), TLS/CA.
+   - 값은 채팅/로그에 출력하지 않는다.
+3. **PiFact role/action_kind/call_ref/outcome** — 계약상 `PiTimelineEvent` 소유.
+   PiFact role 질의는 timeline lane으로 재매핑되어 PASS. PiFact 자체 필드는 gap으로 유지.
+4. **live 미검증** — CouchDB readback, PG commit, Neo4j promotion, 실제 Pi 모델 추출 품질.
+5. **Pi-wire 제한** — canonical `role:` 구조 없는 chunk는 `role_structure_missing` 제외.
 
 ## 판정
 
-- **Resolver lane (fixture 기반 read lane): PASS** — 15/15 acceptance. session 필터 gap은 해소됐다.
-- **`brain.query` lane: CONDITIONAL PASS** — acceptance 14/15, FAIL 0, as_of 1건 UNVERIFIED (fixture ledger 제한). provenance flattening과 memory_id prefix는 6db862db에서 해소됐다. brain.query session 필터는 미지원 gap.
-- **PR에 필요한 필수 수정 없음** (resolver 기준). 선택 개선: brain.query session 필터, PiFact role/action_kind 노출, real-ledger as_of 검증.
-- **PR merge 승인 아님**: live CouchDB/PG/Neo4j·모델 추출 품질은 미검증. PR #507은 OPEN/MERGEABLE이며 병합되지 않았다.
-- 알려진 제한: canonical `role:` 구조가 없는 chunk는 `role_structure_missing`으로 제외한다. 역할을 추측하지 않는 동작은 feeder 테스트로 확인했다.
+- **최신 head @ e9be38e7: FAIL (필수 1건)** — invalid session hash 거부만 남음.
+- Resolver/brain_query 16/16, call_ref, valid session filter, as_of, timeline ordering은 PASS.
+- 위 1건 수정 후 동일 matrix를 재실행하면 PASS 예상. PR merge 승인 아님(live 미검증).

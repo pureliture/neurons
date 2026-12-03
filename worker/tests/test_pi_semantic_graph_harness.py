@@ -110,43 +110,58 @@ def test_query_set_is_internally_consistent(dataset):
 
 
 def test_complete_user_prompt_result_passes(dataset):
-    case = _evaluate(dataset, "q_user_prompt_neurons", _item(dataset, "sess_neurons_omp_01", 1))
+    case = _evaluate(
+        dataset,
+        "t_user_prompt_neurons",
+        _timeline_item(dataset, "sess_neurons_omp_01", 1, role="prompt"),
+    )
     assert case["status"] == "PASS", case["reasons"]
     assert case["item_count"] == 1
 
 
 def test_complete_tool_result_passes(dataset):
-    case = _evaluate(dataset, "q_tool_result_neurons", _item(dataset, "sess_neurons_omp_01", 5))
+    case = _evaluate(
+        dataset,
+        "t_tool_result_neurons",
+        _timeline_item(dataset, "sess_neurons_omp_01", 5, role="work"),
+    )
     assert case["status"] == "PASS", case["reasons"]
 
 
 def test_agent_actions_require_both_call_and_edit(dataset):
-    query = _query(dataset, "q_agent_actions_neurons")
-    one = _result(_item(dataset, "sess_neurons_omp_01", 2))
+    query = _query(dataset, "t_agent_actions_neurons")
+    one = _result(_timeline_item(dataset, "sess_neurons_omp_01", 2, role="work"))
     failed = evaluate_query(dataset, query, one, backend="resolver")
     assert failed["status"] == "FAIL"
     assert any("matching_items=1<min_items=2" in reason for reason in failed["reasons"])
 
     two = _result(
-        _item(dataset, "sess_neurons_omp_01", 2),
-        _item(dataset, "sess_neurons_omp_01", 4),
+        _timeline_item(dataset, "sess_neurons_omp_01", 2, role="work"),
+        _timeline_item(dataset, "sess_neurons_omp_01", 4, role="work"),
     )
     passed = evaluate_query(dataset, query, two, backend="resolver")
     assert passed["status"] == "PASS", passed["reasons"]
 
 
 def test_missing_support_fails(dataset):
-    item = _item(dataset, "sess_neurons_omp_01", 1)
+    item = _item(dataset, "sess_neurons_omp_02", 1)
     item["typed_payload"]["supports"] = []
-    case = _evaluate(dataset, "q_user_prompt_neurons", item)
+    case = _evaluate(dataset, "q_cross_session_neurons", item)
     assert case["status"] == "FAIL"
     assert "missing_supports" in case["reasons"]
 
 
 def test_wrong_session_fails(dataset):
-    case = _evaluate(dataset, "q_user_prompt_neurons", _item(dataset, "sess_neurons_omp_02", 1))
+    case = _evaluate(
+        dataset,
+        "t_user_prompt_neurons",
+        _timeline_item(dataset, "sess_neurons_omp_02", 1, role="prompt"),
+    )
     assert case["status"] == "FAIL"
-    assert any("candidate_not_matched" in reason for reason in case["reasons"])
+    assert any(
+        "candidate_not_matched" in reason or "matching_items" in reason
+        for reason in case["reasons"]
+    )
 
 
 def test_wrong_project_fails(dataset):
@@ -155,11 +170,11 @@ def test_wrong_project_fails(dataset):
 
 
 def test_legacy_lane_fails_even_with_matching_text(dataset):
-    legacy = _item(dataset, "sess_neurons_omp_01", 1)
+    legacy = _timeline_item(dataset, "sess_neurons_omp_01", 1, role="prompt")
     legacy["source"] = "episodic"
     legacy["authority_source"] = "legacy_episodic"
     legacy["typed_payload"]["source"] = "episodic"
-    case = _evaluate(dataset, "q_user_prompt_neurons", legacy)
+    case = _evaluate(dataset, "t_user_prompt_neurons", legacy)
     assert case["status"] == "FAIL"
     assert any("legacy_lane_present" in reason for reason in case["reasons"])
 
@@ -184,14 +199,18 @@ def test_expected_empty_rejects_fabricated_item(dataset):
 
 
 def test_tool_failure_outcome_is_preserved(dataset):
-    case = _evaluate(dataset, "q_tool_failure_ops", _item(dataset, "sess_neurons_ops_codex_01", 3))
+    case = _evaluate(
+        dataset,
+        "t_tool_failure_ops",
+        _timeline_item(dataset, "sess_neurons_ops_codex_01", 3, role="work"),
+    )
     assert case["status"] == "PASS", case["reasons"]
 
 
 def test_tool_failure_rejects_success_claim(dataset):
-    item = _item(dataset, "sess_neurons_ops_codex_01", 3)
+    item = _timeline_item(dataset, "sess_neurons_ops_codex_01", 3, role="work")
     item["typed_payload"]["outcome"] = "success"
-    case = _evaluate(dataset, "q_tool_failure_ops", item)
+    case = _evaluate(dataset, "t_tool_failure_ops", item)
     assert case["status"] == "FAIL"
 
 

@@ -339,3 +339,59 @@ def test_timeline_card_exposes_project_provenance():
     card = session_graph_timeline_card(episode)
     assert card is not None
     assert card["typed_payload"].get("project") == "neurons"
+
+
+def test_timeline_orders_and_links_work_without_fabricated_timestamps(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_feed, timeline
+
+    session_hash = _hash("a")
+    timed_bundle = {
+        "session_id_hash": session_hash,
+        "observed_at_start": "2026-11-28T09:02:00+00:00",
+        "body": (
+            "### 3 test/success\n"
+            "- tool: shell\n"
+            "- command: pytest worker/tests/test_pi_graph_resolver.py\n"
+            "- result: 18 passed\n"
+        ),
+    }
+    untimed_bundle = {
+        "session_id_hash": session_hash,
+        "body": (
+            "### 7 edit/success\n"
+            "- tool: editor\n"
+            "- command: edit adapter.py\n"
+            "- result: updated\n"
+        ),
+    }
+    _patch_revision(
+        monkeypatch,
+        couchdb_feed,
+        [_chunk(session_hash)],
+        bundles=(timed_bundle, untimed_bundle),
+    )
+    selection = couchdb_feed.iter_eligible_session_candidates(
+        _FeedStore([_session_doc(session_hash)]),
+        project="neurons",
+        limit=10,
+    )
+    candidate = selection.candidates[0]
+    snapshot = couchdb_feed.build_source_snapshot(candidate)
+    session_timeline = timeline.build_session_timeline(candidate, snapshot)
+
+    timed = next(event for event in session_timeline.events if event.ordinal == 3)
+    untimed = next(event for event in session_timeline.events if event.ordinal == 7)
+    assert timed.role == "work"
+    assert timed.tool_name == "shell"
+    assert "pytest" in timed.command_summary
+    assert timed.outcome == "success"
+    assert timed.observed_at == "2026-11-28T09:02:00+00:00"
+    assert untimed.role == "work"
+    assert untimed.observed_at is None
+    assert untimed.timestamp_quality == "missing"
+
+    ordered = sorted(session_timeline.events, key=lambda event: event.ordering_key())
+    ordinals = [event.ordinal for event in ordered]
+    assert ordinals.index(1) < ordinals.index(2) < ordinals.index(3)
+    assert ordinals[-1] == 7, "untimed work must not be given a fabricated timestamp"
+    assert len([event for event in session_timeline.events if event.role == "work"]) == 2

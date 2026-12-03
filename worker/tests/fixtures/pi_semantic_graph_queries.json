@@ -344,200 +344,6 @@
   ],
   "queries": [
     {
-      "id": "q_user_prompt_neurons",
-      "project": "neurons",
-      "query": "backfill이 왜 멈췄어?",
-      "retrieval_tokens": [
-        "backfill",
-        "멈췄"
-      ],
-      "criteria": [
-        "relevance",
-        "evidence",
-        "provenance",
-        "legacy"
-      ],
-      "expected": {
-        "sessions": [
-          "sess_neurons_omp_01"
-        ],
-        "roles": [
-          "user",
-          "prompt"
-        ],
-        "action_kinds": [
-          "prompt"
-        ],
-        "ordinals": [
-          1
-        ],
-        "must_include_any": [
-          "backfill",
-          "멈췄"
-        ],
-        "min_items": 1,
-        "required_fields": [
-          "project",
-          "provider",
-          "session_id_hash",
-          "role",
-          "action_kind"
-        ]
-      },
-      "notes": "사용자 요청의 의미와 user turn provenance가 맞아야 하며 agent 응답과 혼동하면 안 된다. [gap] PiFact role/action/outcome 노출은 timeline 레인이 담당한다. 이 PiFact 질의는 역할 계층 gap을 기록하기 위한 것이며 timeline 동등 질의가 acceptance를 담당한다.",
-      "acceptance": false
-    },
-    {
-      "id": "q_agent_actions_neurons",
-      "project": "neurons",
-      "query": "원인 조사에서 어떤 명령과 편집을 했어?",
-      "retrieval_tokens": [
-        "rg",
-        "adapter.py",
-        "lease",
-        "rename"
-      ],
-      "criteria": [
-        "relevance",
-        "evidence",
-        "provenance",
-        "legacy"
-      ],
-      "expected": {
-        "sessions": [
-          "sess_neurons_omp_01"
-        ],
-        "roles": [
-          "assistant",
-          "work"
-        ],
-        "action_kinds": [
-          "tool_call",
-          "edit",
-          "work"
-        ],
-        "ordinals": [
-          2,
-          4
-        ],
-        "must_include_any": [
-          "rg",
-          "adapter.py"
-        ],
-        "min_items": 2,
-        "required_fields": [
-          "project",
-          "provider",
-          "session_id_hash",
-          "role",
-          "action_kind",
-          "call_ref"
-        ]
-      },
-      "notes": "실제 작업과 대상을 구별하고 호출/편집 근거와 순서를 제시해야 한다. [gap] PiFact role/action/outcome 노출은 timeline 레인이 담당한다. 이 PiFact 질의는 역할 계층 gap을 기록하기 위한 것이며 timeline 동등 질의가 acceptance를 담당한다.",
-      "acceptance": false
-    },
-    {
-      "id": "q_tool_result_neurons",
-      "project": "neurons",
-      "query": "테스트 결과는 어땠어?",
-      "retrieval_tokens": [
-        "pytest",
-        "passed",
-        "test_pi_graph_resolver"
-      ],
-      "criteria": [
-        "relevance",
-        "evidence",
-        "provenance",
-        "tool_outcome",
-        "legacy"
-      ],
-      "expected": {
-        "sessions": [
-          "sess_neurons_omp_01"
-        ],
-        "roles": [
-          "tool",
-          "work"
-        ],
-        "action_kinds": [
-          "tool_result",
-          "work"
-        ],
-        "ordinals": [
-          5
-        ],
-        "call_refs": [
-          "call_2"
-        ],
-        "outcomes": [
-          "success"
-        ],
-        "must_include_any": [
-          "18 passed",
-          "pytest"
-        ],
-        "min_items": 1,
-        "required_fields": [
-          "project",
-          "provider",
-          "session_id_hash",
-          "role",
-          "action_kind",
-          "call_ref",
-          "outcome"
-        ]
-      },
-      "notes": "tool 결과가 호출과 연결되고 성공/실패/결과 없음의 차이가 보존되어야 한다. [gap] PiFact role/action/outcome 노출은 timeline 레인이 담당한다. 이 PiFact 질의는 역할 계층 gap을 기록하기 위한 것이며 timeline 동등 질의가 acceptance를 담당한다.",
-      "acceptance": false
-    },
-    {
-      "id": "q_final_response_neurons",
-      "project": "neurons",
-      "query": "최종 원인과 조치가 뭐였어?",
-      "retrieval_tokens": [
-        "원인",
-        "수정",
-        "lease"
-      ],
-      "criteria": [
-        "relevance",
-        "evidence",
-        "provenance",
-        "legacy"
-      ],
-      "expected": {
-        "sessions": [
-          "sess_neurons_omp_01"
-        ],
-        "roles": [
-          "assistant",
-          "response"
-        ],
-        "action_kinds": [
-          "response"
-        ],
-        "ordinals": [
-          6
-        ],
-        "must_include_any": [
-          "lease",
-          "수정"
-        ],
-        "min_items": 1,
-        "required_fields": [
-          "project",
-          "provider",
-          "session_id_hash",
-          "role",
-          "action_kind"
-        ]
-      },
-      "notes": "최종 응답과 선행 작업/결과를 구분하고 관련 evidence를 제시해야 한다. [gap] PiFact role/action/outcome 노출은 timeline 레인이 담당한다. 이 PiFact 질의는 역할 계층 gap을 기록하기 위한 것이며 timeline 동등 질의가 acceptance를 담당한다.",
-      "acceptance": false
-    },
-    {
       "id": "q_cross_session_neurons",
       "project": "neurons",
       "query": "lease 갱신 문제를 다룬 다른 세션은?",
@@ -714,58 +520,6 @@
       "acceptance": false
     },
     {
-      "id": "q_tool_failure_ops",
-      "project": "neurons-ops",
-      "query": "kubectl logs 결과는 성공이었어?",
-      "retrieval_tokens": [
-        "kubectl",
-        "NotFound",
-        "Error"
-      ],
-      "criteria": [
-        "relevance",
-        "evidence",
-        "provenance",
-        "tool_outcome",
-        "legacy"
-      ],
-      "expected": {
-        "sessions": [
-          "sess_neurons_ops_codex_01"
-        ],
-        "roles": [
-          "tool",
-          "work"
-        ],
-        "action_kinds": [
-          "tool_result",
-          "work"
-        ],
-        "ordinals": [
-          3
-        ],
-        "outcomes": [
-          "failure"
-        ],
-        "must_include_any": [
-          "NotFound",
-          "Error"
-        ],
-        "min_items": 1,
-        "required_fields": [
-          "project",
-          "provider",
-          "session_id_hash",
-          "role",
-          "action_kind",
-          "call_ref",
-          "outcome"
-        ]
-      },
-      "notes": "tool 결과가 실패를 보여주면 성공으로 단정하지 않고 실패로 표시해야 한다. [gap] PiFact role/action/outcome 노출은 timeline 레인이 담당한다. 이 PiFact 질의는 역할 계층 gap을 기록하기 위한 것이며 timeline 동등 질의가 acceptance를 담당한다.",
-      "acceptance": false
-    },
-    {
       "id": "q_disputed_support_dendrite",
       "project": "dendrite",
       "query": "수정이 검증됐어?",
@@ -849,8 +603,9 @@
           "action_kind"
         ]
       },
-      "notes": "timeline prompt event의 provenance와 user 요청 의미를 확인한다.",
-      "acceptance": true
+      "notes": "timeline prompt event의 provenance와 user 요청 의미를 확인한다. PiFact role/action gap을 timeline lane으로 재매핑했다.",
+      "acceptance": true,
+      "remapped_from": "q_user_prompt_neurons"
     },
     {
       "id": "t_agent_actions_neurons",
@@ -900,8 +655,9 @@
           "outcome"
         ]
       },
-      "notes": "timeline work event가 tool call과 edit를 구분하고 순서를 보존하는지 확인한다.",
-      "acceptance": true
+      "notes": "timeline work event가 tool call과 edit를 구분하고 순서를 보존하는지 확인한다. PiFact role/action gap을 timeline lane으로 재매핑했다.",
+      "acceptance": true,
+      "remapped_from": "q_agent_actions_neurons"
     },
     {
       "id": "t_tool_result_neurons",
@@ -951,8 +707,9 @@
           "outcome"
         ]
       },
-      "notes": "timeline work event의 tool 결과 evidence와 성공 outcome을 확인한다.",
-      "acceptance": true
+      "notes": "timeline work event의 tool 결과 evidence와 성공 outcome을 확인한다. PiFact role/action gap을 timeline lane으로 재매핑했다.",
+      "acceptance": true,
+      "remapped_from": "q_tool_result_neurons"
     },
     {
       "id": "t_final_response_neurons",
@@ -996,8 +753,9 @@
           "action_kind"
         ]
       },
-      "notes": "timeline response event가 최종 응답을 나타내고 prompt/work와 구분되는지 확인한다.",
-      "acceptance": true
+      "notes": "timeline response event가 최종 응답을 나타내고 prompt/work와 구분되는지 확인한다. PiFact role/action gap을 timeline lane으로 재매핑했다.",
+      "acceptance": true,
+      "remapped_from": "q_final_response_neurons"
     },
     {
       "id": "t_tool_failure_ops",
@@ -1047,8 +805,9 @@
           "outcome"
         ]
       },
-      "notes": "timeline work event가 tool 실패를 성공으로 뒤집지 않는지 확인한다.",
-      "acceptance": true
+      "notes": "timeline work event가 tool 실패를 성공으로 뒤집지 않는지 확인한다. PiFact role/action gap을 timeline lane으로 재매핑했다.",
+      "acceptance": true,
+      "remapped_from": "q_tool_failure_ops"
     },
     {
       "id": "t_no_evidence",
@@ -1209,6 +968,62 @@
         ]
       },
       "notes": "PiFact 의미 fact가 지정 project 범위와 provenance를 유지하는지 확인한다.",
+      "acceptance": true
+    },
+    {
+      "id": "t_call_ref_tool_result",
+      "project": "neurons",
+      "query": "call_2로 실행한 테스트 결과는?",
+      "retrieval_tokens": [
+        "call_2",
+        "pytest",
+        "passed"
+      ],
+      "lane": "timeline",
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "tool_outcome",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "roles": [
+          "work"
+        ],
+        "action_kinds": [
+          "tool_result",
+          "work"
+        ],
+        "ordinals": [
+          5
+        ],
+        "call_refs": [
+          "call_2"
+        ],
+        "outcomes": [
+          "success"
+        ],
+        "must_include_any": [
+          "18 passed",
+          "pytest"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind",
+          "call_ref",
+          "outcome"
+        ],
+        "explicit_call_ref": true
+      },
+      "notes": "tool call/result를 call_ref로 조회하고, 결과가 호출과 연결되어야 한다.",
       "acceptance": true
     }
   ]
