@@ -516,14 +516,22 @@ def _resolve_timeline(query: Mapping[str, Any], store: FixtureTimelineStore) -> 
     return resolver.resolve(**kwargs)
 
 
-def _resolve_brain_query(query: Mapping[str, Any], graph: FixtureGraph) -> dict[str, Any]:
+def _resolve_brain_query(
+    query: Mapping[str, Any], graph: FixtureGraph, timeline_store: FixtureTimelineStore
+) -> dict[str, Any]:
     from agent_knowledge.knowledge_search_service import KnowledgeSearchService
 
+    if query.get("lane") == "timeline":
+        from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
+
+        adapter = PiNeo4jGraphMemoryAdapter(store=timeline_store, pg=object())
+    else:
+        adapter = graph
     service = KnowledgeSearchService(
         ledger=_Ledger(),
         retired_index_bridge=None,
         dataset_ids=[],
-        graph_adapter=graph,
+        graph_adapter=adapter,
     )
     kwargs: dict[str, Any] = {
         "brain_id": f"/project/{query['project']}",
@@ -535,9 +543,12 @@ def _resolve_brain_query(query: Mapping[str, Any], graph: FixtureGraph) -> dict[
     return service.brain_query(**kwargs)
 
 
-def _items(result: Mapping[str, Any], backend: str) -> list[dict[str, Any]]:
+def _items(
+    result: Mapping[str, Any], backend: str, lane: str = "session_graph"
+) -> list[dict[str, Any]]:
     if backend == "brain_query":
-        return list(result.get("session_graph") or [])
+        key = "session_graph_events" if lane == "timeline" else "session_graph"
+        return list(result.get(key) or [])
     return list(result.get("items") or [])
 
 
@@ -879,7 +890,7 @@ def evaluate_query(
     backend: str,
 ) -> dict[str, Any]:
     expected = query.get("expected") or {}
-    items = _items(result, backend)
+    items = _items(result, backend, str(query.get("lane") or "session_graph"))
     metadata = _metadata(result, backend)
     reasons: list[str] = []
     result_project = str(result.get("project") or "")
@@ -1056,9 +1067,23 @@ def run_query_set(
                 )
             )
             continue
+        if backend == "brain_query" and query.get("as_of"):
+            cases.append(
+                _case(
+                    query,
+                    "UNVERIFIED",
+                    ["as_of_core_brain_not_exercised_in_fixture"],
+                    [],
+                    {"graph_status": "not_queried"},
+                    notes=[
+                        "The fixture ledger has no core_brain schema; as_of is validated on the resolver lane instead."
+                    ],
+                )
+            )
+            continue
         try:
             if backend == "brain_query":
-                result = _resolve_brain_query(query, graph)
+                result = _resolve_brain_query(query, graph, timeline_store)
             elif query.get("lane") == "timeline":
                 result = _resolve_timeline(query, timeline_store)
             else:

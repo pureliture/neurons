@@ -74,6 +74,9 @@ PYTHONPATH=/path/to/impl/worker/lib \
 python tests/pi_semantic_graph_harness.py --backend brain_query
 ```
 
+`brain.query`는 `session_graph`(PiFact)와 `session_graph_events`(PiTimelineEvent)를
+분리해 반환한다. 하네스는 timeline 질의를 `session_graph_events`에서 읽는다.
+
 하네스 자체 회귀 테스트(구현 branch 없이 실행 가능):
 
 ```bash
