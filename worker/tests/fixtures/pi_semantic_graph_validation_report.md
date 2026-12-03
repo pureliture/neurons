@@ -3,10 +3,10 @@
 ## 범위·revision
 
 - 테스트 branch: `test/pi-semantic-graph` (base `origin/main` `f168c359`)
-- 최신 구현 head: PR **#507** @ `a96e3d3c34ba1e98f6e1c5c4c3586ac97a90598e`
+- 최신 구현 head: PR **#507** @ `4461d6676287216605e55487d3141c397642402f`
   - PR: https://github.com/pureliture/neurons/pull/507 (`OPEN`, `MERGEABLE`, 미병합)
-  - 이전: `e421e5f0`(invalid hash) → `e9be38e7` → `8194ba4a` → `ea685e58`(session filter/call_ref) → `6db862db` → `e54953c2` → `9da5c96a`
-  - `a96e3d3c`은 selection에 user turn + tool evidence를 요구한다.
+  - 이전: `a96e3d3c` → `e421e5f0`(invalid hash) → `e9be38e7` → `8194ba4a` → `ea685e58`(session filter/call_ref) → `6db862db`
+  - `4461d667`은 chunk 전체 header block 파싱과 usable tool-evidence body 요구를 추가한다.
   - clean detached worktree `/tmp/neurons-pr507-revalidate`
 - 금지 준수: production 쓰기 없음, live import 없음, merge 없음, `beam-free` 없음, 구현 branch 수정 없음.
 
@@ -33,7 +33,7 @@ python tests/pi_semantic_graph_harness.py
 - `t_call_ref_tool_result`: `missing_provenance:call_ref`.
 - as_of는 real sqlite Ledger로 PASS.
 
-## 최신 head @ a96e3d3c
+## 최신 head @ 4461d667
 
 ```bash
 cd worker
@@ -66,7 +66,7 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 | session-scoped fact/event query | **PASS** |
 | as_of (`core_brain` schema) | **PASS** |
 | 구현 계약 | 14 passed |
-| PR Pi 테스트 | 166 passed |
+| PR Pi 테스트 | 168 passed |
 | graph/runtime 영향 | 74 passed |
 | `brain.query` filter tests | **6 passed** |
 
@@ -75,9 +75,10 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 - **필수 코드 수정 없음** — invalid hash는 MCP schema `pattern`, dispatch, `KnowledgeSearchService.brain_query`에서 `ValueError`로 거부된다. 빈 문자열은 허용한다.
 - **live CouchDB smoke 결과** — `kubectl port-forward svc/neurons-couchdb 15984:5984`와
    secret env로 read-only 실행했다. secret 값과 raw transcript body는 출력하지 않았다. `selection_status=FAIL`.
-   - 일반 selection: 28 sessions scanned, **0 selected**; 23 `role_structure_missing`, 3 `source_locator_missing`, 2 `no_user_turn`.
-   - 기준 세션 `sha256:001d3a...fc8c523` (`workspace-stocks`): `conversation_chunks=5`, `tool_evidence_bundles=9`, 그러나 `role_structure_missing`으로 제외.
-   - assistant-only negative case가 선택되면 FAIL로 기록하도록 했다. 이번 실행은 0 selected라 negative case는 미선택.
+   - 일반 selection: 28 sessions scanned, **0 selected**; 23 `tool_evidence_missing`, 3 `source_locator_missing`, 2 `no_user_turn`.
+   - 기준 세션 `sha256:001d3a...fc8c523` (`workspace-stocks`): `conversation_chunks=5`, `tool_evidence_bundles=9`, 그러나 `tool_evidence_body_missing`으로 제외.
+   - parser는 이제 chunk header를 읽고 `role_structure_missing`은 사라졌다. 남은 차단은 bundle body 부재다.
+   - assistant-only negative case가 선택되면 FAIL로 기록한다. 이번 실행은 0 selected라 negative case는 미선택.
    - timelines 0, events 0, prompt/work/response 0, query_items 0. 5세션 목표 미달.
 - **live Neo4j read** — `kubectl port-forward svc/neurons-neo4j 17687:7687`와 secret env로 read-only 실행.
    - `project=pi-lease-verify`, `query=lease`, `limit=3` → **3 facts**, evidence_refs `[1,1,1]`.
@@ -85,10 +86,11 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 - **PiFact role/action_kind/call_ref/outcome** — 계약상 `PiTimelineEvent` 소유.
    PiFact role 질의는 timeline lane으로 재매핑되어 PASS. PiFact 자체 필드는 gap으로 유지.
 - **live 미검증** — PG commit, 실제 Pi 모델 추출 품질. Neo4j read는 3 facts로 PASS했지만 CouchDB selection은 0/28.
+- **tool evidence data**: 기준 세션의 9 bundle docs가 body 없이 6 keys만 가진다. `tool_evidence_body_missing`이며 `work` event 생성이 불가능하다.
 - **Pi-wire 제한** — canonical `role:` 구조 없는 chunk는 `role_structure_missing` 제외.
 
 ## 판정
 
 - **최신 head @ a96e3d3c: PASS (조건부)** — resolver/brain_query 16/16, call_ref, session filter(schema/dispatch/service 포함), as_of, timeline ordering 모두 PASS. 필수 코드 수정 없음.
-- **PR merge 승인 아님**: live CouchDB는 28세션 중 0 selected, 기준 세션도 `role_structure_missing`; live Neo4j read만 PASS.
-- **필요한 live 수정**: 기준 세션의 5 chunks가 `session_id_hash:`/`turn_start_index:`/role line을 모두 갖는데도 feed parser가 `role_structure_missing`으로 제외한다. chunk split/merge와 system/tool block 순서를 audit해야 한다. 역할 추측은 금지.
+- **PR merge 승인 아님**: live CouchDB는 28세션 중 0 selected, 기준 세션도 `tool_evidence_body_missing`; live Neo4j read만 PASS.
+- **필요한 live 수정**: 기준 세션 bundle docs에 `### … category/outcome` body가 없다. ingest/backfill에서 bundle body를 복원하거나 selection 계약을 조정해야 한다. 역할 추측은 금지.
