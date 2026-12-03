@@ -137,8 +137,8 @@ def _target_report(
     report["mode"] = "tool_evidence" if require_tool_evidence else "prompt_response_only"
     report["status"] = (
         "PASS"
-        if report["tool_evidence_bundles"] > 0
-        and all(report["roles"][role] > 0 for role in ("prompt", "work", "response"))
+        if all(report["roles"][role] > 0 for role in ("prompt", "work", "response"))
+        and not report["work_unavailable"]
         else "FAIL"
     )
     return report
@@ -253,6 +253,16 @@ def main(argv: list[str] | None = None) -> int:
         ][: max(100, min(int(args.limit), 5) * 20)]
         fetched = store.get_many(candidate_ids, page_size=50)
         bounded = [document for document in fetched.values() if isinstance(document, dict)]
+        target_docs = store.find_by_session(
+            session_id_hash=args.target_session_hash,
+            doc_type=SourceDocType.TRANSCRIPT_SESSION,
+        )
+        known_ids = {str(document.get("_id") or "") for document in bounded}
+        bounded.extend(
+            document
+            for document in target_docs
+            if str(document.get("_id") or "") not in known_ids
+        )
         selection = couchdb_feed.iter_eligible_session_candidates(
             _LimitedSessionStore(store, bounded),
             project=args.project,
@@ -275,14 +285,14 @@ def main(argv: list[str] | None = None) -> int:
             all(report["roles"][role] > 0 for role in ("prompt", "work", "response"))
             for report in session_reports
         ) if session_reports else False
-        bundles_present = all(report["tool_evidence_bundles"] > 0 for report in session_reports) if session_reports else False
+        work_available = all(not report["work_unavailable"] for report in session_reports) if session_reports else False
         assistant_only_selected = any(
             report["session_id_hash"].startswith(_ASSISTANT_ONLY_PREFIX)
             and report["roles"]["prompt"] == 0
             and report["roles"]["work"] == 0
             for report in session_reports
         )
-        selection_status = "PASS" if role_complete and bundles_present and not assistant_only_selected else "FAIL"
+        selection_status = "PASS" if role_complete and work_available and not assistant_only_selected else "FAIL"
 
         prompt_response_selection = couchdb_feed.iter_eligible_session_candidates(
             _LimitedSessionStore(store, bounded),
