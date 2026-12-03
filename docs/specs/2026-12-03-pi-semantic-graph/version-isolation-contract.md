@@ -20,7 +20,7 @@
 
 `PiSupport`의 물리 identity는 기존 `(project, support_id)`를 유지한다. 현재 `pi_support_id`는 project, logical fact/entity ID, window, **operation ID**와 evidence 위치를 해시하고 operation ID는 extractor/prompt 버전을 포함한다. 따라서 지원 ID를 다시 만들어 legacy 참조를 바꾸지 않는다. 해시 충돌이나 기존 ID에 다른 payload가 있는 경우 덮어쓰지 않고 fail-closed로 중단한다.
 
-모든 `PiSupport` node에는 검증된 operation의 `version_key` property를 명시적으로 저장한다. **support를 읽거나 바꾸는 모든 `MATCH`·`SET`·`DELETE`는 `(project, version_key, support_id)`를 함께 확인**한다. window 등으로 후보를 찾는 경우에도 먼저 후보 support ID를 확인한 뒤 동일한 세 값으로 다시 한정한다. stage의 identity `MERGE`는 기존 `(project, support_id)`를 유지하되, 기존 node를 만났을 때 그 version과 payload를 검증하기 전에는 `SET`이나 관계 변경을 하지 않는다. version 부재·불일치·동일 ID의 payload 충돌은 fail-closed다.
+모든 `PiSupport` node에는 검증된 operation의 `version_key` property를 명시적으로 저장한다. **support를 읽거나 바꾸는 모든 `MATCH`·`SET`·`DELETE`는 `(project, version_key, support_id)`를 함께 확인**한다. window 등으로 후보를 찾는 경우에도 먼저 후보 support ID를 확인한 뒤 동일한 세 값으로 다시 한정한다. stage의 identity `MERGE`는 기존 `(project, support_id)`를 유지하되, 기존 node를 만났을 때 그 version과 payload를 검증하기 전에는 `SET`이나 관계 변경을 하지 않는다. version 부재·불일치·동일 ID의 payload 충돌은 fail-closed다. 일반 stage·query·correction 경로에서 누락되거나 불일치한 version_key를 요청값으로 채우거나 교정해서는 안 된다. legacy backfill은 별도의 승인된 migration에서 provenance를 검증한 경우에만 수행한다.
 
 stage 시 support, operation과 fact/entity의 project 및 version이 모두 같은지 검증하고 각각 해당 버전의 fact/entity에만 관계를 만든다. support 조회, timeline 부착, correction/dispute, supersession 및 비활성화도 동일한 세 값으로 한정하고 PG receipt와 operation ID를 확인한다. operation ID의 간접 버전 포함은 node property 및 각 접근의 version 검증을 대신하지 않는다. 기존 support에 버전을 부여할 때 operation provenance가 누락·불일치하면 임의 추론하지 않는다.
 
@@ -32,10 +32,11 @@ timeline stage·currentness 검사·promotion·fact 부착·event 조회도 acti
 
 | 경로 | identity와 version 적용 | 불일치·migration 조건 |
 | --- | --- | --- |
-| session/event stage·currentness·promotion | session은 `(project, version_key, session_id_hash)`, event는 `(project, version_key, event_id)`로 선택하고 `HAS_EVENT`·`NEXT`도 동일 version/session만 연결한다. | node·관계의 version이 없거나 다르면 stage/promotion과 조회를 중단한다. |
-| fact/entity support 부착 | `(project, version_key, support_id)`와 같은 version의 operation 및 fact/entity를 검증한다. event에 fact를 부착할 때는 session/ordinal과 PG 검증 support도 일치해야 한다. | 다른 version·session의 support 또는 PG receipt 불일치는 연결·search text 갱신 없이 실패한다. entity support를 fact support로 사용하지 않는다. |
-| resolver fact/event query | 단일 registry snapshot의 active version/generation을 fact와 event 조회 및 support 검증에 동일하게 전달한다. | registry 미등록·generation 변경·version 누락/불일치 시 응답을 폐기하고 unavailable로 반환한다. |
-| legacy migration | 기존 v1 session/event와 관계를 보존하면서 operation·source provenance로 검증된 version만 추가한다. | 모호한 provenance, cross-version 관계 또는 identity 중복은 임의 보정 없이 중단한다. 검증 전 v2 복제나 reader 전환은 금지한다. |
+| PiSession stage·currentness·promotion | `(project, version_key, session_id_hash)`로 선택하고 상태와 source revision을 해당 version에만 기록한다. | version 부재·불일치 시 stage·promotion을 중단한다. |
+| PiEvent stage·currentness·promotion | `(project, version_key, event_id)`로 선택하며 `HAS_EVENT`·`NEXT`는 동일 version/session만 연결한다. | node·관계의 version 부재·불일치 시 처리하지 않는다. |
+| fact/entity support 및 event fact 부착 | `(project, version_key, support_id)`와 같은 version의 operation 및 fact/entity를 검증한다. event에 fact를 부착할 때는 session/ordinal과 PG 검증 support도 일치해야 한다. | 다른 version·session의 support 또는 PG receipt 불일치는 연결·search text 갱신 없이 실패한다. entity support를 fact support로 사용하지 않는다. |
+| resolver fact/event query | 단일 registry snapshot의 active version/generation을 session·event·fact 조회 및 support 검증에 동일하게 전달한다. | registry 미등록·generation 변경·version 누락/불일치 시 응답을 폐기하고 unavailable로 반환한다. |
+| session/event 및 관계 migration | 기존 v1 session/event와 관계를 보존하면서 operation·source provenance로 검증된 version만 추가한다. | 모호한 provenance, cross-version 관계 또는 identity 중복은 임의 보정 없이 중단한다. 검증 전 v2 복제나 reader 전환은 금지한다. |
 
 ### Resolver API와 caller
 
@@ -72,7 +73,8 @@ Neo4j stage/promote는 PG 트랜잭션에 포함되지 않는다. committed PG r
 
 - 동일 project와 논리 fact/entity ID에서 v1/v2를 stage 및 promote해 두 node와 올바른 support 관계가 존재하고, v1 operation ID·상태·entity 속성은 그대로여야 한다.
 - 동일 버전 재실행 및 장애 후 재개는 duplicate fact/support를 만들지 않는다. 이 확인은 cursor short-circuit 테스트만으로 대체할 수 없다.
-- 동일 `support_id`와 operation ID를 제시하면서 다른 `version_key`를 주장하는 경우를 주입한다. support의 property와 요청 version이 불일치하면 모든 조회·부착·비활성화·삭제가 아무 node도 변경·반환하지 않고 오류를 내야 한다. 서로 다른 version의 정상 operation은 서로 다른 support ID를 생성하더라도 이 검증을 생략해서는 안 된다. 이 항목은 격리 구현 후 실행할 통합 테스트이며, 기존 support ID 해시 테스트만으로 통과 처리하지 않는다.
+- 동일 `support_id`와 operation ID를 제시하면서 다른 `version_key`를 주장하는 경우를 주입한다. support의 property와 요청 version이 불일치하면 모든 조회·부착·비활성화·삭제가 아무 node도 변경·반환하지 않고 오류를 내야 한다. 누락된 version도 요청 version으로 자동 채우지 않고 같은 방식으로 거부해야 한다. 서로 다른 version의 정상 operation은 서로 다른 support ID를 생성하더라도 이 검증을 생략해서는 안 된다.
+- `test_current_gap_support_id_does_not_validate_claimed_version`은 **현재 gap 재현**이며 통과해도 guard의 성공 증거가 아니다. 격리 구현 시 이를 대체하여 실제 PG·Neo4j 저장 경로에서 누락·불일치가 거부되는 green acceptance 테스트로 전환한다. 전환 전에는 격리 acceptance를 완료로 표시하지 않는다.
 - active v1/v2 각각의 fact resolver와 timeline은 지정된 버전의 PG 검증 support만 반환하고 다른 버전의 후보를 합성하지 않는다.
 - legacy 데이터 backfill 전후와 재실행에서 node/관계 수, 상태 및 provenance가 보존된다. ambiguous provenance는 중단한다.
 - 병행 writer, stale lease/generation, project version 불일치와 전환 중 crash를 실제 PG 및 Neo4j 통합 테스트로 검증한다. 다른 project의 writer와 데이터는 영향을 받지 않아야 한다.
@@ -80,6 +82,7 @@ Neo4j stage/promote는 PG 트랜잭션에 포함되지 않는다. committed PG r
 - 각 constraint 생성·검증·기존 constraint 제거, PG commit 전후, graph stage/promotion, generation 전환 전후에 crash를 주입한다. 재시도는 idempotent해야 하며 stale receipt 재개 차단, v1 provenance 보존과 위 rollback 분기(구 constraint 재생성 불가 포함)를 검증한다.
 - backup 누락·복원 검증 실패, provenance/건수 불일치, index OFFLINE, 중복 identity 또는 constraint 생성·제거 실패를 각각 주입해 migration과 active version 전환이 중단되고 writer fence가 유지되는지 검증한다. v1/v2 동일 ID 공존 후에는 구 uniqueness constraint가 복원 불가함을 검증하고, node 삭제나 legacy writer 재시작 없이 경고와 version-aware v1-only 복구 경로를 확인한다.
 - lease 획득·갱신, output 저장, receipt/support commit 및 cursor 전진의 각각에서 실제 PG transaction trace가 `registry lock → lease lock → 조건 검증 → write → commit/rollback` 순서를 지키는지 검증한다. 같은 project의 병행 writer와 전환을 barrier로 교차 실행해 deadlock 없이 stale generation이 rollback되고, 다른 project의 writer는 독립 진행함을 확인한다. graph drain timeout·미확인 in-flight receipt 또는 drain 중 crash 시 version 전환과 재개가 모두 fail-closed인지 검증한다.
+- backup/restore 검증, constraint rollback 불가 경고, registry→lease lock trace, cross-project concurrency, crash 및 drain fail-closed는 문서 검토나 synthetic 모형만으로 통과 처리하지 않는다. 실제 구현에 연결된 자동 통합 테스트를 추가해 green이어야 하며, 이 계약 초안에서는 아직 실행되지 않았다.
 - 고정 synthetic window `sha256:` + `a` 64자, extractor `pi-window.v1`, kind `window`, correction 없음에서 prompt `pi-graph.v1`의 operation ID는 `sha256:8dd712294dc2021fce95d3f8882f7af24202ba5867b35b7937e62844dd00871f`, `pi-graph.v2`는 `sha256:cb62f8e126353cf8dc0e20f17e5a18864f403d965272dac9d9ead293e52bf132`다.
 
 위 항목은 acceptance 조건이며 구현 또는 live migration이 완료됐다는 주장이 아니다.

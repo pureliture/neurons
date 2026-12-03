@@ -51,8 +51,11 @@ PREFIX_D = "sha256:" + "d" * 64
 QUOTE_C = "sha256:" + "c" * 64
 
 
-def test_support_id_is_not_a_substitute_for_version_property_validation():
-    """Identity derivation ignores a claimed version property; readers must verify it."""
+def test_current_gap_support_id_does_not_validate_claimed_version():
+    """현재 gap 재현이다. version guard의 acceptance 테스트가 아니다.
+
+    격리 구현 시 이 재현을 실제 저장소의 version 불일치 거부 테스트로 전환한다.
+    """
     window = "sha256:" + "a" * 64
     v1 = stable_pi_version_key("pi-window.v1", "pi-graph.v1")
     v2 = stable_pi_version_key("pi-window.v1", "pi-graph.v2")
