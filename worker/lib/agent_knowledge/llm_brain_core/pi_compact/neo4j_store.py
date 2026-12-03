@@ -309,6 +309,7 @@ SET o.status='PROMOTED'
 
 _QUERY_CANDIDATES = """
 MATCH (o:PiOperation {project:$project, status:'PROMOTED'})
+WHERE $session_filter = '' OR o.session_id_hash = $session_filter
 MATCH (f:PiFact {project:$project, operation_id:o.operation_id})
 WHERE ($include_historical OR f.currentness IN ['current','conflict'])
   AND ($as_of IS NULL OR (f.asserted_at <> '' AND f.asserted_at <= $as_of))
@@ -422,6 +423,7 @@ SET e.fact_ids=fact_ids, e.fact_texts=fact_texts,
 _QUERY_EVENTS = """
 MATCH (e:PiEvent {project:$project})
 WHERE e.status='PROMOTED'
+  AND ($session_filter = '' OR e.session_id_hash = $session_filter)
   AND ($roles = [] OR e.role IN $roles)
   AND ($q = ''
        OR e.event_id = $q
@@ -905,6 +907,7 @@ class PiNeo4jStore:
         as_of: str | None = None,
         include_historical: bool = False,
         limit: int = 50,
+        session_id_hash: str = "",
     ) -> list[GraphFactCandidate]:
         terms = [
             public_safe_text(term, max_chars=120)
@@ -920,6 +923,7 @@ class PiNeo4jStore:
             "as_of": as_of,
             "include_historical": bool(include_historical),
             "limit": max(1, min(_as_int(limit, "limit"), 100)),
+            "session_filter": str(session_id_hash or ""),
         }
         with self._session() as session:
             return session.execute_read(self._query_tx, payload)
@@ -1071,6 +1075,7 @@ class PiNeo4jStore:
         *,
         limit: int = 10,
         roles: Sequence[str] = (),
+        session_id_hash: str = "",
     ) -> tuple[PiEventCandidate, ...]:
         bounded = max(1, min(int(limit), 100))
         payload = {
@@ -1078,6 +1083,7 @@ class PiNeo4jStore:
             "q": str(query or "").strip().lower(),
             "roles": [role for role in roles if role in ("prompt", "work", "response")],
             "limit": bounded,
+            "session_filter": str(session_id_hash or ""),
         }
         with self._session() as session:
             rows = session.execute_read(

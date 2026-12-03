@@ -1,6 +1,12 @@
 # Pi semantic graph — prompt / work / response / tool evidence
 
 Status: implementation branch `feat/pi-semantic-graph` (no production writes).
+
+**Verification status: fixture-based read lane PASS (15/15 acceptance, 5/15 on
+baseline). Live CouchDB readback, PG commit, Neo4j promotion, and real Pi model
+extraction quality are UNVERIFIED.** This document is the read-lane contract,
+not evidence of production completeness.
+
 Scope: CouchDB-loaded sessions only. The retired Episodic/Graphiti graph is not
 read or restored.
 
@@ -102,6 +108,12 @@ whose support `source_ordinal` equals the event ordinal, subject to
 
 Adapter: `PiNeo4jGraphMemoryAdapter`.
 
+Session scope: `GraphFirstResolver.resolve(..., session_id_hash="sha256:...")`
+and MCP `brain.resolve` accept an optional `session_id_hash`. The filter is
+applied inside both Pi store queries and again to the final card list; cards
+without session provenance are excluded when the filter is set. This is
+query-mode scope; it is not an authority-card filter.
+
 - `search_context(entity_types=["PiFact"])` → facts only.
 - `search_context(entity_types=["PiTimelineEvent"])` → timeline only.
 - no filter → both lanes.
@@ -168,6 +180,19 @@ Timeline card contract:
 prompt/response events. PiFact cards additionally expose `project`,
 `session_id_hash`, `provider`, and `source_hash`.
 
+### PiFact vs timeline contract
+
+`PiFact` is the semantic-fact lane: subject/predicate/object, fact text, time,
+currentness, and support locators. It deliberately does **not** carry
+`role`, `action_kind`, `call_ref`, or `outcome`; those are turn-envelope fields
+owned by `PiTimelineEvent`. A query that requires prompt/work/response
+separation or tool-call/outcome metadata must target the timeline lane.
+
+This is an explicit contract decision, not a silent gap. The validation set
+records five PiFact queries (`q_user_prompt_neurons`, `q_agent_actions_neurons`,
+`q_tool_result_neurons`, `q_final_response_neurons`, `q_tool_failure_ops`) as
+non-acceptance gaps; their timeline equivalents pass.
+
 ## CLI
 
 ```bash
@@ -184,10 +209,23 @@ No `--pi-couchdb` → the legacy JSONL / delivery-state-DB Pi lane is unchanged.
 The CouchDB report carries `selection`, `scheduler.next_cursor`, and
 `pi.timeline` counts/gaps.
 
+## Verification contract
+
+- Fixture harness: `neurons-pi-semantic-graph-tests/worker/tests/pi_semantic_graph_harness.py`
+  against this revision: `overall=PASS`, acceptance `15/15`, gap `9`.
+- Baseline `origin/main`: acceptance `5/15`.
+- Implementation contract test: `13 passed`.
+- **Not verified**: live CouchDB readback, PG `pi_window_operations` commit,
+  Neo4j promotion, real model extraction quality. Do not treat fixture PASS as
+  production readiness.
+
 ## Non-goals / known limits
 
 - No legacy Episodic graph restore.
 - No production write, live import, or merge in this branch.
+- PiFact does not expose turn-envelope fields by design (see above).
+- Chunks that lost canonical role structure are excluded; roles are never guessed.
+- Live CouchDB/PG/Neo4j/model quality is unverified in this revision.
 - A chunk whose role structure was lost at ingest is excluded, not guessed.
 - Timeline `NEXT` is omitted across prompt→work because tool evidence has no
   reliable turn ordinal; `HAS_EVENT` and ordered `ordinal` remain authoritative.

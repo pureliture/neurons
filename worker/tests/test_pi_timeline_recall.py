@@ -46,13 +46,17 @@ class _FakeStore:
         self.events = list(events)
         self.fact_queries: list[str] = []
         self.event_queries: list[str] = []
+        self.fact_filters: list[str] = []
+        self.event_filters: list[str] = []
 
     def query_fact_candidates(self, project, query, **kwargs):
         self.fact_queries.append(query)
+        self.fact_filters.append(str(kwargs.get("session_id_hash") or ""))
         return list(self.facts)
 
     def query_event_candidates(self, project, query, **kwargs):
         self.event_queries.append(query)
+        self.event_filters.append(str(kwargs.get("session_id_hash") or ""))
         return list(self.events)
 
 
@@ -128,6 +132,21 @@ def test_adapter_returns_only_requested_lane() -> None:
     )
     assert [episode.entity_type for episode in facts.episodes] == ["PiFact"]
     assert store.event_queries == ["pytest"]
+
+
+def test_adapter_passes_session_filter_to_both_lanes() -> None:
+    store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
+    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}))
+
+    result = adapter.search_context(
+        brain_id=f"/project/{_PROJECT}",
+        query="sqlite",
+        session_id_hash=_SESSION,
+    )
+
+    assert result.status == "available"
+    assert store.fact_filters == [_SESSION]
+    assert store.event_filters == [_SESSION]
 
 
 def test_adapter_returns_both_lanes_when_unfiltered() -> None:

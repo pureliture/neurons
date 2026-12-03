@@ -99,6 +99,11 @@ class _ResolveRequest(BaseModel):
         pattern=r"^chunk:seg_[0-9a-f]{52}$",
     )
     as_of: str = Field(default="", max_length=64)
+    session_id_hash: str = Field(
+        default="",
+        max_length=80,
+        pattern=r"^(|sha256:[0-9a-f]{64})$",
+    )
     limit: int = Field(default=5, ge=1, le=20)
     cursor: str | None = Field(default=None, max_length=2048)
     include_historical: bool = Field(default=False)
@@ -240,6 +245,7 @@ class GraphFirstResolver:
         mode: str = "query",
         response_mode: Literal["slim", "minimal", "with_evidence"] = "slim",
         as_of: str = "",
+        session_id_hash: str = "",
         limit: int = 5,
         cursor: str | None = None,
         memory_id: str | None = None,
@@ -257,6 +263,7 @@ class GraphFirstResolver:
             mode=mode,
             response_mode=response_mode,
             as_of=as_of,
+            session_id_hash=session_id_hash,
             limit=limit,
             cursor=cursor,
             memory_id=memory_id,
@@ -418,6 +425,10 @@ class GraphFirstResolver:
                         graph_kwargs["as_of"] = request.as_of
                     if "include_historical" in parameters or accepts_kwargs:
                         graph_kwargs["include_historical"] = request.include_historical
+                    if request.session_id_hash and (
+                        "session_id_hash" in parameters or accepts_kwargs
+                    ):
+                        graph_kwargs["session_id_hash"] = request.session_id_hash
                     graph_result = self._graph_adapter.search_context(**graph_kwargs)
                     graph_status = self._public_graph_status(getattr(graph_result, "status", "unavailable"))
                     shadow_read = self._shadow_read_status(getattr(graph_result, "details", ()))
@@ -457,6 +468,12 @@ class GraphFirstResolver:
         graph_cards, join_status = self._join_graph_candidates(
             request, tuple(getattr(graph_result, "episodes", ()) or ())
         )
+        if graph_cards is not None and request.session_id_hash:
+            graph_cards = [
+                card
+                for card in graph_cards
+                if _card_session_id_hash(card) == request.session_id_hash
+            ]
         graph_path = (
             "session_graph"
             if graph_cards and all(card.get("source") == SOURCE_SESSION_GRAPH for card in graph_cards)
@@ -2830,6 +2847,12 @@ def _lag(value: Any) -> int | None:
         return max(0, int(value))
     except (TypeError, ValueError):
         return None
+
+
+def _card_session_id_hash(card: Mapping[str, Any]) -> str:
+    typed = card.get("typed_payload")
+    typed = typed if isinstance(typed, Mapping) else {}
+    return str(card.get("session_id_hash") or typed.get("session_id_hash") or "")
 
 
 def _fingerprint(request: _ResolveRequest, cards: list[dict[str, Any]]) -> str:

@@ -188,6 +188,7 @@ class PiNeo4jGraphMemoryAdapter:
         limit: int = 10,
         as_of: str | None = None,
         include_historical: bool = False,
+        session_id_hash: str = "",
     ) -> GraphMemoryResult:
         project = self._project(brain_id)
         if not self._type_allowed(entity_types):
@@ -197,10 +198,18 @@ class PiNeo4jGraphMemoryAdapter:
         want_facts = not requested or _FACT_ENTITY_TYPE in requested
         want_events = not requested or _EVENT_ENTITY_TYPE in requested
         episodes: list[OntologyEpisode] = []
+        fact_kwargs: dict[str, Any] = {
+            "as_of": as_of,
+            "include_historical": include_historical,
+            "limit": bounded,
+        }
+        event_kwargs: dict[str, Any] = {"limit": bounded}
+        if session_id_hash:
+            fact_kwargs["session_id_hash"] = session_id_hash
+            event_kwargs["session_id_hash"] = session_id_hash
         if want_facts:
             candidates = self._store.query_fact_candidates(
-                project, query, as_of=as_of,
-                include_historical=include_historical, limit=bounded,
+                project, query, **fact_kwargs
             )
             try:
                 episodes.extend(self._verified(project, candidates))
@@ -212,7 +221,7 @@ class PiNeo4jGraphMemoryAdapter:
                 episodes.extend(
                     self._event_episode(candidate)
                     for candidate in self._store.query_event_candidates(
-                        project, query, limit=bounded
+                        project, query, **event_kwargs
                     )
                     if candidate.role in {"prompt", "work", "response"}
                 )
@@ -220,7 +229,7 @@ class PiNeo4jGraphMemoryAdapter:
             episodes.extend(
                 self._event_episode(candidate)
                 for candidate in self._store.query_event_candidates(
-                    project, query, limit=bounded
+                    project, query, **event_kwargs
                 )
                 if candidate.role in {"prompt", "work", "response"}
             )

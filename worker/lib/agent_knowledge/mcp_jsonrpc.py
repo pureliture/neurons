@@ -1075,6 +1075,14 @@ def _dispatch_brain_resolve_tool(tool_name: str, arguments: dict, service: Knowl
         "cursor": arguments.get("cursor"),
         "include_historical": False,
     }
+    if "session_id_hash" in arguments and arguments["session_id_hash"] is not None:
+        session_id_hash = arguments["session_id_hash"]
+        if (
+            not isinstance(session_id_hash, str)
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", session_id_hash) is None
+        ):
+            raise ValueError(f"{tool_name} session_id_hash must be a sha256 hash")
+        resolve_kwargs["session_id_hash"] = session_id_hash
     if memory_id is not None:
         resolve_kwargs["memory_id"] = memory_id
 

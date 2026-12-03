@@ -208,13 +208,18 @@ def test_query_event_candidates_parses_structural_rows() -> None:
         "fact_ids": [_hash("fact")],
         "fact_texts": ["worker.py changed"],
     }
-    store = PiNeo4jStore(driver=_FakeDriver(events=(event,)))
+    driver = _FakeDriver(events=(event,))
+    store = PiNeo4jStore(driver=driver)
 
-    rows = store.query_event_candidates(_PROJECT, "edit", limit=5)
+    rows = store.query_event_candidates(
+        _PROJECT, "edit", limit=5, session_id_hash=_SESSION
+    )
 
     assert len(rows) == 1
     assert rows[0].role == "work"
     assert rows[0].fact_texts == ("worker.py changed",)
+    query_call = next(call for call in driver.calls if "RETURN e AS event" in call[0])
+    assert query_call[1]["session_filter"] == _SESSION
 
 
 def _candidate() -> CouchSessionCandidate:
