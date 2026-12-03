@@ -36,7 +36,7 @@
 | session filter | `brain.resolve`와 `brain.query` 모두 지원 | 구현, live 확인 필요 |
 | PiFact `role`/`action_kind`/`call_ref`/`outcome` | PiFact는 의도적 미보유, timeline은 `call_ref` 노출 | 설계상 분리 |
 | G1 통제 | allowlist/dry-run/run-id 있음; pending-only/manifest/sort/scan bound 없음 | 부분 |
-| CI | run `47004129507` PASS (worker pytest 포함 전체 check) | 완료 |
+| CI | run `47004129507` PASS (5b35138 기준; 최신 head 재확인) | 완료 |
 | live CouchDB audit | 200 OK, 285,122 docs | 읽기 PASS |
 | PR #507 5-session probe | 35 docs, 약 15초, 5 eligible, exclusion 1 role + 1 locator | 읽기 PASS |
 | 5-session snapshot | 5/5 생성, turns 3~11, tool evidence 0/9/8/10/7, window 1 each, gaps 0 | 읽기 PASS, 1 session work missing |
@@ -89,7 +89,7 @@
 
 ### A. 사전 확인 — 읽기 전용
 
-1. 구현 PR #507의 handoff `9da5c96`, audit `5b35138`, audit head `a130109`을 대조한다. 실행 전 최신 PR head를 다시 확인한다. PR 문서 기준 resolver/brain.query fixture 16/16, CI run `47004129507` PASS, 실제 배포 image SHA를 확인한다. live CouchDB→Pi→PG/Neo4j 검증이 없으면 pilot/write 단계로 진행하지 않는다. 소스 테스트가 검증하지 않은 runtime image로 실행하지 않는다.
+1. 구현 PR #507의 handoff `9da5c96`, audit `5b35138`, audit head `a130109`을 대조한다. 실행 전 최신 PR head를 다시 확인한다. PR 문서 기준 resolver/brain.query fixture 16/16, CI run `47004129507`(5b35138 기준) PASS, 실제 배포 image SHA를 확인한다. live CouchDB→Pi→PG/Neo4j 검증이 없으면 pilot/write 단계로 진행하지 않는다. 소스 테스트가 검증하지 않은 runtime image로 실행하지 않는다.
 2. CouchDB selector가 정상/영구 격리/보류 상태를 구별하는지, pagination이 끝까지 진행되는지 확인한다. selector 전체 스캔은 제한된 페이지와 명시적 project·세션 범위를 써야 한다. `role_structure_missing` 건수와 원인을 별도로 기록한다.
 3. graph-trigger가 계속 0인지 올바른 Kubernetes context에서 읽기 전용으로 확인한다. Pi 백필 writer는 별도 one-shot Job/CLI여야 하며, production trigger replica를 변경하지 않는다.
 4. model endpoint·계정의 현재 사용 한도, 요청 제한, 예상 호출 수 및 비용 여부를 확인한다. 비용 또는 현재 한도를 확인할 수 없으면 실행 승인을 받지 않는다.
@@ -181,7 +181,7 @@
 
 ### Gate
 
-- **G0 — 구현/검증**: PR #507의 audit head `a130109`에서 PR 문서 기준 resolver/brain.query fixture 16/16 PASS, CI run `47004129507` PASS, mergeState CLEAN을 확인했다. live read-only audit에서 35 docs/약 15초로 5 eligible snapshot/window를 확인했지만 실제 runtime은 여전히 `delivery_state_db` lane에서 eligible 0·`DatabaseError`이고 PG/Neo4j promotion도 0이다. 따라서 G0는 **PARTIAL / NO-GO**다.
+- **G0 — 구현/검증**: PR #507의 audit head `a130109`에서 PR 문서 기준 resolver/brain.query fixture 16/16 PASS를 확인했다. CI run `47004129507`은 5b35138 기준 PASS이므로 최신 head CI는 별도 확인한다. live read-only audit에서 35 docs/약 15초로 5 eligible snapshot/window를 확인했지만 실제 runtime은 여전히 `delivery_state_db` lane에서 eligible 0·`DatabaseError`이고 PG/Neo4j promotion도 0이다. 따라서 G0는 **PARTIAL / NO-GO**다.
 - **G1 — 선택**: allowlist(`--pi-session-hash`), dry-run-select, run-id는 현재 head에 있으나 `pending-only`, manifest digest binding, 정렬된 selector, scanned docs 상한이 없다. CouchDB `_find` 200건에서 90건의 order inversion이 확인됐다. 5 eligible 선택은 35 docs·약 15초로 개선됐지만 결정성 문제는 남아 **PARTIAL / BLOCKED**다.
 - **G2 — 격리·복원**: G0 live PASS와 G1 PASS 후에만 시작한다. PG는 빈 `neurons_test` DB가 후보이나 Pi schema 초기화 쓰기 승인이 필요하다. Neo4j는 `neo4j`/`system` 단일 DB만 있어 별도 instance/namespace 없이는 격리가 불가능하다. **BLOCKED**.
 - **G3 — 20-session pilot**: G2 PASS와 production write/live import에 대한 별도 명시 승인 후에만 실행하고, 첫 오류에서 멈춘다.
