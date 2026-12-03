@@ -280,6 +280,15 @@ def slice_source_stream(
     genesis = SourceCursor(
         attestation.scanned_ordinal_start, 0, GENESIS_CURSOR_PREFIX_DIGEST
     )
+    # A fresh PG lease is seeded with source_ordinal=0, but v2 CouchDB snapshots
+    # start at scanned_ordinal_start=1.  Treat any pre-stream cursor as genesis
+    # so the first window is sliced from record start instead of failing closed
+    # with CURSOR_MISMATCH.
+    if (
+        committed_cursor is not None
+        and committed_cursor.source_ordinal < attestation.scanned_ordinal_start
+    ):
+        committed_cursor = genesis
     cursor = committed_cursor if committed_cursor is not None else genesis
     if (
         not isinstance(budget_bytes, int)
