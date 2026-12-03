@@ -72,6 +72,7 @@ def _event(**overrides) -> PiEventCandidate:
         timestamp_quality="exact_turn_ts",
         content_hash=_hash("work"),
         work_kind="test",
+        call_ref="pi_event:call-1",
         tool_name="shell",
         outcome="failed",
         command_summary="pytest -q",
@@ -175,6 +176,7 @@ def test_event_episode_carries_session_provenance_and_no_source_text() -> None:
     payload = episode.payload
     assert payload["session_id_hash"] == _SESSION
     assert payload["role"] == "work"
+    assert payload["call_ref"] == "pi_event:call-1"
     assert payload["fact_ids"] == [_FACT]
     assert "pytest -q" in payload["command_summary"]
     assert repr(payload).find("hello") == -1
@@ -195,6 +197,8 @@ def test_timeline_card_maps_work_and_prompt_provenance() -> None:
     assert card["memory_id"] == "pi_event:" + _EVENT
     assert card["typed_payload"]["role"] == "work"
     assert card["typed_payload"]["action_kind"] == "test"
+    assert card["typed_payload"]["call_ref"] == "pi_event:call-1"
+    assert card["call_ref"] == "pi_event:call-1"
     assert card["typed_payload"]["project"] == _PROJECT
     assert card["typed_payload"]["session_id_hash"] == _SESSION
     assert card["project"] == _PROJECT

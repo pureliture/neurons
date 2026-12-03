@@ -2250,6 +2250,7 @@ class KnowledgeSearchService:
                         "observed_at": typed.get("observed_at"),
                         "timestamp_quality": typed.get("timestamp_quality"),
                         "work_kind": typed.get("work_kind"),
+                        "call_ref": typed.get("call_ref"),
                         "tool_name": typed.get("tool_name"),
                         "outcome": typed.get("outcome"),
                         "command_summary": typed.get("command_summary"),

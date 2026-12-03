@@ -220,6 +220,7 @@ def test_tool_evidence_becomes_work_event_without_prompt_text() -> None:
     assert work[0].work_kind == "test"
     assert work[0].outcome == "failed"
     assert work[0].tool_name == "shell"
+    assert work[0].call_ref == work[0].event_id
     assert "pytest -q" in work[0].command_summary
     prompt = next(event for event in timeline.events if event.role == "prompt")
     assert prompt.summary == ""

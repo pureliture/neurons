@@ -147,6 +147,7 @@ class PiNeo4jGraphMemoryAdapter:
             "timestamp_quality": candidate.timestamp_quality,
             "content_hash": candidate.content_hash,
             "work_kind": candidate.work_kind,
+            "call_ref": candidate.call_ref,
             "tool_name": candidate.tool_name,
             "outcome": candidate.outcome,
             "command_summary": candidate.command_summary,

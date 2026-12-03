@@ -1875,6 +1875,7 @@ def session_graph_timeline_card(episode: Any, *, as_of: str = "") -> dict[str, A
         "timestamp_quality": _derived_text(payload.get("timestamp_quality"), limit=32),
         "content_hash": _derived_text(payload.get("content_hash"), limit=128),
         "work_kind": _derived_text(payload.get("work_kind"), limit=64),
+        "call_ref": _derived_text(payload.get("call_ref"), limit=128),
         "tool_name": _derived_text(payload.get("tool_name"), limit=128),
         "outcome": _derived_text(payload.get("outcome"), limit=64),
         "fact_ids": [
@@ -1903,6 +1904,7 @@ def session_graph_timeline_card(episode: Any, *, as_of: str = "") -> dict[str, A
         "provider": _derived_text(payload.get("provider"), limit=64),
         "role": role,
         "action_kind": action_kind,
+        "call_ref": _derived_text(payload.get("call_ref"), limit=128),
         "typed_payload": typed,
     }
     ensure_public_safe(card, "PiTimelineEvent derived item")

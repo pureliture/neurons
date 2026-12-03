@@ -48,6 +48,7 @@ class TimelineEvent:
     timestamp_quality: str
     content_hash: str
     work_kind: str = ""
+    call_ref: str = ""
     tool_name: str = ""
     outcome: str = ""
     command_summary: str = field(default="", repr=False)
@@ -76,6 +77,7 @@ class PiEventCandidate:
     timestamp_quality: str
     content_hash: str
     work_kind: str = ""
+    call_ref: str = ""
     tool_name: str = ""
     outcome: str = ""
     command_summary: str = field(default="", repr=False)
@@ -157,15 +159,16 @@ def _tool_events(
                 " ".join((category, outcome, tool_name, command, result)),
                 limit=4096,
             )
+            event_id = stable_event_id(
+                project=project,
+                session_id_hash=session_id_hash,
+                role="work",
+                ordinal=index,
+                content_hash=content_hash,
+            )
             events.append(
                 TimelineEvent(
-                    event_id=stable_event_id(
-                        project=project,
-                        session_id_hash=session_id_hash,
-                        role="work",
-                        ordinal=index,
-                        content_hash=content_hash,
-                    ),
+                    event_id=event_id,
                     session_id_hash=session_id_hash,
                     project=project,
                     provider=provider,
@@ -175,6 +178,7 @@ def _tool_events(
                     timestamp_quality=quality,
                     content_hash=content_hash,
                     work_kind=category,
+                    call_ref=event_id,
                     tool_name=tool_name,
                     outcome=outcome,
                     command_summary=command,
