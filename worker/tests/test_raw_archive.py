@@ -365,3 +365,51 @@ def test_discover_rejects_unknown_provider(tmp_path: Path) -> None:
 
     with pytest.raises(RawArchiveError):
         list(discover_source_files(home=tmp_path, providers=["not-a-provider"]))
+
+
+# ---------------------------------------------------------------- tombstone
+
+
+@requires_pg
+def test_pg_missing_file_is_recorded_and_cleared_on_return(pg_store: ArchiveStore) -> None:
+    """스캔에서 사라진 파일에 소실 시각이 남고, 다시 보이면 지워져야 한다."""
+    import psycopg
+
+    content = b"hello\n"
+    _snap(pg_store, content, path="gone.jsonl")
+    fingerprint = SourceIdentity("claude", "m1", "gone.jsonl").fingerprint
+
+    def missing_since():
+        with psycopg.connect(PG_DSN) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SET search_path TO {pg_store.schema}")
+                cur.execute("SELECT missing_since FROM source_file WHERE fingerprint = %s",
+                            (fingerprint,))
+                return cur.fetchone()[0]
+
+    assert missing_since() is None
+    marked = pg_store.mark_missing(machine_id="m1", providers=["claude"], seen=set(), at=FIXED_NOW)
+    assert marked == 1
+    assert missing_since() is not None
+
+    _snap(pg_store, content, path="gone.jsonl")
+    assert missing_since() is None
+
+
+@requires_pg
+def test_pg_mark_missing_is_scoped_to_scanned_providers(pg_store: ArchiveStore) -> None:
+    """훑지 않은 제공자의 파일은 소실로 표시하면 안 된다."""
+    _snap(pg_store, b"a\n", provider="claude", path="a.jsonl")
+    _snap(pg_store, b"b\n", provider="codex", path="b.jsonl")
+
+    marked = pg_store.mark_missing(machine_id="m1", providers=["claude"], seen=set(), at=FIXED_NOW)
+    assert marked == 1
+
+    import psycopg
+
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute("SELECT provider, missing_since IS NULL FROM source_file ORDER BY provider")
+            rows = cur.fetchall()
+    assert rows == [("claude", False), ("codex", True)]

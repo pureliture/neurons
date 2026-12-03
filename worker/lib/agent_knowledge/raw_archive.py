@@ -30,7 +30,7 @@ import os
 import hmac
 import http.client
 import urllib.parse
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -303,7 +303,10 @@ CREATE TABLE IF NOT EXISTS source_file (
     source_path    text NOT NULL,
     session_hint   text NOT NULL DEFAULT '',
     first_seen_at  timestamptz NOT NULL DEFAULT now(),
-    last_seen_at   timestamptz NOT NULL DEFAULT now()
+    last_seen_at   timestamptz NOT NULL DEFAULT now(),
+    -- 마지막 스캔에서 보이지 않은 시각. NULL 이면 정상.
+    -- 이 값이 없으면 "파일이 사라졌다"와 "아직 안 읽었다"를 구분할 수 없다.
+    missing_since  timestamptz
 );
 
 CREATE TABLE IF NOT EXISTS source_snapshot (
@@ -419,7 +422,8 @@ class ArchiveStore:
                         "INSERT INTO source_file "
                         "(fingerprint, provider, machine_id, source_path, session_hint) "
                         "VALUES (%s, %s, %s, %s, %s) "
-                        "ON CONFLICT (fingerprint) DO UPDATE SET last_seen_at = now()",
+                        "ON CONFLICT (fingerprint) DO UPDATE "
+                        "SET last_seen_at = now(), missing_since = NULL",
                         (
                             ident.fingerprint,
                             ident.provider,
@@ -451,6 +455,36 @@ class ArchiveStore:
                         ),
                     )
                     return RecordResult(object_created, True, revision)
+        finally:
+            conn.close()
+
+    def mark_missing(
+        self,
+        *,
+        machine_id: str,
+        providers: Sequence[str],
+        seen: set[str],
+        at: datetime.datetime,
+    ) -> int:
+        """이번 스캔에서 보이지 않은 파일에 소실 시각을 남긴다.
+
+        전체 목록을 훑은 경우에만 호출해야 한다. 일부 제공자만 스캔하고 호출하면
+        나머지 제공자의 파일이 잘못 소실로 표시된다. 다시 보이면 `observe_source`
+        가 `missing_since` 를 지운다.
+        """
+        if not providers:
+            return 0
+        conn = self._connect()
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE source_file SET missing_since = %s "
+                        "WHERE machine_id = %s AND provider = ANY(%s) "
+                        "AND missing_since IS NULL AND NOT (fingerprint = ANY(%s))",
+                        (at, machine_id, list(providers), sorted(seen)),
+                    )
+                    return cur.rowcount
         finally:
             conn.close()
 
@@ -491,6 +525,7 @@ class CollectOutcome:
     objects_created: int = 0
     snapshots_created: int = 0
     bytes_read: int = 0
+    marked_missing: int = 0
     errors: list[tuple[str, str]] = field(default_factory=list)
 
     @property
@@ -508,6 +543,14 @@ def discover_source_files(
     from .couchdb_source.migration_cli import default_source_roots, enumerate_provider_files
 
     roots = default_source_roots()
+    base = Path.home()
+    if Path(home) != base:
+        # 배치 규칙은 default_source_roots 한 곳에만 둔다. 다른 홈을 주면 그 접두사만
+        # 갈아끼운다(테스트·이관 검증용).
+        roots = {
+            provider: (home / root.relative_to(base)) if root.is_relative_to(base) else root
+            for provider, root in roots.items()
+        }
     selected = list(providers) if providers else sorted(roots)
     emitted = 0
     for provider in selected:
@@ -555,19 +598,28 @@ def collect(
     now: datetime.datetime | None = None,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     strict: bool = False,
+    providers: Sequence[str] | None = None,
 ) -> CollectOutcome:
-    """파일을 원문 보관소에 넣는다. 원본은 읽기만 한다."""
+    """파일을 원문 보관소에 넣는다. 원본은 읽기만 한다.
+
+    ``providers`` 를 주면 전체 스캔으로 보고, 이번에 보이지 않은 파일에 소실 시각을
+    남긴다. 일부만 훑는 호출에서는 넘기지 마라 — 나머지가 잘못 소실로 표시된다.
+    """
     clock = now or datetime.datetime.now(datetime.timezone.utc)
     if clock.tzinfo is None:
         raise CollectorError("now must be timezone-aware")
 
     outcome = CollectOutcome()
+    seen: set[str] = set()
     for provider, path in files:
         outcome.observed += 1
         try:
             relative = str(path.relative_to(home))
         except ValueError:
             relative = str(path)
+        # 열거에서 보였다는 사실만으로 존재로 친다. 읽기 실패는 일시적일 수 있으므로
+        # 그것 때문에 소실로 몰지 않는다.
+        seen.add(source_fingerprint(provider, machine_id, relative))
         try:
             data, stat = _read_exact(path, max_file_bytes)
         except CollectorError as exc:
@@ -598,4 +650,9 @@ def collect(
             outcome.errors.append((relative, str(exc)))
             if strict:
                 raise
+
+    if providers:
+        outcome.marked_missing = store.mark_missing(
+            machine_id=machine_id, providers=list(providers), seen=seen, at=clock
+        )
     return outcome
