@@ -202,6 +202,14 @@ neuron-knowledge couchdb-graph-project \
   --pi-limit 100 \
   --pi-cursor "<previous scheduler.next_cursor>" \
   --pi-excluded-hashes /path/permanent-exclusions.txt \
+  --pi-session-hash "sha256:..." \
+  --run-id "pilot-2026-12-03" \
+  --couchdb-url "$COUCHDB_URL" --couchdb-db transcript_source
+
+# Read-only selector: no model, PG, Neo4j, or CouchDB write.
+neuron-knowledge couchdb-graph-project \
+  --ledger /path/ledger --pi-couchdb --dry-run-select \
+  --pi-session-hash "sha256:..." --run-id "pilot-select-1" \
   --couchdb-url "$COUCHDB_URL" --couchdb-db transcript_source
 ```
 
@@ -234,6 +242,37 @@ The CouchDB report carries `selection`, `scheduler.next_cursor`, and
 - If a future ingest supplies a real turn index/call id for tool evidence, it
   must be added to the source contract before `NEXT` can span prompt → work →
   response.
+
+## `role_structure_missing` runbook
+
+The feeder excludes a session when a `conversation_chunk` body does not contain
+the canonical `session_id_hash:` / `turn_start_index:` / `role:` structure. It
+never infers roles from alternating text or source order.
+
+Diagnosis (read-only):
+
+1. Run `--dry-run-select` with the target project/allowlist.
+2. Read `selection.exclusion_reasons.role_structure_missing`.
+3. For one excluded session, inspect only the redacted `transcript_session` and
+   `conversation_chunk` documents: `source_status`, `provider`,
+   `turn_start_index`, and whether the body begins with a `user:` or
+   `assistant:` line.
+4. Determine the ingest path that wrote the chunk (historical import vs live
+   `piSourceStream`).
+
+Repair options, in order:
+
+- Re-import from the provider source through the canonical parser
+  (`historical_import` / live ingress), which rebuilds role-bearing chunks.
+- Add a structured turn ledger at ingest time (ordinal, role, length, content
+  hash, no text) and teach the feeder to prefer it. This is an ingest change,
+  not a feeder guess.
+- If neither is possible, leave the session excluded and report it. Do not
+  reconstruct roles heuristically.
+
+Data needed to close this: one redacted sample document pair from a live
+excluded session plus its ingest path/provider. The Atlas live audit provides
+that input; until then this is a known, fail-closed gap.
 
 ## Non-goals / known limits
 
