@@ -206,6 +206,29 @@ def test_git_global_flags_still_classified_as_git_state(tmp_path):
     assert all(r.category == "git_state" for r in recs)
 
 
+def test_custom_exec_call_reads_input_field(tmp_path):
+    records = [
+        {
+            "type": "session_meta",
+            "timestamp": "2026-05-27T23:20:47.000Z",
+            "payload": {"id": "custom-exec-session"},
+        },
+        _resp({"type": "custom_tool_call", "name": "exec", "call_id": "x1", "input": "uv run pytest tests -q"}),
+        _resp({"type": "custom_tool_call_output", "call_id": "x1", "output": "3 passed in 0.2s"}),
+    ]
+    source = tmp_path / "custom-exec.jsonl"
+    source.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+
+    extracted = extract_codex_tool_evidence(
+        source, project=PROJECT, source_locator_hash=SOURCE_LOCATOR_HASH
+    )
+
+    assert len(extracted) == 1
+    assert extracted[0].tool_name == "exec"
+    assert extracted[0].category == "test_result"
+    assert extracted[0].outcome == "pass"
+
+
 def test_repeated_identical_evidence_kept_distinct_by_index():
     a = ToolEvidenceSummaryRecord(
         session_id_hash="sha256:" + "3" * 64, provider="codex", project=PROJECT,

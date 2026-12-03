@@ -481,6 +481,32 @@ def test_placeholder_tool_evidence_without_body_is_unusable() -> None:
     assert _has_usable_tool_evidence([{"body": "### 1 test/passed\n- tool: shell"}]) is True
 
 
+def test_work_event_accepts_empty_result_line() -> None:
+    store, session_hash = _store_with_session(include_tool_evidence=False)
+    store.put(
+        build_tool_evidence_bundle_document(
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            part_index=1,
+            part_count=1,
+            evidence_index_start=1,
+            evidence_index_end=1,
+            record_content_hashes=[_hash("empty-result")],
+            body="### 1 live_proof/pass\n- tool: exec\n- command: true\n- result:\n",
+            observed_at_start="2026-01-01T00:05:00Z",
+            source_locator_hash=_hash("/private/empty-result.jsonl"),
+        )
+    )
+    candidate = iter_eligible_session_candidates(store, limit=1).candidates[0]
+    timeline = build_session_timeline(candidate, build_source_snapshot(candidate))
+
+    work = [event for event in timeline.events if event.role == "work"]
+    assert len(work) == 1
+    assert work[0].work_kind == "live_proof"
+    assert timeline.gaps == ()
+
+
 def test_selected_smoke_session_has_prompt_work_and_response() -> None:
     store, _ = _store_with_session()
 

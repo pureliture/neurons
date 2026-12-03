@@ -64,7 +64,7 @@ _AUDIT_VERBS = {"sqlite3", "wc"}
 
 _SHELL_TOOL_NAMES = {
     "exec_command", "shell", "bash", "run_shell_command", "run_command",
-    "run_terminal_command", "local_shell", "container.exec",
+    "run_terminal_command", "local_shell", "container.exec", "exec",
 }
 
 

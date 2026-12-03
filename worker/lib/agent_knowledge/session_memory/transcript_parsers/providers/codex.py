@@ -281,11 +281,14 @@ def _extract_codex_tool_evidence_from_fd(
                 "is_error": not succeeded,
                 "observed_at": observed_at,
             }
-        try:
-            args = json.loads(payload.get("arguments") or "{}")
-        except (json.JSONDecodeError, TypeError):
-            args = {}
-        command = args.get("cmd") or args.get("command") or args.get("input") or ""
+        if payload.get("type") == "custom_tool_call":
+            command = payload.get("input") or ""
+        else:
+            try:
+                args = json.loads(payload.get("arguments") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                args = {}
+            command = args.get("cmd") or args.get("command") or args.get("input") or ""
         if isinstance(command, list):
             command = " ".join(str(part) for part in command)
         return {
@@ -529,11 +532,14 @@ def extract_codex_tool_evidence(
             succeeded = patch_success_by_call.get(call_id, "Success" in out or not out)
             raw_items.append({"tool_name": "apply_patch", "command": "", "output": out, "is_error": not succeeded, "observed_at": observed_at})
             continue
-        try:
-            args = json.loads(payload.get("arguments") or "{}")
-        except (json.JSONDecodeError, TypeError):
-            args = {}
-        cmd = args.get("cmd") or args.get("command") or args.get("input") or ""
+        if payload.get("type") == "custom_tool_call":
+            cmd = payload.get("input") or ""
+        else:
+            try:
+                args = json.loads(payload.get("arguments") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                args = {}
+            cmd = args.get("cmd") or args.get("command") or args.get("input") or ""
         if isinstance(cmd, list):
             cmd = " ".join(str(part) for part in cmd)
         raw_items.append({"tool_name": tool_name, "command": str(cmd), "output": out, "is_error": False, "observed_at": observed_at})

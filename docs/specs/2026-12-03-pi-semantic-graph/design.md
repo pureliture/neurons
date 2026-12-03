@@ -318,6 +318,25 @@ Read-only CouchDB audit of session `sha256:001d3a1d…` (project
   `role_structure_missing`. `prompt>0` and `response>0` are achievable; `work>0`
   requires tool-evidence bodies to be ingested or repaired.
 
+## Repair validation: real Codex source (2026-12-03)
+
+Read-only dry-run on the latest local Codex session
+`rollout-2026-12-03T08-53-40-…jsonl`:
+
+- The file contains 54 `custom_tool_call` `exec` records and matching
+  `custom_tool_call_output` records. `custom_tool_call` stores the command in
+  `input` (not `arguments`), and the tool name is `exec`.
+- Parser fixes: treat `exec` as a shell tool and read `custom_tool_call.input`.
+- `extract_tool_evidence` now returns **5** records (`test_result`, `live_proof`).
+- In-memory migration + tool-evidence dry-run for session `09716e…`:
+  - tool evidence: `requested_sessions=1`, `missing_sessions=[]`, **bundles=5**
+  - feed: **1 selected**, project `atlas`
+  - timeline: **prompt 7 / work 5 / response 19**, gaps `[]`
+- This session is **not present in the live CouchDB**. Making it a live
+  work-lane proof requires importing it (production write, separate approval).
+- The older target `001d3a…` remains `source_unavailable` for repair; its
+  provider source is absent on this host.
+
 ## Non-goals / known limits
 
 - No legacy Episodic graph restore.

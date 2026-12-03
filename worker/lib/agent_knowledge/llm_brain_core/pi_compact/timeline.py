@@ -28,9 +28,9 @@ TimelineRole = Literal["prompt", "work", "response"]
 
 _WORK_BLOCK_RE = re.compile(
     r"^### (?P<index>\d+) (?P<category>[^/\n]+)/(?P<outcome>[^\n]+)\n"
-    r"- tool: (?P<tool>.*?)\n"
-    r"- command: (?P<command>.*?)\n"
-    r"- result: (?P<result>.*?)(?=\n### |\Z)",
+    r"- tool:[ \t]*(?P<tool>.*?)\n"
+    r"- command:[ \t]*(?P<command>.*?)\n"
+    r"- result:[ \t]*(?P<result>.*?)(?=\n### |\Z)",
     re.MULTILINE | re.DOTALL,
 )
 _MAX_SUMMARY_CHARS = 2048
