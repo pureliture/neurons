@@ -215,11 +215,13 @@ def test_public_safety_report_contains_only_allowlisted_rule():
                 "pi rpc output failed public safety gate",
                 reason_code=SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value,
                 safe_rule="private_path",
+                safe_field="facts[].fact_text",
             )
 
     report = pilot_runner._run(snapshot, pg, store, FailedClient())
     assert report["reason_code"] == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value
     assert report["public_safe_rule"] == "private_path"
+    assert report["public_safe_field"] == "facts[].fact_text"
     assert report["counts"]["model_calls"] == 1
     assert report["counts"]["cursor_advances"] == 0
 

@@ -23,7 +23,7 @@ from ...public_safe_util import PI_PUBLIC_SAFE_RULES, SafeReasonCode
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
 from . import contract, slicer
-from .extractor import PiRpcClient, PiRpcError, extract_window
+from .extractor import PiRpcClient, PiRpcError, _PUBLIC_SAFE_FIELD_PATHS, extract_window
 from .models import (
     ExtractionWindow,
     GraphFactCandidate,
@@ -775,6 +775,8 @@ def run_pi_window_pipeline(
             and exc.safe_rule in PI_PUBLIC_SAFE_RULES
         ):
             report["public_safe_rule"] = exc.safe_rule
+            if exc.safe_field in _PUBLIC_SAFE_FIELD_PATHS.values():
+                report["public_safe_field"] = exc.safe_field
     return report
 
 

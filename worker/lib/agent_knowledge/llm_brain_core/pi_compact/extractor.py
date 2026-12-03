@@ -175,11 +175,13 @@ def _pi_rpc_reason(message: str) -> str:
 
 class PiRpcError(RuntimeError):
     def __init__(
-        self, message: str, reason_code: str | None = None, *, safe_rule: str | None = None
+        self, message: str, reason_code: str | None = None, *, safe_rule: str | None = None,
+        safe_field: str | None = None,
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code or _pi_rpc_reason(message)
         self.safe_rule = safe_rule
+        self.safe_field = safe_field
 
 
 @runtime_checkable
@@ -530,6 +532,15 @@ def _build_prompt(
     )
 
 
+_PUBLIC_SAFE_FIELD_PATHS = {
+    **{name: "entities[]." + name for name in ("canonical_key", "name", "entity_type", "summary")},
+    **{name: "facts[]." + name for name in (
+        "fact_id", "slot_key", "subject_key", "predicate", "object_value",
+        "object_entity_key", "fact_text", "slot_cardinality", "state_change", "prior_value_hint",
+    )},
+}
+
+
 def _safe_text(value: Any, field: str) -> str:
     text = value if isinstance(value, str) else ""
     try:
@@ -555,6 +566,7 @@ def _safe_text(value: Any, field: str) -> str:
             "pi rpc output failed public safety gate",
             reason_code=SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value,
             safe_rule=rule,
+            safe_field=_PUBLIC_SAFE_FIELD_PATHS.get(field),
         ) from None
     return text
 

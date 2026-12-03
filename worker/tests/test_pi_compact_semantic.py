@@ -348,6 +348,7 @@ def test_extract_window_fails_public_safe_gate_without_leaking_text() -> None:
     assert str(exc.value) == "pi rpc output failed public safety gate"
     assert exc.value.reason_code == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value
     assert exc.value.safe_rule == "secret_assignment"
+    assert exc.value.safe_field == "entities[].summary"
     assert "s3cr3t" not in str(exc.value)
 
 
@@ -386,8 +387,9 @@ def test_prompt_describes_public_safe_output_and_keeps_exact_quote_verbatim() ->
 def test_unsafe_generated_fact_still_fails_closed() -> None:
     payload = _payload()
     payload["facts"][0]["fact_text"] = "The raw transcript is unavailable"
-    with pytest.raises(PiRpcError, match="pi rpc output failed public safety gate"):
+    with pytest.raises(PiRpcError, match="pi rpc output failed public safety gate") as exc:
         _run(payload)
+    assert exc.value.safe_field == "facts[].fact_text"
 
 
 def test_exact_quote_is_only_used_to_derive_durable_evidence() -> None:
