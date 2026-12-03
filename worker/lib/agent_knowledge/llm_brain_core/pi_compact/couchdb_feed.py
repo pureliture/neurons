@@ -66,6 +66,9 @@ _EXCLUDED_SOURCE_STATUSES = frozenset(
 _HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _ROLE_RE = re.compile(r"(?P<role>user|assistant): (?P<text>.*)\Z", re.DOTALL)
 _ROLE_LINE_RE = re.compile(r"(?m)^(?P<role>user|assistant): ")
+_SYSTEM_BLOCK_BOUNDARY_RE = re.compile(
+    r"\n\n(?=(?:system_observed:|user: |assistant: ))"
+)
 _TURN_HEADER_RE = re.compile(r"(?m)^turn_start_index: (?P<index>\d+)$")
 _PART_INDEX_RE = re.compile(r"(?m)^turn_part_index: (?P<index>\d+)$")
 _PART_COUNT_RE = re.compile(r"(?m)^turn_part_count: (?P<count>\d+)$")
@@ -211,9 +214,18 @@ def _parse_chunk(
         raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
 
     remainder = body[turn_match.end() :]
+    # A canonical chunk may carry one or more system metadata blocks before the
+    # first conversational turn.  ``system_observed:`` is an explicit source
+    # label, not a role; skip the block instead of guessing or treating its
+    # body as a turn.  The metadata stays in the CouchDB source document.
     if not remainder.startswith("\n\n"):
         raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
     remainder = remainder[2:]
+    while remainder.startswith("system_observed:"):
+        boundary = _SYSTEM_BLOCK_BOUNDARY_RE.search(remainder)
+        if boundary is None:
+            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        remainder = remainder[boundary.end() :]
     role_match = _ROLE_RE.match(remainder)
     if role_match is None:
         raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)

@@ -229,6 +229,91 @@ def test_tool_evidence_becomes_work_event_without_prompt_text() -> None:
     assert timeline.gaps == ()
 
 
+def _store_with_raw_body(body: str, *, label: str = "raw") -> InMemoryCouchDBSourceStore:
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash(f"codex:{label}")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+            )
+        )
+    )
+    store.put(
+        build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_1",
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                turn_start_index=1,
+                turn_end_index=1,
+                text=body,
+            )
+        )
+    )
+    return store
+
+
+def test_system_observed_block_is_skipped_before_roles() -> None:
+    session_hash = _hash("codex:system")
+    body = (
+        f"session_id_hash: {session_hash}\n"
+        "turn_start_index: 1\n\n"
+        "system_observed: model=codex; cwd=/workspace\n\n"
+        "user: hello\n\n"
+        "assistant: hi"
+    )
+    selection = iter_eligible_session_candidates(
+        _store_with_raw_body(body, label="system"), limit=1
+    )
+
+    assert selection.exclusions == ()
+    assert [turn.role for turn in selection.candidates[0].turns] == [
+        "user",
+        "assistant",
+    ]
+
+
+def test_system_observed_only_is_excluded_not_promoted_to_a_role() -> None:
+    session_hash = _hash("codex:system-only")
+    body = (
+        f"session_id_hash: {session_hash}\n"
+        "turn_start_index: 1\n\n"
+        "system_observed: model=codex; cwd=/workspace"
+    )
+    selection = iter_eligible_session_candidates(
+        _store_with_raw_body(body, label="system-only"), limit=1
+    )
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_ROLE_STRUCTURE_MISSING
+    ]
+
+
+def test_non_role_prefix_is_rejected() -> None:
+    session_hash = _hash("codex:bad-role")
+    body = (
+        f"session_id_hash: {session_hash}\n"
+        "turn_start_index: 1\n\n"
+        "system: not-a-role\n\n"
+        "user: hello"
+    )
+    selection = iter_eligible_session_candidates(
+        _store_with_raw_body(body, label="bad-role"), limit=1
+    )
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_ROLE_STRUCTURE_MISSING
+    ]
+
+
 def test_allowlist_selects_only_requested_session_hashes() -> None:
     store, first_hash = _store_with_session(label="a")
     second, second_hash = _store_with_session(label="b")
