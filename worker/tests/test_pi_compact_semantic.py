@@ -6,11 +6,13 @@ import hashlib
 import io
 import inspect
 import json
+from dataclasses import asdict
 from unittest.mock import patch
 from types import SimpleNamespace
 
 import pytest
 from agent_knowledge.public_safe_util import OPAQUE_ID_RE, SafeReasonCode
+from agent_knowledge.postgres_store.pi_checkpoint_store import _pi_safe_output
 
 from agent_knowledge.llm_brain_core.pi_compact.contract import (
     candidate_tokens,
@@ -344,6 +346,7 @@ def test_extract_window_fails_public_safe_gate_without_leaking_text() -> None:
     with pytest.raises(PiRpcError) as exc:
         _run(_payload(summary="token API_KEY: s3cr3t"))
     assert str(exc.value) == "pi rpc output failed public safety gate"
+    assert exc.value.reason_code == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value
     assert "s3cr3t" not in str(exc.value)
 
 
@@ -366,6 +369,21 @@ def test_unsafe_generated_fact_still_fails_closed() -> None:
     payload["facts"][0]["fact_text"] = "The raw transcript is unavailable"
     with pytest.raises(PiRpcError, match="pi rpc output failed public safety gate"):
         _run(payload)
+
+
+def test_exact_quote_is_only_used_to_derive_durable_evidence() -> None:
+    quote = "SYNTHETIC_EVIDENCE_ONLY_8675309 raw transcript"
+    window = _window(_record(4, quote))
+    result, _ = _run(_payload(quote=quote), window)
+    serialized_result = json.dumps(asdict(result))
+    durable = json.dumps(_pi_safe_output(window, result))
+    for serialized in (serialized_result, durable):
+        assert quote not in serialized
+        assert "SYNTHETIC_EVIDENCE_ONLY_8675309" not in serialized
+        assert "exact_quote" not in serialized
+    assert result.facts[0].evidence[0].quote_sha256 == (
+        "sha256:" + hashlib.sha256(quote.encode()).hexdigest()
+    )
 
 
 def test_operation_id_is_stable_and_has_no_retry_counter() -> None:
@@ -422,8 +440,9 @@ def test_rpc_client_fails_closed_on_aborted_settle() -> None:
 
 def test_rpc_client_fails_closed_without_final_message_end() -> None:
     records = [item for item in _records() if item["type"] != "message_end"]
-    with pytest.raises(PiRpcError, match="no final assistant result"):
+    with pytest.raises(PiRpcError, match="no final assistant result") as exc:
         _prompt_with(_FakeProc(records))
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_NO_FINAL_RESPONSE.value
 
 
 def test_rpc_client_extracts_text_from_mixed_message_update_blocks() -> None:

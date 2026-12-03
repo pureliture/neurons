@@ -144,7 +144,7 @@ _PI_RPC_REASON_RULES: tuple[tuple[str, str], ...] = (
     ("command failed", SafeReasonCode.PI_RPC_DECLINED.value),
     ("not acknowledged", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
     ("did not settle", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
-    ("no final assistant result", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
+    ("no final assistant result", SafeReasonCode.PI_RPC_NO_FINAL_RESPONSE.value),
     ("aborted", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
     ("could not start", SafeReasonCode.PI_RPC_PROCESS.value),
     ("no stdin/stdout", SafeReasonCode.PI_RPC_PROCESS.value),
@@ -521,7 +521,10 @@ def _safe_text(value: Any, field: str) -> str:
     try:
         ensure_public_safe(text, field)
     except ValueError:
-        raise PiRpcError("pi rpc output failed public safety gate") from None
+        raise PiRpcError(
+            "pi rpc output failed public safety gate",
+            reason_code=SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value,
+        ) from None
     return text
 
 

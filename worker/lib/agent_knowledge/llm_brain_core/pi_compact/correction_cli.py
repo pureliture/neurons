@@ -211,6 +211,18 @@ class PiPipelineError(RuntimeError):
     """Fail-closed Pi CLI error; messages never contain source or secret data."""
 
 
+class _AttemptCountingClient:
+    """Count actual prompt attempts, including calls that fail or time out."""
+
+    def __init__(self, client: Any, counts: dict[str, int]) -> None:
+        self._client = client
+        self._counts = counts
+
+    def prompt(self, message: str) -> str:
+        self._counts["model_calls"] += 1
+        return self._client.prompt(message)
+
+
 def _safe_reason(exc: BaseException) -> str:
     if isinstance(exc, PiRpcError):
         return str(getattr(exc, "reason_code", SafeReasonCode.FAILED.value))
@@ -709,13 +721,12 @@ def run_pi_window_pipeline(
                     lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
                 result = extract_window(
                     window,
-                    client=client,
+                    client=_AttemptCountingClient(client, counts),
                     extractor_version=extractor_version,
                     prompt_version=prompt_version,
                     operation_kind=operation_kind,
                     correction_id=correction_id,
                 )
-                counts["model_calls"] += 1
                 lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
             if _needs_fact_retry(window, result):
                 raise PiPipelineError(
