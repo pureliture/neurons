@@ -35,6 +35,10 @@ SECRET_ASSIGNMENT_RE = re.compile(
     r"\b[A-Z0-9_]*(TOKEN|SECRET|API_KEY|PASSWORD|PASSWD)\b\s*[:=]",
     re.IGNORECASE,
 )
+PI_PUBLIC_SAFE_RULES = frozenset({
+    "raw_transcript_phrase", "bearer_prefix", "unc_path", "windows_drive_path",
+    "private_path", "secret_assignment", "unknown",
+})
 
 
 def stable_json(value: Any) -> str:

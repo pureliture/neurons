@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ...postgres_store.pgvector_store import PgVectorStore
-from ...public_safe_util import SafeReasonCode
+from ...public_safe_util import PI_PUBLIC_SAFE_RULES, SafeReasonCode
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
 from . import contract, slicer
@@ -769,6 +769,12 @@ def run_pi_window_pipeline(
     except Exception as exc:
         report["status"] = "failed"
         report["reason_code"] = _safe_reason(exc)
+        if (
+            isinstance(exc, PiRpcError)
+            and exc.reason_code == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value
+            and exc.safe_rule in PI_PUBLIC_SAFE_RULES
+        ):
+            report["public_safe_rule"] = exc.safe_rule
     return report
 
 

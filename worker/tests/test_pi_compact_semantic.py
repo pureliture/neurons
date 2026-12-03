@@ -347,7 +347,26 @@ def test_extract_window_fails_public_safe_gate_without_leaking_text() -> None:
         _run(_payload(summary="token API_KEY: s3cr3t"))
     assert str(exc.value) == "pi rpc output failed public safety gate"
     assert exc.value.reason_code == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value
+    assert exc.value.safe_rule == "secret_assignment"
     assert "s3cr3t" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("unsafe", "rule"),
+    [
+        ("raw transcript", "raw_transcript_phrase"),
+        ("Bearer example", "bearer_prefix"),
+        (r"C:\\example", "windows_drive_path"),
+        (r"\\\\server\\example", "unc_path"),
+        ("/Users/example", "private_path"),
+        ("API_KEY=example", "secret_assignment"),
+    ],
+)
+def test_public_safe_rejection_reports_only_allowlisted_rule(unsafe: str, rule: str) -> None:
+    with pytest.raises(PiRpcError) as exc:
+        _run(_payload(summary=unsafe))
+    assert exc.value.safe_rule == rule
+    assert unsafe not in str(exc.value)
 
 
 def test_prompt_describes_public_safe_output_and_keeps_exact_quote_verbatim() -> None:

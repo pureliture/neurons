@@ -10,6 +10,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ...public_safe_util import PI_PUBLIC_SAFE_RULES
+
 PI_RUN_COUNT_KEYS: tuple[str, ...] = (
     "windows_sliced",
     "windows_extracted",
@@ -59,6 +61,11 @@ class PiRunReport:
     ) -> dict[str, Any]:
         """Render the same public report shape as the projection CLI."""
         total = len(self.sessions)
+        rules = {
+            rule: sum(1 for item in self.sessions if item.get("public_safe_rule") == rule)
+            for rule in sorted(PI_PUBLIC_SAFE_RULES)
+            if any(item.get("public_safe_rule") == rule for item in self.sessions)
+        }
         return {
             "schema_version": schema_version,
             "projection_schema_version": projection_schema_version,
@@ -112,6 +119,7 @@ class PiRunReport:
                 "source_lane": source_lane,
                 "counts": dict(self.counts),
                 "gaps": sorted(set(self.gaps)),
+                **({"public_safe_rules": rules} if rules else {}),
             },
             "raw_paths_printed": False,
         }

@@ -205,6 +205,25 @@ def test_pre_prompt_failure_does_not_count_as_model_call(monkeypatch):
     assert not client.calls
 
 
+def test_public_safety_report_contains_only_allowlisted_rule():
+    pg, store, _ = pilot_runner._runtime()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="r1")
+
+    class FailedClient:
+        def prompt(self, message):
+            raise correction_cli.PiRpcError(
+                "pi rpc output failed public safety gate",
+                reason_code=SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value,
+                safe_rule="private_path",
+            )
+
+    report = pilot_runner._run(snapshot, pg, store, FailedClient())
+    assert report["reason_code"] == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value
+    assert report["public_safe_rule"] == "private_path"
+    assert report["counts"]["model_calls"] == 1
+    assert report["counts"]["cursor_advances"] == 0
+
+
 def test_v2_same_session_replay_preserves_cursor_and_does_not_duplicate():
     pg, store, client = pilot_runner._runtime()
     snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="r1")

@@ -23,7 +23,13 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from ...public_safe_util import OPAQUE_ID_RE, SafeReasonCode, ensure_public_safe
+from ...public_safe_util import (
+    OPAQUE_ID_RE,
+    PRIVATE_OUTPUT_RE,
+    SECRET_ASSIGNMENT_RE,
+    SafeReasonCode,
+    ensure_public_safe,
+)
 from . import contract
 from .models import (
     EvidenceRef,
@@ -168,9 +174,12 @@ def _pi_rpc_reason(message: str) -> str:
 
 
 class PiRpcError(RuntimeError):
-    def __init__(self, message: str, reason_code: str | None = None) -> None:
+    def __init__(
+        self, message: str, reason_code: str | None = None, *, safe_rule: str | None = None
+    ) -> None:
         super().__init__(message)
         self.reason_code = reason_code or _pi_rpc_reason(message)
+        self.safe_rule = safe_rule
 
 
 @runtime_checkable
@@ -526,9 +535,26 @@ def _safe_text(value: Any, field: str) -> str:
     try:
         ensure_public_safe(text, field)
     except ValueError:
+        rule = "unknown"
+        match = PRIVATE_OUTPUT_RE.search(text)
+        if match:
+            token = match.group().lower()
+            if token.startswith("raw"):
+                rule = "raw_transcript_phrase"
+            elif token.startswith("bearer"):
+                rule = "bearer_prefix"
+            elif token.startswith("\\\\"):
+                rule = "unc_path"
+            elif len(token) == 3 and token[1:] == ":\\":
+                rule = "windows_drive_path"
+            else:
+                rule = "private_path"
+        elif SECRET_ASSIGNMENT_RE.search(text):
+            rule = "secret_assignment"
         raise PiRpcError(
             "pi rpc output failed public safety gate",
             reason_code=SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value,
+            safe_rule=rule,
         ) from None
     return text
 

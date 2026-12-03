@@ -107,6 +107,21 @@ def _legacy_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def test_public_safety_rules_are_aggregated_without_untrusted_values() -> None:
+    sessions = [
+        {"status": "failed", "public_safe_rule": "private_path"},
+        {"status": "failed", "public_safe_rule": "private_path"},
+        {"status": "failed", "public_safe_rule": "secret_assignment"},
+        {"status": "failed", "public_safe_rule": "UNTRUSTED_VALUE"},
+    ]
+    report = aggregate_pi_run_report(sessions).to_dict(**META)
+    assert report["pi"]["public_safe_rules"] == {
+        "private_path": 2,
+        "secret_assignment": 1,
+    }
+    assert "UNTRUSTED_VALUE" not in str(report)
+
+
 def test_all_ok_matches_legacy_report() -> None:
     sessions: list[dict[str, Any]] = [
         {
