@@ -219,6 +219,22 @@ The CouchDB report carries `selection`, `scheduler.next_cursor`, and
   Neo4j promotion, real model extraction quality. Do not treat fixture PASS as
   production readiness.
 
+## Turn identity and `NEXT`
+
+- Prompt/response identity is `(session_id_hash, source_ordinal)`. Conversation
+  chunks carry `turn_start_index`; split-turn chunks carry
+  `turn_part_index`/`turn_part_count`. The feeder merges split parts before
+  assigning ordinals.
+- Tool evidence bundles carry `evidence_index_start`/`evidence_index_end` and a
+  bundle-level observed interval. They do **not** carry a turn index or a
+  provider call id.
+- Therefore `NEXT` is emitted only between consecutive prompt/response events.
+  Work events are attached with `HAS_EVENT` and expose a stable `call_ref`
+  (currently the work event id); no cross-lane order is invented.
+- If a future ingest supplies a real turn index/call id for tool evidence, it
+  must be added to the source contract before `NEXT` can span prompt → work →
+  response.
+
 ## Non-goals / known limits
 
 - No legacy Episodic graph restore.
