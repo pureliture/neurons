@@ -630,6 +630,7 @@ def run_tool_evidence(
     providers: list[str] | None = None,
     limit: int | None = None,
     runtime_dir: Path | None = None,
+    session_id_hashes: Sequence[str] | None = None,
 ) -> dict:
     """Second pass: extract tool_evidence_summary per session file and store it as
     bounded tool_evidence_bundle docs in CouchDB. Idempotent (deterministic ids).
@@ -648,7 +649,20 @@ def run_tool_evidence(
     roots = roots if roots is not None else default_source_roots()
     providers = providers or list(MIGRATION_PROVIDERS)
     runtime_dir = runtime_dir or (Path.home() / ".config" / "neurons" / "gemini-normalized")
-    report: dict = {"by_provider": {}, "bundles": 0, "sessions_with_evidence": 0, "errors": 0}
+    wanted = {
+        str(item).strip()
+        for item in (session_id_hashes or ())
+        if str(item).strip()
+    }
+    matched: set[str] = set()
+    report: dict = {
+        "by_provider": {},
+        "bundles": 0,
+        "sessions_with_evidence": 0,
+        "errors": 0,
+        "requested_sessions": len(wanted),
+        "missing_sessions": [],
+    }
     for provider in providers:
         root = roots.get(provider)
         files = enumerate_provider_files(provider, Path(root)) if root else []
@@ -689,6 +703,8 @@ def run_tool_evidence(
                     source_session_id_hash = str(parsed.session.session_id_hash or "")
                     if not source_session_id_hash:
                         raise ValueError("tool evidence source session contract is invalid")
+                    if wanted and source_session_id_hash not in wanted:
+                        continue
                     if source_session_id_hash not in predecessor_by_session:
                         # Capture the active predecessor before extracting the first
                         # source for this session. A later full replacement must not
@@ -723,6 +739,8 @@ def run_tool_evidence(
                 records_by_session.setdefault(session_id_hash, []).extend(records)
                 source_paths_by_session.setdefault(session_id_hash, set()).add(path)
                 session_id_by_source_path[path] = session_id_hash
+                if wanted:
+                    matched.add(session_id_hash)
             except Exception:  # noqa: BLE001 - per-file fail-soft
                 prov["errors"] += 1
                 try:
@@ -938,6 +956,7 @@ def run_tool_evidence(
         report["bundles"] += prov["bundles"]
         report["sessions_with_evidence"] += prov["sessions"]
         report["errors"] += prov["errors"]
+    report["missing_sessions"] = sorted(wanted - matched)
     return report
 
 
@@ -1722,6 +1741,7 @@ def main(argv: list[str] | None = None) -> int:
         report = run_tool_evidence(
             store=store, roots=roots, providers=args.provider, limit=args.limit,
             runtime_dir=runtime_dir,
+            session_id_hashes=args.session_id_hash,
         )
         if args.dry_run:
             report["source_context_seed_errors"] = source_context_seed_errors
