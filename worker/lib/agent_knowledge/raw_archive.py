@@ -678,6 +678,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--endpoint", default=env.get("RAW_ARCHIVE_S3_ENDPOINT", ""))
     parser.add_argument("--bucket", default=env.get("RAW_ARCHIVE_S3_BUCKET", ""))
     parser.add_argument("--dsn", default=env.get("RAW_ARCHIVE_PG_DSN", ""))
+    parser.add_argument(
+        "--schema",
+        default=env.get("RAW_ARCHIVE_PG_SCHEMA", "raw_archive"),
+        help="메타데이터 스키마. 없으면 만든다",
+    )
     args = parser.parse_args(argv)
 
     home = Path(args.home)
@@ -708,7 +713,7 @@ def main(argv: list[str] | None = None) -> int:
         required["RAW_ARCHIVE_S3_ACCESS_KEY"],
         required["RAW_ARCHIVE_S3_SECRET_KEY"],
     )
-    store = ArchiveStore(args.dsn)
+    store = ArchiveStore(args.dsn, schema=args.schema)
     store.ensure_schema()
     outcome = collect(
         files=files,
