@@ -1,6 +1,6 @@
 # Pi 시멘틱 그래프 계약
 
-상태: 목표 계약 및 검증 계획. 이 문서의 요구사항은 구현이나 운영 완료의 증거가 아니다. 기준 코드: `origin/main`의 `2139121035d553489a27a02d8cecdd9e55903906`. 별도 구현 및 검증 결과가 확정되면 해당 revision과 함께 갱신한다.
+상태: 목표 계약 및 검증 계획. 구현 후보는 [PR #507](https://github.com/pureliture/neurons/pull/507)의 `feat/pi-semantic-graph`, head `9da5c96ad60700416d5b120763e15c7a5cc53759`이다. 문서 브랜치 기준은 `origin/main`의 `2139121035d553489a27a02d8cecdd9e55903906`이며 구현 후보는 아직 merge되지 않았다. 이 문서의 목표는 운영 완료의 증거가 아니다.
 
 ## ADR: 목적과 경계
 
@@ -26,6 +26,8 @@ legacy Episodic은 이 목표의 입력, fallback, 결과 근거 또는 성공 �
 | `PiFact` | 주체·관계·대상과 서술, 발생 또는 주장 시점, 현재성 및 충돌 상태를 담는 파생 주장. 프롬프트, 작업, 응답의 역할과 순서를 구분할 수 있어야 한다. |
 | `PiSupport` | fact/entity와 redacted 원천의 검증 가능한 연결. source ordinal, UTF-8 범위, 인용 해시, 관측 시점 및 시간 품질과 유효·분쟁 상태를 보존한다. tool 결과는 해당 호출/작업의 support로 연결한다. |
 
+구현 후보는 `PiSession`과 `PiEvent` timeline을 추가해 `prompt`·`work`·`response`를 구분하고, tool evidence를 `work` 이벤트에 반영한다. `HAS_EVENT`가 세션에 이벤트를 연결하며 `NEXT`는 prompt/response 경로에만 적용된다. tool evidence에는 신뢰할 수 있는 turn ordinal이 없어 작업과 대화 사이의 정확한 순서를 주장할 수 없다.
+
 각 결과에서 project, provider, session 참조, source revision/window, 원천 내 위치와 시점을 안전하게 추적할 수 있어야 한다. 발생 시각과 처리 시각을 혼동하지 않고, 누락·불확실한 시각은 알 수 없다고 표시한다. tool 호출, 인자나 명령, 편집 대상과 결과의 연결이 불가능하면 추측하지 않고 evidence 누락으로 표시한다. 원문 공개 여부는 접근 권한과 redaction 정책을 따른다.
 
 ## 조회 계약
@@ -34,11 +36,16 @@ legacy Episodic은 이 목표의 입력, fallback, 결과 근거 또는 성공 �
 
 파생 `session_graph` 결과는 권위 card와 구분한다. 호출자가 확인할 수 있는 안전한 evidence 식별자와 위치를 제공하되, raw tool 출력이나 원문을 무조건 노출하지 않는다. tool 결과가 실패를 보여주면 실패로 표시하고, 호출만 확인되면 실행 결과까지 확인된 것처럼 말하지 않는다. 단일 세션과 여러 세션의 결과가 섞일 때 각각의 provenance를 유지한다.
 
-### 기준 코드와 목표의 차이
+### 구현 후보와 목표의 차이
 
-기준 코드의 `pi_compact/models.py`와 `slicer.py`는 `turn`의 role을 `user`/`assistant`로 제한하고, `extractor.py`의 모델 입력에는 `source_ordinal`과 `redacted_text`가 담긴다. source tool call·result를 독립 레코드로 보존해 입력하고, 호출과 결과를 연결하는 계약은 이 코드만으로 확인되지 않는다. Pi 추출 자체의 `--no-tools`는 **추출 모델의 도구 사용 금지**이며 원천 세션의 tool evidence 지원을 뜻하지 않는다.
+PR #507은 CouchDB feed/backfill, prompt/work/response timeline, PiSupport evidence, query resolver 및 graph adapter를 구현했다. `PiFact`는 PG에 commit된 support를 검증해 파생 `session_graph` 항목으로 노출하고, timeline은 별도의 `session_event`로 노출한다. Timeline 이벤트의 fact 연결은 commit 시점 승격과 active/non-disputed support 필터에 의존하며 조회마다 별도 PG 재검증을 수행하지 않는다. Pi 추출 자체의 `--no-tools`는 **추출 모델의 도구 사용 금지**다.
 
-`neo4j_store.py`는 `PiOperation`, `PiEntity`, `PiFact`, `PiSupport`를 stage하고 promoted operation 및 active/non-disputed support를 조회한다. `adapter.py`는 PG에서 support commit을 검증하고 실패 시 graph 결과를 내보내지 않는다. `graph_first_resolver.py`는 이를 권위 card가 아닌 `session_graph` 파생 항목으로 변환한다. 현재 adapter의 검색 입력은 project, query, entity type, limit, `as_of`, `include_historical`이며, 위 목표의 session/provider/시간 범위 필터와 결과별 전체 provenance 노출은 별도 구현 및 검증이 필요하다. 실제 semantic 품질이나 정상 세션 전체 커버리지는 이 정적 확인으로 입증되지 않는다.
+남은 차이는 다음과 같다.
+
+- session filter는 지원하지 않는다. 반환된 session provenance가 필터 지원을 뜻하지는 않는다. provider·시간 범위 등 목표 필터도 각각의 공개 계약과 동작 검증이 필요하다.
+- `PiFact`에는 `role`, `action_kind`, `call_ref`, `outcome`이 노출되지 않는다. 현재 구분은 timeline 이벤트로 대체하며, timeline이 모든 호출과 결과의 정확한 연결이나 순서를 보장하지는 않는다.
+- 원천 chunk의 canonical role 구조가 없으면 `role_structure_missing`으로 제외한다. 역할을 추측하지 않는 안전한 동작이지만 정상 CouchDB 세션 전체를 조회한다는 목표에는 공백이다.
+- live CouchDB에서의 적재·조회, 실제 tool evidence 연결 및 시멘틱 품질은 미검증이다. 정적 코드와 fixture만으로 정상 세션 전체 커버리지를 주장하지 않는다.
 
 ## 운영 runbook
 
@@ -67,4 +74,7 @@ legacy Episodic은 이 목표의 입력, fallback, 결과 근거 또는 성공 �
 
 pilot의 합성 검증, 구현 branch 테스트, 실제 CouchDB readback 및 운영 적용은 서로 다른 증거다. 각각 revision, 환경, 실행 범위와 결과를 따로 기록한다. 아직 확인되지 않은 항목은 PASS로 승격하지 않는다.
 
-기준 revision에서 `pi-pilot --case all`을 합성 fake 환경으로 실행했을 때 모든 사례가 `ok`였다. compaction 및 재실행, 증분 처리, `as_of`, 정정 경계를 확인하는 기존 pilot이며, 위 정성 질의 전체나 실제 tool evidence 경로의 PASS는 아니다. 별도 OMP 구현 및 검증 결과는 아직 진행 중이다.
+- 구현 PR #507의 head `9da5c96ad60700416d5b120763e15c7a5cc53759`: PR 보고에 따르면 Pi feed, timeline, resolver, adapter 및 관련 회귀의 focused tests 288개가 통과했다.
+- 별도 검증 보고: fixture 정성 질의 **15/15 PASS**. 이는 fixture 범위의 결과이며 live 데이터나 운영 적용의 PASS가 아니다. 이 문서 갱신에서 해당 검증을 재실행하지 않았다.
+- 기존 `origin/main` 기준 `pi-pilot --case all`: 합성 fake 환경의 모든 사례가 `ok`였다. 실제 CouchDB, 모델 또는 저장소의 end-to-end 증명은 아니다.
+- Live 검증: **미수행·미검증**. 구현 PR은 merge되지 않았으며 production backfill이나 live import의 성공을 주장하지 않는다.
