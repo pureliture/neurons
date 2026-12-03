@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import sys
+from collections import Counter
 from typing import Any
 
 _REQUIRED_ENV = ("COUCHDB_URL", "COUCHDB_DB", "COUCHDB_USER", "COUCHDB_PASSWORD")
@@ -34,6 +35,24 @@ def _blocked(missing: list[str]) -> dict[str, Any]:
         "secret_values_printed": False,
         "writes": False,
     }
+
+
+class _LimitedSessionStore:
+    """Expose only a bounded candidate set to the feed selector."""
+
+    def __init__(self, store: Any, documents: list[dict[str, Any]]) -> None:
+        self._store = store
+        self._documents = tuple(documents)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._store, name)
+
+    def iter_by_type(self, doc_type: str, **kwargs: Any):
+        from agent_knowledge.couchdb_source.document_model import SourceDocType
+
+        if doc_type == SourceDocType.TRANSCRIPT_SESSION:
+            return iter(self._documents)
+        return self._store.iter_by_type(doc_type, **kwargs)
 
 
 def _timeline_store(events: list[Any]) -> Any:
@@ -120,8 +139,21 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     try:
+        descriptors = store.find_by_type(
+            SourceDocType.TRANSCRIPT_SESSION,
+            fields=["_id", "project", "session_id_hash", "source_status"],
+            limit=200,
+        )
+        candidate_ids = [
+            str(document.get("_id") or "")
+            for document in descriptors
+            if str(document.get("project") or "") == args.project
+            and str(document.get("session_id_hash") or "")
+        ][: max(100, min(int(args.limit), 5) * 20)]
+        fetched = store.get_many(candidate_ids, page_size=50)
+        bounded = [document for document in fetched.values() if isinstance(document, dict)]
         selection = couchdb_feed.iter_eligible_session_candidates(
-            store,
+            _LimitedSessionStore(store, bounded),
             project=args.project,
             limit=max(1, min(int(args.limit), 5)),
         )
@@ -141,8 +173,10 @@ def main(argv: list[str] | None = None) -> int:
             "sessions_selected": len(selection.candidates),
             "sessions_scanned": selection.scanned_sessions,
             "exclusions": [
-                {"reason_code": exclusion.reason_code}
-                for exclusion in selection.exclusions[:20]
+                {"reason_code": reason, "count": count}
+                for reason, count in sorted(
+                    Counter(exclusion.reason_code for exclusion in selection.exclusions).items()
+                )
             ],
             "timelines": len(timelines),
             "events": len(events),

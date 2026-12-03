@@ -18,7 +18,7 @@
 | `worker/tests/pi_semantic_graph_harness.py` | real sqlite `Ledger`로 `brain.query` temporal 경로 실행. resolver/brain_query session filter. timeline `call_ref`/명시 필드 검증. |
 | `worker/tests/test_pi_semantic_brain_query_filters.py` | `brain.query` schema/dispatch/service invalid hash + 정상 fact/event + missing provenance 6 케이스. |
 | `worker/tests/test_pi_semantic_graph_impl_contract.py` | timeline work의 call/result 동일 이벤트 연결, ordering, untimed timestamp 비날조 test. |
-| `worker/tests/pi_semantic_live_couchdb_smoke.py` | CouchDB read-only 5세션 feed/timeline/query smoke runner. secret 미출력, env 없으면 blocked. |
+| `worker/tests/pi_semantic_live_couchdb_smoke.py` | CouchDB read-only feed/timeline/query smoke runner. secret/raw body 미출력, bounded candidate selection. |
 
 ## 이전 baseline @ 6db862db
 
@@ -72,18 +72,18 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 ## 남은 gap / 필요한 코드 수정
 
 - **필수 코드 수정 없음** — invalid hash는 MCP schema `pattern`, dispatch, `KnowledgeSearchService.brain_query`에서 `ValueError`로 거부된다. 빈 문자열은 허용한다.
-- **live CouchDB 접근 없음** — 현재 세션에 `COUCHDB_URL`, `COUCHDB_DB`,
-   `COUCHDB_USER`, `COUCHDB_PASSWORD`가 없다. `pi_semantic_live_couchdb_smoke.py`는
-   env names만 검사하고 secret을 출력하지 않으며, 현재 `blocked`.
-   - Atlas에 필요한 정보: read-only endpoint, DB name, read-only user/password(또는 token), TLS/CA.
-   - 값은 채팅/로그에 출력하지 않는다.
+- **live CouchDB smoke 결과** — `kubectl port-forward svc/neurons-couchdb 15984:5984`와
+   secret env로 read-only 실행했다. secret 값과 raw transcript body는 출력하지 않았다.
+   - 28 sessions scanned, **2 eligible**, 23 `role_structure_missing`, 3 `source_locator_missing`.
+   - 2 timelines, 22 events, roles **response 22 / prompt 0 / work 0**, query_items 0.
+   - 5세션 목표에 미달하고 prompt/work/query evidence가 없어 live ingest path audit 필요.
 - **PiFact role/action_kind/call_ref/outcome** — 계약상 `PiTimelineEvent` 소유.
    PiFact role 질의는 timeline lane으로 재매핑되어 PASS. PiFact 자체 필드는 gap으로 유지.
-- **live 미검증** — CouchDB readback, PG commit, Neo4j promotion, 실제 Pi 모델 추출 품질.
+- **live 미검증** — PG commit, Neo4j promotion, 실제 Pi 모델 추출 품질. CouchDB read는 2세션만 성공.
 - **Pi-wire 제한** — canonical `role:` 구조 없는 chunk는 `role_structure_missing` 제외.
 
 ## 판정
 
 - **최신 head @ e421e5f0: PASS (조건부)** — resolver/brain_query 16/16, call_ref, session filter(schema/dispatch/service 포함), as_of, timeline ordering 모두 PASS. 필수 코드 수정 없음.
-- **PR merge 승인 아님**: live CouchDB/PG/Neo4j·실제 모델 추출 품질은 미검증.
-- live smoke는 read-only 접근 정보 부재로 `blocked`. Atlas 제공 후 5세션 smoke를 실행한다.
+- **PR merge 승인 아님**: live CouchDB smoke는 5세션 미달(2/28 eligible)이고 prompt/work/query 0, PG/Neo4j/모델 품질 미검증.
+- live 결과는 `role_structure_missing`/`source_locator_missing`이 지배적이므로 ingest path audit이 선행되어야 한다. 역할 추측은 금지.
