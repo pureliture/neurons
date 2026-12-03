@@ -58,7 +58,6 @@ SOURCE_SESSION_MEMORY = "session_memory"
 # Pi 세션 그래프는 derived lane이다. PG 승인 카드(source=graph_card)로 승격하지 않는다.
 SOURCE_SESSION_GRAPH = "session_graph"
 _DERIVED_AUTHORITY_SOURCE = "derived_session_graph"
-_DERIVED_ENTITY_TYPES = frozenset({"PiFact"})
 # Reciprocal rank fusion 상수. 두 lane의 1위가 동점이면 graph/권위 card가 먼저 온다.
 _RRF_K = 60
 _SESSION_CHUNK_MIN_SIMILARITY = 0.45
@@ -596,6 +595,11 @@ class GraphFirstResolver:
         for episode in episodes:
             if is_session_graph_fact(episode):
                 derived = session_graph_fact_card(episode, as_of=request.as_of)
+                if derived is not None:
+                    derived_cards.append(derived)
+                continue
+            if is_session_graph_event(episode):
+                derived = session_graph_timeline_card(episode, as_of=request.as_of)
                 if derived is not None:
                     derived_cards.append(derived)
                 continue
@@ -1649,7 +1653,7 @@ def is_session_graph_fact(episode: Any) -> bool:
     if not isinstance(payload, Mapping):
         return False
     return (
-        str(getattr(episode, "entity_type", "") or "") in _DERIVED_ENTITY_TYPES
+        str(getattr(episode, "entity_type", "") or "") == "PiFact"
         and str(payload.get("source") or "") == SOURCE_SESSION_GRAPH
         and str(payload.get("authority_source") or "") == _DERIVED_AUTHORITY_SOURCE
     )
@@ -1744,6 +1748,10 @@ def session_graph_fact_card(episode: Any, *, as_of: str = "") -> dict[str, Any] 
         "timestamp_quality": quality,
         "graph_currentness": raw_currentness,
         "supports": supports,
+        "project": _derived_text(payload.get("project"), limit=128),
+        "session_id_hash": _derived_text(payload.get("session_id_hash"), limit=128),
+        "provider": _derived_text(payload.get("provider"), limit=64),
+        "source_hash": _derived_text(payload.get("source_hash"), limit=128),
     }
     if disputed:
         typed["disputed_support_ids"] = disputed
@@ -1767,6 +1775,114 @@ def session_graph_fact_card(episode: Any, *, as_of: str = "") -> dict[str, Any] 
     if isinstance(superseded_by, str) and superseded_by:
         card["superseded_by"] = [_derived_text(superseded_by, limit=128)]
     ensure_public_safe(card, "PiFact derived item")
+    return card
+
+
+def is_session_graph_event(episode: Any) -> bool:
+    """Identify a promoted Pi timeline event (prompt/work/response)."""
+    payload = getattr(episode, "payload", None)
+    if not isinstance(payload, Mapping):
+        return False
+    return (
+        str(getattr(episode, "entity_type", "") or "") == "PiTimelineEvent"
+        and str(payload.get("source") or "") == SOURCE_SESSION_GRAPH
+        and str(payload.get("authority_source") or "") == _DERIVED_AUTHORITY_SOURCE
+        and str(payload.get("role") or "") in {"prompt", "work", "response"}
+    )
+
+
+def session_graph_timeline_card(episode: Any, *, as_of: str = "") -> dict[str, Any] | None:
+    """Map one promoted Pi timeline event to a derived, provenance-rich item."""
+    payload = getattr(episode, "payload", None)
+    if not isinstance(payload, Mapping) or not is_session_graph_event(episode):
+        return None
+    event_id = str(payload.get("event_id") or "").strip()
+    session_id_hash = str(payload.get("session_id_hash") or "").strip()
+    role = str(payload.get("role") or "").strip()
+    content_hash = str(getattr(episode, "content_hash", "") or "")
+    if not event_id or not session_id_hash or not content_hash.startswith("sha256:"):
+        return None
+    ordinal = payload.get("ordinal")
+    if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+        return None
+    observed_at = str(payload.get("observed_at") or "")
+    if as_of and observed_at:
+        as_of_dt = _parse_temporal_instant(as_of)
+        observed_dt = _parse_temporal_instant(observed_at)
+        if as_of_dt is not None and observed_dt is not None and observed_dt > as_of_dt:
+            return None
+    fact_texts = [
+        _derived_text(item, limit=512)
+        for item in payload.get("fact_texts") or ()
+        if str(item or "").strip()
+    ][:16]
+    work_summary = " ".join(
+        part
+        for part in (
+            _derived_text(payload.get("outcome"), limit=64),
+            _derived_text(payload.get("summary"), limit=1024),
+            _derived_text(payload.get("command_summary"), limit=512),
+        )
+        if part
+    ).strip()
+    if role == "work":
+        summary = work_summary
+        title = " ".join(
+            part
+            for part in (
+                _derived_text(payload.get("work_kind"), limit=64),
+                _derived_text(payload.get("tool_name"), limit=128),
+            )
+            if part
+        ) or "Agent work"
+    else:
+        summary = " ".join(fact_texts).strip()
+        title = "User prompt" if role == "prompt" else "Agent response"
+    if not summary:
+        summary = title
+    action_kind = _derived_text(payload.get("work_kind"), limit=64) or role
+    typed: dict[str, Any] = {
+        "event_id": _derived_text(event_id, limit=128),
+        "project": _derived_text(payload.get("project"), limit=128),
+        "session_id_hash": _derived_text(session_id_hash, limit=128),
+        "provider": _derived_text(payload.get("provider"), limit=64),
+        "role": role,
+        "action_kind": action_kind,
+        "ordinal": ordinal,
+        "observed_at": _derived_text(observed_at, limit=64),
+        "timestamp_quality": _derived_text(payload.get("timestamp_quality"), limit=32),
+        "content_hash": _derived_text(payload.get("content_hash"), limit=128),
+        "work_kind": _derived_text(payload.get("work_kind"), limit=64),
+        "tool_name": _derived_text(payload.get("tool_name"), limit=128),
+        "outcome": _derived_text(payload.get("outcome"), limit=64),
+        "fact_ids": [
+            _derived_text(item, limit=128)
+            for item in (payload.get("fact_ids") or ())[:32]
+            if str(item or "").strip()
+        ],
+        "fact_texts": fact_texts,
+        "command_summary": _derived_text(payload.get("command_summary"), limit=512),
+    }
+    card: dict[str, Any] = {
+        "memory_id": "pi_event:" + event_id,
+        "card_type": "session_event",
+        "title": _derived_text(title, limit=200),
+        "summary": _derived_text(summary, limit=4096),
+        "currentness": "current",
+        "content_hash": content_hash,
+        "source": SOURCE_SESSION_GRAPH,
+        "authority_source": _DERIVED_AUTHORITY_SOURCE,
+        "valid_from": _derived_text(observed_at, limit=64),
+        "valid_to": "",
+        "lifecycle_status": "derived",
+        "project": _derived_text(payload.get("project"), limit=128),
+        "session_id_hash": _derived_text(session_id_hash, limit=128),
+        "provider": _derived_text(payload.get("provider"), limit=64),
+        "role": role,
+        "action_kind": action_kind,
+        "typed_payload": typed,
+    }
+    ensure_public_safe(card, "PiTimelineEvent derived item")
     return card
 
 def _parse_temporal_instant(value: Any) -> datetime | None:

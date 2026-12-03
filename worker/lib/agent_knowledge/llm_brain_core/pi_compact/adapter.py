@@ -14,6 +14,7 @@ from ..context_builder import project_from_brain_id
 from ..graph import UpsertEpisodeResult
 from ..models import GraphMemoryResult, OntologyEpisode
 from .neo4j_store import PiFactCandidate, PiNeo4jStore
+from .timeline import PiEventCandidate
 
 
 class PiVerificationError(RuntimeError):
@@ -21,6 +22,8 @@ class PiVerificationError(RuntimeError):
 
 
 _FACT_ENTITY_TYPE = "PiFact"
+_EVENT_ENTITY_TYPE = "PiTimelineEvent"
+_ALLOWED_ENTITY_TYPES = frozenset({_FACT_ENTITY_TYPE, _EVENT_ENTITY_TYPE})
 
 
 class PiNeo4jGraphMemoryAdapter:
@@ -61,6 +64,10 @@ class PiNeo4jGraphMemoryAdapter:
             "fact_id": candidate.fact_id,
             "window_id": candidate.window_id,
             "operation_id": candidate.operation_id,
+            "project": candidate.project,
+            "session_id_hash": candidate.session_id_hash,
+            "provider": candidate.provider,
+            "source_hash": candidate.source_hash,
             "fact_text": candidate.fact_text,
             "subject_key": candidate.subject_key,
             "slot_key": candidate.slot_key,
@@ -123,7 +130,54 @@ class PiNeo4jGraphMemoryAdapter:
 
     @staticmethod
     def _type_allowed(entity_types: list[str] | None) -> bool:
-        return not entity_types or _FACT_ENTITY_TYPE in set(entity_types)
+        return not entity_types or bool(_ALLOWED_ENTITY_TYPES & set(entity_types))
+
+    @staticmethod
+    def _event_episode(candidate: PiEventCandidate) -> OntologyEpisode:
+        payload: dict[str, Any] = {
+            "source": "session_graph",
+            "authority_source": "derived_session_graph",
+            "event_id": candidate.event_id,
+            "project": candidate.project,
+            "session_id_hash": candidate.session_id_hash,
+            "provider": candidate.provider,
+            "role": candidate.role,
+            "ordinal": candidate.ordinal,
+            "observed_at": candidate.observed_at or "",
+            "timestamp_quality": candidate.timestamp_quality,
+            "content_hash": candidate.content_hash,
+            "work_kind": candidate.work_kind,
+            "tool_name": candidate.tool_name,
+            "outcome": candidate.outcome,
+            "command_summary": candidate.command_summary,
+            "summary": candidate.summary,
+            "fact_ids": list(candidate.fact_ids),
+            "fact_texts": list(candidate.fact_texts),
+        }
+        ensure_public_safe(payload, "PiTimelineEvent.payload")
+        digest = hash_payload(payload).split(":", 1)[1]
+        timestamp = candidate.observed_at or ""
+        return OntologyEpisode(
+            episode_id="pi_timeline:" + digest[:32],
+            event_id="pi_timeline_event:" + digest[:24],
+            idempotency_key="pi_timeline_idem:" + digest[:32],
+            entity_type=_EVENT_ENTITY_TYPE,
+            natural_id="pi_session:"
+            + hash_payload(candidate.session_id_hash).split(":", 1)[1][:24],
+            lifecycle_state="derived",
+            currentness="current",
+            source_event_ids=(),
+            source_ref_ids=(),
+            valid_from=timestamp,
+            valid_to="",
+            observed_at=timestamp,
+            reference_time=timestamp,
+            content_hash=hash_payload(payload),
+            ontology_version="pi.v1",
+            extractor_version="",
+            payload=payload,
+            relations=(),
+        )
 
     def search_context(
         self,
@@ -139,17 +193,38 @@ class PiNeo4jGraphMemoryAdapter:
         if not self._type_allowed(entity_types):
             return GraphMemoryResult(status="available", episodes=(), details=())
         bounded = max(1, min(int(limit), 100))
-        candidates = self._store.query_fact_candidates(
-            project, query, as_of=as_of,
-            include_historical=include_historical, limit=bounded,
-        )
-        try:
-            episodes = self._verified(project, candidates)
-        except PiVerificationError:
-            return GraphMemoryResult(
-                status="error", episodes=(), details=("pg_verification_failed",)
+        requested = set(entity_types or ())
+        want_facts = not requested or _FACT_ENTITY_TYPE in requested
+        want_events = not requested or _EVENT_ENTITY_TYPE in requested
+        episodes: list[OntologyEpisode] = []
+        if want_facts:
+            candidates = self._store.query_fact_candidates(
+                project, query, as_of=as_of,
+                include_historical=include_historical, limit=bounded,
             )
-        return GraphMemoryResult(status="available", episodes=episodes, details=())
+            try:
+                episodes.extend(self._verified(project, candidates))
+            except PiVerificationError:
+                return GraphMemoryResult(
+                    status="error", episodes=(), details=("pg_verification_failed",)
+                )
+            if want_events:
+                episodes.extend(
+                    self._event_episode(candidate)
+                    for candidate in self._store.query_event_candidates(
+                        project, query, limit=bounded
+                    )
+                    if candidate.role in {"prompt", "work", "response"}
+                )
+        elif want_events:
+            episodes.extend(
+                self._event_episode(candidate)
+                for candidate in self._store.query_event_candidates(
+                    project, query, limit=bounded
+                )
+                if candidate.role in {"prompt", "work", "response"}
+            )
+        return GraphMemoryResult(status="available", episodes=tuple(episodes), details=())
 
     def get_episodes_by_ids(
         self,
@@ -168,7 +243,9 @@ class PiNeo4jGraphMemoryAdapter:
             return ()
         seen: set[str] = set()
         candidates: list[GraphFactCandidate] = []
-        for fact_id in wanted:
+        event_wanted = [item for item in wanted if item.startswith("pi_event:")]
+        fact_wanted = [item for item in wanted if item not in event_wanted]
+        for fact_id in fact_wanted:
             for candidate in self._store.query_fact_candidates(
                 project,
                 fact_id,
@@ -185,6 +262,18 @@ class PiNeo4jGraphMemoryAdapter:
         except PiVerificationError:
             return ()
         by_id = {str(episode.payload.get("fact_id") or ""): episode for episode in verified}
+        wanted_events = {
+            item.removeprefix("pi_event:"): item for item in event_wanted
+        }
+        for event_id in wanted_events:
+            for candidate in self._store.query_event_candidates(
+                project, event_id, limit=max(1, min(len(wanted), 50))
+            ):
+                if candidate.event_id != event_id:
+                    continue
+                episode = self._event_episode(candidate)
+                by_id[wanted_events[event_id]] = episode
+                break
         return tuple(by_id[fact_id] for fact_id in wanted if fact_id in by_id)
 
     def upsert_episode(self, episode: OntologyEpisode) -> UpsertEpisodeResult:
@@ -193,4 +282,7 @@ class PiNeo4jGraphMemoryAdapter:
         return "failed"
 
 
-__all__ = ["PiNeo4jGraphMemoryAdapter", "PiVerificationError"]
+__all__ = [
+    "PiNeo4jGraphMemoryAdapter",
+    "PiVerificationError",
+]

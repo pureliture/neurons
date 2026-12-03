@@ -38,6 +38,7 @@ from .models import (
     GraphFactCandidate as CanonicalGraphFactCandidate,
     stable_operation_id,
 )
+from .timeline import PiEventCandidate, SessionTimeline, TimelineEvent
 
 
 # Fields that carry source text and must never survive extraction validation.
@@ -79,6 +80,9 @@ class PiFactCandidate(CanonicalGraphFactCandidate):
 
     lease_epoch: int = 0
     project: str = ""
+    provider: str = ""
+    session_id_hash: str = ""
+    source_hash: str = ""
     slot_key: str = ""
     currentness: str = ""
     conflict: bool = False
@@ -204,7 +208,8 @@ MERGE (o:PiOperation {project:$project, operation_id:$operation_id})
 SET o.window_id=$window_id, o.lease_epoch=$lease_epoch,
     o.session_id_hash=$session_id_hash, o.status='STAGED',
     o.extractor_version=$extractor_version, o.prompt_version=$prompt_version,
-    o.operation_kind=$operation_kind
+    o.operation_kind=$operation_kind, o.source_hash=$source_hash,
+    o.source_locator_hash=$source_locator_hash, o.provider=$provider
 """
 
 _STAGE_ENTITIES = """
@@ -233,6 +238,7 @@ UNWIND $fact_supports AS row
 MERGE (s:PiSupport {project:$project, support_id:row.support_id})
 SET s.window_id=row.window_id, s.operation_id=$operation_id,
     s.fact_id=row.fact_id, s.entity_key='', s.lease_epoch=$lease_epoch,
+    s.session_id_hash=$session_id_hash,
     s.source_ordinal=row.source_ordinal,
     s.redacted_utf8_start=row.redacted_utf8_start,
     s.redacted_utf8_end=row.redacted_utf8_end,
@@ -249,6 +255,7 @@ UNWIND $entity_supports AS row
 MERGE (s:PiSupport {project:$project, support_id:row.support_id})
 SET s.window_id=row.window_id, s.operation_id=$operation_id,
     s.fact_id='', s.entity_key=row.entity_key, s.lease_epoch=$lease_epoch,
+    s.session_id_hash=$session_id_hash,
     s.source_ordinal=row.source_ordinal,
     s.redacted_utf8_start=row.redacted_utf8_start,
     s.redacted_utf8_end=row.redacted_utf8_end,
@@ -311,6 +318,8 @@ OPTIONAL MATCH (s:PiSupport {project:$project, fact_id:f.fact_id, active:true, d
   -[:SUPPORTS]->(f)
 WITH f, o, collect(s) AS raw_supports
 RETURN f AS fact, o.window_id AS window_id, o.lease_epoch AS lease_epoch,
+       o.session_id_hash AS session_id_hash, o.provider AS provider,
+       o.source_hash AS source_hash,
        [s IN raw_supports WHERE s.active AND NOT s.disputed] AS supports
 ORDER BY f.asserted_at DESC, f.fact_id
 LIMIT $limit
@@ -321,6 +330,162 @@ UNWIND $support_ids AS sid
 MATCH (s:PiSupport {project:$project, support_id:sid})
 SET s.active=false, s.deactivated_by=$correction_id
 """
+
+
+
+
+# --- session timeline (prompt / work / response) ---------------------------
+# Timeline nodes are structural provenance.  Prompt/response events never hold
+# source text; promotion fills their search text from PG-verified Pi facts
+# linked by (session_id_hash, source_ordinal).  Work events hold the already
+# redacted tool-evidence summary.
+
+_STAGE_TIMELINE_SESSION = """
+MERGE (s:PiSession {project:$project, session_id_hash:$session_id_hash})
+ON CREATE SET s.first_seen_at=$now
+SET s.provider=$provider, s.source_hash=$source_hash,
+    s.source_locator_hash=$source_locator_hash,
+    s.observed_at_start=$observed_at_start, s.observed_at_end=$observed_at_end,
+    s.source_lane='couchdb', s.updated_at=$now,
+    s.status=CASE
+      WHEN s.status='PROMOTED' AND s.source_hash=$source_hash THEN 'PROMOTED'
+      ELSE 'STAGED'
+    END
+"""
+
+_STAGE_TIMELINE_EVENTS = """
+UNWIND $events AS row
+MERGE (e:PiEvent {project:$project, event_id:row.event_id})
+SET e.session_id_hash=$session_id_hash, e.provider=$provider,
+    e.role=row.role, e.ordinal=row.ordinal,
+    e.observed_at=row.observed_at, e.timestamp_quality=row.timestamp_quality,
+    e.content_hash=row.content_hash, e.work_kind=row.work_kind,
+    e.tool_name=row.tool_name, e.outcome=row.outcome,
+    e.command_summary=row.command_summary, e.summary=row.summary,
+    e.search_text=row.search_text, e.status='STAGED',
+    e.fact_ids=[], e.fact_texts=[]
+WITH e
+MATCH (s:PiSession {project:$project, session_id_hash:$session_id_hash})
+MERGE (s)-[:HAS_EVENT]->(e)
+"""
+
+_CLEAR_TIMELINE_NEXT = """
+MATCH (s:PiSession {project:$project, session_id_hash:$session_id_hash})
+      -[:HAS_EVENT]->(e:PiEvent)
+OPTIONAL MATCH (e)-[r:NEXT]->()
+FOREACH (_ IN CASE WHEN r IS NULL THEN [] ELSE [1] END | DELETE r)
+"""
+
+_MARK_OLD_TIMELINE_EVENTS = """
+MATCH (s:PiSession {project:$project, session_id_hash:$session_id_hash})
+      -[:HAS_EVENT]->(old:PiEvent)
+WHERE NOT old.event_id IN $event_ids
+SET old.status='HISTORY'
+"""
+
+_STAGE_TIMELINE_NEXT = """
+UNWIND $pairs AS pair
+MATCH (a:PiEvent {project:$project, event_id:pair[0]})
+MATCH (b:PiEvent {project:$project, event_id:pair[1]})
+MERGE (a)-[:NEXT]->(b)
+"""
+
+_PROMOTE_TIMELINE = """
+MATCH (s:PiSession {project:$project, session_id_hash:$session_id_hash})
+SET s.status='PROMOTED', s.promoted_at=$now
+WITH s
+MATCH (s)-[:HAS_EVENT]->(e:PiEvent)
+SET e.status='PROMOTED'
+"""
+
+_ATTACH_TIMELINE_FACTS = """
+MATCH (e:PiEvent {project:$project, session_id_hash:$session_id_hash})
+WHERE e.role IN ['prompt','response'] AND e.status='PROMOTED'
+MATCH (su:PiSupport {
+        project:$project,
+        source_ordinal:e.ordinal,
+        active:true,
+        disputed:false
+      })-[:SUPPORTS]->(f:PiFact {project:$project})
+MATCH (o:PiOperation {project:$project, operation_id:f.operation_id})
+WHERE o.session_id_hash=$session_id_hash AND o.status='PROMOTED'
+  AND f.status='PROMOTED'
+  AND f.currentness IN ['current','conflict']
+WITH e, f
+ORDER BY f.asserted_at ASC, f.fact_id ASC
+WITH e, collect(DISTINCT f.fact_id) AS fact_ids,
+        collect(DISTINCT f.fact_text) AS fact_texts
+SET e.fact_ids=fact_ids, e.fact_texts=fact_texts,
+    e.search_text=left(reduce(acc='', t IN fact_texts | acc + ' ' + t), 4000)
+"""
+
+_QUERY_EVENTS = """
+MATCH (e:PiEvent {project:$project})
+WHERE e.status='PROMOTED'
+  AND ($roles = [] OR e.role IN $roles)
+  AND ($q = ''
+       OR e.event_id = $q
+       OR toLower(coalesce(e.search_text,'')) CONTAINS $q
+       OR toLower(coalesce(e.summary,'')) CONTAINS $q
+       OR toLower(coalesce(e.command_summary,'')) CONTAINS $q
+       OR toLower(coalesce(e.tool_name,'')) CONTAINS $q
+       OR toLower(coalesce(e.work_kind,'')) CONTAINS $q)
+RETURN e AS event
+ORDER BY coalesce(e.observed_at,'') DESC, e.ordinal ASC
+LIMIT $limit
+"""
+
+_SESSION_TIMELINE_CURRENT = """
+MATCH (s:PiSession {project:$project, session_id_hash:$session_id_hash})
+WHERE s.status='PROMOTED' AND s.source_hash=$source_hash
+RETURN count(s) AS current
+"""
+
+
+def _event_row(event: TimelineEvent) -> dict[str, Any]:
+    if event.role not in ("prompt", "work", "response"):
+        raise ValueError("pi timeline role is unsupported")
+    return {
+        "event_id": require_sha256(event.event_id, "event_id"),
+        "role": event.role,
+        "ordinal": _as_int(event.ordinal, "ordinal"),
+        "observed_at": event.observed_at or "",
+        "timestamp_quality": event.timestamp_quality,
+        "content_hash": require_sha256(event.content_hash, "content_hash"),
+        "work_kind": event.work_kind,
+        "tool_name": event.tool_name,
+        "outcome": event.outcome,
+        "command_summary": event.command_summary,
+        "summary": event.summary,
+        "search_text": event.search_text,
+    }
+
+
+
+
+
+def _event_candidate(raw: Mapping[str, Any]) -> PiEventCandidate:
+    event = dict(raw)
+    fact_ids = event.get("fact_ids")
+    fact_texts = event.get("fact_texts")
+    return PiEventCandidate(
+        event_id=str(event.get("event_id") or ""),
+        project=str(event.get("project") or ""),
+        session_id_hash=str(event.get("session_id_hash") or ""),
+        provider=str(event.get("provider") or ""),
+        role=str(event.get("role") or ""),
+        ordinal=_as_int(event.get("ordinal", 0), "ordinal"),
+        observed_at=str(event.get("observed_at") or "") or None,
+        timestamp_quality=str(event.get("timestamp_quality") or "missing"),
+        content_hash=str(event.get("content_hash") or ""),
+        work_kind=str(event.get("work_kind") or ""),
+        tool_name=str(event.get("tool_name") or ""),
+        outcome=str(event.get("outcome") or ""),
+        command_summary=str(event.get("command_summary") or ""),
+        summary=str(event.get("summary") or ""),
+        fact_ids=tuple(str(item) for item in fact_ids or () if item),
+        fact_texts=tuple(str(item) for item in fact_texts or () if item),
+    )
 
 
 class PiNeo4jStore:
@@ -364,7 +529,10 @@ class PiNeo4jStore:
         lease_epoch = _as_int(_field(lease, "lease_epoch"), "lease_epoch")
         if lease_epoch < 0:
             raise ValueError("pi lease_epoch must be non-negative")
-        session_id_hash = str(_field(window, "session_id_hash") or _field(lease, "session_id_hash") or "")
+        session_id_hash = require_sha256(
+            str(_field(window, "session_id_hash") or _field(lease, "session_id_hash") or ""),
+            "session_id_hash",
+        )
 
         result_entities = tuple(_field(result, "entities", ()) or ())
         entities: list[dict[str, Any]] = []
@@ -422,6 +590,7 @@ class PiNeo4jStore:
                         operation_id=operation_id,
                         fact_id=fact_id,
                         entity_key="",
+                        session_id_hash=session_id_hash,
                     )
                 )
 
@@ -436,6 +605,7 @@ class PiNeo4jStore:
                         operation_id=operation_id,
                         fact_id="",
                         entity_key=payload["canonical_key"],
+                        session_id_hash=session_id_hash,
                     )
                 )
 
@@ -459,6 +629,9 @@ class PiNeo4jStore:
             "operation_id": operation_id,
             "lease_epoch": lease_epoch,
             "session_id_hash": session_id_hash,
+            "provider": str(_field(window, "provider") or ""),
+            "source_hash": str(_field(window, "observed_source_revision") or ""),
+            "source_locator_hash": str(_field(window, "source_locator_hash") or ""),
             "extractor_version": str(_field(result, "extractor_version") or ""),
             "prompt_version": str(_field(result, "prompt_version") or ""),
             "operation_kind": str(_field(result, "operation_kind") or ""),
@@ -481,6 +654,7 @@ class PiNeo4jStore:
         operation_id: str,
         fact_id: str,
         entity_key: str,
+        session_id_hash: str,
     ) -> dict[str, Any]:
         for name in _VERBATIM_FIELDS:
             verbatim = _field(evidence, name)
@@ -709,6 +883,9 @@ class PiNeo4jStore:
             supports=tuple(ref.support_id for ref in refs),
             lease_epoch=_as_int(_field(row, "lease_epoch"), "lease_epoch"),
             project=str(_field(node, "project") or ""),
+            provider=str(_field(row, "provider") or ""),
+            session_id_hash=str(_field(row, "session_id_hash") or ""),
+            source_hash=str(_field(row, "source_hash") or ""),
             slot_key=str(_field(node, "slot_key") or ""),
             currentness=str(_field(node, "currentness") or ""),
             conflict=bool(_field(node, "conflict", False)),
@@ -794,3 +971,120 @@ class PiNeo4jStore:
             pg.mark_pi_operation_promoted(project, window_id, operation_id)
             resumed += 1
         return resumed
+
+    # --- session timeline projections -----------------------------------
+
+    @staticmethod
+    def _stage_timeline_tx(tx: Any, payload: dict[str, Any]) -> None:
+        tx.run(_STAGE_TIMELINE_SESSION, payload)
+        tx.run(_STAGE_TIMELINE_EVENTS, payload)
+        tx.run(_CLEAR_TIMELINE_NEXT, payload)
+        tx.run(_MARK_OLD_TIMELINE_EVENTS, payload)
+        if payload["pairs"]:
+            tx.run(_STAGE_TIMELINE_NEXT, payload)
+
+    def stage_session_timeline(self, timeline: SessionTimeline) -> None:
+        """Stage one session timeline; promoted state is unchanged until promote."""
+        if not isinstance(timeline, SessionTimeline):
+            raise ValueError("timeline must be a SessionTimeline")
+        if not timeline.events:
+            return
+        project = require_non_empty(str(timeline.project or ""), "project")
+        session_id_hash = require_sha256(
+            str(timeline.session_id_hash or ""), "session_id_hash"
+        )
+        source_hash = require_non_empty(str(timeline.source_hash or ""), "source_hash")
+        source_locator_hash = require_sha256(
+            str(timeline.source_locator_hash or ""), "source_locator_hash"
+        )
+        events = sorted(timeline.events, key=lambda item: item.ordering_key())
+        rows = [_event_row(event) for event in events]
+        try:
+            ensure_public_safe(rows, "pi_timeline_events")
+        except ValueError as exc:
+            raise PiPublicSafeError("pi timeline rejected by public-safe gate") from exc
+        payload = {
+            "project": project,
+            "session_id_hash": session_id_hash,
+            "provider": require_non_empty(str(timeline.provider or ""), "provider"),
+            "source_hash": source_hash,
+            "source_locator_hash": source_locator_hash,
+            "observed_at_start": str(timeline.observed_at_start or ""),
+            "observed_at_end": str(timeline.observed_at_end or ""),
+            "now": datetime.now(timezone.utc).isoformat(),
+            "events": rows,
+            "event_ids": [row["event_id"] for row in rows],
+            "pairs": [
+                [
+                    events[index].event_id,
+                    events[index + 1].event_id,
+                ]
+                for index in range(len(events) - 1)
+                if events[index].role in ("prompt", "response")
+                and events[index + 1].role in ("prompt", "response")
+            ],
+        }
+        with self._session() as session:
+            session.execute_write(self._stage_timeline_tx, payload)
+
+    @staticmethod
+    def _promote_timeline_tx(tx: Any, payload: dict[str, Any]) -> None:
+        tx.run(_PROMOTE_TIMELINE, payload)
+        tx.run(_ATTACH_TIMELINE_FACTS, payload)
+
+    def promote_session_timeline(
+        self, project: str, session_id_hash: str
+    ) -> None:
+        payload = {
+            "project": require_non_empty(str(project or ""), "project"),
+            "session_id_hash": require_sha256(
+                str(session_id_hash or ""), "session_id_hash"
+            ),
+            "now": datetime.now(timezone.utc).isoformat(),
+        }
+        with self._session() as session:
+            session.execute_write(self._promote_timeline_tx, payload)
+
+    def session_timeline_is_current(
+        self,
+        project: str,
+        session_id_hash: str,
+        source_hash: str,
+    ) -> bool:
+        payload = {
+            "project": require_non_empty(str(project or ""), "project"),
+            "session_id_hash": require_sha256(
+                str(session_id_hash or ""), "session_id_hash"
+            ),
+            "source_hash": require_non_empty(str(source_hash or ""), "source_hash"),
+        }
+        with self._session() as session:
+            row = session.execute_read(
+                lambda tx: tx.run(_SESSION_TIMELINE_CURRENT, payload).single()
+            )
+        return bool(_field(row, "current", 0))
+
+    def query_event_candidates(
+        self,
+        project: str,
+        query: str,
+        *,
+        limit: int = 10,
+        roles: Sequence[str] = (),
+    ) -> tuple[PiEventCandidate, ...]:
+        bounded = max(1, min(int(limit), 100))
+        payload = {
+            "project": require_non_empty(str(project or ""), "project"),
+            "q": str(query or "").strip().lower(),
+            "roles": [role for role in roles if role in ("prompt", "work", "response")],
+            "limit": bounded,
+        }
+        with self._session() as session:
+            rows = session.execute_read(
+                lambda tx: list(tx.run(_QUERY_EVENTS, payload))
+            )
+        return tuple(
+            _event_candidate(_field(row, "event", row))
+            for row in rows
+            if isinstance(_field(row, "event", row), Mapping)
+        )

@@ -156,6 +156,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--pi-source-jsonl", default="")
     parser.add_argument("--pi-state-db", default="")
+    parser.add_argument("--pi-couchdb", action="store_true")
+    parser.add_argument("--pi-limit", type=int, default=100)
+    parser.add_argument("--pi-cursor", default="")
+    parser.add_argument("--pi-excluded-hashes", default="")
     parser.add_argument("--pi-owner", default="")
     parser.add_argument("--pg-dsn", default="")
     parser.add_argument("--neo4j-uri", default="")
@@ -175,6 +179,63 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pi-extractor-version", default=DEFAULT_EXTRACTOR_VERSION)
     parser.add_argument("--pi-prompt-version", default=DEFAULT_PROMPT_VERSION)
     args = parser.parse_args(argv)
+    if args.pi_couchdb:
+        from .pi_compact.couchdb_backfill import run_couchdb_pi_backfill
+        from .pi_compact.correction_cli import build_pi_runtime
+
+        try:
+            source_store = _build_source_store(
+                couchdb_url=str(args.couchdb_url),
+                couchdb_db=str(args.couchdb_db),
+                couchdb_user=str(args.couchdb_user),
+                couchdb_password_env=str(args.couchdb_password_env),
+            )
+            pg, pi_store, client = build_pi_runtime(
+                pg_dsn=str(args.pg_dsn),
+                neo4j_uri=str(args.neo4j_uri),
+                neo4j_user=str(args.neo4j_user),
+                neo4j_password_env=str(args.neo4j_password_env),
+                provider=str(args.pi_provider),
+                model=str(args.pi_model),
+            )
+            excluded = _load_public_hashes(
+                Path(args.pi_excluded_hashes) if args.pi_excluded_hashes else None
+            )
+            pi_report = run_couchdb_pi_backfill(
+                source_store=source_store,
+                pg=pg,
+                store=pi_store,
+                client=client,
+                project=str(args.project or ""),
+                provider=str(args.provider or ""),
+                limit=int(args.pi_limit),
+                cursor=str(args.pi_cursor or ""),
+                excluded_session_hashes=excluded,
+                owner=str(args.pi_owner or ""),
+                budget_bytes=int(args.pi_budget_bytes),
+                ttl_seconds=int(args.pi_ttl_seconds),
+                extractor_version=str(args.pi_extractor_version),
+                prompt_version=str(args.pi_prompt_version),
+            )
+        except Exception as exc:
+            diag = extract_safe_error_diagnostics(exc)
+            error_report = {
+                "schema_version": COUCHDB_GRAPH_PROJECTION_SCHEMA_VERSION,
+                "status": "failed",
+                "error_class": diag["error_class"],
+                "reason_code": diag["reason_code"],
+                "message": "couchdb pi backfill failed",
+                "raw_paths_printed": False,
+            }
+            print(json.dumps(error_report, sort_keys=True), file=sys.stderr)
+            return 1
+        finally:
+            close = getattr(getattr(pi_store, "_driver", None), "close", None) if "pi_store" in locals() else None
+            if callable(close):
+                close()
+        print(json.dumps(pi_report, sort_keys=True))
+        return 0 if pi_report.get("status") in ("ok", "already_running") else 1
+
     if args.pi_source_jsonl or args.pi_state_db:
         try:
             pi_report = run_pi_backfill(
@@ -954,6 +1015,17 @@ def _write_scheduler_cursor(
     temporary.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
     temporary.chmod(0o600)
     temporary.replace(path)
+
+
+def _load_public_hashes(path: Path | None) -> tuple[str, ...]:
+    if path is None:
+        return ()
+    values: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        value = line.strip()
+        if value and not value.startswith("#"):
+            values.append(value)
+    return tuple(values)
 
 
 def _build_source_store(

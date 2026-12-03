@@ -1,0 +1,196 @@
+# Pi semantic graph — prompt / work / response / tool evidence
+
+Status: implementation branch `feat/pi-semantic-graph` (no production writes).
+Scope: CouchDB-loaded sessions only. The retired Episodic/Graphiti graph is not
+read or restored.
+
+## Goal
+
+A CouchDB session that was loaded successfully can be queried semantically for:
+
+- the user prompt,
+- agent work (tool calls, commands, edits),
+- the agent response,
+- tool results as **evidence of work/response**, never as an independently
+  ranked result.
+
+Facts (`PiFact`) and entities (`PiEntity`) remain the semantic text. Timeline
+nodes provide chronology, provenance, and the prompt/work/response partition.
+`tool_evidence_bundle` records become `PiEvent{role:"work"}` nodes.
+
+## Source selection and exclusion
+
+Feeder: `worker/lib/agent_knowledge/llm_brain_core/pi_compact/couchdb_feed.py`.
+
+Selection reads `transcript_session` documents and resolves the active source
+revision (falling back to the legacy unpinned revision). A session is eligible
+only when:
+
+1. `session_id_hash` is `sha256:<64hex>`;
+2. `project`, `provider`, and `source_locator_hash` are present;
+3. the document is not a revision-snapshot copy;
+4. `source_status` is not one of `abandoned|failed|quarantined|rejected|retired|revoked`;
+5. it is not in the caller's permanent-exclusion set (`--pi-excluded-hashes`);
+6. the active revision resolves and has at least one `conversation_chunk`;
+7. every chunk preserves the canonical `session_id_hash:` / `turn_start_index:`
+   / `role:` structure. A body without that structure is excluded as
+   `role_structure_missing`; roles are never guessed.
+
+Permanent exclusions are supplied by the caller because the transcript-migration
+ledger owns that decision. The feeder reports counts only
+(`selection.exclusion_reasons`), never raw ids or source text.
+
+Ordering is deterministic `(project, session_id_hash)`. `FeedCursor` is a
+base64url JSON pair and is emitted as `scheduler.next_cursor`. Re-running with
+that cursor resumes after the last selected session.
+
+## Feed / idempotency / provenance
+
+`build_source_snapshot()` renders the existing canonical `pi_source_snapshot`
+mapping. The window slicer and extractor are unchanged.
+
+- `scanned_ordinal_start = first ordinal`,
+  `scanned_ordinal_end = last ordinal + 1`, `total_raw_records = end - start`.
+  Gaps inside the range are accounted as `intentionally_filtered_records`.
+- `prefix_digest` is the canonical `next_prefix_digest` chain over the snapshot.
+- Invalid or incomplete chunk structure produces a gap, never a commit cursor.
+- Per-turn timestamps are used only when the chunk contains exactly one turn
+  with a valid `observed_at_start`; otherwise `timestamp_quality=missing`.
+  Source order is never invented as time.
+
+Duplicate prevention:
+
+- Event ids are content-addressed:
+  `sha256("pi-event.v1|project|session_hash|role|ordinal|content_hash")`.
+- `PiNeo4jStore.session_timeline_is_current(project, session_hash, source_hash)`
+  short-circuits an unchanged revision.
+- Re-staging the same revision upserts the same events; events absent from the
+  new revision are marked `HISTORY`.
+- Window leases, window ids, durable PG receipts, and operation ids already
+  dedupe extraction.
+
+Provenance carried end to end: `project`, `provider`, `session_id_hash`,
+`source_hash`, `source_locator_hash`, `observed_at`/`timestamp_quality`,
+`content_hash`, role, ordinal, and evidence locators.
+
+## Graph schema (minimum)
+
+Nodes:
+
+| Label | Key | Properties |
+|---|---|---|
+| `PiSession` | `(project, session_id_hash)` | provider, source_hash, source_locator_hash, observed_at_start/end, source_lane=`couchdb`, status, first_seen_at, promoted_at |
+| `PiEvent` | `(project, event_id)` | session_id_hash, provider, role (`prompt`/`work`/`response`), ordinal, observed_at, timestamp_quality, content_hash, work_kind, tool_name, outcome, command_summary, summary, search_text, fact_ids, fact_texts, status |
+| `PiFact` / `PiEntity` / `PiSupport` | existing | unchanged, plus `PiSupport.session_id_hash`; `PiOperation` gains `provider`, `source_hash`, `source_locator_hash` |
+
+Relations:
+
+```cypher
+(:PiSession)-[:HAS_EVENT]->(:PiEvent)
+(:PiEvent)-[:NEXT]->(:PiEvent)          // prompt/response lane only
+(:PiOperation)-[:IN_SESSION]->(:PiSession)  // implicit through session_id_hash
+(:PiSupport)-[:SUPPORTS]->(:PiFact)     // existing
+```
+
+Prompt/response nodes never store transcript text. At promotion, their
+`fact_ids` / `fact_texts` / `search_text` are filled from PG-committed facts
+whose support `source_ordinal` equals the event ordinal, subject to
+`PiSupport.active=true`, `disputed=false`, and fact currentness
+`current|conflict`. Work nodes store the already-redacted tool summary only.
+
+## Query / recall contract
+
+Adapter: `PiNeo4jGraphMemoryAdapter`.
+
+- `search_context(entity_types=["PiFact"])` → facts only.
+- `search_context(entity_types=["PiTimelineEvent"])` → timeline only.
+- no filter → both lanes.
+- Fact supports are still batch-verified against PG; a PG failure returns
+  `status=error` with no episodes.
+- `get_episodes_by_ids` accepts `pi_event:<event_id>` ids.
+
+Runtime wiring (`llm_brain_core/runtime_graph.py`):
+
+- `LLM_BRAIN_PI_GRAPH_ENABLED=true` builds the adapter.
+- Requires Neo4j (`LLM_BRAIN_NEO4J_URI`, `LLM_BRAIN_NEO4J_USER`,
+  `LLM_BRAIN_NEO4J_PASSWORD`, optional `LLM_BRAIN_NEO4J_DATABASE`) and PG
+  (`NEURON_LBRAIN_PGVECTOR_DSN` or `LLM_BRAIN_PGVECTOR_DSN`).
+- Missing config: best effort → `UnavailableGraphMemoryAdapter` with
+  `pi_graph_backend_unavailable`; required → static `RuntimeError`.
+- Upserts return `failed`; this graph is derived/read-only.
+
+`brain.query` response adds `session_graph_events` beside the existing
+`session_graph` facts. `brain.resolve` / memory resolve surfaces both through
+`GraphFirstResolver` derived cards.
+
+Timeline card contract:
+
+```json
+{
+  "memory_id": "pi_event:sha256:...",
+  "card_type": "session_event",
+  "title": "test shell",
+  "summary": "3 failed",
+  "currentness": "current",
+  "content_hash": "sha256:...",
+  "source": "session_graph",
+  "authority_source": "derived_session_graph",
+  "valid_from": "2026-01-01T00:00:00Z",
+  "valid_to": "",
+  "lifecycle_status": "derived",
+  "project": "neurons",
+  "session_id_hash": "sha256:...",
+  "provider": "codex",
+  "role": "work",
+  "action_kind": "test",
+  "typed_payload": {
+    "event_id": "sha256:...",
+    "project": "neurons",
+    "session_id_hash": "sha256:...",
+    "provider": "codex",
+    "role": "work",
+    "action_kind": "test",
+    "ordinal": 1,
+    "observed_at": "2026-01-01T00:05:00Z",
+    "timestamp_quality": "exact_turn_ts",
+    "content_hash": "sha256:...",
+    "work_kind": "test",
+    "tool_name": "shell",
+    "outcome": "failed",
+    "command_summary": "pytest -q",
+    "fact_ids": ["sha256:..."],
+    "fact_texts": ["Tests failed after the edit"]
+  }
+}
+```
+
+`action_kind` is `work_kind` for work events and falls back to `role` for
+prompt/response events. PiFact cards additionally expose `project`,
+`session_id_hash`, `provider`, and `source_hash`.
+
+## CLI
+
+```bash
+neuron-knowledge couchdb-graph-project \
+  --ledger /path/ledger \
+  --pi-couchdb \
+  --pi-limit 100 \
+  --pi-cursor "<previous scheduler.next_cursor>" \
+  --pi-excluded-hashes /path/permanent-exclusions.txt \
+  --couchdb-url "$COUCHDB_URL" --couchdb-db transcript_source
+```
+
+No `--pi-couchdb` → the legacy JSONL / delivery-state-DB Pi lane is unchanged.
+The CouchDB report carries `selection`, `scheduler.next_cursor`, and
+`pi.timeline` counts/gaps.
+
+## Non-goals / known limits
+
+- No legacy Episodic graph restore.
+- No production write, live import, or merge in this branch.
+- A chunk whose role structure was lost at ingest is excluded, not guessed.
+- Timeline `NEXT` is omitted across prompt→work because tool evidence has no
+  reliable turn ordinal; `HAS_EVENT` and ordered `ordinal` remain authoritative.
+- Event fact attachment relies on commit-time promotion (PG commit precedes
+  Neo4j promotion) and excludes inactive/disputed supports; it does not make a
+  second PG round trip per event.

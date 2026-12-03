@@ -1,0 +1,637 @@
+"""CouchDB transcript source -> canonical Pi snapshots.
+
+The Pi lane historically consumed ``piSourceStream`` wires from the transient
+RAG-ingress delivery database or a JSONL file.  This module makes the durable
+CouchDB transcript source the feeder's source of truth:
+
+* only sessions with a resolvable active source revision and at least one
+  conversation chunk are eligible;
+* chunks must preserve the canonical ``role:`` turn structure emitted by
+  :mod:`agent_knowledge.session_memory.transcript_chunking`; a body without
+  that structure is excluded with a fixed public-safe reason instead of being
+  guessed;
+* output is the same ``pi_source_snapshot`` mapping accepted by
+  :func:`agent_knowledge.llm_brain_core.pi_compact.correction_cli.load_source_snapshot`,
+  so the existing slicer/extractor/commit gate is reused unchanged.
+
+No source text, quote, path, or credential is included in a result, an
+exception, or a reason code.  Raw text stays in ``redacted_text`` fields that
+are ``repr=False`` on the canonical wire types.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from ...couchdb_source.document_model import (
+    SourceDocType,
+    sha256_hash,
+)
+from ...session_memory.transcript_model import REDACTION_VERSION
+from ...couchdb_source.source_revision import (
+    SourceRevisionResolutionError,
+    resolve_active_source_revision,
+)
+from .slicer import PI_SOURCE_PREFIX_SEED
+from .models import SourceStreamAttestation
+
+COUCHDB_FEED_SCHEMA_VERSION = "pi_couchdb_feed.v1"
+PI_SOURCE_SNAPSHOT_KIND = "pi_source_snapshot"
+
+# Stable exclusion reasons.  These are the only values a report may carry.
+EXCLUSION_HASH_INVALID = "session_hash_invalid"
+EXCLUSION_PROJECT_MISSING = "project_missing"
+EXCLUSION_PROVIDER_MISSING = "provider_missing"
+EXCLUSION_SOURCE_UNRESOLVED = "source_unresolved"
+EXCLUSION_SOURCE_REVISION_MISSING = "source_revision_missing"
+EXCLUSION_SOURCE_LOCATOR_MISSING = "source_locator_missing"
+EXCLUSION_NO_CHUNKS = "conversation_chunks_missing"
+EXCLUSION_ROLE_STRUCTURE_MISSING = "role_structure_missing"
+EXCLUSION_EXPLICIT = "explicitly_excluded"
+EXCLUSION_STATUS = "source_status_excluded"
+EXCLUSION_LIMIT = "selection_limit_reached"
+
+_EXCLUDED_SOURCE_STATUSES = frozenset(
+    {"abandoned", "failed", "quarantined", "rejected", "retired", "revoked"}
+)
+
+_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_ROLE_RE = re.compile(r"(?P<role>user|assistant): (?P<text>.*)\Z", re.DOTALL)
+_ROLE_LINE_RE = re.compile(r"(?m)^(?P<role>user|assistant): ")
+_TURN_HEADER_RE = re.compile(r"(?m)^turn_start_index: (?P<index>\d+)$")
+_PART_INDEX_RE = re.compile(r"(?m)^turn_part_index: (?P<index>\d+)$")
+_PART_COUNT_RE = re.compile(r"(?m)^turn_part_count: (?P<count>\d+)$")
+_SESSION_LINE_RE = re.compile(r"(?m)^session_id_hash: (?P<hash>sha256:[0-9a-f]{64})$")
+
+
+class CouchFeedError(ValueError):
+    """Fail-closed feed contract violation with a public-safe reason."""
+
+    def __init__(self, reason_code: str) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+
+
+def _is_hash(value: Any) -> bool:
+    return isinstance(value, str) and _HASH_RE.fullmatch(value) is not None
+
+
+def _is_revision_copy(document: Mapping[str, Any]) -> bool:
+    """Revision snapshots are immutable copies, never selection origins."""
+
+    return bool(
+        document.get("source_snapshot_schema_version")
+        or document.get("source_snapshot_origin_id")
+    )
+
+
+@dataclass(frozen=True)
+class ParsedTurn:
+    """One reconstructed turn; text is never rendered in repr/log output."""
+
+    ordinal: int
+    role: str
+    redacted_text: str = field(repr=False)
+    observed_at: str | None
+    timestamp_quality: str
+    part_index: int
+    part_count: int
+    chunk_id: str
+    chunk_body_hash: str
+
+
+@dataclass(frozen=True)
+class CouchSessionCandidate:
+    project: str
+    provider: str
+    session_id_hash: str
+    source_hash: str
+    source_locator_hash: str
+    session_doc_id: str
+    observed_at_start: str
+    observed_at_end: str
+    turns: tuple[ParsedTurn, ...]
+    tool_evidence_bundles: tuple[Mapping[str, Any], ...] = ()
+
+    @property
+    def ordinal_start(self) -> int:
+        return self.turns[0].ordinal
+
+    @property
+    def ordinal_end(self) -> int:
+        return self.turns[-1].ordinal
+
+
+@dataclass(frozen=True)
+class FeedExclusion:
+    session_id_hash: str
+    project: str
+    reason_code: str
+
+
+@dataclass(frozen=True)
+class FeedCursor:
+    """Stable resume position in ``(project, session_id_hash)`` order."""
+
+    project: str = ""
+    session_id_hash: str = ""
+
+    def token(self) -> str:
+        if not self.session_id_hash:
+            return ""
+        raw = json.dumps(
+            [self.project, self.session_id_hash],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii")
+
+    @classmethod
+    def from_token(cls, token: str) -> "FeedCursor":
+        text = str(token or "").strip()
+        if not text:
+            return cls()
+        if len(text) > 512:
+            raise CouchFeedError("pi_cursor_invalid")
+        try:
+            raw = base64.urlsafe_b64decode(text.encode("ascii"))
+            value = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise CouchFeedError("pi_cursor_invalid") from exc
+        if (
+            not isinstance(value, list)
+            or len(value) != 2
+            or not all(isinstance(item, str) for item in value)
+        ):
+            raise CouchFeedError("pi_cursor_invalid")
+        project, session_id_hash = value
+        if session_id_hash and not _is_hash(session_id_hash):
+            raise CouchFeedError("pi_cursor_invalid")
+        return cls(project=project, session_id_hash=session_id_hash)
+
+
+@dataclass(frozen=True)
+class FeedSelection:
+    candidates: tuple[CouchSessionCandidate, ...]
+    exclusions: tuple[FeedExclusion, ...]
+    next_cursor: FeedCursor
+    truncated: bool
+    scanned_sessions: int
+
+
+def _parse_chunk(
+    document: Mapping[str, Any],
+) -> tuple[ParsedTurn, ...]:
+    """Parse one canonical conversation chunk; raise on any ambiguity."""
+
+    body = document.get("body")
+    if not isinstance(body, str) or not body:
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    expected = str(document.get("session_id_hash") or "")
+    session_match = _SESSION_LINE_RE.search(body)
+    if session_match is None or session_match.group("hash") != expected:
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    turn_match = _TURN_HEADER_RE.search(body, session_match.end())
+    if turn_match is None:
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    start_ordinal = int(turn_match.group("index"))
+    part_match = _PART_INDEX_RE.search(body, session_match.end())
+    count_match = _PART_COUNT_RE.search(body, session_match.end())
+    part_index = int(part_match.group("index")) if part_match else 1
+    part_count = int(count_match.group("count")) if count_match else 1
+    if part_index < 1 or part_count < part_index:
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+
+    remainder = body[turn_match.end() :]
+    if not remainder.startswith("\n\n"):
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    remainder = remainder[2:]
+    role_match = _ROLE_RE.match(remainder)
+    if role_match is None:
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    role = role_match.group("role")
+    text = role_match.group("text")
+
+    # A non-split chunk may carry several turns.  Split only on a line that
+    # starts with a canonical role marker, so markdown blank lines inside one
+    # turn do not destroy the structure.
+    if part_count == 1:
+        matches = list(_ROLE_LINE_RE.finditer(remainder))
+        if not matches or matches[0].start() != 0:
+            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        parsed: list[ParsedTurn] = []
+        for offset, match in enumerate(matches):
+            text_end = (
+                matches[offset + 1].start() - 2
+                if offset + 1 < len(matches)
+                else len(remainder)
+            )
+            if text_end < match.end():
+                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            if offset + 1 < len(matches) and remainder[text_end : matches[offset + 1].start()] != "\n\n":
+                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            parsed.append(
+                _turn(
+                    document,
+                    ordinal=start_ordinal + offset,
+                    role=match.group("role"),
+                    text=remainder[match.end() : text_end],
+                    part_index=1,
+                    part_count=1,
+                )
+            )
+        return tuple(parsed)
+
+    # Split turns always contain exactly one role block; the remaining text is
+    # the verbatim (already redacted) slice of that turn.
+    return (
+        _turn(
+            document,
+            ordinal=start_ordinal,
+            role=role,
+            text=text,
+            part_index=part_index,
+            part_count=part_count,
+        ),
+    )
+
+
+def _turn(
+    document: Mapping[str, Any],
+    *,
+    ordinal: int,
+    role: str,
+    text: str,
+    part_index: int,
+    part_count: int,
+) -> ParsedTurn:
+    if not text:
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    observed_at, quality = _chunk_time(document, part_count=part_count)
+    body_hash = str(document.get("content_hash") or "")
+    if not _is_hash(body_hash):
+        body_hash = sha256_hash(str(document.get("body") or ""))
+    return ParsedTurn(
+        ordinal=ordinal,
+        role=role,
+        redacted_text=text,
+        observed_at=observed_at,
+        timestamp_quality=quality,
+        part_index=part_index,
+        part_count=part_count,
+        chunk_id=str(document.get("chunk_id") or ""),
+        chunk_body_hash=body_hash,
+    )
+
+
+def _chunk_time(
+    document: Mapping[str, Any], *, part_count: int
+) -> tuple[str | None, str]:
+    """Use a chunk timestamp only when it provably belongs to one turn.
+
+    Multi-turn chunks carry a start/end interval, not per-turn times.  Guessing
+    would let source order decide currency, so those turns stay ``missing``.
+    """
+
+    if part_count > 1:
+        return None, "missing"
+    if int(document.get("turn_start_index") or 0) != int(
+        document.get("turn_end_index") or 0
+    ):
+        return None, "missing"
+    value = str(document.get("observed_at_start") or "")
+    if not value:
+        return None, "missing"
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None, "missing"
+    if parsed.tzinfo is None:
+        return None, "missing"
+    return value, "exact_turn_ts"
+
+
+def _merge_split_turns(turns: Iterable[ParsedTurn]) -> tuple[ParsedTurn, ...]:
+    """Concatenate split-turn parts and reject incomplete part sets."""
+
+    by_ordinal: dict[int, list[ParsedTurn]] = {}
+    for turn in turns:
+        by_ordinal.setdefault(turn.ordinal, []).append(turn)
+    merged: list[ParsedTurn] = []
+    for ordinal in sorted(by_ordinal):
+        parts = sorted(by_ordinal[ordinal], key=lambda item: item.part_index)
+        expected = list(range(1, len(parts) + 1))
+        if [part.part_index for part in parts] != expected:
+            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        first = parts[0]
+        merged.append(
+            ParsedTurn(
+                ordinal=ordinal,
+                role=first.role,
+                redacted_text="".join(part.redacted_text for part in parts),
+                observed_at=first.observed_at,
+                timestamp_quality=first.timestamp_quality,
+                part_index=1,
+                part_count=1,
+                chunk_id=first.chunk_id,
+                chunk_body_hash=sha256_hash(
+                    "\n".join(part.chunk_body_hash for part in parts)
+                ),
+            )
+        )
+    return tuple(merged)
+
+
+def _parse_tool_evidence_bundles(
+    bundles: Iterable[Mapping[str, Any]],
+) -> tuple[Mapping[str, Any], ...]:
+    """Keep public bundle documents; body parsing happens in the timeline lane."""
+
+    return tuple(dict(bundle) for bundle in bundles)
+
+
+def iter_eligible_session_candidates(
+    store: Any,
+    *,
+    project: str = "",
+    provider: str = "",
+    limit: int = 100,
+    cursor: str | FeedCursor = "",
+    excluded_session_hashes: Iterable[str] = (),
+) -> FeedSelection:
+    """Select CouchDB sessions in deterministic ``(project, hash)`` order."""
+
+    scope_project = str(project or "")
+    scope_provider = str(provider or "")
+    remaining = max(0, int(limit))
+    position = cursor if isinstance(cursor, FeedCursor) else FeedCursor.from_token(cursor)
+    excluded = {
+        str(value)
+        for value in excluded_session_hashes
+        if _is_hash(str(value))
+    }
+    candidates: list[CouchSessionCandidate] = []
+    exclusions: list[FeedExclusion] = []
+    scanned = 0
+    truncated = False
+    last = position
+    for document in store.iter_by_type(SourceDocType.TRANSCRIPT_SESSION):
+        if not isinstance(document, Mapping):
+            continue
+        if _is_revision_copy(document):
+            continue
+        scanned += 1
+        session_hash = str(document.get("session_id_hash") or "")
+        session_project = str(document.get("project") or "")
+        session_provider = str(document.get("provider") or "")
+        if scope_project and session_project != scope_project:
+            continue
+        if scope_provider and session_provider != scope_provider:
+            continue
+        if _is_hash(session_hash):
+            if (session_project, session_hash) <= (last.project, last.session_id_hash):
+                continue
+
+        def exclude(reason: str) -> None:
+            if len(exclusions) < 1000:
+                exclusions.append(
+                    FeedExclusion(
+                        session_id_hash=session_hash,
+                        project=session_project,
+                        reason_code=reason,
+                    )
+                )
+
+        if not _is_hash(session_hash):
+            exclude(EXCLUSION_HASH_INVALID)
+            continue
+        if not session_project:
+            exclude(EXCLUSION_PROJECT_MISSING)
+            continue
+        if not session_provider:
+            exclude(EXCLUSION_PROVIDER_MISSING)
+            continue
+        if session_hash in excluded:
+            exclude(EXCLUSION_EXPLICIT)
+            continue
+        if str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES:
+            exclude(EXCLUSION_STATUS)
+            continue
+
+        try:
+            resolved = resolve_active_source_revision(
+                session_id_hash=session_hash, store=store
+            )
+        except (SourceRevisionResolutionError, ValueError, KeyError, TypeError):
+            exclude(EXCLUSION_SOURCE_UNRESOLVED)
+            continue
+
+        source_hash = str(getattr(resolved, "source_hash", "") or "")
+        source_locator_hash = str(document.get("source_locator_hash") or "")
+        if not source_hash:
+            source_hash = str(document.get("content_hash") or "")
+        if not source_hash:
+            exclude(EXCLUSION_SOURCE_REVISION_MISSING)
+            continue
+        if not _is_hash(source_locator_hash):
+            exclude(EXCLUSION_SOURCE_LOCATOR_MISSING)
+            continue
+
+        parsed: list[ParsedTurn] = []
+        parse_failed = False
+        for chunk in getattr(resolved, "conversation_chunks", ()):
+            try:
+                parsed.extend(_parse_chunk(chunk))
+            except CouchFeedError:
+                parse_failed = True
+                break
+        if parse_failed:
+            exclude(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            continue
+        if not parsed:
+            exclude(EXCLUSION_NO_CHUNKS)
+            continue
+        try:
+            turns = _merge_split_turns(parsed)
+        except CouchFeedError:
+            exclude(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            continue
+        if not turns:
+            exclude(EXCLUSION_NO_CHUNKS)
+            continue
+
+        session_doc_id = str(document.get("_id") or "")
+        session_meta = (
+            resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
+        )
+        observed_start = str(
+            session_meta.get("observed_at_start")
+            or document.get("observed_at_start")
+            or ""
+        )
+        observed_end = str(
+            session_meta.get("observed_at_end")
+            or document.get("observed_at_end")
+            or ""
+        )
+        candidate = CouchSessionCandidate(
+            project=session_project,
+            provider=session_provider,
+            session_id_hash=session_hash,
+            source_hash=source_hash,
+            source_locator_hash=source_locator_hash,
+            session_doc_id=session_doc_id,
+            observed_at_start=observed_start,
+            observed_at_end=observed_end,
+            turns=turns,
+            tool_evidence_bundles=_parse_tool_evidence_bundles(
+                getattr(resolved, "tool_evidence_bundles", ())
+            ),
+        )
+        candidates.append(candidate)
+        last = FeedCursor(project=session_project, session_id_hash=session_hash)
+        if remaining and len(candidates) >= remaining:
+            truncated = True
+            break
+
+    return FeedSelection(
+        candidates=tuple(candidates),
+        exclusions=tuple(exclusions),
+        next_cursor=last,
+        truncated=truncated,
+        scanned_sessions=scanned,
+    )
+
+
+def build_source_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]:
+    """Render the canonical Pi snapshot mapping for one candidate."""
+
+    if not candidate.turns:
+        raise CouchFeedError(EXCLUSION_NO_CHUNKS)
+    records: list[dict[str, Any]] = []
+    spans: list[dict[str, int]] = []
+    digest = PI_SOURCE_PREFIX_SEED
+    byte_offset = 0
+    for index, turn in enumerate(candidate.turns):
+        text = turn.redacted_text
+        raw_hash = turn.chunk_body_hash
+        digest = sha256_hash(f"{digest}\n{turn.ordinal}\nturn\n{raw_hash}")
+        encoded_len = len(text.encode("utf-8"))
+        start = byte_offset
+        end = byte_offset + encoded_len
+        records.append(
+            {
+                "source_ordinal": turn.ordinal,
+                "position": {
+                    "position_kind": "jsonl_bytes",
+                    "raw_byte_start": start,
+                    "raw_byte_end": end,
+                    "sqlite_row_key": None,
+                },
+                "kind": "turn",
+                "role": turn.role,
+                "observed_at": turn.observed_at,
+                "timestamp_quality": turn.timestamp_quality,
+                "redacted_text": text,
+                "summary_context": None,
+                "raw_record_sha256": raw_hash,
+                "redacted_record_sha256": sha256_hash(text),
+                "prefix_digest_after": digest,
+                "event_id_hash": sha256_hash(
+                    f"couchdb-turn:{candidate.session_id_hash}:{turn.ordinal}:{turn.role}"
+                ),
+                "parent_id_hash": None,
+            }
+        )
+        spans.append(
+            {
+                "source_ordinal": turn.ordinal,
+                "redacted_utf8_start": start,
+                "redacted_utf8_end": end,
+            }
+        )
+        byte_offset = end + 1
+        if index and turn.ordinal <= candidate.turns[index - 1].ordinal:
+            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+
+    emitted = len(records)
+    scanned_start = candidate.turns[0].ordinal
+    scanned_end = candidate.turns[-1].ordinal + 1
+    scanned = scanned_end - scanned_start
+    filtered = max(0, scanned - emitted)
+    attestation = SourceStreamAttestation(
+        provider=candidate.provider,
+        session_id_hash=candidate.session_id_hash,
+        source_locator_hash=candidate.source_locator_hash,
+        source_revision=candidate.source_hash,
+        scanned_ordinal_start=scanned_start,
+        scanned_ordinal_end=scanned_end,
+        total_raw_records=scanned,
+        emitted_turn_records=emitted,
+        emitted_compaction_records=0,
+        intentionally_filtered_records=filtered,
+        corrupt_or_unknown_records=0,
+        stream_complete=True,
+        compaction_events_preserved=True,
+        redaction_untruncated=True,
+        prefix_digest=digest,
+        redaction_version=REDACTION_VERSION,
+    )
+    return {
+        "kind": PI_SOURCE_SNAPSHOT_KIND,
+        "schema_version": "pi_source_snapshot.v1",
+        "project": candidate.project,
+        "attestation": _attestation_payload(attestation),
+        "records": records,
+        "spans": spans,
+        "source_lane": "couchdb",
+        "source_doc_ref": sha256_hash(candidate.session_doc_id or candidate.session_id_hash),
+    }
+
+
+def _attestation_payload(attestation: SourceStreamAttestation) -> dict[str, Any]:
+    return {
+        "provider": attestation.provider,
+        "session_id_hash": attestation.session_id_hash,
+        "source_locator_hash": attestation.source_locator_hash,
+        "source_revision": attestation.source_revision,
+        "scanned_ordinal_start": attestation.scanned_ordinal_start,
+        "scanned_ordinal_end": attestation.scanned_ordinal_end,
+        "total_raw_records": attestation.total_raw_records,
+        "emitted_turn_records": attestation.emitted_turn_records,
+        "emitted_compaction_records": attestation.emitted_compaction_records,
+        "intentionally_filtered_records": attestation.intentionally_filtered_records,
+        "corrupt_or_unknown_records": attestation.corrupt_or_unknown_records,
+        "stream_complete": attestation.stream_complete,
+        "compaction_events_preserved": attestation.compaction_events_preserved,
+        "redaction_untruncated": attestation.redaction_untruncated,
+        "prefix_digest": attestation.prefix_digest,
+        "redaction_version": attestation.redaction_version,
+    }
+
+
+def load_candidate_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]:
+    """Compatibility alias kept small for the orchestrator/tests."""
+
+    return build_source_snapshot(candidate)
+
+
+__all__ = [
+    "COUCHDB_FEED_SCHEMA_VERSION",
+    "CouchFeedError",
+    "CouchSessionCandidate",
+    "FeedCursor",
+    "FeedExclusion",
+    "FeedSelection",
+    "ParsedTurn",
+    "build_source_snapshot",
+    "iter_eligible_session_candidates",
+    "load_candidate_snapshot",
+]

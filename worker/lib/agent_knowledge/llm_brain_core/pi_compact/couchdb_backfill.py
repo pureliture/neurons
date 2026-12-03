@@ -1,0 +1,233 @@
+"""CouchDB-backed Pi backfill orchestration.
+
+This lane is deliberately thin: the CouchDB feeder builds the canonical
+snapshot, the existing window pipeline owns leasing/extraction/commit, and the
+timeline projector adds prompt/work/response provenance only after every window
+for the session committed.  A timeline failure never rolls back committed
+facts; it marks the session ``partial`` so the missing provenance stays visible.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from .couchdb_feed import (
+    COUCHDB_FEED_SCHEMA_VERSION,
+    CouchSessionCandidate,
+    FeedSelection,
+    build_source_snapshot,
+    iter_eligible_session_candidates,
+)
+from .correction_cli import (
+    DEFAULT_BUDGET_BYTES,
+    DEFAULT_EXTRACTOR_VERSION,
+    DEFAULT_OWNER,
+    DEFAULT_PROMPT_VERSION,
+    DEFAULT_TTL_SECONDS,
+    PI_PIPELINE_SCHEMA_VERSION,
+    run_pi_window_pipeline,
+)
+from .report import aggregate_pi_run_report
+from .timeline import SessionTimeline, build_session_timeline
+
+PI_COUCHDB_BACKFILL_SCHEMA_VERSION = "neuron_pi_couchdb_backfill.v1"
+_HEALTHY = frozenset({"ok", "already_running"})
+
+
+def _safe_session_ref(session_id_hash: str) -> str:
+    return session_id_hash[:15] + "…" if len(session_id_hash) > 16 else session_id_hash
+
+
+def _pipeline_report(
+    *,
+    candidate: CouchSessionCandidate,
+    snapshot: Mapping[str, Any],
+    pg: Any,
+    store: Any,
+    client: Any,
+    owner: str,
+    budget_bytes: int,
+    ttl_seconds: int,
+    extractor_version: str,
+    prompt_version: str,
+) -> dict[str, Any]:
+    try:
+        report = run_pi_window_pipeline(
+            pg=pg,
+            store=store,
+            client=client,
+            snapshot=snapshot,
+            project=candidate.project,
+            owner=owner,
+            budget_bytes=budget_bytes,
+            ttl_seconds=ttl_seconds,
+            extractor_version=extractor_version,
+            prompt_version=prompt_version,
+        )
+    except Exception:
+        return {
+            "status": "failed",
+            "reason_code": "pi_pipeline_error",
+            "counts": {},
+            "gaps": [],
+        }
+    rendered = dict(report)
+    rendered["project"] = candidate.project
+    rendered["session_ref"] = _safe_session_ref(candidate.session_id_hash)
+    rendered["provider"] = candidate.provider
+    return rendered
+
+
+def _project_timeline(
+    *,
+    candidate: CouchSessionCandidate,
+    snapshot: Mapping[str, Any],
+    store: Any,
+) -> tuple[str, SessionTimeline | None, str]:
+    if not hasattr(store, "stage_session_timeline"):
+        return "skipped", None, "pi_timeline_store_unavailable"
+    try:
+        if store.session_timeline_is_current(
+            candidate.project, candidate.session_id_hash, candidate.source_hash
+        ):
+            return "duplicate", None, ""
+        timeline = build_session_timeline(candidate, snapshot)
+        store.stage_session_timeline(timeline)
+        store.promote_session_timeline(
+            candidate.project, candidate.session_id_hash
+        )
+        return "ok", timeline, ""
+    except Exception:
+        return "failed", None, "pi_timeline_projection_failed"
+
+
+def run_couchdb_pi_backfill(
+    *,
+    source_store: Any,
+    pg: Any,
+    store: Any,
+    client: Any,
+    project: str = "",
+    provider: str = "",
+    limit: int = 100,
+    cursor: str = "",
+    excluded_session_hashes: Sequence[str] = (),
+    owner: str = DEFAULT_OWNER,
+    budget_bytes: int = DEFAULT_BUDGET_BYTES,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    extractor_version: str = DEFAULT_EXTRACTOR_VERSION,
+    prompt_version: str = DEFAULT_PROMPT_VERSION,
+) -> dict[str, Any]:
+    """Run Pi extraction plus timeline projection for eligible CouchDB sessions."""
+
+    selection: FeedSelection = iter_eligible_session_candidates(
+        source_store,
+        project=project,
+        provider=provider,
+        limit=limit,
+        cursor=cursor,
+        excluded_session_hashes=excluded_session_hashes,
+    )
+    sessions: list[dict[str, Any]] = []
+    timeline_gaps: list[str] = []
+    timeline_events = 0
+    for candidate in selection.candidates:
+        if hasattr(store, "session_timeline_is_current"):
+            try:
+                if store.session_timeline_is_current(
+                    candidate.project,
+                    candidate.session_id_hash,
+                    candidate.source_hash,
+                ):
+                    sessions.append(
+                        {
+                            "status": "ok",
+                            "project": candidate.project,
+                            "session_ref": _safe_session_ref(candidate.session_id_hash),
+                            "provider": candidate.provider,
+                            "timeline_status": "duplicate",
+                            "counts": {},
+                            "gaps": (),
+                        }
+                    )
+                    continue
+            except Exception:
+                pass
+        snapshot = build_source_snapshot(candidate)
+        report = _pipeline_report(
+            candidate=candidate,
+            snapshot=snapshot,
+            pg=pg,
+            store=store,
+            client=client,
+            owner=owner,
+            budget_bytes=budget_bytes,
+            ttl_seconds=ttl_seconds,
+            extractor_version=extractor_version,
+            prompt_version=prompt_version,
+        )
+        if str(report.get("status") or "") in _HEALTHY:
+            status, timeline, reason = _project_timeline(
+                candidate=candidate, snapshot=snapshot, store=store
+            )
+            report["timeline_status"] = status
+            if timeline is not None:
+                timeline_events += len(timeline.events)
+                timeline_gaps.extend(timeline.gaps)
+            if status == "failed":
+                report["status"] = "partial"
+                report["reason_code"] = reason
+                timeline_gaps.append(reason)
+        sessions.append(report)
+
+    aggregate = aggregate_pi_run_report(sessions)
+    exclusions = Counter(item.reason_code for item in selection.exclusions)
+    result = aggregate.to_dict(
+        schema_version=PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
+        projection_schema_version=PI_PIPELINE_SCHEMA_VERSION,
+        pi_schema_version=COUCHDB_FEED_SCHEMA_VERSION,
+        run_ref="",
+        project=str(project or ""),
+        project_ref="",
+        provider=str(provider or ""),
+        source_lane="couchdb",
+        runtime_lock_enabled=False,
+        elapsed_ms=0,
+    )
+    result["selection"] = {
+        "scanned_sessions": selection.scanned_sessions,
+        "eligible_sessions": len(selection.candidates),
+        "excluded_sessions": len(selection.exclusions),
+        "exclusion_reasons": dict(sorted(exclusions.items())),
+        "unresolved_snapshots": aggregate.failures,
+        "truncated": selection.truncated,
+    }
+    result["scheduler"] = {
+        "persistent_cursor_enabled": bool(selection.next_cursor.session_id_hash),
+        "scope_ref": "",
+        "cursor_offset": 0,
+        "cursor_advance": len(selection.candidates),
+        "next_cursor": selection.next_cursor.token(),
+    }
+    result["pi"]["timeline"] = {
+        "events": timeline_events,
+        "gaps": sorted(set(timeline_gaps)),
+    }
+    result["pi"]["gaps"] = sorted(
+        set(result["pi"].get("gaps", ())) | set(timeline_gaps)
+    )
+    result["source"] = {
+        "lane": "couchdb",
+        "session_document": "transcript_session",
+        "chunk_document": "conversation_chunk",
+        "tool_evidence_document": "tool_evidence_bundle",
+    }
+    return result
+
+
+__all__ = [
+    "PI_COUCHDB_BACKFILL_SCHEMA_VERSION",
+    "run_couchdb_pi_backfill",
+]

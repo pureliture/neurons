@@ -65,8 +65,10 @@ from .session_memory.brain_query import (
 from .session_memory.brain_read_model import LegacyLedgerBrainReadModel, PgStewardBrainReadModel, build_semantic_recall
 from .llm_brain_core.graph_first_resolver import (
     SOURCE_SESSION_GRAPH,
+    is_session_graph_event,
     is_session_graph_fact,
     session_graph_fact_card,
+    session_graph_timeline_card,
 )
 
 
@@ -2186,9 +2188,12 @@ class KnowledgeSearchService:
             return [], "error" if status == "error" else "unavailable"
         cards: list[dict[str, Any]] = []
         for episode in getattr(result, "episodes", ()) or ():
-            if not is_session_graph_fact(episode):
+            if is_session_graph_fact(episode):
+                card = session_graph_fact_card(episode, as_of=as_of)
+            elif is_session_graph_event(episode):
+                card = session_graph_timeline_card(episode, as_of=as_of)
+            else:
                 continue
-            card = session_graph_fact_card(episode, as_of=as_of)
             if card is not None:
                 cards.append(card)
         return cards, "verified"
@@ -2206,8 +2211,31 @@ class KnowledgeSearchService:
             brain_id=brain_id, query=query, limit=limit, as_of=as_of
         )
         facts: list[dict[str, Any]] = []
+        events: list[dict[str, Any]] = []
         for card in cards:
             typed = card.get("typed_payload") or {}
+            if card.get("card_type") == "session_event":
+                events.append(
+                    {
+                        "source": SOURCE_SESSION_GRAPH,
+                        "authority_source": card.get("authority_source"),
+                        "memory_id": card.get("memory_id"),
+                        "event_id": typed.get("event_id"),
+                        "session_id_hash": typed.get("session_id_hash"),
+                        "provider": typed.get("provider"),
+                        "role": typed.get("role"),
+                        "ordinal": typed.get("ordinal"),
+                        "observed_at": typed.get("observed_at"),
+                        "timestamp_quality": typed.get("timestamp_quality"),
+                        "work_kind": typed.get("work_kind"),
+                        "tool_name": typed.get("tool_name"),
+                        "outcome": typed.get("outcome"),
+                        "summary": card.get("summary"),
+                        "fact_ids": typed.get("fact_ids"),
+                        "fact_texts": typed.get("fact_texts"),
+                    }
+                )
+                continue
             facts.append(
                 {
                     "source": SOURCE_SESSION_GRAPH,
@@ -2230,8 +2258,10 @@ class KnowledgeSearchService:
                 }
             )
         ensure_public_safe(facts, "brain.query session_graph")
+        ensure_public_safe(events, "brain.query session_graph_events")
         response = dict(result)
         response["session_graph"] = facts
+        response["session_graph_events"] = events
         audit = dict(response.get("audit") or {})
         audit["session_graph_status"] = status
         response["audit"] = audit
