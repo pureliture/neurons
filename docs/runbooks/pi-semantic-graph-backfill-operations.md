@@ -39,9 +39,16 @@
 | PiFact `role`/`action_kind`/`call_ref`/`outcome` | 의도적 미보유 (timeline 소유), `call_ref`는 timeline에도 없음 | 설계상 분리 |
 | `role_structure_missing` | 세션 제외 | 미커버 |
 | CI | run `47004129507` PASS (worker pytest 포함 전체 check) | 완료 |
-| graph-trigger replicas | 0 (사용자 제공) | 변경 금지 |
+| live CouchDB audit | 200 OK, 285,122 docs | 읽기 PASS |
+| PR #507 5-session probe | 5 eligible, snapshot 5/5, window 1 each, gaps 0 | 읽기 PASS |
+| selector determinism | 200 docs 중 90 order inversion | **FAIL** |
+| structure prefix 300 | eligible 16 / `role_structure_missing` 151 / `source_locator_missing` 133 | **FAIL** |
+| PG promotion | 480 committed, 0 promoted | 미완료 |
+| Neo4j timeline schema | `PiSession` 0 / `PiEvent` 0 | 미완료 |
+| pi-runtime lane | `delivery_state_db`, eligible 0, `DatabaseError` | **FAIL** |
+| graph-trigger replicas | 0 (live 확인) | 변경 금지 |
 
-**운영 판정: 검증 PASS 전 NO-GO.** 구현 PR 존재, 288/152/74 tests, resolver 15/15, brain.query 14/15 CONDITIONAL은 운영 준비의 증거가 아니다. 남은 gate는 live CouchDB→Pi→PG/Neo4j, 20-session pilot, promotion, rollback이다.
+**운영 판정: 검증 PASS 전 NO-GO.** 구현 PR 존재, 288/152/74 tests, resolver 15/15, brain.query 14/15 CONDITIONAL은 운영 준비의 증거가 아니다. live read-only audit에서 CouchDB 접근과 5개 snapshot/window 읽기는 확인했지만, selector 결정성·구조 커버리지·실제 runtime lane·PG/Neo4j promotion은 아직 NO-GO다. 남은 gate는 live CouchDB→Pi→PG/Neo4j, 20-session pilot, promotion, rollback이다.
 
 ## 3. 대상 세션 선정과 제외
 
@@ -175,9 +182,9 @@
 
 ### Gate
 
-- **G0 — 구현/검증**: PR #507의 handoff `9da5c96`에서 288 focused tests, 최종 확인 head `5b35138`에서 PR Pi 152 + graph/runtime 74, resolver 15/15 PASS, brain.query 14/15 CONDITIONAL을 확인했다. CI run `47004129507`은 worker pytest를 포함해 전체 PASS이고 PR #507 mergeState는 CLEAN이다. 그래도 live CouchDB→Pi→PG/Neo4j 검증이 없으므로 G0는 **PARTIAL / NO-GO**다. live PASS 전에는 G1으로 넘어가지 않는다.
-- **G1 — 선택**: read-only dry-run-select, 긍정 allowlist, pending-only, run-id fingerprint, selector 수렴성을 동일 manifest에서 검증한다. 현재 구현에 이 네 가지가 없으므로 **BLOCKED**다. `--pi-limit`/`--pi-cursor`/`--pi-excluded-hashes`로 대체하지 않는다.
-- **G2 — 격리·복원**: G0 live PASS와 G1 PASS 후에만 시작한다. isolated Neo4j/PG 대상과 복원 rehearsal, log redaction, model quota/cost 확인을 통과한다.
+- **G0 — 구현/검증**: PR #507의 handoff `9da5c96`에서 288 focused tests, 최종 확인 head `5b35138`에서 PR Pi 152 + graph/runtime 74, resolver 15/15 PASS, brain.query 14/15 CONDITIONAL을 확인했다. CI run `47004129507`은 worker pytest를 포함해 전체 PASS이고 PR #507 mergeState는 CLEAN이다. live read-only audit에서 CouchDB 접근과 5개 snapshot/window 읽기는 확인했지만, 실제 runtime은 여전히 `delivery_state_db` lane에서 eligible 0·`DatabaseError`이고 PG/Neo4j promotion도 0이다. 따라서 G0는 **PARTIAL / NO-GO**다.
+- **G1 — 선택**: read-only dry-run-select, 긍정 allowlist, pending-only, run-id fingerprint, selector 수렴성, bounded scan을 동일 manifest에서 검증한다. 현재 구현에 통제가 없고, CouchDB `_find` 200건에서 90건의 order inversion이 확인돼 cursor 기반 선택이 유효 세션을 건너뛸 수 있다. **BLOCKED**다. `--pi-limit`/`--pi-cursor`/`--pi-excluded-hashes`로 대체하지 않는다.
+- **G2 — 격리·복원**: G0 live PASS와 G1 PASS 후에만 시작한다. PG는 빈 `neurons_test` DB가 후보이나 Pi schema 초기화 쓰기 승인이 필요하다. Neo4j는 `neo4j`/`system` 단일 DB만 있어 별도 instance/namespace 없이는 격리가 불가능하다. **BLOCKED**.
 - **G3 — 20-session pilot**: G2 PASS와 production write/live import에 대한 별도 명시 승인 후에만 실행하고, 첫 오류에서 멈춘다.
 - **G4 — project 확장**: G3 pilot의 live 결과, 커버리지·품질·오류·비용을 닫고 known limitation(session filter 지원 범위, PiFact non-acceptance와 `call_ref` 부재, `role_structure_missing`)의 해소/waiver를 확인한 뒤 다음 project/run을 별도 승인한다.
 - **G5 — read cutover**: 비-Episodic fallback, project read gate, rollback을 검증한 뒤 별도 승인한다.
@@ -201,15 +208,16 @@
 
 ## 10. 현재 남은 Blocker
 
-1. **live CouchDB→Pi→PG/Neo4j 미검증 (최우선 NO-GO).** PR #507의 최종 확인 head는 `5b35138`이고, resolver 15/15 PASS·brain.query 14/15 CONDITIONAL(`as_of` 1건 UNVERIFIED)·PR Pi 152 + graph/runtime 74 tests가 보고됐다. CI run `47004129507`은 worker pytest를 포함해 전체 PASS이고 mergeState는 CLEAN이다. 남은 blocker는 live end-to-end PASS, 20-session pilot, promotion, rollback 검증이다.
-2. **G1 통제 미구현.** 긍정 allowlist, Pi checkpoint 기준 `pending-only`, 안정 `run-id`, 순수 읽기 `dry-run-select`가 없다. `--pi-excluded-hashes`/`--pi-limit`/`--pi-cursor`는 대체가 아니다.
-3. **session filter 지원 범위 제한.** `brain.resolve`/GraphFirstResolver는 `session_id_hash`를 지원하지만 `brain.query` 등 다른 조회 경로는 별도 확인이 필요하다. 미지원 경로는 explicit unsupported로 반환해야 하며, 이 범위가 닫히기 전에는 full query acceptance를 PASS할 수 없다.
-4. **PiFact turn-envelope 미보유 + `call_ref` 부재.** PiFact는 `role`/`action_kind`/`call_ref`/`outcome`을 의도적으로 갖지 않고 timeline event lane이 소유한다. 다만 `call_ref`는 timeline card에도 아직 없다. PiFact 단독 결과를 prompt/work/response 구분이나 tool outcome PASS로 쓰지 않는다.
-5. **`role_structure_missing` 세션 제외.** canonical role 구조가 없는 세션은 처리에서 빠진다. 사유별 건수를 남기고 처리 완료/커버리지로 계산하지 않으며, pilot allowlist에서 무단 누락되면 중단한다.
-6. **pilot 격리/read gate 미검증.** Pi 승격 결과를 pilot 중 일반 조회에서 가릴 수 있는지 확인되지 않았다. 격리 또는 읽기 gate가 없으면 production pilot은 NO-GO다.
-7. **backup/restore 미검증.** PostgreSQL Pi checkpoint와 Neo4j 대상의 일관된 backup 및 격리 복원 시험이 아직 없다.
-8. **live Kubernetes 확인 불가.** 이 세션에는 kube context가 없어 replicas 0을 직접 검증하지 못했다. 이 runbook 작성 자체는 cluster 리소스를 변경하지 않았다.
-9. **LBrain MCP project memory 미호출.** 이 세션에서 MCP memory read를 수행하지 않았고, 저장소/PR/사용자 제공 상태를 근거로 설계했다.
+1. **Selection 결정성 (G1 hard blocker).** CouchDB `_find` 200건에서 `(project, session_id_hash)` order inversion **90건**을 확인했다. `iter_eligible_session_candidates`는 정렬을 요청하지 않는데 cursor 비교로 진행하므로, resume/선택에서 유효 세션을 건너뛸 수 있다. 5개 eligible을 찾는 데 857 docs·약 95초가 걸렸고, 이는 정상 비율(5.3%)보다 훨씬 높은 스캔이다.
+2. **구조 커버리지 (hard blocker).** 고정 prefix 300건에서 eligible **16 (5.3%)**, `role_structure_missing` **151 (50.3%)**, `source_locator_missing` **133 (44.3%)**였다. 5개 eligible snapshot은 모두 window 1개씩 생성됐지만, 이 prefix에서는 절반이 구조 문제로 빠진다.
+3. **실제 runtime이 새 lane이 아님.** `neurons-pi-runtime`은 여전히 `source_lane: delivery_state_db`로 실행되고 eligible 0·`DatabaseError`가 반복된다. 배포 command에 `--pi-couchdb`가 없고 image도 19h 전이다. `neurons-graph-trigger` replicas는 0으로 확인했다.
+4. **live promotion/schema 없음.** PG `neuron_ledger`는 `pi_window_operations` committed **480**, promoted **0**이고 대부분 `pi-pilot-project` 등 test project다. Neo4j는 `PiOperation` 489 PROMOTED, `PiFact` 6504, `PiSupport` 14687, `PiEntity` 1345지만 **`PiSession` 0, `PiEvent` 0**이다. 새 timeline schema는 live에 승격된 적이 없다.
+5. **Promotion 격리 불가 (G2 blocker).** PG는 빈 `neurons_test` DB가 있고 현재 user에 CREATE 권한이 있으나 Pi schema가 없어 초기화 쓰기 승인이 필요하다. Neo4j는 `neo4j`/`system` 단일 DB뿐이고 test namespace/instance가 없어 별도 격리 대상이 없다.
+6. **G1 통제 미구현.** 긍정 allowlist, Pi checkpoint 기준 `pending-only`, 안정 `run-id`, 순수 읽기 `dry-run-select`, bounded scan이 없다. `--pi-excluded-hashes`/`--pi-limit`/`--pi-cursor`는 대체가 아니다.
+7. **pilot 격리/read gate 미검증.** Pi 승격 결과를 pilot 중 일반 조회에서 가릴 수 있는지 확인되지 않았다. 격리 또는 읽기 gate가 없으면 production pilot은 NO-GO다.
+8. **backup/restore 미검증.** PostgreSQL Pi checkpoint와 Neo4j 대상의 일관된 backup 및 격리 복원 시험이 아직 없다.
+9. **query 계약 gap.** `brain.resolve`/GraphFirstResolver는 `session_id_hash`를 지원하지만 `brain.query` 등 다른 경로는 별도 확인이 필요하다. PiFact는 `role`/`action_kind`/`call_ref`/`outcome`을 의도적으로 갖지 않고 timeline이 소유하며, `call_ref`는 timeline에도 없다.
+10. **LBrain MCP project memory 미호출.** 이 세션에서 MCP memory read를 수행하지 않았고, 저장소/PR/사용자 제공 상태와 live read-only 증거를 근거로 설계했다.
 
 ## 11. 실행 증거 기록 양식
 
@@ -223,3 +231,89 @@
 - PG checkpoint 및 Neo4j operation 상태, 원천-graph coverage 및 evidence QA 결과
 - query lane(PiFact/PiTimelineEvent), session/provider/time filter 지원/unsupported 결과, timeline `role`/`action_kind`/`outcome` 및 `call_ref` 부재 확인
 - 시작/종료 시각, 중단 사유, rollback/cutover 상태와 다음 승인 gate
+
+## 12. Live read-only audit (2026-12-03)
+
+이 절은 PR #507 head `5b35138` 코드로 수행한 **읽기 전용** audit이다. CouchDB/PG/Neo4j에 쓰지 않았고 모델을 호출하지 않았다. secret 값은 출력하지 않았고, 아래 명령은 운영자 private 환경에서만 실행한다.
+
+### 12.1 접근 명령
+
+```bash
+export KUBECONFIG=<operator-kubeconfig>
+kubectl -n neurons port-forward svc/neurons-couchdb 15984:5984
+kubectl -n neurons port-forward svc/neurons-ledger-postgres 15433:5432
+kubectl -n neurons port-forward svc/neurons-neo4j 17688:7687
+
+set +x
+COUCH_DB=$(kubectl -n neurons get secret <runtime-secret> -o jsonpath='{.data.COUCHDB_DB}' | base64 --decode)
+COUCH_USER=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.COUCHDB_USER}' | base64 --decode)
+COUCH_PASS=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.COUCHDB_PASSWORD}' | base64 --decode)
+PG_USER=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.POSTGRES_USER}' | base64 --decode)
+PG_PASS=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 --decode)
+NEO_USER=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.LLM_BRAIN_NEO4J_USER}' | base64 --decode)
+NEO_PASS=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.LLM_BRAIN_NEO4J_PASSWORD}' | base64 --decode)
+curl -s -u "$COUCH_USER:$COUCH_PASS" "http://127.0.0.1:15984/$COUCH_DB" \
+  | jq '{doc_count,doc_del_count}'
+
+PGPASSWORD="$PG_PASS" psql -h 127.0.0.1 -p 15433 -U "$PG_USER" \
+  -d neuron_ledger -c '\dt pi_*'
+cypher-shell -a bolt://127.0.0.1:17688 -u "$NEO_USER" -p "$NEO_PASS" \
+  'SHOW DATABASES;'
+```
+
+`set -x`, `env`, `echo "$COUCH_PASS"`, secret YAML 출력은 금지한다. 포트가 이미 사용 중이면 다른 local port를 쓴다. audit 결과에는 원문, 전체 session hash, document id, URL, credential을 남기지 않는다.
+
+### 12.2 결과 요약
+
+| 항목 | 결과 | 판정 |
+| --- | --- | --- |
+| CouchDB 접근 | HTTP 200, `doc_count=285122` | 읽기 PASS |
+| 고정 prefix 300 | eligible 16 / `role_structure_missing` 151 / `source_locator_missing` 133 | **FAIL** |
+| 5 eligible 선택 | 857 docs, 약 95초, exclusion 62 role + 13 locator | **비효율/결정성 FAIL** |
+| CouchDB order 확인 | 200 docs 중 90 inversion | **FAIL** |
+| 5 eligible snapshot | 5/5 생성, turns 1~3, redacted bytes 127~6085 | 읽기 PASS |
+| 5 eligible window slice | 5/5 window 1개, gaps 0 | 읽기 PASS |
+| PG `neuron_ledger` | `pi_window_operations` committed 480, promoted 0 | 미완료 |
+| Neo4j | `PiOperation` 489, `PiFact` 6504, `PiSupport` 14687, `PiEntity` 1345, `PiSession` 0, `PiEvent` 0 | **timeline 미승격** |
+| `neurons-pi-runtime` | `delivery_state_db`, eligible 0, `DatabaseError` 반복 | **FAIL** |
+| `neurons-graph-trigger` | replicas 0 | 변경 금지 |
+
+5 eligible session은 모두 canonical snapshot과 1개 window를 만들었고 `stream_complete=true`, `redaction_untruncated=true`, `corrupt_or_unknown_records=0`이었다. 즉 **구조가 맞는 세션의 read path는 snapshot→window까지 동작**한다. 문제는 그 앞의 선택과 구조 정규화다.
+
+### 12.3 `role_structure_missing` 원인
+
+10개 세션(처음 5개 + missing 5개)의 chunk를 구조만 보고 분류한 결과다. 원문은 출력하지 않았다.
+
+| 세부 원인 | 관측 수 | 형식 | 재처리 |
+| --- | --- | --- | --- |
+| `split_header_metadata_before_blank` | 27 | Codex split chunk: `turn_start_index` 뒤에 `turn_part_index`/`turn_part_count`/`char_start`/`char_end`가 한 줄 간격으로 오고 그 뒤 blank/role이 온다. parser는 `turn_start_index` 직후 `\n\n`을 요구한다. | parser가 optional header line을 소비한 뒤 blank를 찾도록 수정. `_chunk_part_prefix` exact fixture 추가. |
+| `header_separator_mismatch_other` | 7 | Hermes full-document chunk: `---` YAML frontmatter, `session_id_hash`/`turn_start_index`/`turn_char_start`/`turn_char_end` 등 다른 header, 이후 다수 turn. | full-document layout을 별도 감지해 rechunk/re-import하거나 Hermes adapter를 추가. parser 완화만으로 role을 추측하지 않는다. |
+| `missing_role_marker_after_header` | 2 | Antigravity chunk: header blank 뒤에 `<session_metadata>` XML block이 먼저 오고 role text가 아니다. | leading metadata block을 건너뛰거나 rechunk. metadata를 role로 해석하지 않는다. |
+| `empty_turn_text` | 6 | role marker가 인접하거나 text가 비어 있다. content 안의 `user:`/`assistant:` line이 false split을 만들 가능성도 있다. | empty turn을 gap으로 집계하고 session 전체를 버리지 않는 방안 검토. false split 방지 escaping/구조 규칙 필요. |
+| `ok` | 15 | canonical 구조 | 변경 없음 |
+
+`source_locator_missing` 133/300은 별도 문제다. provider 분포는 hermes 89, antigravity 31, codex 8, claude 4, gemini 1이고, status는 `source_unproven` 126, `ragflow_fallback` 7이다. 모두 `source_hash`는 있지만 `source_locator_hash`가 없다. locator를 복원/re-import하거나, 명시적 waiver 없이 조용히 제외하지 않는다.
+
+### 12.4 OMP-Impl 전달용 재처리안
+
+1. **Split header parser 수정 (최우선).** `turn_start_index` 뒤 optional `turn_part_index`, `turn_part_count`, `char_start`, `char_end` line을 소비하고 blank line 뒤 role marker를 찾는다. 기존 `_chunk_text`와 `_chunk_part_prefix` 두 형식을 모두 fixture로 고정한다.
+2. **Selection 정렬 보장.** `iter_by_type`의 `_find`에 `sort: [{"project":"asc"},{"session_id_hash":"asc"}]`를 추가하거나 정렬된 index를 강제한다. 정렬 없이 cursor 비교를 하면 90/200 inversion에서 입증된 것처럼 유효 세션을 건너뛴다.
+3. **Bounded scan/allowlist 추가.** `limit`은 candidate 수가 아니라 scanned docs 상한과 분리한다. pilot은 positive allowlist와 `max_scanned`를 사용하고, 5 eligible을 찾기 위해 857 docs를 스캔하는 동작을 허용하지 않는다.
+4. **Reason code 세분화.** `role_structure_missing` 하나로 묶지 말고 `split_header_metadata`, `unsupported_full_document`, `leading_metadata_block`, `empty_turn_text`로 나눈다. 운영자가 재처리 대상을 선택할 수 있어야 한다.
+5. **Hermes/Antigravity 정규화.** Hermes full-document는 canonical chunk로 재생성하거나 provider adapter에서 turn을 추출한다. Antigravity는 leading `<session_metadata>` block을 건너뛴다. role을 추측하지 않는다.
+6. **Locator 보강.** `source_unproven`/`ragflow_fallback` 세션은 locator를 re-import/backfill하거나 pilot scope에서 명시적으로 제외한다. 제외 사유를 coverage 분모에 남긴다.
+
+### 12.5 Promotion 격리 확인
+
+- **PG:** `neurons_test` DB가 존재하고 비어 있으며 현재 user에 CREATE 권한이 있다. 다만 `pi_window_operations`, `pi_extraction_outputs`, `pi_fact_supports`, `pi_session_leases` schema가 없어 초기화가 필요하다. 이는 **test DB write**이므로 별도 승인 후 수행한다. production `neuron_ledger`는 건드리지 않는다.
+- **Neo4j:** `SHOW DATABASES` 결과 `neo4j`, `system`뿐이다. 별도 test database, test namespace, test instance가 없다. Community 단일 DB에 test project를 쓰는 것은 production graph write이므로 금지한다. 격리 검증에는 별도 Neo4j instance(새 StatefulSet/namespace 또는 승인된 external test instance)가 필요하다.
+- **결론:** PG는 격리 후보가 있고, Neo4j는 현재 **불가**다. G2는 승인/리소스 없이 통과할 수 없다.
+
+### 12.6 남은 gate
+
+1. live CouchDB→Pi→PG/Neo4j end-to-end (현재 runtime은 구 lane, PG promote 0, Neo4j timeline 0)
+2. 20-session pilot (G1 selector/allowlist/scan bound 선행)
+3. promotion (PG test DB + isolated Neo4j)
+4. rollback rehearsal (backup/restore, read gate)
+
+이 audit은 **읽기 전용**이며 production write, live import, trigger replica 변경, merge를 수행하지 않았다.
