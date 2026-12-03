@@ -507,6 +507,17 @@ def stable_window_id(
     )
 
 
+def stable_pi_version_key(extractor_version: str, prompt_version: str) -> str:
+    """Derive a version namespace without changing existing operation identities.
+
+    This helper does not activate a version, migrate legacy nodes, or fence
+    writers. Those operations require the separate project transition gate.
+    """
+    require_non_empty(extractor_version, "extractor_version")
+    require_non_empty(prompt_version, "prompt_version")
+    return hash_payload(["pi_version.v1", extractor_version, prompt_version])
+
+
 def stable_operation_id(
     window_id: str,
     extractor_version: str,
@@ -540,6 +551,7 @@ __all__ = [
     "ExtractedFact",
     "GraphFactCandidate",
     "ModelEvidenceQuote",
+    "stable_pi_version_key",
     "PositionKind",
     "SourceCursor",
     "SourcePosition",

@@ -8,7 +8,7 @@
 
 ## 목표 계약
 
-- `version_key`는 extractor와 prompt 버전의 명시적인 쌍을 충돌 없이 인코딩한다. 같은 쌍은 재실행해도 같고 한쪽이 다르면 달라야 한다. 문자열 연결 시 구분자 충돌을 허용하지 않는다. 모델명은 이미 생성된 operation의 정체성을 변경하지 않는다.
+- `version_key`는 `stable_pi_version_key`가 `["pi_version.v1", extractor_version, prompt_version]`의 canonical JSON을 해시한 값이다. 같은 쌍은 재실행해도 같고 한쪽이 다르면 달라야 한다. 문자열 연결 시 구분자 충돌을 허용하지 않는다. 모델명은 이미 생성된 operation의 정체성을 변경하지 않는다. 이 helper는 아직 storage, reader 또는 fencing에 연결되지 않았다.
 - `PiFact` identity는 `(project, version_key, fact_id)`, `PiEntity` identity는 `(project, version_key, canonical_key)`다. 같은 논리 ID의 v1/v2 node는 공존해야 한다. `PiOperation`과 `PiSupport`에도 version_key를 보존하고, support 관계는 동일 project와 version의 대상만 가리킨다.
 - stage, promote, currentness, supersession, correction, support 비활성화 및 candidate 조회는 동일 version_key만 다룬다. 같은 version의 재실행은 안정적인 operation/support identity로 중복 없이 재개한다. 다른 version의 node, 속성, 관계와 상태는 바꾸지 않는다.
 - reader와 timeline fact 부착은 project의 **단일 active version**을 명시적으로 사용한다. 버전 미지정, 미등록 또는 불일치는 fail-closed다. 단순히 중복 fact_id를 제거하거나 두 버전의 support를 합쳐서는 안 된다. source ordinal이 같은 다른 세션의 support도 결합하지 않는다.
