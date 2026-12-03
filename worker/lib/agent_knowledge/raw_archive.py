@@ -656,3 +656,74 @@ def collect(
             machine_id=machine_id, providers=list(providers), seen=seen, at=clock
         )
     return outcome
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`neuron-knowledge raw-archive-collect` 진입점.
+
+    비밀은 인자로 받지 않고 환경변수에서만 읽는다(셸 기록·프로세스 목록에 남지 않게).
+    """
+    import argparse
+    import os
+
+    env = os.environ
+    parser = argparse.ArgumentParser(prog="neuron-knowledge raw-archive-collect")
+    parser.add_argument("--provider", action="append", required=True,
+                        help="수집할 제공자. 여러 번 줄 수 있다")
+    parser.add_argument("--machine-id", required=True, help="이 기계의 안정된 식별자")
+    parser.add_argument("--home", default=str(Path.home()))
+    parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--dry-run", action="store_true", help="파일 목록만 세고 아무것도 쓰지 않는다")
+    parser.add_argument("--strict", action="store_true", help="첫 오류에서 멈춘다")
+    parser.add_argument("--endpoint", default=env.get("RAW_ARCHIVE_S3_ENDPOINT", ""))
+    parser.add_argument("--bucket", default=env.get("RAW_ARCHIVE_S3_BUCKET", ""))
+    parser.add_argument("--dsn", default=env.get("RAW_ARCHIVE_PG_DSN", ""))
+    args = parser.parse_args(argv)
+
+    home = Path(args.home)
+    files = list(discover_source_files(home=home, providers=args.provider, limit=args.limit))
+
+    if args.dry_run:
+        print(f"would collect files={len(files)}")
+        for provider, path in files[:20]:
+            shown = path.relative_to(home) if path.is_relative_to(home) else path
+            print(f"  {provider}\t{shown}")
+        return 0
+
+    required = {
+        "RAW_ARCHIVE_S3_ENDPOINT": args.endpoint,
+        "RAW_ARCHIVE_S3_BUCKET": args.bucket,
+        "RAW_ARCHIVE_S3_ACCESS_KEY": env.get("RAW_ARCHIVE_S3_ACCESS_KEY", ""),
+        "RAW_ARCHIVE_S3_SECRET_KEY": env.get("RAW_ARCHIVE_S3_SECRET_KEY", ""),
+        "RAW_ARCHIVE_PG_DSN": args.dsn,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        print(f"missing configuration: {', '.join(missing)}", file=__import__("sys").stderr)
+        return 2
+
+    objects = S3ObjectStore(
+        args.endpoint,
+        args.bucket,
+        required["RAW_ARCHIVE_S3_ACCESS_KEY"],
+        required["RAW_ARCHIVE_S3_SECRET_KEY"],
+    )
+    store = ArchiveStore(args.dsn)
+    store.ensure_schema()
+    outcome = collect(
+        files=files,
+        objects=objects,
+        store=store,
+        machine_id=args.machine_id,
+        home=home,
+        strict=args.strict,
+        providers=args.provider,
+    )
+    print(
+        f"observed={outcome.observed} objects={outcome.objects_created} "
+        f"snapshots={outcome.snapshots_created} missing={outcome.marked_missing} "
+        f"bytes={outcome.bytes_read} errors={outcome.failed}"
+    )
+    for path, reason in outcome.errors:
+        print(f"  ERROR {path}: {reason}")
+    return 1 if outcome.failed else 0

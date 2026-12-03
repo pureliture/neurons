@@ -413,3 +413,27 @@ def test_pg_mark_missing_is_scoped_to_scanned_providers(pg_store: ArchiveStore) 
             cur.execute("SELECT provider, missing_since IS NULL FROM source_file ORDER BY provider")
             rows = cur.fetchall()
     assert rows == [("claude", False), ("codex", True)]
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def test_cli_dry_run_lists_files_without_writing(tmp_path: Path, capsys) -> None:
+    from agent_knowledge.raw_archive import main
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    rc = main(["--provider", "claude", "--machine-id", "m1",
+               "--home", str(tmp_path), "--dry-run"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "would collect files=1" in out
+    assert "s1.jsonl" in out
+
+
+def test_cli_rejects_missing_configuration(tmp_path: Path, capsys) -> None:
+    from agent_knowledge.raw_archive import main
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    rc = main(["--provider", "claude", "--machine-id", "m1", "--home", str(tmp_path)])
+    assert rc == 2
+    assert "missing configuration" in capsys.readouterr().err
