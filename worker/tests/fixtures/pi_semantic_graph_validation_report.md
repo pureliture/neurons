@@ -83,6 +83,7 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
      - strict: `tool_evidence_body_missing`으로 제외.
      - prompt/response-only: `prompt=2 / work=0 / response=7`, `tool_evidence_bundles=9`, `tool_evidence_body_missing` 9건, `work_unavailable=true`, `status=FAIL`.
    - parser는 chunk header와 split merge를 처리해 `role_structure_missing`은 사라졌다. 남은 차단은 bundle body 부재다.
+   - 독립 read-only 표본: `tool_evidence_bundle` 1000건 중 **body empty/missing 1000건, non-empty 0건**. 이는 selection/parser가 아니라 **data blocker**다.
    - assistant-only negative case가 선택되면 FAIL로 기록한다. 이번 실행은 strict 0 selected / prompt-response 5 selected but work=0.
    - timelines 5(prompt-response only), events 41, query_items 0. all-role 목표 미달.
 - **live Neo4j read** — `kubectl port-forward svc/neurons-neo4j 17687:7687`와 secret env로 read-only 실행.
