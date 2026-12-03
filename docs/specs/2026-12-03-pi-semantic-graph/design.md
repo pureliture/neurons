@@ -39,8 +39,16 @@ only when:
 5. it is not in the caller's permanent-exclusion set (`--pi-excluded-hashes`);
 6. the active revision resolves and has at least one `conversation_chunk`;
 7. every chunk preserves the canonical `session_id_hash:` / `turn_start_index:`
-   / `role:` structure. A body without that structure is excluded as
-   `role_structure_missing`; roles are never guessed.
+   / `role:` structure. Leading `system_observed:` metadata is skipped; a chunk
+   with only system metadata is `no_dialogue_turns`; any other malformed role
+   structure is `role_structure_missing`;
+8. the merged turns contain at least one `user` turn (`no_user_turn` otherwise);
+9. the active revision contains at least one `tool_evidence_bundle`
+   (`tool_evidence_missing` otherwise). This is the default G1 requirement so a
+   selected session can produce prompt, work, and response events.
+
+Roles are never guessed. The three exclusion reasons are reported separately so
+an assistant-only/system-only session is not conflated with a malformed chunk.
 
 Permanent exclusions are supplied by the caller because the transcript-migration
 ledger owns that decision. The feeder reports counts only
@@ -248,12 +256,16 @@ The CouchDB report carries `selection`, `scheduler.next_cursor`, and
 
 The feeder excludes a session when a `conversation_chunk` body does not contain
 the canonical `session_id_hash:` / `turn_start_index:` / `role:` structure. It
-never infers roles from alternating text or source order.
+never infers roles from alternating text or source order. Leading
+`system_observed:` blocks are explicit metadata and are skipped; a chunk with
+only that metadata is `no_dialogue_turns`, while an assistant-only session is
+`no_user_turn`. Sessions without tool evidence are `tool_evidence_missing`.
 
 Diagnosis (read-only):
 
 1. Run `--dry-run-select` with the target project/allowlist.
-2. Read `selection.exclusion_reasons.role_structure_missing`.
+2. Read `selection.exclusion_reasons` and distinguish `role_structure_missing`,
+   `no_dialogue_turns`, `no_user_turn`, and `tool_evidence_missing`.
 3. For one excluded session, inspect only the redacted `transcript_session` and
    `conversation_chunk` documents: `source_status`, `provider`,
    `turn_start_index`, and whether the body begins with a `user:` or

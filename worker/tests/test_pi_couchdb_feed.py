@@ -15,8 +15,11 @@ from agent_knowledge.couchdb_source.document_model import (
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
     EXCLUSION_EXPLICIT,
+    EXCLUSION_NO_DIALOGUE_TURNS,
+    EXCLUSION_NO_USER_TURN,
     EXCLUSION_NOT_ALLOWLISTED,
     EXCLUSION_ROLE_STRUCTURE_MISSING,
+    EXCLUSION_TOOL_EVIDENCE_MISSING,
     EXCLUSION_STATUS,
     FeedCursor,
     build_source_snapshot,
@@ -47,6 +50,7 @@ def _store_with_session(
     label: str = "s1",
     turns: list[tuple[str, str]] | None = None,
     source_status: str = "source_locator_private_spool_only",
+    include_tool_evidence: bool = True,
 ) -> tuple[InMemoryCouchDBSourceStore, str]:
     store = InMemoryCouchDBSourceStore()
     session_hash = _hash(f"{provider}:{label}")
@@ -78,6 +82,27 @@ def _store_with_session(
         observed_at_end="2026-01-01T00:10:00Z",
     )
     store.put(build_conversation_chunk_document(chunk=chunk))
+    if include_tool_evidence:
+        store.put(
+            build_tool_evidence_bundle_document(
+                session_id_hash=session_hash,
+                provider=provider,
+                project=project,
+                part_index=1,
+                part_count=1,
+                evidence_index_start=1,
+                evidence_index_end=1,
+                record_content_hashes=[_hash(f"evidence:{label}")],
+                body=(
+                    "### 1 test/passed\n"
+                    "- tool: shell\n"
+                    "- command: pytest -q\n"
+                    "- result: 1 passed\n"
+                ),
+                observed_at_start="2026-01-01T00:05:00Z",
+                source_locator_hash=_hash(f"/private/{label}-evidence.jsonl"),
+            )
+        )
     return store, session_hash
 
 
@@ -186,7 +211,7 @@ def test_cursor_resume_returns_the_next_session() -> None:
 
 
 def test_tool_evidence_becomes_work_event_without_prompt_text() -> None:
-    store, session_hash = _store_with_session()
+    store, session_hash = _store_with_session(include_tool_evidence=False)
     body = (
         "### 1 test/failed\n"
         "- tool: shell\n"
@@ -269,7 +294,9 @@ def test_system_observed_block_is_skipped_before_roles() -> None:
         "assistant: hi"
     )
     selection = iter_eligible_session_candidates(
-        _store_with_raw_body(body, label="system"), limit=1
+        _store_with_raw_body(body, label="system"),
+        limit=1,
+        require_tool_evidence=False,
     )
 
     assert selection.exclusions == ()
@@ -292,7 +319,7 @@ def test_system_observed_only_is_excluded_not_promoted_to_a_role() -> None:
 
     assert selection.candidates == ()
     assert [item.reason_code for item in selection.exclusions] == [
-        EXCLUSION_ROLE_STRUCTURE_MISSING
+        EXCLUSION_NO_DIALOGUE_TURNS
     ]
 
 
@@ -305,13 +332,51 @@ def test_non_role_prefix_is_rejected() -> None:
         "user: hello"
     )
     selection = iter_eligible_session_candidates(
-        _store_with_raw_body(body, label="bad-role"), limit=1
+        _store_with_raw_body(body, label="bad-role"),
+        limit=1,
+        require_tool_evidence=False,
     )
 
     assert selection.candidates == ()
     assert [item.reason_code for item in selection.exclusions] == [
         EXCLUSION_ROLE_STRUCTURE_MISSING
     ]
+
+
+def test_assistant_only_session_is_not_eligible() -> None:
+    store, _ = _store_with_session(turns=[("assistant", "only a response")])
+
+    selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_NO_USER_TURN
+    ]
+
+
+def test_session_without_tool_evidence_is_reported_separately() -> None:
+    store, _ = _store_with_session(include_tool_evidence=False)
+
+    selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
+
+
+def test_selected_smoke_session_has_prompt_work_and_response() -> None:
+    store, _ = _store_with_session()
+
+    selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    timeline = build_session_timeline(candidate, build_source_snapshot(candidate))
+    roles = [event.role for event in timeline.events]
+    assert roles.count("prompt") >= 1
+    assert roles.count("work") >= 1
+    assert roles.count("response") >= 1
 
 
 def test_allowlist_selects_only_requested_session_hashes() -> None:

@@ -53,7 +53,10 @@ EXCLUSION_SOURCE_UNRESOLVED = "source_unresolved"
 EXCLUSION_SOURCE_REVISION_MISSING = "source_revision_missing"
 EXCLUSION_SOURCE_LOCATOR_MISSING = "source_locator_missing"
 EXCLUSION_NO_CHUNKS = "conversation_chunks_missing"
+EXCLUSION_NO_DIALOGUE_TURNS = "no_dialogue_turns"
+EXCLUSION_NO_USER_TURN = "no_user_turn"
 EXCLUSION_ROLE_STRUCTURE_MISSING = "role_structure_missing"
+EXCLUSION_TOOL_EVIDENCE_MISSING = "tool_evidence_missing"
 EXCLUSION_EXPLICIT = "explicitly_excluded"
 EXCLUSION_NOT_ALLOWLISTED = "not_allowlisted"
 EXCLUSION_STATUS = "source_status_excluded"
@@ -224,8 +227,10 @@ def _parse_chunk(
     while remainder.startswith("system_observed:"):
         boundary = _SYSTEM_BLOCK_BOUNDARY_RE.search(remainder)
         if boundary is None:
-            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
         remainder = remainder[boundary.end() :]
+    if not remainder.strip():
+        raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
     role_match = _ROLE_RE.match(remainder)
     if role_match is None:
         raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
@@ -379,6 +384,7 @@ def iter_eligible_session_candidates(
     cursor: str | FeedCursor = "",
     excluded_session_hashes: Iterable[str] = (),
     allowlist_session_hashes: Iterable[str] = (),
+    require_tool_evidence: bool = True,
 ) -> FeedSelection:
     """Select CouchDB sessions in deterministic ``(project, hash)`` order."""
 
@@ -467,15 +473,15 @@ def iter_eligible_session_candidates(
             continue
 
         parsed: list[ParsedTurn] = []
-        parse_failed = False
+        parse_failed_reason = ""
         for chunk in getattr(resolved, "conversation_chunks", ()):
             try:
                 parsed.extend(_parse_chunk(chunk))
-            except CouchFeedError:
-                parse_failed = True
+            except CouchFeedError as exc:
+                parse_failed_reason = exc.reason_code
                 break
-        if parse_failed:
-            exclude(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        if parse_failed_reason:
+            exclude(parse_failed_reason)
             continue
         if not parsed:
             exclude(EXCLUSION_NO_CHUNKS)
@@ -487,6 +493,15 @@ def iter_eligible_session_candidates(
             continue
         if not turns:
             exclude(EXCLUSION_NO_CHUNKS)
+            continue
+        if not any(turn.role == "user" for turn in turns):
+            exclude(EXCLUSION_NO_USER_TURN)
+            continue
+        bundles = _parse_tool_evidence_bundles(
+            getattr(resolved, "tool_evidence_bundles", ())
+        )
+        if require_tool_evidence and not bundles:
+            exclude(EXCLUSION_TOOL_EVIDENCE_MISSING)
             continue
 
         session_doc_id = str(document.get("_id") or "")
@@ -513,9 +528,7 @@ def iter_eligible_session_candidates(
             observed_at_start=observed_start,
             observed_at_end=observed_end,
             turns=turns,
-            tool_evidence_bundles=_parse_tool_evidence_bundles(
-                getattr(resolved, "tool_evidence_bundles", ())
-            ),
+            tool_evidence_bundles=bundles,
         )
         candidates.append(candidate)
         last = FeedCursor(project=session_project, session_id_hash=session_hash)
