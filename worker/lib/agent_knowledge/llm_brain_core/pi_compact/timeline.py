@@ -117,6 +117,68 @@ def _bounded(value: Any, *, limit: int = _MAX_SUMMARY_CHARS) -> str:
     return public_safe_text(str(value if value is not None else ""), max_chars=limit)
 
 
+_WORK_TEXT_LIMIT = 2048
+_WORK_WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'`]+")
+_WORK_RAW_TRANSCRIPT_RE = re.compile(r"\braw[ _-]transcript\b", re.IGNORECASE)
+
+
+def _work_text(value: Any, *, limit: int = _WORK_TEXT_LIMIT) -> str:
+    """Redact work-event text before it is hashed or stored.
+
+    The public-safe gate rejects Windows drive paths and the literal
+    ``raw transcript`` phrase, but ``public_safe_text`` does not remove them.
+    Work events must be sanitized before ``content_hash`` is computed so the
+    stored text and its hash stay consistent.
+    """
+    text = public_safe_text(str(value if value is not None else ""), max_chars=limit)
+    text = _WORK_WINDOWS_PATH_RE.sub("[redacted_path]", text)
+    return _WORK_RAW_TRANSCRIPT_RE.sub("redacted transcript", text)
+
+
+def _source_work_events(
+    candidate: CouchSessionCandidate, provider: str
+) -> list[TimelineEvent]:
+    events: list[TimelineEvent] = []
+    for item in candidate.source_work_events:
+        command = _work_text(item.command)
+        summary = _work_text(item.summary)
+        content_hash = "sha256:" + hashlib.sha256(
+            "\x1f".join(
+                (item.call_ref, item.tool_name, command, item.outcome, summary)
+            ).encode("utf-8")
+        ).hexdigest()
+        events.append(
+            TimelineEvent(
+                event_id=stable_event_id(
+                    project=candidate.project,
+                    session_id_hash=candidate.session_id_hash,
+                    role="work",
+                    ordinal=item.ordinal,
+                    content_hash=content_hash,
+                ),
+                session_id_hash=candidate.session_id_hash,
+                project=candidate.project,
+                provider=provider,
+                role="work",
+                ordinal=item.ordinal,
+                observed_at=item.observed_at,
+                timestamp_quality="exact_turn_ts" if item.observed_at else "missing",
+                content_hash=content_hash,
+                work_kind="tool_call",
+                call_ref=item.call_ref,
+                tool_name=item.tool_name,
+                outcome=item.outcome,
+                command_summary=command,
+                summary=summary,
+                search_text=_work_text(
+                    " ".join((item.tool_name, command, item.outcome, summary)),
+                    limit=4096,
+                ),
+            )
+        )
+    return events
+
+
 def _tool_events(
     *,
     project: str,
@@ -234,45 +296,7 @@ def build_session_timeline(
                 content_hash=content_hash,
             )
         )
-    source_work = [
-        TimelineEvent(
-            event_id=stable_event_id(
-                project=candidate.project,
-                session_id_hash=candidate.session_id_hash,
-                role="work",
-                ordinal=item.ordinal,
-                content_hash=hashlib.sha256(
-                    "\x1f".join(
-                        (item.call_ref, item.tool_name, item.command, item.outcome, item.summary)
-                    ).encode("utf-8")
-                ).hexdigest().join(("sha256:", "")),
-            ),
-            session_id_hash=candidate.session_id_hash,
-            project=candidate.project,
-            provider=attestation.provider,
-            role="work",
-            ordinal=item.ordinal,
-            observed_at=item.observed_at,
-            timestamp_quality="exact_turn_ts" if item.observed_at else "missing",
-            content_hash="sha256:"
-            + hashlib.sha256(
-                "\x1f".join(
-                    (item.call_ref, item.tool_name, item.command, item.outcome, item.summary)
-                ).encode("utf-8")
-            ).hexdigest(),
-            work_kind="tool_call",
-            call_ref=item.call_ref,
-            tool_name=item.tool_name,
-            outcome=item.outcome,
-            command_summary=item.command,
-            summary=item.summary,
-            search_text=_bounded(
-                " ".join((item.tool_name, item.command, item.outcome, item.summary)),
-                limit=4096,
-            ),
-        )
-        for item in candidate.source_work_events
-    ]
+    source_work = _source_work_events(candidate, attestation.provider)
     work, gaps = _tool_events(
         project=candidate.project,
         provider=attestation.provider,
