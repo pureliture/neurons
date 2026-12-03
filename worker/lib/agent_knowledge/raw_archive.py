@@ -1,0 +1,601 @@
+"""원문 트랜스크립트 보관소.
+
+CouchDB `transcript_source` 는 redacted 파생본 저장소다. 이 모듈은 그 원본 바이트를
+불변으로 보관하는 별도 경로이고, 두 저장소를 섞지 않는다.
+
+설계에서 바꾸지 않는 것:
+
+* 저장 단위는 **파일 1개 = 객체 1개**다. 세션으로 묶지 않는다. 묶는 순간 원본 바이트가
+  아니게 되고, 나중에 묶는 규칙을 바꾸면 원본을 잃는다.
+* 객체 키는 **내용 해시**다. 같은 바이트는 몇 번을 올려도 객체 1개다.
+* 스냅샷의 정체는 **(파일 지문, 개정번호)** 다. 내용 해시로 정체를 만들면 파일이
+  A→B→A 로 돌아갈 때 이전 스냅샷을 덮어쓴다(2026-12-03 리뷰에서 재현).
+* 원문은 삭제하지 않는다. `retention_policy` 는 파생물 정리용이다.
+
+의도적으로 하나의 모듈에 둔다. 값 객체·저장소·수집기가 같은 불변식을 공유하는데
+파일을 나누면 그 불변식을 여러 곳에서 다시 설명해야 하고, 구현체를 가짜와 진짜로
+두 벌 유지해야 한다. 제공자 경로 규칙도 새로 쓰지 않고 `couchdb_source.migration_cli`
+의 것을 그대로 쓴다(경로를 아는 곳은 한 곳이어야 한다).
+
+수집기는 `observe_source` 하나만 호출한다. 업로드는 `put_if_absent` 라 같은 내용이면
+저장소가 거절하므로, "이미 있는지 먼저 물어보고 올린다"는 두 단계 확인이 필요 없다.
+"""
+
+from __future__ import annotations
+
+import datetime
+import errno
+import hashlib
+import os
+import hmac
+import http.client
+import urllib.parse
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+KNOWN_PROVIDERS = frozenset(
+    {"claude", "codex", "gemini", "antigravity", "hermes", "paseo", "grok", "opencode"}
+)
+DEFAULT_MEDIA_TYPE = "application/octet-stream"
+DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024
+
+_PROVIDER_LIST = ", ".join(f"'{p}'" for p in sorted(KNOWN_PROVIDERS))
+
+
+class RawArchiveError(Exception):
+    """원문 보관소 계약 위반."""
+
+
+class CollectorError(RawArchiveError):
+    """수집 계약 위반."""
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def object_key(content_sha256: str) -> str:
+    """내용 주소 객체 키. 앞 두 글자로 나눠 한 디렉터리에 몰리지 않게 한다."""
+    if len(content_sha256) != 64 or any(c not in "0123456789abcdef" for c in content_sha256):
+        raise RawArchiveError(f"content_sha256 must be 64 lowercase hex chars: {content_sha256!r}")
+    return f"raw/sha256/{content_sha256[:2]}/{content_sha256}"
+
+
+def source_fingerprint(provider: str, machine_id: str, source_path: str) -> str:
+    """파일 신원. 경로가 아니라 (제공자, 기계, 경로) 조합의 해시다."""
+    if provider not in KNOWN_PROVIDERS:
+        raise RawArchiveError(f"unknown provider: {provider!r}")
+    if not machine_id:
+        raise RawArchiveError("machine_id is required")
+    if not source_path:
+        raise RawArchiveError("source_path is required")
+    payload = "\x00".join((provider, machine_id, source_path)).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+@dataclass(frozen=True)
+class RawObject:
+    content_sha256: str
+    size_bytes: int
+    media_type: str = DEFAULT_MEDIA_TYPE
+
+    def __post_init__(self) -> None:
+        object_key(self.content_sha256)
+        if self.size_bytes < 0:
+            raise RawArchiveError("size_bytes must be >= 0")
+        if not self.media_type:
+            raise RawArchiveError("media_type must not be empty")
+
+    @property
+    def key(self) -> str:
+        return object_key(self.content_sha256)
+
+
+@dataclass(frozen=True)
+class SourceIdentity:
+    provider: str
+    machine_id: str
+    source_path: str
+    session_hint: str = ""
+
+    def __post_init__(self) -> None:
+        source_fingerprint(self.provider, self.machine_id, self.source_path)
+
+    @property
+    def fingerprint(self) -> str:
+        return source_fingerprint(self.provider, self.machine_id, self.source_path)
+
+
+@dataclass(frozen=True)
+class SourceSnapshot:
+    identity: SourceIdentity
+    content_sha256: str
+    size_bytes: int
+    observed_at: datetime.datetime
+    revision: int
+    modified_at: datetime.datetime | None = None
+
+    def __post_init__(self) -> None:
+        RawObject(self.content_sha256, self.size_bytes)
+        if self.revision < 1:
+            raise RawArchiveError("revision must be >= 1")
+        if self.observed_at.tzinfo is None:
+            raise RawArchiveError("observed_at must be timezone-aware")
+        if self.modified_at is not None and self.modified_at.tzinfo is None:
+            raise RawArchiveError("modified_at must be timezone-aware")
+
+    @property
+    def key(self) -> tuple[str, int]:
+        return (self.identity.fingerprint, self.revision)
+
+
+@dataclass(frozen=True)
+class RecordResult:
+    object_created: bool
+    snapshot_created: bool
+    revision: int
+
+
+# --------------------------------------------------------------------------- S3
+
+
+class S3ObjectStore:
+    """S3 프로토콜 클라이언트. 표준 라이브러리만 쓴다(boto3 미설치 환경).
+
+    `put_if_absent` 는 `If-None-Match: *` 를 보낸다. 서버가 무시해도 결과는 같다 —
+    키가 내용 해시라 같은 키에 다른 바이트가 올 수 없다.
+    """
+
+    def __init__(
+        self,
+        endpoint: str,
+        bucket: str,
+        access_key: str,
+        secret_key: str,
+        region: str = "us-east-1",
+        timeout_seconds: int = 120,
+    ) -> None:
+        self.endpoint = endpoint
+        self.bucket = bucket
+        self.access_key = access_key
+        self.secret_key = secret_key
+        self.region = region
+        self.timeout_seconds = timeout_seconds
+
+    def _parts(self) -> tuple[str, int, bool]:
+        parsed = urllib.parse.urlparse(self.endpoint)
+        host = parsed.hostname
+        if not host:
+            raise RawArchiveError(f"endpoint has no host: {self.endpoint!r}")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return host, port, parsed.scheme == "https"
+
+    def _signed(
+        self, method: str, path: str, payload_hash: str, extra: dict[str, str]
+    ) -> dict[str, str]:
+        host, port, _ = self._parts()
+        host_header = f"{host}:{port}"
+        now = datetime.datetime.now(datetime.timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+        scope = f"{date_stamp}/{self.region}/s3/aws4_request"
+
+        headers = dict(extra)
+        headers.update(
+            {
+                "host": host_header,
+                "x-amz-content-sha256": payload_hash,
+                "x-amz-date": amz_date,
+            }
+        )
+        names = sorted(headers)
+        canonical = "\n".join(
+            [
+                method,
+                path,
+                "",
+                "".join(f"{n}:{headers[n].strip()}\n" for n in names),
+                ";".join(names),
+                payload_hash,
+            ]
+        )
+        to_sign = "\n".join(
+            [
+                "AWS4-HMAC-SHA256",
+                amz_date,
+                scope,
+                hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+            ]
+        )
+        signing_key = ("AWS4" + self.secret_key).encode("utf-8")
+        for part in (date_stamp, self.region, "s3", "aws4_request"):
+            signing_key = hmac.new(signing_key, part.encode("utf-8"), hashlib.sha256).digest()
+        signature = hmac.new(signing_key, to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        sent = {n: v for n, v in headers.items() if n != "host"}
+        sent["Host"] = host_header
+        sent["Authorization"] = (
+            "AWS4-HMAC-SHA256 "
+            f"Credential={self.access_key}/{scope}, "
+            f"SignedHeaders={';'.join(names)}, Signature={signature}"
+        )
+        return sent
+
+    def _send(
+        self, method: str, path: str, body: bytes, extra: dict[str, str] | None = None
+    ) -> tuple[int, bytes]:
+        host, port, use_tls = self._parts()
+        headers = self._signed(method, path, sha256_hex(body), extra or {})
+        headers["Content-Length"] = str(len(body))
+        conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=self.timeout_seconds)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        except OSError as exc:
+            raise RawArchiveError(f"{method} {path} failed: {exc}") from exc
+        finally:
+            conn.close()
+
+    def _object_path(self, key: str) -> str:
+        segments = [self.bucket, *key.split("/")]
+        return "/" + "/".join(urllib.parse.quote(s, safe="-_.~") for s in segments)
+
+    def put_if_absent(self, key: str, data: bytes, *, media_type: str = DEFAULT_MEDIA_TYPE) -> bool:
+        status, body = self._send(
+            "PUT", self._object_path(key), data, {"if-none-match": "*", "content-type": media_type}
+        )
+        if status in (200, 201, 204):
+            return True
+        if status in (409, 412):
+            return False
+        raise RawArchiveError(f"PUT {key} failed: status={status} body={body[:200]!r}")
+
+    def get(self, key: str) -> bytes:
+        status, body = self._send("GET", self._object_path(key), b"")
+        if status != 200:
+            raise RawArchiveError(f"GET {key} failed: status={status}")
+        return body
+
+    def exists(self, key: str) -> bool:
+        status, _ = self._send("HEAD", self._object_path(key), b"")
+        if status == 200:
+            return True
+        if status in (403, 404):
+            return False
+        raise RawArchiveError(f"HEAD {key} failed: status={status}")
+
+    def ensure_bucket(self) -> None:
+        path = "/" + urllib.parse.quote(self.bucket, safe="-_.~")
+        headers = self._signed("PUT", path, sha256_hex(b""), {})
+        headers["Content-Length"] = "0"
+        host, port, use_tls = self._parts()
+        conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=self.timeout_seconds)
+        try:
+            conn.request("PUT", path, body=b"", headers=headers)
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status not in (200, 204, 409):
+                raise RawArchiveError(f"bucket create failed: status={resp.status}")
+        finally:
+            conn.close()
+
+
+# ------------------------------------------------------------------ PostgreSQL
+
+SCHEMA_SQL = f"""
+CREATE TABLE IF NOT EXISTS raw_object (
+    content_sha256  text PRIMARY KEY CHECK (content_sha256 ~ '^[0-9a-f]{{64}}$'),
+    size_bytes      bigint NOT NULL CHECK (size_bytes >= 0),
+    media_type      text NOT NULL CHECK (media_type <> ''),
+    store_key       text GENERATED ALWAYS AS
+                      ('raw/sha256/' || left(content_sha256, 2) || '/' || content_sha256) STORED,
+    first_stored_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS source_file (
+    fingerprint    text PRIMARY KEY CHECK (fingerprint ~ '^[0-9a-f]{{64}}$'),
+    provider       text NOT NULL CHECK (provider IN ({_PROVIDER_LIST})),
+    machine_id     text NOT NULL,
+    source_path    text NOT NULL,
+    session_hint   text NOT NULL DEFAULT '',
+    first_seen_at  timestamptz NOT NULL DEFAULT now(),
+    last_seen_at   timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS source_snapshot (
+    fingerprint    text NOT NULL REFERENCES source_file(fingerprint) ON DELETE RESTRICT,
+    revision       integer NOT NULL CHECK (revision >= 1),
+    content_sha256 text NOT NULL REFERENCES raw_object(content_sha256) ON DELETE RESTRICT,
+    observed_at    timestamptz NOT NULL,
+    modified_at    timestamptz,
+    PRIMARY KEY (fingerprint, revision)
+);
+
+CREATE INDEX IF NOT EXISTS source_snapshot_by_content
+    ON source_snapshot (content_sha256);
+
+CREATE TABLE IF NOT EXISTS parse_run (
+    run_id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    content_sha256   text NOT NULL REFERENCES raw_object(content_sha256) ON DELETE RESTRICT,
+    parser_name      text NOT NULL,
+    parser_version   text NOT NULL,
+    attempt          integer NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+    status           text NOT NULL CHECK (status IN ('pending', 'running', 'succeeded', 'failed')),
+    started_at       timestamptz NOT NULL DEFAULT now(),
+    finished_at      timestamptz,
+    lease_expires_at timestamptz,
+    error            text,
+    UNIQUE (content_sha256, parser_name, parser_version, attempt),
+    CHECK (finished_at IS NULL OR finished_at >= started_at),
+    CHECK (status IN ('pending', 'running') OR finished_at IS NOT NULL)
+);
+
+CREATE INDEX IF NOT EXISTS parse_run_by_content ON parse_run (content_sha256);
+CREATE INDEX IF NOT EXISTS parse_run_queue
+    ON parse_run (status, started_at) WHERE status IN ('pending', 'running');
+
+CREATE TABLE IF NOT EXISTS retention_policy (
+    name         text PRIMARY KEY,
+    tier         text NOT NULL CHECK (tier IN ('raw_immutable', 'derived_short', 'derived_long')),
+    max_age_days integer CHECK (max_age_days IS NULL OR max_age_days >= 0),
+    note         text NOT NULL DEFAULT '',
+    CHECK (tier <> 'raw_immutable' OR max_age_days IS NULL)
+);
+"""
+
+
+class ArchiveStore:
+    """PostgreSQL 메타데이터 저장소.
+
+    관측은 `pg_advisory_xact_lock` 으로 파일 단위 직렬화한다. 개정번호를 읽고 +1 하는
+    사이에 다른 프로세스가 끼어들면 같은 개정이 두 번 생기고, 그걸 사후에 고칠 방법이
+    없기 때문이다.
+    """
+
+    def __init__(self, dsn: str, schema: str = "") -> None:
+        self.dsn = dsn
+        self.schema = schema
+
+    def _connect(self):
+        import psycopg
+
+        conn = psycopg.connect(self.dsn)
+        if self.schema:
+            with conn.cursor() as cur:
+                cur.execute(f"SET search_path TO {self.schema}")
+            conn.commit()
+        return conn
+
+    def ensure_schema(self) -> None:
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                if self.schema:
+                    cur.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema}")
+                    cur.execute(f"SET search_path TO {self.schema}")
+                cur.execute(SCHEMA_SQL)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def observe_source(self, snapshot: SourceSnapshot) -> RecordResult:
+        ident = snapshot.identity
+        digest = snapshot.content_sha256
+        conn = self._connect()
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        (ident.fingerprint,),
+                    )
+                    cur.execute(
+                        "INSERT INTO raw_object (content_sha256, size_bytes, media_type) "
+                        "VALUES (%s, %s, %s) "
+                        "ON CONFLICT (content_sha256) DO NOTHING RETURNING 1",
+                        (digest, snapshot.size_bytes, DEFAULT_MEDIA_TYPE),
+                    )
+                    object_created = cur.fetchone() is not None
+                    if not object_created:
+                        cur.execute(
+                            "SELECT size_bytes, media_type FROM raw_object "
+                            "WHERE content_sha256 = %s",
+                            (digest,),
+                        )
+                        size, media = cur.fetchone()
+                        if size != snapshot.size_bytes or media != DEFAULT_MEDIA_TYPE:
+                            raise RawArchiveError(
+                                f"raw_object attribute mismatch for {digest}: "
+                                f"stored=({size},{media!r}) "
+                                f"new=({snapshot.size_bytes},{DEFAULT_MEDIA_TYPE!r})"
+                            )
+
+                    # unchanged 여도 last_seen_at 은 움직여야 한다("언제 마지막으로 봤나").
+                    cur.execute(
+                        "INSERT INTO source_file "
+                        "(fingerprint, provider, machine_id, source_path, session_hint) "
+                        "VALUES (%s, %s, %s, %s, %s) "
+                        "ON CONFLICT (fingerprint) DO UPDATE SET last_seen_at = now()",
+                        (
+                            ident.fingerprint,
+                            ident.provider,
+                            ident.machine_id,
+                            ident.source_path,
+                            ident.session_hint,
+                        ),
+                    )
+                    cur.execute(
+                        "SELECT revision, content_sha256 FROM source_snapshot "
+                        "WHERE fingerprint = %s ORDER BY revision DESC LIMIT 1",
+                        (ident.fingerprint,),
+                    )
+                    row = cur.fetchone()
+                    if row and row[1] == digest:
+                        return RecordResult(object_created, False, row[0])
+
+                    revision = (row[0] if row else 0) + 1
+                    cur.execute(
+                        "INSERT INTO source_snapshot "
+                        "(fingerprint, revision, content_sha256, observed_at, modified_at) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        (
+                            ident.fingerprint,
+                            revision,
+                            digest,
+                            snapshot.observed_at,
+                            snapshot.modified_at,
+                        ),
+                    )
+                    return RecordResult(object_created, True, revision)
+        finally:
+            conn.close()
+
+    def snapshot(self, fingerprint: str, revision: int) -> SourceSnapshot | None:
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT content_sha256, observed_at, modified_at, "
+                    "(SELECT size_bytes FROM raw_object r WHERE r.content_sha256 = s.content_sha256), "
+                    "provider, machine_id, source_path, session_hint "
+                    "FROM source_snapshot s JOIN source_file f USING (fingerprint) "
+                    "WHERE fingerprint = %s AND revision = %s",
+                    (fingerprint, revision),
+                )
+                row = cur.fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        content, observed_at, modified_at, size, provider, machine, path, hint = row
+        return SourceSnapshot(
+            identity=SourceIdentity(provider, machine, path, hint),
+            content_sha256=content,
+            size_bytes=size,
+            observed_at=observed_at,
+            revision=revision,
+            modified_at=modified_at,
+        )
+
+
+# ---------------------------------------------------------------------- collect
+
+
+@dataclass
+class CollectOutcome:
+    observed: int = 0
+    objects_created: int = 0
+    snapshots_created: int = 0
+    bytes_read: int = 0
+    errors: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def failed(self) -> int:
+        return len(self.errors)
+
+
+def discover_source_files(
+    *, home: Path, providers: Iterable[str] | None = None, limit: int | None = None
+) -> Iterator[tuple[str, Path]]:
+    """제공자별 원문 파일을 돌려준다.
+
+    경로 규칙은 `couchdb_source.migration_cli` 가 이미 알고 있으므로 다시 정의하지 않는다.
+    """
+    from .couchdb_source.migration_cli import default_source_roots, enumerate_provider_files
+
+    roots = default_source_roots()
+    selected = list(providers) if providers else sorted(roots)
+    emitted = 0
+    for provider in selected:
+        root = roots.get(provider)
+        if root is None:
+            raise RawArchiveError(f"no source root for provider: {provider!r}")
+        if not Path(root).is_absolute():
+            root = home / root
+        for path in enumerate_provider_files(provider, Path(root)):
+            if not path.is_absolute():
+                path = home / path
+            yield provider, path
+            emitted += 1
+            if limit is not None and emitted >= limit:
+                return
+
+
+def _read_exact(path: Path, max_bytes: int) -> tuple[bytes, os.stat_result]:
+    """바이트와 그 바이트를 읽을 때의 stat 을 함께 돌려준다.
+
+    읽은 뒤에 다시 stat 하면 그 사이 파일이 바뀌었을 때 해시는 옛 바이트, mtime 은
+    새 시각이 되어 서로 맞지 않는 기록이 남는다.
+    """
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise CollectorError(f"stat failed: {exc}") from exc
+    if stat.st_size > max_bytes:
+        raise CollectorError(f"file too large: {stat.st_size} > {max_bytes}")
+    try:
+        return path.read_bytes(), stat
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise CollectorError("file disappeared during collection") from exc
+        raise CollectorError(f"read failed: {exc}") from exc
+
+
+def collect(
+    *,
+    files: Iterable[tuple[str, Path]],
+    objects: S3ObjectStore,
+    store: ArchiveStore,
+    machine_id: str,
+    home: Path,
+    now: datetime.datetime | None = None,
+    max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
+    strict: bool = False,
+) -> CollectOutcome:
+    """파일을 원문 보관소에 넣는다. 원본은 읽기만 한다."""
+    clock = now or datetime.datetime.now(datetime.timezone.utc)
+    if clock.tzinfo is None:
+        raise CollectorError("now must be timezone-aware")
+
+    outcome = CollectOutcome()
+    for provider, path in files:
+        outcome.observed += 1
+        try:
+            relative = str(path.relative_to(home))
+        except ValueError:
+            relative = str(path)
+        try:
+            data, stat = _read_exact(path, max_file_bytes)
+        except CollectorError as exc:
+            outcome.errors.append((relative, str(exc)))
+            if strict:
+                raise
+            continue
+
+        outcome.bytes_read += len(data)
+        digest = sha256_hex(data)
+        obj = RawObject(digest, len(data))
+        try:
+            if objects.put_if_absent(obj.key, data, media_type=obj.media_type):
+                outcome.objects_created += 1
+            snapshot = SourceSnapshot(
+                identity=SourceIdentity(provider, machine_id, relative, path.stem),
+                content_sha256=digest,
+                size_bytes=len(data),
+                observed_at=clock,
+                revision=1,
+                modified_at=datetime.datetime.fromtimestamp(
+                    stat.st_mtime, tz=datetime.timezone.utc
+                ),
+            )
+            if store.observe_source(snapshot).snapshot_created:
+                outcome.snapshots_created += 1
+        except RawArchiveError as exc:
+            outcome.errors.append((relative, str(exc)))
+            if strict:
+                raise
+    return outcome
