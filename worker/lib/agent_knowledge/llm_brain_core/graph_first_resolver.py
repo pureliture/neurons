@@ -1785,6 +1785,10 @@ def session_graph_fact_card(episode: Any, *, as_of: str = "") -> dict[str, Any] 
         "valid_from": asserted_at,
         "valid_to": "",
         "lifecycle_status": "derived",
+        "project": _derived_text(payload.get("project"), limit=128),
+        "session_id_hash": _derived_text(payload.get("session_id_hash"), limit=128),
+        "provider": _derived_text(payload.get("provider"), limit=64),
+        "source_hash": _derived_text(payload.get("source_hash"), limit=128),
         "typed_payload": typed,
     }
     if conflict:

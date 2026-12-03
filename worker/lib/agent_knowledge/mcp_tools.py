@@ -431,6 +431,12 @@ def list_admin_tools() -> list[dict]:
                     "as_of": {"type": "string", "description": "ISO-8601 instant or UTC calendar date for temporal recall."},
                     "date_from": {"type": "string", "description": "Inclusive ISO-8601 instant or UTC calendar-date range start."},
                     "date_to": {"type": "string", "description": "Inclusive ISO-8601 instant or UTC calendar-date range end."},
+                    "session_id_hash": {
+                        "type": "string",
+                        "maxLength": 80,
+                        "pattern": r"^(sha256:[0-9a-f]{64})$",
+                        "description": "Pi 시멘틱 그래프를 단일 세션으로 제한한다. provenance 없는 session_graph 항목은 제외한다.",
+                    },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 8},
                 },
                 "required": ["brain_id", "query"],

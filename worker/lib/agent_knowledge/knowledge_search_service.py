@@ -957,6 +957,12 @@ class _SessionCardCache:
         return getattr(self._read_model, name)
 
 
+def _session_graph_card_session(card: Mapping[str, Any]) -> str:
+    typed = card.get("typed_payload")
+    typed = typed if isinstance(typed, Mapping) else {}
+    return str(card.get("session_id_hash") or typed.get("session_id_hash") or "")
+
+
 class KnowledgeSearchService:
     def __init__(
         self,
@@ -2157,6 +2163,7 @@ class KnowledgeSearchService:
         query: str,
         limit: int,
         as_of: str = "",
+        session_id_hash: str = "",
     ) -> tuple[list[dict[str, Any]], str]:
         """Read only PG-verified Pi facts; a graph/PG error exposes no candidate."""
         search = getattr(self.graph_adapter, "search_context", None)
@@ -2169,6 +2176,8 @@ class KnowledgeSearchService:
         }
         if as_of:
             arguments["as_of"] = as_of
+        if session_id_hash:
+            arguments["session_id_hash"] = session_id_hash
         try:
             parameters = inspect.signature(search).parameters
             accepts_kwargs = any(
@@ -2196,6 +2205,12 @@ class KnowledgeSearchService:
                 continue
             if card is not None:
                 cards.append(card)
+        if session_id_hash:
+            cards = [
+                card
+                for card in cards
+                if _session_graph_card_session(card) == session_id_hash
+            ]
         return cards, "verified"
 
     def _with_session_graph(
@@ -2206,9 +2221,14 @@ class KnowledgeSearchService:
         query: str,
         limit: int,
         as_of: str = "",
+        session_id_hash: str = "",
     ) -> dict[str, Any]:
         cards, status = self._session_graph_facts(
-            brain_id=brain_id, query=query, limit=limit, as_of=as_of
+            brain_id=brain_id,
+            query=query,
+            limit=limit,
+            as_of=as_of,
+            session_id_hash=session_id_hash,
         )
         facts: list[dict[str, Any]] = []
         events: list[dict[str, Any]] = []
@@ -2343,6 +2363,7 @@ class KnowledgeSearchService:
         as_of: str = "",
         date_from: str = "",
         date_to: str = "",
+        session_id_hash: str = "",
     ) -> dict:
         from .llm_brain_core.temporal import parse_temporal_selector
 
@@ -2375,6 +2396,7 @@ class KnowledgeSearchService:
                 query=query,
                 limit=limit,
                 as_of=as_of,
+                session_id_hash=session_id_hash,
             )
         read_model = (
             PgStewardBrainReadModel(self.pgvector_store)
@@ -2431,7 +2453,12 @@ class KnowledgeSearchService:
                 audit["native_memory_error_type"] = semantic_failure_type
             result["audit"] = audit
         return self._with_session_graph(
-            result, brain_id=brain_id, query=query, limit=limit, as_of=as_of
+            result,
+            brain_id=brain_id,
+            query=query,
+            limit=limit,
+            as_of=as_of,
+            session_id_hash=session_id_hash,
         )
 
     def _brain_query_index_search(self, query: str, brain_id: str) -> list[dict]:
