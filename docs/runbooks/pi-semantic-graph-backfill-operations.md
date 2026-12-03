@@ -37,7 +37,12 @@
 | PiFact `role`/`action_kind`/`call_ref`/`outcome` | PiFact는 의도적 미보유, timeline은 `call_ref` 노출 | 설계상 분리 |
 | G1 통제 | allowlist/dry-run/run-id 있음; pending-only/manifest/sort/scan bound 없음 | 부분 |
 | CI | run `47004129507` PASS (5b35138 기준; 최신 head 재확인) | 완료 |
-| live CouchDB audit | 200 OK, 285,122 docs | 읽기 PASS |
+| live CouchDB audit | 200 OK, 285,172 docs | 읽기 PASS |
+| PG transcript tables | 4 tables 모두 0 rows | build disabled |
+| PG Pi authority | 480 ops / 11,314 supports (test projects only) | `neurons` 0 |
+| Neo4j graph | 63,611 nodes; PiFact 6,504 / PiSupport 14,687 / Episodic 15,735 | `PiSession`/`PiEvent` 0 |
+| tool evidence bundles | 첫 1,000 중 995 body null | **work lane blocked** |
+| PR live smoke (5세션) | events 50, prompt/work 0, response 50, query 0 | **FAIL** |
 | PR #507 5-session probe | 35 docs, 약 15초, 5 eligible, exclusion 1 role + 1 locator | 읽기 PASS |
 | 5-session snapshot | 5/5 생성, turns 3~11, tool evidence 0/9/8/10/7, window 1 each, gaps 0 | 읽기 PASS, 1 session work missing |
 | selector determinism | 200 docs 중 90 order inversion | **FAIL** |
@@ -47,7 +52,7 @@
 | pi-runtime lane | `delivery_state_db`, eligible 0, `DatabaseError` | **FAIL** |
 | graph-trigger replicas | 0 (live 확인) | 변경 금지 |
 
-**운영 판정: 검증 PASS 전 NO-GO.** fixture 16/16과 5개 snapshot/window 읽기는 운영 준비의 증거가 아니다. selector 결정성·구조 커버리지·실제 runtime lane·PG/Neo4j promotion이 아직 NO-GO다. 남은 gate는 live CouchDB→Pi→PG/Neo4j, 20-session pilot, promotion, rollback이다.
+**운영 판정: 검증 PASS 전 NO-GO.** fixture 16/16과 5개 snapshot/window 읽기는 운영 준비의 증거가 아니다. selector 결정성·구조 커버리지·실제 runtime lane·PG/Neo4j promotion이 아직 NO-GO다. 추가로 PG transcript projection은 build disabled, tool evidence는 bodyless 다수, Neo4j timeline은 0이다. 남은 gate는 live CouchDB→Pi→PG/Neo4j, 20-session pilot, promotion, rollback이다.
 
 ## 3. 대상 세션 선정과 제외
 
@@ -212,11 +217,14 @@
 3. **실제 runtime이 새 lane이 아님.** `neurons-pi-runtime`은 여전히 `source_lane: delivery_state_db`로 실행되고 eligible 0·`DatabaseError`가 반복된다. 배포 command에 `--pi-couchdb`가 없고 image도 19h 전이다. `neurons-graph-trigger` replicas는 0으로 확인했다.
 4. **live promotion/schema 없음.** PG `neuron_ledger`는 `pi_window_operations` committed **480**, promoted **0**이고 대부분 `pi-pilot-project` 등 test project다. Neo4j는 `PiOperation` 489 PROMOTED, `PiFact` 6504, `PiSupport` 14687, `PiEntity` 1345지만 **`PiSession` 0, `PiEvent` 0**이다. 새 timeline schema는 live에 승격된 적이 없다.
 5. **Promotion 격리 불가 (G2 blocker).** PG는 빈 `neurons_test` DB가 있고 현재 user에 CREATE 권한이 있으나 Pi schema가 없어 초기화 쓰기 승인이 필요하다. Neo4j는 `neo4j`/`system` 단일 DB뿐이고 test namespace/instance가 없어 별도 격리 대상이 없다.
-6. **G1 통제 부분 구현.** allowlist(`--pi-session-hash`), `dry-run-select`, `run-id`는 있으나 `pending-only`, manifest digest binding, 정렬된 selector, scanned docs 상한이 없다. `--pi-excluded-hashes`/`--pi-limit`/`--pi-cursor`는 allowlist/dry-run 대체가 아니다.
-7. **pilot 격리/read gate 미검증.** Pi 승격 결과를 pilot 중 일반 조회에서 가릴 수 있는지 확인되지 않았다. 격리 또는 읽기 gate가 없으면 production pilot은 NO-GO다.
-8. **backup/restore 미검증.** PostgreSQL Pi checkpoint와 Neo4j 대상의 일관된 backup 및 격리 복원 시험이 아직 없다.
-9. **query 계약 gap.** `brain.resolve`와 `brain.query` 모두 `session_id_hash`를 지원하지만 live 경계는 아직 검증되지 않았다. PiFact는 `role`/`action_kind`/`call_ref`/`outcome`을 의도적으로 갖지 않고 timeline이 소유하며, `call_ref`는 현재 timeline work event에 있다.
-10. **LBrain MCP project memory 미호출.** 이 세션에서 MCP memory read를 수행하지 않았고, 저장소/PR/사용자 제공 상태와 live read-only 증거를 근거로 설계했다.
+6. **PG transcript projection 비활성.** `transcript_sessions`/`turns`/`tool_events`/`tool_evidence_summaries`가 모두 0인 이유는 `SESSION_MEMORY_BUILD_DISABLED=1`이다. CouchDB가 transcript source이고 worker는 cron mode다. 켜려면 production change 승인이 필요하다.
+7. **Tool evidence work lane 차단.** 첫 1,000 bundle 중 995가 body null이다. `001d`는 `source_locator_private_spool_only`로 원본이 없어 복구 불가다. 최신 Codex `exec` 54건은 `input` field/`exec` classifier 누락으로 0 records가 되고, symlink root enumeration도 0이다. simulation에서는 5 bodyful bundles가 나온다.
+8. **Neo4j provenance/schema gap.** `PiOperation`에 `provider`/`source_hash`가 없고 `PiSession`/`PiEvent`가 0이며 `neurons` project fact도 0이다. `pi-lease-verify`에서는 resolver가 3 episodes를 반환하지만 real session graph는 아직 없다.
+9. **G1 통제 부분 구현.** allowlist(`--pi-session-hash`), `dry-run-select`, `run-id`는 있으나 `pending-only`, manifest digest binding, 정렬된 selector, scanned docs 상한이 없다. `--pi-excluded-hashes`/`--pi-limit`/`--pi-cursor`는 allowlist/dry-run 대체가 아니다.
+10. **pilot 격리/read gate 미검증.** Pi 승격 결과를 pilot 중 일반 조회에서 가릴 수 있는지 확인되지 않았다. 격리 또는 읽기 gate가 없으면 production pilot은 NO-GO다.
+11. **backup/restore 미검증.** PostgreSQL Pi checkpoint와 Neo4j 대상의 일관된 backup 및 격리 복원 시험이 아직 없다.
+12. **query 계약 gap.** `brain.resolve`와 `brain.query` 모두 `session_id_hash`를 지원하지만 live 경계는 아직 검증되지 않았다. PiFact는 `role`/`action_kind`/`call_ref`/`outcome`을 의도적으로 갖지 않고 timeline이 소유하며, `call_ref`는 현재 timeline work event에 있다.
+13. **LBrain MCP project memory 미호출.** 이 세션에서 MCP memory read를 수행하지 않았고, 저장소/PR/사용자 제공 상태와 live read-only 증거를 근거로 설계했다.
 
 ## 11. 실행 증거 기록 양식
 
@@ -266,7 +274,7 @@ cypher-shell -a bolt://127.0.0.1:17688 -u "$NEO_USER" -p "$NEO_PASS" \
 
 | 항목 | 결과 | 판정 |
 | --- | --- | --- |
-| CouchDB 접근 | HTTP 200, `doc_count=285122` | 읽기 PASS |
+| CouchDB 접근 | HTTP 200, `doc_count=285172` | 읽기 PASS |
 | 고정 prefix 300 | eligible 145 / `role_structure_missing` 22 / `source_locator_missing` 133 | **부분 PASS** |
 | 5 eligible 선택 | 35 docs, 약 15초, exclusion 1 role + 1 locator | 읽기 PASS |
 | CouchDB order 확인 | 200 docs 중 90 inversion | **FAIL** |
@@ -319,3 +327,51 @@ cypher-shell -a bolt://127.0.0.1:17688 -u "$NEO_USER" -p "$NEO_PASS" \
 4. rollback rehearsal (backup/restore, read gate)
 
 이 audit은 **읽기 전용**이며 production write, live import, trigger replica 변경, merge를 수행하지 않았다.
+
+## 13. Tool evidence / PG / resolver live audit (2026-12-03)
+
+### 13.1 CouchDB tool evidence
+
+- 첫 1,000개 `tool_evidence_bundle` sample: **995 body null**, **5 bodyful**, **153 sessions**. provider는 codex 972, claude 14, antigravity 14다.
+- `001d3a` 세션: 5 chunks, 9 bundles, **0 bodyful**, `source_status=source_locator_private_spool_only`. 원본 locator가 없어 `001d`는 **복구 불가**다.
+- `02067e` 세션: 1 chunk, **0 bundles**, assistant-only 4 turns. 현재 head의 `no_user_turn` 필터로 제외되어야 하지만, 이전 live smoke에서는 선택됐다.
+- PR #507 live smoke(5세션): `sessions_selected=5`, `events=50`, roles `prompt=0/work=0/response=50`, `query_items=0`, exclusions 대부분 `role_structure_missing`. assistant-only 선택 문제가 있다.
+
+### 13.2 PG가 비어 있는 원인
+
+- `transcript_sessions`, `transcript_turns`, `transcript_tool_events`, `tool_evidence_summaries`는 모두 **0 rows**다.
+- 원인은 worker 중지가 아니다. `neurons-ingress-worker`는 `INGRESS_DELIVERY_BACKEND=couchdb`, `INGEST_STATE_DB_PATH=...sqlite`로 동작하고, CouchDB가 transcript source다.
+- `neurons-session-memory-worker`는 `RUN_MODE=cron`, `SESSION_MEMORY_PROJECTION_BACKEND=postgres_pgvector`, **`SESSION_MEMORY_BUILD_DISABLED=1`**이다. PG transcript projection이 의도적으로 꺼져 있다.
+- 반면 Pi PG authority는 비어 있지 않다: `pi_window_operations` 480, `pi_extraction_outputs` 480, `pi_fact_supports` 11,314, `pi_session_leases` 275.
+- Pi operation project는 `pi-pilot-project`, `pi-diag-20`, `pi-lease-verify`, `pi-pg-retry-verify`, `pi-real-sample` 등 test project뿐이고 **`neurons` project는 0**이다.
+- 따라서 live promotion 검증은 (a) session-memory build를 승인 하에 켜서 PG transcript projection을 만들거나, (b) CouchDB source를 직접 사용해 Pi window/PG authority를 검증해야 한다. 현재는 둘 다 실행하지 않았다.
+
+### 13.3 Neo4j resolver 실제 데이터
+
+- Neo4j는 63,611 nodes다. PiFact 6,504, PiSupport 14,687, Episodic 15,735.
+- 실제 Pi project: `pi-lease-verify`, `pi-diag-20`, `pi-pg-retry-verify`, `pi-real-sample`, `pi-pilot-project`, `pi-debug-failed`, `pi-rpc-single`, `pi-model-test`. **`neurons`는 0**이다.
+- `PiNeo4jStore.query_fact_candidates(project='pi-lease-verify', query='lease', limit=3)` → 3 candidates.
+- `PiNeo4jGraphMemoryAdapter` + 실제 PG verifier + bare `brain_id='pi-lease-verify'` → **3 episodes, status=available**.
+- `brain_id='project:pi-lease-verify'` → 0. MCP/resolver 호출자는 `project:` prefix를 붙이지 않고 bare project를 넘겨야 한다.
+- `PiOperation` node keys에 `provider`, `source_hash`가 없다. Neo4j query warning이 발생하고 provenance가 비어 있다. 기존 graph는 PR #507 이전 schema로 작성됐으므로 backfill/re-promotion이 필요하다.
+- `PiSession`/`PiEvent` timeline node는 0이다. 따라서 PR #507 timeline resolver는 실제 CouchDB 세션 데이터로 아직 검증할 수 없다.
+- Legacy Episodic 15,735 nodes는 존재하지만 PR #507 resolver의 PiFact/PiTimelineEvent query 대상이 아니다.
+
+### 13.4 Tool evidence 재생성 가능성
+
+- 호스트 `default_source_roots()`: antigravity 4,541 files, claude 236, gemini 72, **codex 0**, grok root 없음, hermes 0(manifest 필요).
+- 실제 Codex root는 symlink다. `find -L` 기준 **12 `.jsonl` + 2,887 `.jsonl.zst`**, 2026/12/03에는 2 `.jsonl`이 있다. `enumerate_provider_files`는 `Path.glob`을 쓰며 symlink root를 따라가지 않아 **codex 0**으로 보고한다.
+- 최신 2026/12/03 Codex 파일: `custom_tool_call` **54**, output **54**, 모두 `name=exec`이다. payload는 `arguments`가 아니라 `input` string을 쓰고, `_SHELL_TOOL_NAMES`에 `exec`가 없어 `extract_tool_evidence`가 **0 records/0 bundles**를 반환한다.
+- `input`을 command로, `exec`를 shell로 가정한 read-only dry-run simulation: **5 records** (`live_proof` 1, `test_result` 4), **5 bodyful bundles**, failures 0. 이 세션은 CouchDB에 존재하고 현재 bodyful bundle 5개를 이미 가지고 있다.
+- `run_tool_evidence`에는 dry-run 옵션이 없고 CouchDB write를 수행한다. global `--dry-run`은 in-memory store를 쓰지만, codex enumeration이 0이라 그대로는 재생성이 불가능하다.
+- 클러스터의 `neurons-pi-runtime`에는 provider 원본 root가 mount되어 있지 않다. host-side 실행 또는 read-only mount가 필요하다.
+
+### 13.5 남은 blocker
+
+1. Codex symlink root enumeration 수정(`resolve()` 또는 follow symlink).
+2. `custom_tool_call`의 `input` field와 `exec` tool name 분류 추가.
+3. `001d`는 `source_locator_private_spool_only`로 원본이 없어 **source_unavailable**; 복구 불가.
+4. PG transcript projection은 `SESSION_MEMORY_BUILD_DISABLED=1`로 꺼져 있다. 켜려면 production change 승인이 필요하다.
+5. Neo4j `PiOperation`에 `provider`/`source_hash`가 없고 `PiSession`/`PiEvent`가 0이다. re-promotion/backfill 필요.
+6. assistant-only 세션 선택 문제는 현재 head의 `no_user_turn`으로 닫혔는지 live smoke 재실행으로 확인해야 한다.
+7. 995/1,000 bundle이 bodyless다. raw source가 있는 세션은 재생성 가능하지만, `001d`처럼 source locator가 없는 세션은 불가능하다.
