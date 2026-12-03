@@ -5,7 +5,7 @@
 - 테스트 branch: `test/pi-semantic-graph` (base `origin/main` `f168c359`)
 - 구현 후보: `feat/pi-semantic-graph` 작업 트리
   - base: `2139121035d553489a27a02d8cecdd9e55903906`
-  - 작업 트리 diff sha256: `c8bba912acafdae0bb48337b6ce267158b0db727b2144b43faa425a4ad32b500`
+  - 작업 트리 diff sha256: `84b7e1f5d85d2863019b18f0acc80f89923159e84f7555debe8a98bb589f92e7`
   - **커밋/PR 아님**. 구현 담당이 아직 작업 중인 uncommitted 후보이므로, 최종 PR revision에서 재실행이 필요하다.
 - 금지 준수: production 쓰기 없음, live import 없음, merge 없음, `beam-free` 호출 없음, 구현 branch 수정 없음.
 
