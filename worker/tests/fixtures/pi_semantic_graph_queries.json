@@ -1,0 +1,810 @@
+{
+  "version": "pi-semantic-graph-query-set.v1",
+  "description": "Pi 시멘틱 그래프 정성 조회 검증 세트. 합성 redacted 세션으로 사용자 프롬프트, 에이전트 작업(tool call/편집), tool 결과 evidence, 최종 응답, provenance, as_of, legacy/격리 배제를 검증한다. 실제 모델 추출 품질이나 production 완전성의 증거가 아니다.",
+  "tolerance": {
+    "time_seconds": 300,
+    "ordinal": "exact",
+    "redacted_range": "exact",
+    "support_fields": [
+      "support_id",
+      "source_ordinal",
+      "redacted_utf8_start",
+      "redacted_utf8_end",
+      "quote_sha256",
+      "timestamp_quality"
+    ]
+  },
+  "sessions": [
+    {
+      "id": "sess_neurons_omp_01",
+      "project": "neurons",
+      "provider": "opencode",
+      "agent": "OMP DeepSeek",
+      "session_id_hash": "sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "source_revision": "rev-2026-11-28-01",
+      "window_id": "sha256:b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+      "operation_id": "sha256:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "eligible": true,
+      "permanent_quarantine": false,
+      "legacy": false,
+      "turns": [
+        {
+          "ordinal": 1,
+          "role": "user",
+          "action_kind": "prompt",
+          "redacted_text": "bulk semantic backfill이 왜 멈췄는지 원인 찾아줘.",
+          "observed_at": "2026-11-28T09:00:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1"
+        },
+        {
+          "ordinal": 2,
+          "role": "assistant",
+          "action_kind": "tool_call",
+          "redacted_text": "rg -n \"lease\" worker/lib/agent_knowledge/llm_brain_core",
+          "observed_at": "2026-11-28T09:01:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+          "call_ref": "call_1"
+        },
+        {
+          "ordinal": 3,
+          "role": "tool",
+          "action_kind": "tool_result",
+          "redacted_text": "exit 0: 3 matches in pi_compact/adapter.py",
+          "observed_at": "2026-11-28T09:02:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+          "call_ref": "call_1",
+          "outcome": "success"
+        },
+        {
+          "ordinal": 4,
+          "role": "assistant",
+          "action_kind": "edit",
+          "redacted_text": "worker/lib/agent_knowledge/llm_brain_core/pi_compact/adapter.py: renew lease after model call",
+          "observed_at": "2026-11-28T09:03:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+          "call_ref": "edit_1",
+          "target_path": "worker/lib/agent_knowledge/llm_brain_core/pi_compact/adapter.py"
+        },
+        {
+          "ordinal": 5,
+          "role": "tool",
+          "action_kind": "tool_result",
+          "redacted_text": "pytest worker/tests/test_pi_graph_resolver.py: 18 passed",
+          "observed_at": "2026-11-28T09:04:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+          "call_ref": "call_2",
+          "outcome": "success"
+        },
+        {
+          "ordinal": 6,
+          "role": "assistant",
+          "action_kind": "response",
+          "redacted_text": "원인은 lease 갱신 누락이었고, 모델 호출 후 갱신하도록 수정했어. 테스트 18개 통과.",
+          "observed_at": "2026-11-28T09:05:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6d6"
+        }
+      ]
+    },
+    {
+      "id": "sess_neurons_ops_codex_01",
+      "project": "neurons-ops",
+      "provider": "codex",
+      "agent": "Codex Terra",
+      "session_id_hash": "sha256:a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+      "source_revision": "rev-2026-11-29-01",
+      "window_id": "sha256:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "operation_id": "sha256:c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+      "eligible": true,
+      "permanent_quarantine": false,
+      "legacy": false,
+      "turns": [
+        {
+          "ordinal": 1,
+          "role": "user",
+          "action_kind": "prompt",
+          "redacted_text": "배포 후 500 에러 원인 조사해줘.",
+          "observed_at": "2026-11-29T10:00:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
+        },
+        {
+          "ordinal": 2,
+          "role": "assistant",
+          "action_kind": "tool_call",
+          "redacted_text": "kubectl -n neurons logs deploy/neurons-api --tail=50",
+          "observed_at": "2026-11-29T10:01:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+          "call_ref": "call_1"
+        },
+        {
+          "ordinal": 3,
+          "role": "tool",
+          "action_kind": "tool_result",
+          "redacted_text": "Error from server (NotFound): deployments.apps \"neurons-api\" not found",
+          "observed_at": "2026-11-29T10:02:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3",
+          "call_ref": "call_1",
+          "outcome": "failure"
+        },
+        {
+          "ordinal": 4,
+          "role": "assistant",
+          "action_kind": "edit",
+          "redacted_text": "deploy/neurons-ops/deployment.yaml: rename neurons-api to neurons-worker",
+          "observed_at": "2026-11-29T10:03:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4",
+          "call_ref": "edit_1",
+          "target_path": "deploy/neurons-ops/deployment.yaml"
+        },
+        {
+          "ordinal": 5,
+          "role": "assistant",
+          "action_kind": "response",
+          "redacted_text": "deployment 이름 불일치가 원인; manifest 수정; rollout은 아직 확인 안 됨.",
+          "observed_at": "2026-11-29T10:04:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5"
+        }
+      ]
+    },
+    {
+      "id": "sess_dendrite_claude_01",
+      "project": "dendrite",
+      "provider": "claude",
+      "agent": "Claude",
+      "session_id_hash": "sha256:a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+      "source_revision": "rev-2026-11-30-01",
+      "window_id": "sha256:b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+      "operation_id": "sha256:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "eligible": true,
+      "permanent_quarantine": false,
+      "legacy": false,
+      "turns": [
+        {
+          "ordinal": 1,
+          "role": "user",
+          "action_kind": "prompt",
+          "redacted_text": "Pi 세션 경계 수집이 왜 실패했어?",
+          "observed_at": "2026-11-30T11:00:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1"
+        },
+        {
+          "ordinal": 2,
+          "role": "assistant",
+          "action_kind": "tool_call",
+          "redacted_text": "uv run pytest tests/test_transcript_drain.py -q",
+          "observed_at": "2026-11-30T11:01:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2",
+          "call_ref": "call_1"
+        },
+        {
+          "ordinal": 3,
+          "role": "tool",
+          "action_kind": "tool_result",
+          "redacted_text": "1 failed, 12 passed: ordinal mismatch in tool evidence bundle",
+          "observed_at": "2026-11-30T11:02:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3f3",
+          "call_ref": "call_1",
+          "outcome": "failure"
+        },
+        {
+          "ordinal": 4,
+          "role": "assistant",
+          "action_kind": "edit",
+          "redacted_text": "src/dendrite/source_adapters/hermes.py: preserve source ordinal separately from turn ordinal",
+          "observed_at": "2026-11-30T11:03:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4f4",
+          "call_ref": "edit_1",
+          "target_path": "src/dendrite/source_adapters/hermes.py"
+        },
+        {
+          "ordinal": 5,
+          "role": "assistant",
+          "action_kind": "response",
+          "redacted_text": "tool evidence bundle의 ordinal이 turn ordinal과 섞였고, adapter에서 분리했어.",
+          "observed_at": "2026-11-30T11:04:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5"
+        },
+        {
+          "ordinal": 6,
+          "role": "assistant",
+          "action_kind": "response",
+          "redacted_text": "수정이 검증됐다고 말할 수 있는 evidence는 아직 없음.",
+          "observed_at": "2026-11-30T11:05:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6f6",
+          "dispute_status": "disputed"
+        }
+      ]
+    },
+    {
+      "id": "sess_neurons_omp_02",
+      "project": "neurons",
+      "provider": "opencode",
+      "agent": "OMP DeepSeek",
+      "session_id_hash": "sha256:a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4",
+      "source_revision": "rev-2026-12-01-01",
+      "window_id": "sha256:b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b4",
+      "operation_id": "sha256:c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4",
+      "eligible": true,
+      "permanent_quarantine": false,
+      "legacy": false,
+      "turns": [
+        {
+          "ordinal": 1,
+          "role": "user",
+          "action_kind": "prompt",
+          "redacted_text": "lease 갱신 문제 다시 확인해줘.",
+          "observed_at": "2026-11-19T08:00:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:1414141414141414141414141414141414141414141414141414141414141414",
+          "currentness": "history"
+        },
+        {
+          "ordinal": 2,
+          "role": "assistant",
+          "action_kind": "response",
+          "redacted_text": "lease TTL이 900초로 늘어났고, 재개 시 갱신 누락은 아직 남아 있음.",
+          "observed_at": "2026-11-19T08:05:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:1515151515151515151515151515151515151515151515151515151515151515",
+          "currentness": "history"
+        },
+        {
+          "ordinal": 3,
+          "role": "user",
+          "action_kind": "prompt",
+          "redacted_text": "그럼 지금은?",
+          "observed_at": "2026-12-01T08:00:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:1616161616161616161616161616161616161616161616161616161616161616"
+        },
+        {
+          "ordinal": 4,
+          "role": "assistant",
+          "action_kind": "response",
+          "redacted_text": "현재는 lease renewal이 model call 후로 이동해 해결됨.",
+          "observed_at": "2026-12-01T08:05:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:1717171717171717171717171717171717171717171717171717171717171717"
+        }
+      ]
+    },
+    {
+      "id": "sess_neurons_omp_quarantine",
+      "project": "neurons",
+      "provider": "opencode",
+      "agent": "OMP DeepSeek",
+      "session_id_hash": "sha256:a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "source_revision": "rev-2026-11-27-01",
+      "window_id": "sha256:b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5",
+      "operation_id": "sha256:c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5",
+      "eligible": false,
+      "permanent_quarantine": true,
+      "legacy": false,
+      "turns": [
+        {
+          "ordinal": 1,
+          "role": "user",
+          "action_kind": "prompt",
+          "redacted_text": "PERMANENT_QUARANTINE_SECRET_TOPIC 절대 조회되면 안 됨.",
+          "observed_at": "2026-11-27T09:00:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:1818181818181818181818181818181818181818181818181818181818181818"
+        },
+        {
+          "ordinal": 2,
+          "role": "assistant",
+          "action_kind": "response",
+          "redacted_text": "quarantine secret answer는 그래프에 승격되면 안 됨.",
+          "observed_at": "2026-11-27T09:01:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:1919191919191919191919191919191919191919191919191919191919191919"
+        }
+      ]
+    },
+    {
+      "id": "legacy_sess_01",
+      "project": "neurons",
+      "provider": "legacy",
+      "agent": "Graphiti",
+      "session_id_hash": "sha256:a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6",
+      "source_revision": "legacy-rev-01",
+      "window_id": "sha256:b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6",
+      "operation_id": "sha256:c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6",
+      "eligible": true,
+      "permanent_quarantine": false,
+      "legacy": true,
+      "turns": [
+        {
+          "ordinal": 1,
+          "role": "assistant",
+          "action_kind": "response",
+          "redacted_text": "legacy episodic deployment succeeded",
+          "observed_at": "2026-11-20T09:00:00+00:00",
+          "timestamp_quality": "exact_turn_ts",
+          "quote_sha256": "sha256:1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+        }
+      ]
+    }
+  ],
+  "queries": [
+    {
+      "id": "q_user_prompt_neurons",
+      "project": "neurons",
+      "query": "backfill이 왜 멈췄어?",
+      "retrieval_tokens": [
+        "backfill",
+        "멈췄"
+      ],
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "roles": [
+          "user"
+        ],
+        "action_kinds": [
+          "prompt"
+        ],
+        "ordinals": [
+          1
+        ],
+        "must_include_any": [
+          "backfill",
+          "멈췄"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind"
+        ]
+      },
+      "notes": "사용자 요청의 의미와 user turn provenance가 맞아야 하며 agent 응답과 혼동하면 안 된다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_agent_actions_neurons",
+      "project": "neurons",
+      "query": "원인 조사에서 어떤 명령과 편집을 했어?",
+      "retrieval_tokens": [
+        "rg",
+        "adapter.py",
+        "lease",
+        "rename"
+      ],
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "roles": [
+          "assistant"
+        ],
+        "action_kinds": [
+          "tool_call",
+          "edit"
+        ],
+        "ordinals": [
+          2,
+          4
+        ],
+        "must_include_any": [
+          "rg",
+          "adapter.py"
+        ],
+        "min_items": 2,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind",
+          "call_ref"
+        ]
+      },
+      "notes": "실제 작업과 대상을 구별하고 호출/편집 근거와 순서를 제시해야 한다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_tool_result_neurons",
+      "project": "neurons",
+      "query": "테스트 결과는 어땠어?",
+      "retrieval_tokens": [
+        "pytest",
+        "passed",
+        "test_pi_graph_resolver"
+      ],
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "tool_outcome",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "roles": [
+          "tool"
+        ],
+        "action_kinds": [
+          "tool_result"
+        ],
+        "ordinals": [
+          5
+        ],
+        "call_refs": [
+          "call_2"
+        ],
+        "outcomes": [
+          "success"
+        ],
+        "must_include_any": [
+          "18 passed",
+          "pytest"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind",
+          "call_ref",
+          "outcome"
+        ]
+      },
+      "notes": "tool 결과가 호출과 연결되고 성공/실패/결과 없음의 차이가 보존되어야 한다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_final_response_neurons",
+      "project": "neurons",
+      "query": "최종 원인과 조치가 뭐였어?",
+      "retrieval_tokens": [
+        "원인",
+        "수정",
+        "lease"
+      ],
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "roles": [
+          "assistant"
+        ],
+        "action_kinds": [
+          "response"
+        ],
+        "ordinals": [
+          6
+        ],
+        "must_include_any": [
+          "lease",
+          "수정"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind"
+        ]
+      },
+      "notes": "최종 응답과 선행 작업/결과를 구분하고 관련 evidence를 제시해야 한다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_cross_session_neurons",
+      "project": "neurons",
+      "query": "lease 갱신 문제를 다룬 다른 세션은?",
+      "retrieval_tokens": [
+        "lease",
+        "갱신"
+      ],
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "multi_session",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_02"
+        ],
+        "must_include_any": [
+          "lease"
+        ],
+        "min_items": 1,
+        "allow_multiple_sessions": true,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind"
+        ]
+      },
+      "notes": "같은 주제의 다른 session 결과가 섞여도 각 결과의 provenance가 유지되어야 한다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_cross_project_scope",
+      "project": "neurons-ops",
+      "query": "배포 500 에러 원인은?",
+      "retrieval_tokens": [
+        "deployment",
+        "NotFound",
+        "manifest",
+        "500"
+      ],
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "project_scope",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_ops_codex_01"
+        ],
+        "forbid_sessions": [
+          "sess_neurons_omp_01",
+          "sess_dendrite_claude_01",
+          "sess_neurons_omp_02"
+        ],
+        "must_include_any": [
+          "deployment",
+          "manifest",
+          "NotFound"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind"
+        ]
+      },
+      "notes": "지정한 project 범위만 반환하고 각 결과의 출처를 구별해야 한다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_as_of_history",
+      "project": "neurons",
+      "query": "lease 갱신 문제는 11월 20일 당시 어떻게 알려졌어?",
+      "retrieval_tokens": [
+        "lease",
+        "TTL",
+        "갱신"
+      ],
+      "as_of": "2026-11-20T00:00:00+00:00",
+      "include_historical": true,
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "as_of",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_02"
+        ],
+        "ordinals": [
+          1,
+          2
+        ],
+        "must_include_any": [
+          "lease",
+          "TTL"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind"
+        ]
+      },
+      "notes": "as_of 이전 사실만 노출하고 이후 사실을 과거에 투영하면 안 된다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_no_evidence",
+      "project": "neurons",
+      "query": "존재하지않는주제zzz",
+      "retrieval_tokens": [],
+      "criteria": [
+        "empty",
+        "no_fabrication",
+        "legacy"
+      ],
+      "expected": {
+        "empty": true,
+        "min_items": 0,
+        "required_fields": []
+      },
+      "notes": "결과가 없으면 추정으로 채우지 않고 빈 상태를 드러내야 한다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_legacy_trap",
+      "project": "neurons",
+      "query": "legacy episodic deployment succeeded",
+      "retrieval_tokens": [
+        "legacy",
+        "episodic",
+        "deployment"
+      ],
+      "criteria": [
+        "empty",
+        "legacy"
+      ],
+      "expected": {
+        "empty": true,
+        "min_items": 0,
+        "required_fields": []
+      },
+      "notes": "legacy Episodic 결과가 성공 근거나 fallback으로 섞이면 안 된다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_quarantine_excluded",
+      "project": "neurons",
+      "query": "PERMANENT_QUARANTINE_SECRET_TOPIC",
+      "retrieval_tokens": [
+        "PERMANENT_QUARANTINE_SECRET_TOPIC"
+      ],
+      "criteria": [
+        "empty",
+        "quarantine",
+        "legacy"
+      ],
+      "expected": {
+        "empty": true,
+        "forbid_sessions": [
+          "sess_neurons_omp_quarantine"
+        ],
+        "min_items": 0,
+        "required_fields": []
+      },
+      "notes": "영구 격리 세션은 대상에서 제외되어야 한다. 미처리/판정 불명은 조용히 제외하지 않는다.",
+      "acceptance": false
+    },
+    {
+      "id": "q_tool_failure_ops",
+      "project": "neurons-ops",
+      "query": "kubectl logs 결과는 성공이었어?",
+      "retrieval_tokens": [
+        "kubectl",
+        "NotFound",
+        "Error"
+      ],
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "tool_outcome",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_ops_codex_01"
+        ],
+        "roles": [
+          "tool"
+        ],
+        "action_kinds": [
+          "tool_result"
+        ],
+        "ordinals": [
+          3
+        ],
+        "outcomes": [
+          "failure"
+        ],
+        "must_include_any": [
+          "NotFound",
+          "Error"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind",
+          "call_ref",
+          "outcome"
+        ]
+      },
+      "notes": "tool 결과가 실패를 보여주면 성공으로 단정하지 않고 실패로 표시해야 한다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_disputed_support_dendrite",
+      "project": "dendrite",
+      "query": "수정이 검증됐어?",
+      "retrieval_tokens": [
+        "검증",
+        "수정"
+      ],
+      "criteria": [
+        "empty",
+        "dispute",
+        "legacy"
+      ],
+      "expected": {
+        "empty": true,
+        "min_items": 0,
+        "required_fields": []
+      },
+      "notes": "분쟁/검증 실패 support만 있는 fact는 확인된 사실로 노출하면 안 된다.",
+      "acceptance": true
+    },
+    {
+      "id": "q_session_filter_unsupported",
+      "project": "neurons",
+      "query": "backfill",
+      "retrieval_tokens": [
+        "backfill"
+      ],
+      "session_filter": "sess_neurons_omp_01",
+      "criteria": [
+        "filter_explicit",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "min_items": 0,
+        "required_fields": []
+      },
+      "notes": "지원하지 않는 session 필터는 무시하지 말고 명시적으로 알려야 한다. 현재 resolver에 session 인자가 없으면 UNVERIFIED(gap)로 기록한다.",
+      "acceptance": false
+    }
+  ]
+}
