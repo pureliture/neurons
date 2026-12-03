@@ -242,7 +242,10 @@ def test_collector_error_is_raised_in_strict_mode(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- PostgreSQL
 
 
-PG_DSN = os.environ.get("ATLAS_TEST_PG_DSN", "")
+# 전용 테스트 DB 를 먼저 본다. 공용 제어 DB 는 CREATE 권한이 없어 스키마를 만들 수 없다.
+PG_DSN = os.environ.get("ATLAS_TEST_PG_RAW_ARCHIVE_DSN", "") or os.environ.get(
+    "ATLAS_TEST_PG_DSN", ""
+)
 requires_pg = pytest.mark.skipif(not PG_DSN, reason="ATLAS_TEST_PG_DSN not set")
 
 
