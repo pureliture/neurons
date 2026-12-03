@@ -6,7 +6,7 @@
 - 구현 revision: PR **#507** `feat/pi-semantic-graph` @ `9da5c96ad60700416d5b120763e15c7a5cc53759`
   - base: `2139121035d553489a27a02d8cecdd9e55903906`
   - PR 상태: OPEN, MERGEABLE, 미병합
-  - 검증은 `/tmp/neurons-pr507-9da5c96a`의 clean detached worktree에서 수행했다.
+  - 검증은 `test/pi-semantic-graph`에서 `refs/pull/507/head`를 fetch한 뒤 `/tmp/neurons-pr507-revalidate`의 clean detached worktree에서 수행했다.
 - 금지 준수: production 쓰기 없음, live import 없음, merge 없음, `beam-free` 호출 없음, 구현 branch 수정 없음.
 
 ## 자산
@@ -27,12 +27,12 @@
 ```bash
 cd worker
 PI_SEMANTIC_IMPL=1 \
-PYTHONPATH=/tmp/neurons-pr507-9da5c96a/worker/lib \
-python -m pytest -o pythonpath=/tmp/neurons-pr507-9da5c96a/worker/lib \
+PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
+python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
   tests/test_pi_semantic_graph_impl_contract.py -q
 # 13 passed
 
-PYTHONPATH=/tmp/neurons-pr507-9da5c96a/worker/lib \
+PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
 python tests/pi_semantic_graph_harness.py --output /tmp/pi-semantic-report.json
 # overall=PASS
 # acceptance_total=15, acceptance_pass=15, acceptance_fail=0, gap_total=9
@@ -56,7 +56,7 @@ PYTHONPATH=<main>/worker/lib python tests/pi_semantic_graph_harness.py
 ### 3. PR #507 @ 9da5c96a — `brain.query` lane
 
 ```bash
-PYTHONPATH=/tmp/neurons-pr507-9da5c96a/worker/lib \
+PYTHONPATH=/tmp/neurons-pr507-revalidate/worker/lib \
 python tests/pi_semantic_graph_harness.py --backend brain_query
 # overall=FAIL
 # acceptance_total=15, acceptance_pass=5, acceptance_fail=9, acceptance_unverified=1
@@ -69,7 +69,7 @@ python tests/pi_semantic_graph_harness.py --backend brain_query
 ### 4. PR #507 자체 targeted tests
 
 ```bash
-cd /tmp/neurons-pr507-9da5c96a/worker
+cd /tmp/neurons-pr507-revalidate/worker
 python -m pytest tests/test_pi_*.py -q
 # 150 passed
 python -m pytest tests/test_graph_first_resolver.py tests/test_pi_graph_resolver.py \
@@ -82,12 +82,12 @@ python -m pytest tests/test_graph_first_resolver.py tests/test_pi_graph_resolver
 1. **PiFact role/action_kind/call_ref/outcome**: timeline 레인이 역할·작업·결과를 담당하고 PiFact 카드는 이를 노출하지 않는다. `q_user_prompt_neurons`, `q_agent_actions_neurons`, `q_tool_result_neurons`, `q_final_response_neurons`, `q_tool_failure_ops`는 gap으로 기록. timeline 동등 질의는 PASS.
 2. **session 필터**: `GraphFirstResolver.resolve`에 session 인자가 없어 `session_filter_*` 질의는 `UNVERIFIED(session_filter_unsupported)`. 무시가 아니라 명시적 gap.
 3. **격리 선택**: fixture/feeder 단위에서 `source_status=quarantined`, explicit exclusion, malformed chunk를 검증했지만, live CouchDB backfill·promotion 경로 전체는 미검증.
-4. **project provenance**: 결과 scope에서 추론 가능한 경우 허용했다. 항목 자체의 project 노출은 timeline/PiFact 카드에서 확인 필요.
+4. **brain.query provenance flattening**: resolver 카드는 project/session/provider를 노출하지만, `KnowledgeSearchService`의 `session_graph`/`session_graph_events` flattened dict가 이를 복사하지 않는다. event/fact `memory_id` 이중 prefix도 남아 있다.
 5. **미검증 영역**: 실제 Pi 모델 추출 의미 품질, live CouchDB readback, PG commit/Neo4j 승격, production 적용. fixture/정적 검증과 동일하지 않다.
 
 ## 판정
 
 - **Resolver lane (fixture 기반 read lane): PASS** — 15/15 acceptance.
-- **`brain.query` lane: FAIL** — provenance flattening 누락 9건, as_of 1건 UNVERIFIED.
+- **`brain.query` lane: FAIL** — provenance flattening 누락 9건, as_of 1건 UNVERIFIED. PR에 필요한 수정: flattened fact/event dict에 project/session/provider/source_hash 포함, memory_id prefix 정규화.
 - **PR merge 승인 아님**: live CouchDB/PG/Neo4j·모델 추출 품질은 미검증. PR #507은 OPEN/MERGEABLE이며 병합되지 않았다.
 - 알려진 제한: canonical `role:` 구조가 없는 chunk는 `role_structure_missing`으로 제외한다. 역할을 추측하지 않는 동작은 feeder 테스트로 확인했다.
