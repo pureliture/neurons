@@ -19,6 +19,7 @@ from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
     EXCLUSION_NO_USER_TURN,
     EXCLUSION_NOT_ALLOWLISTED,
     EXCLUSION_ROLE_STRUCTURE_MISSING,
+    EXCLUSION_TOOL_EVIDENCE_BODY_MISSING,
     EXCLUSION_TOOL_EVIDENCE_MISSING,
     EXCLUSION_STATUS,
     FeedCursor,
@@ -363,6 +364,105 @@ def test_session_without_tool_evidence_is_reported_separately() -> None:
     assert [item.reason_code for item in selection.exclusions] == [
         EXCLUSION_TOOL_EVIDENCE_MISSING
     ]
+
+
+def _split_body(session_hash: str, *, part_index: int, part_count: int, text: str) -> str:
+    return (
+        f"session_id_hash: {session_hash}\n"
+        "turn_start_index: 1\n"
+        f"turn_part_index: {part_index}\n"
+        f"turn_part_count: {part_count}\n"
+        "char_start: 0\n"
+        "char_end: 3913\n\n"
+        f"{text}"
+    )
+
+
+def _store_with_live_shape() -> tuple[InMemoryCouchDBSourceStore, str]:
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash("codex:live-001d3a")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                source_locator_hash=_hash("/private/live-001d3a.jsonl"),
+            )
+        )
+    )
+    bodies = [
+        _split_body(session_hash, part_index=1, part_count=3, text="user: u1"),
+        _split_body(session_hash, part_index=2, part_count=3, text="u1 continued"),
+        _split_body(session_hash, part_index=3, part_count=3, text="u1 final"),
+        (
+            f"session_id_hash: {session_hash}\nturn_start_index: 2\n\n"
+            "assistant: a2\n\nuser: u3\n\nassistant: a4"
+        ),
+        f"session_id_hash: {session_hash}\nturn_start_index: 5\n\nuser: u5\n\nuser: u6",
+    ]
+    for index, body in enumerate(bodies, start=1):
+        store.put(
+            build_conversation_chunk_document(
+                chunk=TranscriptChunk(
+                    chunk_id=f"chunk_{index}",
+                    session_id_hash=session_hash,
+                    provider="codex",
+                    project="neurons",
+                    turn_start_index=1,
+                    turn_end_index=6,
+                    redacted_text=body,
+                    content_hash=_hash(f"chunk:{index}"),
+                )
+            )
+        )
+    for index in range(1, 10):
+        store.put(
+            build_tool_evidence_bundle_document(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                part_index=index,
+                part_count=9,
+                evidence_index_start=index,
+                evidence_index_end=index,
+                record_content_hashes=[_hash(f"evidence:{index}")],
+                body=(
+                    f"### {index} test/passed\n"
+                    "- tool: shell\n"
+                    "- command: pytest -q\n"
+                    "- result: 1 passed\n"
+                ),
+                observed_at_start="2026-01-01T00:05:00Z",
+                source_locator_hash=_hash("/private/live-evidence.jsonl"),
+            )
+        )
+    return store, session_hash
+
+
+def test_live_shape_split_parts_merge_and_keep_four_user_two_assistant() -> None:
+    store, _ = _store_with_live_shape()
+
+    selection = iter_eligible_session_candidates(store, limit=1)
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    roles = [turn.role for turn in candidate.turns]
+    assert roles.count("user") == 4
+    assert roles.count("assistant") == 2
+    assert candidate.turns[0].redacted_text == "u1u1 continuedu1 final"
+    assert len(candidate.tool_evidence_bundles) == 9
+
+
+def test_placeholder_tool_evidence_without_body_is_unusable() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        _has_usable_tool_evidence,
+    )
+
+    assert _has_usable_tool_evidence([]) is False
+    assert _has_usable_tool_evidence([{"body": ""}]) is False
+    assert _has_usable_tool_evidence([{"body": "### 1 test/passed\n- tool: shell"}]) is True
 
 
 def test_selected_smoke_session_has_prompt_work_and_response() -> None:

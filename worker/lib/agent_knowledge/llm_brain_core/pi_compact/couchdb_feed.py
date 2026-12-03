@@ -56,6 +56,7 @@ EXCLUSION_NO_CHUNKS = "conversation_chunks_missing"
 EXCLUSION_NO_DIALOGUE_TURNS = "no_dialogue_turns"
 EXCLUSION_NO_USER_TURN = "no_user_turn"
 EXCLUSION_ROLE_STRUCTURE_MISSING = "role_structure_missing"
+EXCLUSION_TOOL_EVIDENCE_BODY_MISSING = "tool_evidence_body_missing"
 EXCLUSION_TOOL_EVIDENCE_MISSING = "tool_evidence_missing"
 EXCLUSION_EXPLICIT = "explicitly_excluded"
 EXCLUSION_NOT_ALLOWLISTED = "not_allowlisted"
@@ -75,6 +76,8 @@ _SYSTEM_BLOCK_BOUNDARY_RE = re.compile(
 _TURN_HEADER_RE = re.compile(r"(?m)^turn_start_index: (?P<index>\d+)$")
 _PART_INDEX_RE = re.compile(r"(?m)^turn_part_index: (?P<index>\d+)$")
 _PART_COUNT_RE = re.compile(r"(?m)^turn_part_count: (?P<count>\d+)$")
+_ALT_PART_INDEX_RE = re.compile(r"(?m)^part_index: (?P<index>\d+)$")
+_ALT_PART_COUNT_RE = re.compile(r"(?m)^part_count: (?P<count>\d+)$")
 _SESSION_LINE_RE = re.compile(r"(?m)^session_id_hash: (?P<hash>sha256:[0-9a-f]{64})$")
 
 
@@ -209,21 +212,25 @@ def _parse_chunk(
     if turn_match is None:
         raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
     start_ordinal = int(turn_match.group("index"))
-    part_match = _PART_INDEX_RE.search(body, session_match.end())
-    count_match = _PART_COUNT_RE.search(body, session_match.end())
+    part_match = _PART_INDEX_RE.search(body, session_match.end()) or _ALT_PART_INDEX_RE.search(
+        body, session_match.end()
+    )
+    count_match = _PART_COUNT_RE.search(body, session_match.end()) or _ALT_PART_COUNT_RE.search(
+        body, session_match.end()
+    )
     part_index = int(part_match.group("index")) if part_match else 1
     part_count = int(count_match.group("count")) if count_match else 1
     if part_index < 1 or part_count < part_index:
         raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
 
-    remainder = body[turn_match.end() :]
-    # A canonical chunk may carry one or more system metadata blocks before the
-    # first conversational turn.  ``system_observed:`` is an explicit source
-    # label, not a role; skip the block instead of guessing or treating its
-    # body as a turn.  The metadata stays in the CouchDB source document.
-    if not remainder.startswith("\n\n"):
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
-    remainder = remainder[2:]
+    # Consume the whole header block (turn_start_index, turn_part_*,
+    # char_*, optional system metadata) up to the first blank line.
+    header_end = body.find("\n\n", turn_match.end())
+    if header_end < 0:
+        raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
+    remainder = body[header_end + 2 :]
+    # ``system_observed:`` is an explicit source label, not a role; skip the
+    # block instead of guessing or treating its body as a turn.
     while remainder.startswith("system_observed:"):
         boundary = _SYSTEM_BLOCK_BOUNDARY_RE.search(remainder)
         if boundary is None:
@@ -232,6 +239,28 @@ def _parse_chunk(
     if not remainder.strip():
         raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
     role_match = _ROLE_RE.match(remainder)
+    if part_count > 1:
+        # Split-turn parts after the first are continuation text and may omit
+        # the role line.  The first part must carry the role; a continuation
+        # part never invents one.
+        if role_match is not None:
+            role = role_match.group("role")
+            text = role_match.group("text")
+        elif part_index == 1:
+            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        else:
+            role = ""
+            text = remainder
+        return (
+            _turn(
+                document,
+                ordinal=start_ordinal,
+                role=role,
+                text=text,
+                part_index=part_index,
+                part_count=part_count,
+            ),
+        )
     if role_match is None:
         raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
     role = role_match.group("role")
@@ -267,18 +296,7 @@ def _parse_chunk(
             )
         return tuple(parsed)
 
-    # Split turns always contain exactly one role block; the remaining text is
-    # the verbatim (already redacted) slice of that turn.
-    return (
-        _turn(
-            document,
-            ordinal=start_ordinal,
-            role=role,
-            text=text,
-            part_index=part_index,
-            part_count=part_count,
-        ),
-    )
+    raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
 
 
 def _turn(
@@ -345,14 +363,20 @@ def _merge_split_turns(turns: Iterable[ParsedTurn]) -> tuple[ParsedTurn, ...]:
     merged: list[ParsedTurn] = []
     for ordinal in sorted(by_ordinal):
         parts = sorted(by_ordinal[ordinal], key=lambda item: item.part_index)
-        expected = list(range(1, len(parts) + 1))
-        if [part.part_index for part in parts] != expected:
+        indexes = [part.part_index for part in parts]
+        counts = {part.part_count for part in parts}
+        if not indexes or indexes[0] != 1 or indexes != list(range(1, len(parts) + 1)):
+            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        if len(counts) != 1 or counts.pop() != len(parts):
+            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        role = next((part.role for part in parts if part.role), "")
+        if not role:
             raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
         first = parts[0]
         merged.append(
             ParsedTurn(
                 ordinal=ordinal,
-                role=first.role,
+                role=role,
                 redacted_text="".join(part.redacted_text for part in parts),
                 observed_at=first.observed_at,
                 timestamp_quality=first.timestamp_quality,
@@ -373,6 +397,15 @@ def _parse_tool_evidence_bundles(
     """Keep public bundle documents; body parsing happens in the timeline lane."""
 
     return tuple(dict(bundle) for bundle in bundles)
+
+
+def _has_usable_tool_evidence(bundles: Iterable[Mapping[str, Any]]) -> bool:
+    """A bundle must carry the canonical work block, not just a placeholder id."""
+
+    return any(
+        isinstance(bundle.get("body"), str) and "### " in str(bundle.get("body"))
+        for bundle in bundles
+    )
 
 
 def iter_eligible_session_candidates(
@@ -500,9 +533,13 @@ def iter_eligible_session_candidates(
         bundles = _parse_tool_evidence_bundles(
             getattr(resolved, "tool_evidence_bundles", ())
         )
-        if require_tool_evidence and not bundles:
-            exclude(EXCLUSION_TOOL_EVIDENCE_MISSING)
-            continue
+        if require_tool_evidence:
+            if not bundles:
+                exclude(EXCLUSION_TOOL_EVIDENCE_MISSING)
+                continue
+            if not _has_usable_tool_evidence(bundles):
+                exclude(EXCLUSION_TOOL_EVIDENCE_BODY_MISSING)
+                continue
 
         session_doc_id = str(document.get("_id") or "")
         session_meta = (

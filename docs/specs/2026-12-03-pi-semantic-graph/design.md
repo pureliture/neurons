@@ -39,13 +39,18 @@ only when:
 5. it is not in the caller's permanent-exclusion set (`--pi-excluded-hashes`);
 6. the active revision resolves and has at least one `conversation_chunk`;
 7. every chunk preserves the canonical `session_id_hash:` / `turn_start_index:`
-   / `role:` structure. Leading `system_observed:` metadata is skipped; a chunk
-   with only system metadata is `no_dialogue_turns`; any other malformed role
-   structure is `role_structure_missing`;
+   header block and role structure. The whole header block (`turn_part_index`,
+   `turn_part_count`, `char_start`, `char_end`, optional `system_observed`) is
+   consumed up to the first blank line. Split-turn continuation parts may omit
+   the role line and are merged into the same turn; only the first part must
+   carry a role. A chunk with only system metadata is `no_dialogue_turns`; any
+   other malformed role structure is `role_structure_missing`;
 8. the merged turns contain at least one `user` turn (`no_user_turn` otherwise);
-9. the active revision contains at least one `tool_evidence_bundle`
-   (`tool_evidence_missing` otherwise). This is the default G1 requirement so a
-   selected session can produce prompt, work, and response events.
+9. the active revision contains at least one **usable** `tool_evidence_bundle`
+   whose body carries a `### <index> <category>/<outcome>` work block.
+   Absent bundles are `tool_evidence_missing`; placeholder documents without a
+   body are `tool_evidence_body_missing`. This is the default G1 requirement so
+   a selected session can produce prompt, work, and response events.
 
 Roles are never guessed. The three exclusion reasons are reported separately so
 an assistant-only/system-only session is not conflated with a malformed chunk.
@@ -240,8 +245,9 @@ The CouchDB report carries `selection`, `scheduler.next_cursor`, and
 
 - Prompt/response identity is `(session_id_hash, source_ordinal)`. Conversation
   chunks carry `turn_start_index`; split-turn chunks carry
-  `turn_part_index`/`turn_part_count`. The feeder merges split parts before
-  assigning ordinals.
+  `turn_part_index`/`turn_part_count` (top-level `part_index`/`part_count` is
+  also accepted). The feeder consumes the full header block and merges split
+  parts before assigning ordinals.
 - Tool evidence bundles carry `evidence_index_start`/`evidence_index_end` and a
   bundle-level observed interval. They do **not** carry a turn index or a
   provider call id.
@@ -286,6 +292,21 @@ Repair options, in order:
 Data needed to close this: one redacted sample document pair from a live
 excluded session plus its ingest path/provider. The Atlas live audit provides
 that input; until then this is a known, fail-closed gap.
+
+## Live audit finding (2026-12-03)
+
+Read-only CouchDB audit of session `sha256:001d3a1d…` (project
+`workspace-stocks`):
+
+- 5 conversation chunks parse successfully after the header/split-part fix:
+  2 merged `user` turns and 7 `assistant` turns. The three 1/3, 2/3, 3/3 parts
+  are one turn and are not triple-counted.
+- 9 `tool_evidence_bundle:…:p001…p009` documents exist, but each contains only
+  `_id`, `_rev`, `doc_type`, `project`, `provider`, `session_id_hash` — **no
+  body**. They are placeholders, so they cannot produce work events.
+- Result: the session is now classified `tool_evidence_body_missing`, not
+  `role_structure_missing`. `prompt>0` and `response>0` are achievable; `work>0`
+  requires tool-evidence bodies to be ingested or repaired.
 
 ## Non-goals / known limits
 
