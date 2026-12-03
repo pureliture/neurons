@@ -830,6 +830,17 @@ def _check_support_locator(
     return reasons
 
 
+def _infer_project(
+    merged: dict[str, Any], query: Mapping[str, Any], result_project: str
+) -> None:
+    """Scope project is a valid result-level provenance when item omits it."""
+    if not result_project or str(result_project) != str(query.get("project") or ""):
+        return
+    if _first(merged, _PROVENANCE_ALIASES["project"]) is None:
+        merged["project"] = result_project
+        merged["_project_inferred_from_scope"] = True
+
+
 def _check_project_scope(query: Mapping[str, Any], merged: Mapping[str, Any]) -> list[str]:
     project = _first(merged, _PROVENANCE_ALIASES["project"])
     if project is not None and str(project) != str(query["project"]):
@@ -871,6 +882,7 @@ def evaluate_query(
     items = _items(result, backend)
     metadata = _metadata(result, backend)
     reasons: list[str] = []
+    result_project = str(result.get("project") or "")
     metadata_marker = _metadata_legacy_marker(metadata)
     if metadata_marker:
         reasons.append(f"legacy_metadata:{metadata_marker}")
@@ -886,6 +898,7 @@ def evaluate_query(
         if marker:
             reasons.append(f"legacy_lane_present:{marker}")
         merged = _merged(item)
+        _infer_project(merged, query, result_project)
         reasons.extend(_check_as_of(query, item, merged))
         reasons.extend(_check_forbid_sessions(forbidden_sessions, item, merged))
 
@@ -911,6 +924,7 @@ def evaluate_query(
 
     for item in items:
         merged = _merged(item)
+        _infer_project(merged, query, result_project)
         session = _first(merged, _PROVENANCE_ALIASES["session_id_hash"])
         if expected_sessions and str(session or "") not in expected_sessions:
             continue

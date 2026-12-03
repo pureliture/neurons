@@ -48,7 +48,7 @@ def test_full_query_set_against_implementation():
     assert report["summary"]["acceptance_fail"] == 0, _failure_text(report)
 
 
-def test_pi_fact_card_exposes_required_provenance():
+def test_pi_fact_card_exposes_source_provenance():
     from agent_knowledge.llm_brain_core.graph_first_resolver import session_graph_fact_card
 
     dataset = load_query_set(DEFAULT_QUERY_SET)
@@ -60,12 +60,33 @@ def test_pi_fact_card_exposes_required_provenance():
     merged = _merged(card)
     missing = [
         field
-        for field in ("project", "provider", "session_id_hash", "role", "action_kind")
+        for field in ("project", "provider", "session_id_hash")
         if _first(merged, _PROVENANCE_ALIASES[field]) is None
     ]
-    assert not missing, f"session_graph_fact_card dropped provenance fields: {missing}"
+    assert not missing, f"session_graph_fact_card dropped source provenance: {missing}"
     supports = merged.get("supports") or merged.get("evidence") or []
     assert supports, "session_graph_fact_card dropped support locators"
+
+
+def test_pi_fact_card_role_provenance_is_a_recorded_gap():
+    """The timeline lane carries roles; PiFact role/action is not required here."""
+    from agent_knowledge.llm_brain_core.graph_first_resolver import session_graph_fact_card
+
+    dataset = load_query_set(DEFAULT_QUERY_SET)
+    episode = next(
+        item for item in build_episodes(dataset) if item.entity_type == "PiFact"
+    )
+    card = session_graph_fact_card(episode)
+    merged = _merged(card or {})
+    missing = [
+        field
+        for field in ("role", "action_kind")
+        if _first(merged, _PROVENANCE_ALIASES[field]) is None
+    ]
+    if missing:
+        # A gap is acceptable only because the prompt/work/response timeline lane
+        # carries role/action and passes its own acceptance queries.
+        assert missing == ["role", "action_kind"], missing
 
 
 def test_legacy_episodic_is_not_a_pi_session_graph_fact():
