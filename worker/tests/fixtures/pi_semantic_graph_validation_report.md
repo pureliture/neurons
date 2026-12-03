@@ -18,7 +18,8 @@
 | `worker/tests/pi_semantic_graph_harness.py` | real sqlite `Ledger`로 `brain.query` temporal 경로 실행. resolver/brain_query session filter. timeline `call_ref`/명시 필드 검증. |
 | `worker/tests/test_pi_semantic_brain_query_filters.py` | `brain.query` schema/dispatch/service invalid hash + 정상 fact/event + missing provenance 6 케이스. |
 | `worker/tests/test_pi_semantic_graph_impl_contract.py` | timeline work의 call/result 동일 이벤트 연결, ordering, untimed timestamp 비날조 test. |
-| `worker/tests/pi_semantic_live_couchdb_smoke.py` | CouchDB read-only feed/timeline/query smoke runner. secret/raw body 미출력, bounded candidate selection. |
+| `worker/tests/pi_semantic_live_couchdb_smoke.py` | CouchDB read-only feed/timeline/query smoke runner. per-session prompt/work/response, bundle count, target/negative selection. secret/raw body 미출력. |
+| `worker/tests/pi_semantic_live_neo4j_smoke.py` | Neo4j read-only PiFact smoke for real project (`pi-lease-verify`). count/fact ids만 출력. |
 
 ## 이전 baseline @ 6db862db
 
@@ -73,17 +74,21 @@ python -m pytest -o pythonpath=/tmp/neurons-pr507-revalidate/worker/lib \
 
 - **필수 코드 수정 없음** — invalid hash는 MCP schema `pattern`, dispatch, `KnowledgeSearchService.brain_query`에서 `ValueError`로 거부된다. 빈 문자열은 허용한다.
 - **live CouchDB smoke 결과** — `kubectl port-forward svc/neurons-couchdb 15984:5984`와
-   secret env로 read-only 실행했다. secret 값과 raw transcript body는 출력하지 않았다.
-   - 28 sessions scanned, **0 eligible**, 23 `role_structure_missing`, 3 `source_locator_missing`, 2 `no_user_turn`.
-   - timelines 0, events 0, query_items 0. `a96e3d3c`의 user turn + tool evidence 요구가 live corpus에서 충족되지 않는다.
-   - 5세션 목표 미달. live ingest path audit/repair가 선행되어야 한다.
+   secret env로 read-only 실행했다. secret 값과 raw transcript body는 출력하지 않았다. `selection_status=FAIL`.
+   - 일반 selection: 28 sessions scanned, **0 selected**; 23 `role_structure_missing`, 3 `source_locator_missing`, 2 `no_user_turn`.
+   - 기준 세션 `sha256:001d3a...fc8c523` (`workspace-stocks`): `conversation_chunks=5`, `tool_evidence_bundles=9`, 그러나 `role_structure_missing`으로 제외.
+   - assistant-only negative case가 선택되면 FAIL로 기록하도록 했다. 이번 실행은 0 selected라 negative case는 미선택.
+   - timelines 0, events 0, prompt/work/response 0, query_items 0. 5세션 목표 미달.
+- **live Neo4j read** — `kubectl port-forward svc/neurons-neo4j 17687:7687`와 secret env로 read-only 실행.
+   - `project=pi-lease-verify`, `query=lease`, `limit=3` → **3 facts**, evidence_refs `[1,1,1]`.
+   - fact text/credential은 출력하지 않았다. `project=neurons`는 0 facts.
 - **PiFact role/action_kind/call_ref/outcome** — 계약상 `PiTimelineEvent` 소유.
    PiFact role 질의는 timeline lane으로 재매핑되어 PASS. PiFact 자체 필드는 gap으로 유지.
-- **live 미검증** — PG commit, Neo4j promotion, 실제 Pi 모델 추출 품질. CouchDB read는 28세션 중 0세션 eligible.
+- **live 미검증** — PG commit, 실제 Pi 모델 추출 품질. Neo4j read는 3 facts로 PASS했지만 CouchDB selection은 0/28.
 - **Pi-wire 제한** — canonical `role:` 구조 없는 chunk는 `role_structure_missing` 제외.
 
 ## 판정
 
 - **최신 head @ a96e3d3c: PASS (조건부)** — resolver/brain_query 16/16, call_ref, session filter(schema/dispatch/service 포함), as_of, timeline ordering 모두 PASS. 필수 코드 수정 없음.
-- **PR merge 승인 아님**: live CouchDB smoke는 28세션 중 0 eligible이고 prompt/work/query 0, PG/Neo4j/모델 품질 미검증.
-- live 결과는 `role_structure_missing` 23, `source_locator_missing` 3, `no_user_turn` 2이므로 ingest path audit/repair가 선행되어야 한다. 역할 추측은 금지.
+- **PR merge 승인 아님**: live CouchDB는 28세션 중 0 selected, 기준 세션도 `role_structure_missing`; live Neo4j read만 PASS.
+- **필요한 live 수정**: 기준 세션의 5 chunks가 `session_id_hash:`/`turn_start_index:`/role line을 모두 갖는데도 feed parser가 `role_structure_missing`으로 제외한다. chunk split/merge와 system/tool block 순서를 audit해야 한다. 역할 추측은 금지.

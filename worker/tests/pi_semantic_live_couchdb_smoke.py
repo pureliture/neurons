@@ -25,6 +25,9 @@ from collections import Counter
 from typing import Any
 
 _REQUIRED_ENV = ("COUCHDB_URL", "COUCHDB_DB", "COUCHDB_USER", "COUCHDB_PASSWORD")
+_DEFAULT_TARGET_SESSION = "sha256:001d3a1df61c8d05582d993034476e755ba5e17793595ca2db3c84849fc8c523"
+_DEFAULT_TARGET_PROJECT = "workspace-stocks"
+_ASSISTANT_ONLY_PREFIX = "sha256:02067"
 
 
 def _blocked(missing: list[str]) -> dict[str, Any]:
@@ -53,6 +56,87 @@ class _LimitedSessionStore:
         if doc_type == SourceDocType.TRANSCRIPT_SESSION:
             return iter(self._documents)
         return self._store.iter_by_type(doc_type, **kwargs)
+
+
+def _session_report(candidate: Any, session_timeline: Any) -> dict[str, Any]:
+    counts = Counter(event.role for event in session_timeline.events)
+    return {
+        "session_id_hash": candidate.session_id_hash,
+        "roles": {role: counts.get(role, 0) for role in ("prompt", "work", "response")},
+        "tool_evidence_bundles": len(candidate.tool_evidence_bundles),
+        "timeline_gaps": list(session_timeline.gaps),
+    }
+
+
+def _target_report(
+    store: Any,
+    *,
+    session_id_hash: str,
+    project: str,
+    feed_module: Any,
+    timeline_module: Any,
+    doc_type: str,
+) -> dict[str, Any]:
+    from agent_knowledge.couchdb_source.source_revision import (
+        resolve_active_source_revision,
+    )
+
+    docs = store.find_by_session(
+        session_id_hash=session_id_hash,
+        doc_type=doc_type,
+        fields=[
+            "_id",
+            "project",
+            "provider",
+            "session_id_hash",
+            "source_status",
+            "source_locator_hash",
+            "content_hash",
+            "observed_at_start",
+            "observed_at_end",
+        ],
+    )
+    if not docs:
+        return {"status": "UNVERIFIED", "reason": "target_session_not_found"}
+    try:
+        resolved = resolve_active_source_revision(
+            session_id_hash=session_id_hash, store=store
+        )
+        source_counts = {
+            "conversation_chunks": len(getattr(resolved, "conversation_chunks", ()) or ()),
+            "tool_evidence_bundles": len(getattr(resolved, "tool_evidence_bundles", ()) or ()),
+        }
+    except Exception:
+        source_counts = {"conversation_chunks": 0, "tool_evidence_bundles": 0}
+    selection = feed_module.iter_eligible_session_candidates(
+        _LimitedSessionStore(store, docs),
+        project=project,
+        limit=1,
+    )
+    if not selection.candidates:
+        return {
+            "status": "FAIL",
+            "reason": "target_session_excluded",
+            **source_counts,
+            "exclusions": [
+                {"reason_code": reason, "count": count}
+                for reason, count in sorted(
+                    Counter(item.reason_code for item in selection.exclusions).items()
+                )
+            ],
+        }
+    candidate = selection.candidates[0]
+    snapshot = feed_module.build_source_snapshot(candidate)
+    session_timeline = timeline_module.build_session_timeline(candidate, snapshot)
+    report = _session_report(candidate, session_timeline)
+    report.update(source_counts)
+    report["status"] = (
+        "PASS"
+        if report["tool_evidence_bundles"] > 0
+        and all(report["roles"][role] > 0 for role in ("prompt", "work", "response"))
+        else "FAIL"
+    )
+    return report
 
 
 def _timeline_store(events: list[Any]) -> Any:
@@ -104,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project", default="neurons")
     parser.add_argument("--query", default="lease")
     parser.add_argument("--limit", type=int, default=5)
+    parser.add_argument("--target-session-hash", default=_DEFAULT_TARGET_SESSION)
+    parser.add_argument("--target-project", default=_DEFAULT_TARGET_PROJECT)
     args = parser.parse_args(argv)
 
     if os.environ.get("PI_SEMANTIC_LIVE") != "1":
@@ -141,7 +227,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         descriptors = store.find_by_type(
             SourceDocType.TRANSCRIPT_SESSION,
-            fields=["_id", "project", "session_id_hash", "source_status"],
+            fields=[
+            "_id",
+            "project",
+            "provider",
+            "session_id_hash",
+            "source_status",
+            "source_locator_hash",
+            "content_hash",
+            "observed_at_start",
+            "observed_at_end",
+        ],
             limit=200,
         )
         candidate_ids = [
@@ -158,10 +254,33 @@ def main(argv: list[str] | None = None) -> int:
             limit=max(1, min(int(args.limit), 5)),
         )
         timelines = []
+        session_reports = []
         for candidate in selection.candidates:
             snapshot = couchdb_feed.build_source_snapshot(candidate)
-            timelines.append(timeline.build_session_timeline(candidate, snapshot))
+            session_timeline = timeline.build_session_timeline(candidate, snapshot)
+            timelines.append(session_timeline)
+            session_reports.append(_session_report(candidate, session_timeline))
         events = [event for session_timeline in timelines for event in session_timeline.events]
+        role_complete = all(
+            all(report["roles"][role] > 0 for role in ("prompt", "work", "response"))
+            for report in session_reports
+        ) if session_reports else False
+        bundles_present = all(report["tool_evidence_bundles"] > 0 for report in session_reports) if session_reports else False
+        assistant_only_selected = any(
+            report["session_id_hash"].startswith(_ASSISTANT_ONLY_PREFIX)
+            and report["roles"]["prompt"] == 0
+            and report["roles"]["work"] == 0
+            for report in session_reports
+        )
+        selection_status = "PASS" if role_complete and bundles_present and not assistant_only_selected else "FAIL"
+        target = _target_report(
+            store,
+            session_id_hash=args.target_session_hash,
+            project=args.target_project,
+            feed_module=couchdb_feed,
+            timeline_module=timeline,
+            doc_type=SourceDocType.TRANSCRIPT_SESSION,
+        )
         adapter = PiNeo4jGraphMemoryAdapter(store=_timeline_store(events), pg=object())
         resolver = GraphFirstResolver(_ResolverStore(), adapter)
         result = resolver.resolve(project=args.project, query=args.query, limit=20)
@@ -172,6 +291,9 @@ def main(argv: list[str] | None = None) -> int:
             "secret_values_printed": False,
             "sessions_selected": len(selection.candidates),
             "sessions_scanned": selection.scanned_sessions,
+            "selection_status": selection_status,
+            "sessions": session_reports,
+            "target_session": target,
             "exclusions": [
                 {"reason_code": reason, "count": count}
                 for reason, count in sorted(
@@ -204,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 1
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    return 0
+    return 0 if report.get("selection_status") == "PASS" else 1
 
 
 if __name__ == "__main__":
