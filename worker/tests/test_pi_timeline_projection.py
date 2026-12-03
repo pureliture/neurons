@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 
+from agent_knowledge.public_safe_util import ensure_public_safe
 from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
 from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
     CouchSessionCandidate,
@@ -18,6 +20,7 @@ from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
 from agent_knowledge.llm_brain_core.pi_compact.timeline import (
     SessionTimeline,
     TimelineEvent,
+    _source_work_events,
     stable_event_id,
 )
 
@@ -443,3 +446,49 @@ def test_backfill_marks_partial_when_timeline_projection_fails(monkeypatch) -> N
 
     assert report["status"] == "failed"  # zero healthy sessions after partial
     assert "pi_timeline_projection_failed" in report["pi"]["gaps"]
+
+
+def test_source_work_sanitizes_before_content_hash() -> None:
+    item = SimpleNamespace(
+        call_ref="call-1",
+        tool_name="exec",
+        command="type C:\\Users\\me\\secret.txt",
+        outcome="ok",
+        summary="raw transcript path C:\\Users\\me",
+        observed_at="2026-01-01T00:00:00Z",
+        ordinal=1,
+    )
+    candidate = SimpleNamespace(
+        project=_PROJECT,
+        session_id_hash=_SESSION,
+        source_work_events=[item],
+    )
+
+    events = _source_work_events(candidate, "codex")
+
+    assert len(events) == 1
+    event = events[0]
+    assert "C:\\Users" not in event.command_summary
+    assert "C:\\Users" not in event.summary
+    assert "raw transcript" not in event.summary.lower()
+    ensure_public_safe(
+        {
+            "command_summary": event.command_summary,
+            "summary": event.summary,
+            "search_text": event.search_text,
+        }
+    )
+    expected = "sha256:" + hashlib.sha256(
+        "\x1f".join(
+            ("call-1", "exec", event.command_summary, "ok", event.summary)
+        ).encode("utf-8")
+    ).hexdigest()
+    assert event.content_hash == expected
+    assert event.event_id == stable_event_id(
+        project=_PROJECT,
+        session_id_hash=_SESSION,
+        role="work",
+        ordinal=1,
+        content_hash=expected,
+    )
+
