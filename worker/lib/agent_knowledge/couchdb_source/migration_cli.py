@@ -171,6 +171,24 @@ def _source_file_fingerprint(path: Path) -> tuple[int, int, int, int, int] | Non
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
+def _peek_codex_session_id_hash(path: Path) -> str:
+    """Read the first Codex session_meta line without parsing the full source."""
+
+    if path.suffix != ".jsonl" or path.name.endswith(".jsonl.zst"):
+        return ""
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            first = handle.readline(1_048_576)
+        record = json.loads(first)
+    except (OSError, ValueError, TypeError):
+        return ""
+    if not isinstance(record, dict) or record.get("type") != "session_meta":
+        return ""
+    payload = record.get("payload")
+    session_id = str((payload or {}).get("id") or "") if isinstance(payload, dict) else ""
+    return sha256_hash(f"codex:{session_id}") if session_id else ""
+
+
 def _tool_evidence_source_session_id(
     *,
     provider: str,
@@ -565,10 +583,16 @@ def run_migration(
     dry_run: bool = False,
     hermes_manifest: HermesAdmissionManifest | None = None,
     strict_put_if_absent: bool = False,
+    session_id_hashes: Sequence[str] | None = None,
 ) -> dict:
     roots = roots if roots is not None else default_source_roots()
     providers = providers or list(MIGRATION_PROVIDERS)
     runtime_dir = runtime_dir or (Path.home() / ".config" / "neurons" / "gemini-normalized")
+    wanted = {
+        str(item).strip()
+        for item in (session_id_hashes or ())
+        if str(item).strip()
+    }
     report: dict = {"dry_run": dry_run, "by_provider": {}, "imported": 0, "ambiguous": 0, "mismatch": 0, "errors": 0}
 
     for provider in providers:
@@ -596,11 +620,32 @@ def run_migration(
             prov["errors"] += prov["manifest_misses"] + prov["count_mismatches"]
         else:
             files = enumerate_provider_files(provider, Path(root)) if root else []
+        if wanted and provider == "codex":
+            files = [path for path in files if _peek_codex_session_id_hash(path) in wanted]
         if limit is not None:
             files = files[: max(limit, 0)]
         prov["found"] = len(files)
         for path in files:
             try:
+                if wanted:
+                    peeked = (
+                        _peek_codex_session_id_hash(path)
+                        if provider == "codex"
+                        else ""
+                    )
+                    if peeked:
+                        if peeked not in wanted:
+                            continue
+                    else:
+                        locator_hash = build_source_locator_hash(str(path))
+                        parsed = parse_transcript_source(
+                            provider,
+                            str(path),
+                            project="",
+                            source_locator_hash=locator_hash,
+                        )
+                        if parsed.session.session_id_hash not in wanted:
+                            continue
                 locator = build_source_locator(provider, path)
                 result = import_historical_source(
                     locator=locator,
@@ -666,6 +711,8 @@ def run_tool_evidence(
     for provider in providers:
         root = roots.get(provider)
         files = enumerate_provider_files(provider, Path(root)) if root else []
+        if wanted and provider == "codex":
+            files = [path for path in files if _peek_codex_session_id_hash(path) in wanted]
         prov = {
             "found": len(files),
             "scanned_sources": len(files),
@@ -783,6 +830,10 @@ def run_tool_evidence(
                     unattributed_stability_failure = True
 
         current_files = enumerate_provider_files(provider, Path(root)) if root else []
+        if wanted and provider == "codex":
+            current_files = [
+                path for path in current_files if _peek_codex_session_id_hash(path) in wanted
+            ]
         initial_paths = set(files)
         current_paths = set(current_files)
         for path in initial_paths - current_paths:
@@ -912,6 +963,10 @@ def run_tool_evidence(
                 final_paths = set(
                     enumerate_provider_files(provider, Path(root)) if root else []
                 )
+                if wanted and provider == "codex":
+                    final_paths = {
+                        path for path in final_paths if _peek_codex_session_id_hash(path) in wanted
+                    }
                 changed_session_ids: set[str] = set()
                 if final_paths != initial_paths:
                     try:
@@ -1736,6 +1791,7 @@ def main(argv: list[str] | None = None) -> int:
                 runtime_dir=runtime_dir,
                 hermes_manifest=hermes_manifest,
                 dry_run=True,
+                session_id_hashes=args.session_id_hash,
             )
             source_context_seed_errors = seed_report["errors"]
         report = run_tool_evidence(
