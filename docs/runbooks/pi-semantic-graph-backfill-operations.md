@@ -24,7 +24,7 @@
 - CouchDB backfill은 완료되었다는 사용자 제공 상태를 사용한다. 영구 격리·포기 세션은 제외한다. 이 턴에서는 live CouchDB 조회/import를 하지 않았다.
 - 구현은 PR **#507** (`feat/pi-semantic-graph`, head `9da5c96ad60700416d5b120763e15c7a5cc53759`)로 존재한다. CouchDB session feeder, 순서 있는 timeline projection, Pi adapter/runtime wiring, `--pi-couchdb` CLI가 추가됐다. 핸드오프 기준 focused test **288 passed**다.
 - 검증은 fixture 기반 **15/15 PASS**다. live CouchDB, PostgreSQL, Neo4j에 대한 end-to-end 검증은 **아직 없다**. 따라서 운영 준비는 **NO-GO**다. fixture PASS를 live PASS로 승격하지 않는다.
-- 현재 CLI는 `--pi-couchdb`, `--pi-limit`, `--pi-cursor`, `--pi-excluded-hashes`만 제공한다. 긍정 allowlist, Pi checkpoint 기준 `pending-only`, 호출 간 유지되는 `run-id`, 순수 읽기 `dry-run-select`는 아직 없다. `--pi-excluded-hashes`는 negative exclusion이며 allowlist가 아니다.
+- 현재 CouchDB 선택 관련 CLI는 `--pi-couchdb`, `--pi-limit`, `--pi-cursor`, `--pi-excluded-hashes`를 제공한다. 긍정 allowlist, Pi checkpoint 기준 `pending-only`, 호출 간 유지되는 `run-id`, 순수 읽기 `dry-run-select`는 아직 없다. `--pi-excluded-hashes`는 negative exclusion이며 allowlist가 아니다.
 - 알려진 gap: (1) 조회 시 session filter 미지원, (2) PiFact 결과에 `role`/`action_kind`/`call_ref`/`outcome` 미노출, (3) canonical role 구조가 없는 세션은 `role_structure_missing`으로 제외. 이 세 가지는 pilot gate와 최종 수용을 막는 항목으로 별도 추적한다.
 - `neurons-graph-trigger` replicas는 사용자 제공 상태로 0이다. 이 세션에는 kube context가 없어 live 확인은 실패했다(`localhost:8080`). Pi backfill은 one-shot CLI/Job으로 수행하며 trigger replica를 변경하지 않는다.
 - 문서 계약 PR #505 (`docs/pi-semantic-graph`, head `16ac83b6`)와 runbook PR #506은 열려 있다. 구현 PR #507은 main에 merge되지 않았고, 이 runbook은 pilot/운영 승인이 아니다.
