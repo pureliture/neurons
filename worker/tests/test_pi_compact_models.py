@@ -322,3 +322,12 @@ def test_operation_id_is_retry_stable_and_correction_scoped() -> None:
     assert baseline != stable_operation_id(H1, "v1", "p2", "extract")
     assert baseline != stable_operation_id(H1, "v1", "p1", "extract", "correction-1")
     assert stable_operation_id(H1, "v1", "p1", "extract", None) == baseline
+
+
+def test_synthetic_pi_prompt_versions_have_stable_distinct_operation_ids() -> None:
+    window = "sha256:" + "a" * 64
+    v1 = stable_operation_id(window, "pi-window.v1", "pi-graph.v1", "window")
+    v2 = stable_operation_id(window, "pi-window.v1", "pi-graph.v2", "window")
+    assert v1 == "sha256:8dd712294dc2021fce95d3f8882f7af24202ba5867b35b7937e62844dd00871f"
+    assert v2 == "sha256:cb62f8e126353cf8dc0e20f17e5a18864f403d965272dac9d9ead293e52bf132"
+    assert v1 != v2
