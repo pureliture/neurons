@@ -3,8 +3,8 @@
 상태: **설계 초안 · 구현 PR #507 연결 · 검증 PASS 전 NO-GO**
 기준일: 2026-12-03 (KST)
 대상: 정상 CouchDB 세션의 사용자 프롬프트, 에이전트 작업, 응답을 Pi 그래프로 조회하는 백필
-구현 revision: PR #507 / `9da5c96ad60700416d5b120763e15c7a5cc53759` (`feat/pi-semantic-graph`)
-검증 상태: fixture 15/15 PASS · live CouchDB/PG/Neo4j 미검증
+구현 revision: PR #507 / handoff `9da5c96ad60700416d5b120763e15c7a5cc53759` → 확인 시점 head `6db862db524dd34cb96adcfe466188632a89bb17` (`feat/pi-semantic-graph`)
+검증 상태: fixture 15/15 PASS (확인 시점 head) · live CouchDB/PG/Neo4j 미검증
 
 > 이 문서는 운영 절차를 설계한다. 이 문서 작성만으로 production 쓰기, live import, 모델 호출, Kubernetes 변경 또는 조회 cutover가 승인되지 않는다. 현재 턴에서는 설계와 읽기 전용 점검만 수행한다.
 
@@ -22,21 +22,21 @@
 ## 2. 현재 운영 판정
 
 - CouchDB backfill은 완료되었다는 사용자 제공 상태를 사용한다. 영구 격리·포기 세션은 제외한다. 이 턴에서는 live CouchDB 조회/import를 하지 않았다.
-- 구현은 PR **#507** (`feat/pi-semantic-graph`, head `9da5c96ad60700416d5b120763e15c7a5cc53759`)로 존재한다. CouchDB session feeder, 순서 있는 timeline projection, Pi adapter/runtime wiring, `--pi-couchdb` CLI가 추가됐다. 핸드오프 기준 focused test **288 passed**다.
+- 구현은 PR **#507** (`feat/pi-semantic-graph`)로 존재한다. 핸드오프 revision은 `9da5c96`이고, 확인 시점 head는 `6db862db`다. CouchDB session feeder, 순서 있는 timeline projection, Pi adapter/runtime wiring, `--pi-couchdb` CLI가 추가됐고, 이후 `brain.resolve`의 session scope와 `brain.query` provenance 보존 commit이 포함됐다. 핸드오프 기준 focused test **288 passed**이며, 현재 head의 전체 test 수는 이 갱신에서 독립 재실행하지 않았다.
 - 검증은 fixture 기반 **15/15 PASS**다. live CouchDB, PostgreSQL, Neo4j에 대한 end-to-end 검증은 **아직 없다**. 따라서 운영 준비는 **NO-GO**다. fixture PASS를 live PASS로 승격하지 않는다.
 - 현재 CouchDB 선택 관련 CLI는 `--pi-couchdb`, `--pi-limit`, `--pi-cursor`, `--pi-excluded-hashes`를 제공한다. 긍정 allowlist, Pi checkpoint 기준 `pending-only`, 호출 간 유지되는 `run-id`, 순수 읽기 `dry-run-select`는 아직 없다. `--pi-excluded-hashes`는 negative exclusion이며 allowlist가 아니다.
-- 알려진 gap: (1) 조회 시 session filter 미지원, (2) PiFact 결과에 `role`/`action_kind`/`call_ref`/`outcome` 미노출, (3) canonical role 구조가 없는 세션은 `role_structure_missing`으로 제외. 이 세 가지는 pilot gate와 최종 수용을 막는 항목으로 별도 추적한다.
+- 확인 시점 head의 known limitation: (1) session filter는 `brain.resolve`/GraphFirstResolver 경로에만 추가됐고 `brain.query` 등 다른 조회 경로는 별도 확인이 필요하다. (2) PiFact는 `role`/`action_kind`/`call_ref`/`outcome`을 의도적으로 갖지 않으며 timeline event lane이 소유한다. 다만 `call_ref`는 timeline card에도 아직 없다. (3) canonical role 구조가 없는 세션은 `role_structure_missing`으로 제외된다. PiFact-only 5개 질의는 non-acceptance gap이고 timeline equivalents만 PASS다.
 - `neurons-graph-trigger` replicas는 사용자 제공 상태로 0이다. 이 세션에는 kube context가 없어 live 확인은 실패했다(`localhost:8080`). Pi backfill은 one-shot CLI/Job으로 수행하며 trigger replica를 변경하지 않는다.
 - 문서 계약 PR #505 (`docs/pi-semantic-graph`, head `16ac83b6`)와 runbook PR #506은 열려 있다. 구현 PR #507은 main에 merge되지 않았고, 이 runbook은 pilot/운영 승인이 아니다.
 
 | 항목 | 현재 값 | 판정 |
 | --- | --- | --- |
-| 구현 PR | #507 / `9da5c96` / `feat/pi-semantic-graph` | 존재, 미병합 |
-| focused tests | 288 passed (핸드오프) | 구현 단위 PASS |
-| fixture 검증 | 15/15 PASS | fixture PASS |
+| 구현 PR | #507 / handoff `9da5c96` / 확인 시점 head `6db862db` | 존재, 미병합 |
+| focused tests | 288 passed (9da5c96 핸드오프) | 구현 단위 PASS |
+| fixture 검증 | 15/15 PASS (6db862db) | fixture PASS |
 | live CouchDB/PG/Neo4j | 미검증 | **미완료 · NO-GO** |
-| session filter | 미지원 | gap |
-| PiFact `role`/`action_kind`/`call_ref`/`outcome` | 미노출 | gap |
+| session filter | `brain.resolve` 지원 / `brain.query` 미확인 | 부분 |
+| PiFact `role`/`action_kind`/`call_ref`/`outcome` | 의도적 미보유 (timeline 소유), `call_ref`는 timeline에도 없음 | 설계상 분리 |
 | `role_structure_missing` | 세션 제외 | 미커버 |
 | graph-trigger replicas | 0 (사용자 제공) | 변경 금지 |
 
@@ -59,7 +59,7 @@
 - 영구 격리·영구 포기 상태는 manifest에 사유별 건수로 기록하고 이번 목표 범위에서 제외한다.
 - 일시 실패, pending, 원천 누락, 불완전·불명 provenance, schema 오류, redaction 오류, tool call/result 연결 불명은 **영구 제외가 아니라 보류**한다. 자동으로 건너뛰거나 영구 격리로 재분류하지 않는다.
 - `role_structure_missing`: 구현은 canonical `session_id_hash:`/`turn_start_index:`/`role:` 구조가 없는 chunk를 제외한다. 이는 정상 세션 전체 목표의 미커버 영역이다. selector 보고서에 사유별 건수를 남기고, pilot allowlist에 포함된 세션이 이 사유로 빠지면 무단 누락으로 보고 중단한다. 이 세션을 처리 완료나 커버리지 분자에 넣지 않는다.
-- session filter 미지원은 조회 단계의 gap이다. pilot manifest는 project 단위로 고정하되, 세션 지정은 긍정 allowlist가 구현되기 전까지 승인된 것으로 간주하지 않는다. `--pi-excluded-hashes`로 allowlist를 흉내내지 않는다.
+- session filter는 `brain.resolve`/GraphFirstResolver 경로에서 지원되지만 `brain.query` 등 다른 조회 경로는 별도 확인이 필요하다. 미지원 경로는 explicit unsupported로 반환하고 조용히 무시하지 않는다. pilot manifest는 project 단위로 고정하되, 세션 지정은 긍정 allowlist가 구현되기 전까지 승인된 것으로 간주하지 않는다. `--pi-excluded-hashes`로 allowlist를 흉내내지 않는다.
 - 이전 source revision이 superseded된 경우 최신 유효 revision만 선택한다. revision 변경 도중의 스캔이나 source hash 불일치는 중단 사유다.
 - raw transcript, 원문 tool 출력, CouchDB document ID, credential은 manifest·진행 로그·운영 보고서에 출력하지 않는다. 제한된 접근 manifest에는 내부 선택에 필요한 identity를 보관하되 보고에는 opaque reference만 쓴다.
 
@@ -82,11 +82,11 @@
 
 ### A. 사전 확인 — 읽기 전용
 
-1. 구현 PR #507 head `9da5c96`의 288 focused tests(핸드오프), fixture 15/15 결과, CI와 실제 배포 image SHA를 대조한다. live CouchDB/PG/Neo4j 검증이 없으면 pilot/write 단계로 진행하지 않는다. 소스 테스트가 검증하지 않은 runtime image로 실행하지 않는다.
+1. 구현 PR #507의 handoff revision `9da5c96`(288 focused tests)과 확인 시점 head `6db862db`(fixture 15/15)를 대조하고, CI와 실제 배포 image SHA를 확인한다. live CouchDB/PG/Neo4j 검증이 없으면 pilot/write 단계로 진행하지 않는다. 소스 테스트가 검증하지 않은 runtime image로 실행하지 않는다.
 2. CouchDB selector가 정상/영구 격리/보류 상태를 구별하는지, pagination이 끝까지 진행되는지 확인한다. selector 전체 스캔은 제한된 페이지와 명시적 project·세션 범위를 써야 한다. `role_structure_missing` 건수와 원인을 별도로 기록한다.
 3. graph-trigger가 계속 0인지 올바른 Kubernetes context에서 읽기 전용으로 확인한다. Pi 백필 writer는 별도 one-shot Job/CLI여야 하며, production trigger replica를 변경하지 않는다.
 4. model endpoint·계정의 현재 사용 한도, 요청 제한, 예상 호출 수 및 비용 여부를 확인한다. 비용 또는 현재 한도를 확인할 수 없으면 실행 승인을 받지 않는다.
-5. 정상/영구 격리/보류 후보 수와 Pi checkpoint의 pending/completed 수를 별도로 집계한다. 서로 다른 수를 임의로 같다고 간주하지 않는다. session filter·PiFact role/action_kind/call_ref/outcome 미노출·`role_structure_missing` 제외가 승인 범위에 미치는 영향도 기록한다.
+5. 정상/영구 격리/보류 후보 수와 Pi checkpoint의 pending/completed 수를 별도로 집계한다. 서로 다른 수를 임의로 같다고 간주하지 않는다. session filter 지원 범위(`brain.resolve` vs `brain.query`), PiFact non-acceptance, `role_structure_missing` 제외가 승인 범위에 미치는 영향도 기록한다.
 
 ### B. dry-run-select와 승인
 
@@ -107,7 +107,7 @@
 
 ### D. pilot 이후 프로젝트별 확장
 
-1. live CouchDB/PG/Neo4j 검증 PASS 전에는 이 단계로 넘어가지 않는다. 20개 pilot의 source 커버리지, evidence 정확도, 실제 검색 품질, idempotency/restart/DB 오류 복구, 비용·속도·무누출 결과를 검증 담당이 통과시키고, session filter·PiFact role/action_kind/call_ref/outcome 미노출·`role_structure_missing` 제외가 닫히거나 명시적으로 waiver되어야 한다. fixture 15/15와 288 focused tests는 이 gate를 대체하지 않는다.
+1. live CouchDB/PG/Neo4j 검증 PASS 전에는 이 단계로 넘어가지 않는다. 20개 pilot의 source 커버리지, evidence 정확도, 실제 검색 품질, idempotency/restart/DB 오류 복구, 비용·속도·무누출 결과를 검증 담당이 통과시키고, session filter 지원 범위, PiFact non-acceptance와 `call_ref` 부재, `role_structure_missing` 제외가 해소 또는 명시 waiver되어야 한다. fixture 15/15와 288 focused tests는 이 gate를 대체하지 않는다.
 2. 운영자 승인을 다시 받고 첫 pilot project의 잔여 정상 세션을 20개 이하의 run으로 나누어 확장한다. 각 run은 새 run-id와 새 dry-run digest를 가진다.
 3. 해당 project에서 eligible 정상 세션이 전부 반영되고 보류 사유가 설명될 때 다음 project의 20-session canary로 이동한다. project/provider 범위를 함께 합치지 않는다.
 4. 각 project의 canary 통과 후 그 project의 나머지를 20개 이하의 bounded run으로 처리한다. 프로젝트 간 진행은 직전 project의 checkpoint, 실패, 보류, 커버리지 및 read-path 결과를 닫은 뒤에만 한다.
@@ -144,8 +144,8 @@
 - `DatabaseError`가 설명되지 않은 채 남지 않고, model 호출·비용·rate limit이 계획 상한 이내다.
 - 실제 `brain.resolve`가 요구한 자연어 질의와 project/session/provider/time/`as_of` 조건을 만족한다. legacy Episodic을 decoy로 둔 검사에서도 그 결과를 읽거나 fallback으로 사용하지 않는다.
 - live CouchDB/PG/Neo4j end-to-end 검증이 PR #507 head와 동일한 revision에서 PASS한다. fixture 15/15와 288 focused tests만으로는 부족하다.
-- session filter가 실제 query에서 동작하거나, 미지원이면 명시적 unsupported로 반환하고 결과를 섞지 않는다.
-- PiFact 또는 연결된 timeline event가 `role`/`action_kind`/`call_ref`/`outcome`을 노출한다. PiFact 단독 결과로 prompt/work/response 구분을 PASS하지 않는다.
+- `brain.resolve`와 `brain.query` 각각에서 session filter가 동작하거나, 미지원 경로는 explicit unsupported로 반환하고 결과를 섞지 않는다.
+- prompt/work/response·`action_kind`·`outcome` 질의는 timeline event lane에서 PASS한다. PiFact는 이 필드를 의도적으로 갖지 않으며, `call_ref`는 timeline에도 없으므로 별도 요구사항으로 남는다. PiFact 단독 결과로 prompt/work/response 구분을 PASS하지 않는다.
 - `role_structure_missing` 세션은 사유별로 집계되고, 처리 완료나 커버리지 분자로 계산되지 않는다.
 - 커버리지·운영 수용을 구현 revision, 테스트 revision, image digest 및 결과와 함께 기록한다. 288 focused tests, fixture 15/15, live PASS를 각각 별도 증거로 기록하며 synthetic `pi-pilot` PASS만으로는 live CouchDB→Pi 준비 PASS를 주지 않는다.
 
@@ -153,7 +153,7 @@
 
 ### Cutover gate
 
-1. PR #507 head와 동일한 revision의 live CouchDB/PG/Neo4j 검증 PASS와 known gap 3종(session filter, PiFact role/action_kind/call_ref/outcome, `role_structure_missing`)의 해소 또는 명시 waiver를 확인한다.
+1. PR #507 확인 시점 head와 동일한 revision의 live CouchDB/PG/Neo4j 검증 PASS와 known limitation(session filter 지원 범위, PiFact non-acceptance, `call_ref` 부재, `role_structure_missing`)의 해소 또는 명시 waiver를 확인한다.
 2. 모든 해당 project의 정상 세션 coverage와 미완료/보류 사유를 대조한다.
 3. 프로젝트별 query acceptance와 evidence/provenance 검증을 통과한다.
 4. Pi read path가 legacy Episodic을 절대 조회하지 않는지 확인한다.
@@ -173,11 +173,11 @@
 
 ### Gate
 
-- **G0 — 구현/검증**: 구현 PR #507 head `9da5c96`의 288 focused tests(핸드오프), fixture 15/15, 확인 가능한 CI를 확인했다. 그러나 live CouchDB/PG/Neo4j 검증이 없으므로 G0는 **PARTIAL / NO-GO**다. live PASS 전에는 G1으로 넘어가지 않는다.
+- **G0 — 구현/검증**: PR #507의 handoff `9da5c96`에서 288 focused tests, 확인 시점 head `6db862db`에서 fixture 15/15를 확인했다. 그러나 live CouchDB/PG/Neo4j 검증이 없으므로 G0는 **PARTIAL / NO-GO**다. live PASS 전에는 G1으로 넘어가지 않는다.
 - **G1 — 선택**: read-only dry-run-select, 긍정 allowlist, pending-only, run-id fingerprint, selector 수렴성을 동일 manifest에서 검증한다. 현재 구현에 이 네 가지가 없으므로 **BLOCKED**다. `--pi-limit`/`--pi-cursor`/`--pi-excluded-hashes`로 대체하지 않는다.
 - **G2 — 격리·복원**: G0 live PASS와 G1 PASS 후에만 시작한다. isolated Neo4j/PG 대상과 복원 rehearsal, log redaction, model quota/cost 확인을 통과한다.
 - **G3 — 20-session pilot**: G2 PASS와 production write/live import에 대한 별도 명시 승인 후에만 실행하고, 첫 오류에서 멈춘다.
-- **G4 — project 확장**: G3 pilot의 live 결과, 커버리지·품질·오류·비용을 닫고 known gap 3종의 해소/waiver를 확인한 뒤 다음 project/run을 별도 승인한다.
+- **G4 — project 확장**: G3 pilot의 live 결과, 커버리지·품질·오류·비용을 닫고 known limitation(session filter 지원 범위, PiFact non-acceptance와 `call_ref` 부재, `role_structure_missing`)의 해소/waiver를 확인한 뒤 다음 project/run을 별도 승인한다.
 - **G5 — read cutover**: 비-Episodic fallback, project read gate, rollback을 검증한 뒤 별도 승인한다.
 
 의존성: **G0(live) → G1 → G2 → G3(20-session pilot) → G4(project 확장) → G5(cutover)**. 구현 PR 존재, 288 focused tests, fixture 15/15만으로 어떤 gate도 건너뛰지 않는다.
@@ -192,17 +192,17 @@
 - 예상치 못한 project/provider, 동시 writer/lease 충돌, unexplained `DatabaseError`, commit outcome 불명.
 - model 비용·quota·속도 상한 초과, 비밀/원문 로그 노출, graph 결과가 검증 전 사용자에게 보임.
 - backup 복원 시험 실패, Pi run-owned 데이터와 기존 그래프 데이터의 삭제 경계를 증명하지 못함.
-- session filter 미지원이 조용히 무시되거나, PiFact 단독 결과를 prompt/work/response·outcome PASS로 보고함.
+- session filter 지원 범위가 명시되지 않거나 조용히 무시되거나, PiFact 단독 결과를 prompt/work/response·outcome PASS로 보고함.
 - `role_structure_missing` 세션이 사유 집계 없이 누락되거나 처리 완료/커버리지로 계산됨.
 - live CouchDB/PG/Neo4j 검증 없이 fixture 15/15 또는 288 focused tests만으로 pilot/확장을 승인함.
 - Kubernetes context/target/image digest를 특정하지 못함. 이 경우 live mutation은 진행하지 않는다.
 
 ## 10. 현재 남은 Blocker
 
-1. **live CouchDB/PG/Neo4j 미검증 (최우선 NO-GO).** PR #507의 288 focused tests와 fixture 15/15는 fixture 수준이다. 같은 head `9da5c96`에서 live end-to-end PASS가 필요하다.
+1. **live CouchDB/PG/Neo4j 미검증 (최우선 NO-GO).** PR #507의 fixture 15/15는 확인 시점 head `6db862db` 기준이고, 288 focused tests는 handoff `9da5c96` 기준이다. 같은 확인 시점 head에서 live end-to-end PASS와 현재 head 테스트 재확인이 필요하다.
 2. **G1 통제 미구현.** 긍정 allowlist, Pi checkpoint 기준 `pending-only`, 안정 `run-id`, 순수 읽기 `dry-run-select`가 없다. `--pi-excluded-hashes`/`--pi-limit`/`--pi-cursor`는 대체가 아니다.
-3. **session filter 미지원.** 조회 시 session 범위를 지정할 수 없다. 미지원 필터를 조용히 무시하지 말고 explicit unsupported로 반환해야 하며, 이 gap이 닫히기 전에는 full query acceptance를 PASS할 수 없다.
-4. **PiFact `role`/`action_kind`/`call_ref`/`outcome` 미노출.** timeline event lane은 role/action_kind/outcome 일부를 제공하지만 `call_ref`는 구현에 없다. PiFact 단독 결과를 prompt/work/response 구분이나 tool outcome PASS로 쓰지 않는다.
+3. **session filter 지원 범위 제한.** `brain.resolve`/GraphFirstResolver는 `session_id_hash`를 지원하지만 `brain.query` 등 다른 조회 경로는 별도 확인이 필요하다. 미지원 경로는 explicit unsupported로 반환해야 하며, 이 범위가 닫히기 전에는 full query acceptance를 PASS할 수 없다.
+4. **PiFact turn-envelope 미보유 + `call_ref` 부재.** PiFact는 `role`/`action_kind`/`call_ref`/`outcome`을 의도적으로 갖지 않고 timeline event lane이 소유한다. 다만 `call_ref`는 timeline card에도 아직 없다. PiFact 단독 결과를 prompt/work/response 구분이나 tool outcome PASS로 쓰지 않는다.
 5. **`role_structure_missing` 세션 제외.** canonical role 구조가 없는 세션은 처리에서 빠진다. 사유별 건수를 남기고 처리 완료/커버리지로 계산하지 않으며, pilot allowlist에서 무단 누락되면 중단한다.
 6. **pilot 격리/read gate 미검증.** Pi 승격 결과를 pilot 중 일반 조회에서 가릴 수 있는지 확인되지 않았다. 격리 또는 읽기 gate가 없으면 production pilot은 NO-GO다.
 7. **backup/restore 미검증.** PostgreSQL Pi checkpoint와 Neo4j 대상의 일관된 backup 및 격리 복원 시험이 아직 없다.
@@ -219,5 +219,5 @@
 - backup IDs와 isolated restore 결과, target fingerprint
 - 처리/실패/중복/재사용/보류 window 집계, model RPC·지연·rate-limit 집계
 - PG checkpoint 및 Neo4j operation 상태, 원천-graph coverage 및 evidence QA 결과
-- query lane(PiFact/PiTimelineEvent), session/provider/time filter 지원/unsupported 결과, PiFact `role`/`action_kind`/`call_ref`/`outcome` 노출 여부
+- query lane(PiFact/PiTimelineEvent), session/provider/time filter 지원/unsupported 결과, timeline `role`/`action_kind`/`outcome` 및 `call_ref` 부재 확인
 - 시작/종료 시각, 중단 사유, rollback/cutover 상태와 다음 승인 gate
