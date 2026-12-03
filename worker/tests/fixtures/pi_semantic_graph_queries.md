@@ -6,18 +6,19 @@
 
 | 구분 | 내용 |
 | --- | --- |
-| 검증함 | redacted synthetic PiFact -> `GraphFirstResolver`/`brain.query` 파생 항목, support/provenance, role/action 구분, as_of, legacy Episodic 배제, evidence 없는 결과의 빈 상태 |
+| 검증함 | redacted synthetic PiFact -> `GraphFirstResolver`/`brain.query` 파생 항목, support/provenance, role/action 구분, as_of, legacy Episodic 배제, evidence 없는 결과의 빈 상태, CouchDB feeder의 정상/격리 선택, timeline의 prompt/work/response 구분 |
 | 검증 안 함 | 실제 Pi 모델 추출 의미 품질, live CouchDB readback, feeder의 정상/영구 격리 선택, PG commit/Neo4j 승격, production |
 | 금지 | production 쓰기, live import, merge, `beam-free` 호출, 구현 branch 수정 |
 
 ## 질의 세트
 
-`pi_semantic_graph_queries.json`은 프로젝트·provider·agent별 합성 세션과 대표 자연어 질의를 담는다.
+`pi_semantic_graph_queries.json`은 프로젝트·provider·agent별 합성 세션과 대표 자연어 질의를 담는다. `session_graph` 13개, `timeline` 9개 질의가 있다.
 
 - 프로젝트: `neurons`, `neurons-ops`, `dendrite`
 - provider/agent: `opencode`/OMP DeepSeek, `codex`/Codex Terra, `claude`/Claude
 - 역할: 사용자 프롬프트(`user`/`prompt`), tool call·편집(`assistant`/`tool_call`·`edit`), tool 결과(`tool`/`tool_result`), 최종 응답(`assistant`/`response`)
 - 특수 케이스: 다른 세션, 다른 프로젝트, as_of 과거, evidence 없음, legacy Episodic trap, 영구 격리, tool 실패, 분쟁 support, 미지원 session 필터
+- 두 조회 레인: `session_graph`(PiFact)와 `timeline`(PiTimelineEvent: prompt/work/response). 타임라인 질의는 `lane: "timeline"`으로 표시한다.
 
 각 질의의 `expected`는 다음을 지정한다.
 
@@ -46,8 +47,14 @@
 cd worker
 PI_SEMANTIC_IMPL=1 \
 PYTHONPATH=/path/to/impl/worker/lib \
-python -m pytest tests/test_pi_semantic_graph_impl_contract.py -q
+python -m pytest \
+  -o pythonpath=/path/to/impl/worker/lib \
+  tests/test_pi_semantic_graph_impl_contract.py -q
 ```
+
+`-o pythonpath=...`가 필요하다. `worker/pyproject.toml`의 `pythonpath = ["lib", ...]`가
+PYTHONPATH보다 먼저 test branch의 `lib`를 주입하면 구현 branch가 아니라 현재 branch를
+import하기 때문이다.
 
 하네스 단독 보고서:
 

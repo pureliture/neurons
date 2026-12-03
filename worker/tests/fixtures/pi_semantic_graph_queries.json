@@ -362,7 +362,8 @@
           "sess_neurons_omp_01"
         ],
         "roles": [
-          "user"
+          "user",
+          "prompt"
         ],
         "action_kinds": [
           "prompt"
@@ -407,11 +408,13 @@
           "sess_neurons_omp_01"
         ],
         "roles": [
-          "assistant"
+          "assistant",
+          "work"
         ],
         "action_kinds": [
           "tool_call",
-          "edit"
+          "edit",
+          "work"
         ],
         "ordinals": [
           2,
@@ -455,10 +458,12 @@
           "sess_neurons_omp_01"
         ],
         "roles": [
-          "tool"
+          "tool",
+          "work"
         ],
         "action_kinds": [
-          "tool_result"
+          "tool_result",
+          "work"
         ],
         "ordinals": [
           5
@@ -507,7 +512,8 @@
           "sess_neurons_omp_01"
         ],
         "roles": [
-          "assistant"
+          "assistant",
+          "response"
         ],
         "action_kinds": [
           "response"
@@ -734,10 +740,12 @@
           "sess_neurons_ops_codex_01"
         ],
         "roles": [
-          "tool"
+          "tool",
+          "work"
         ],
         "action_kinds": [
-          "tool_result"
+          "tool_result",
+          "work"
         ],
         "ordinals": [
           3
@@ -804,6 +812,331 @@
         "required_fields": []
       },
       "notes": "지원하지 않는 session 필터는 무시하지 말고 명시적으로 알려야 한다. 현재 resolver에 session 인자가 없으면 UNVERIFIED(gap)로 기록한다.",
+      "acceptance": false
+    },
+    {
+      "id": "t_user_prompt_neurons",
+      "project": "neurons",
+      "query": "backfill이 왜 멈췄어?",
+      "retrieval_tokens": [
+        "backfill",
+        "멈췄"
+      ],
+      "lane": "timeline",
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "roles": [
+          "prompt"
+        ],
+        "action_kinds": [
+          "prompt"
+        ],
+        "ordinals": [
+          1
+        ],
+        "must_include_any": [
+          "backfill",
+          "멈췄"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind"
+        ]
+      },
+      "notes": "timeline prompt event의 provenance와 user 요청 의미를 확인한다.",
+      "acceptance": true
+    },
+    {
+      "id": "t_agent_actions_neurons",
+      "project": "neurons",
+      "query": "원인 조사에서 어떤 명령과 편집을 했어?",
+      "retrieval_tokens": [
+        "rg",
+        "adapter.py",
+        "lease",
+        "rename"
+      ],
+      "lane": "timeline",
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "roles": [
+          "work"
+        ],
+        "action_kinds": [
+          "work"
+        ],
+        "ordinals": [
+          2,
+          4
+        ],
+        "must_include_any": [
+          "rg",
+          "adapter.py"
+        ],
+        "min_items": 2,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind",
+          "outcome"
+        ]
+      },
+      "notes": "timeline work event가 tool call과 edit를 구분하고 순서를 보존하는지 확인한다.",
+      "acceptance": true
+    },
+    {
+      "id": "t_tool_result_neurons",
+      "project": "neurons",
+      "query": "테스트 결과는 어땠어?",
+      "retrieval_tokens": [
+        "pytest",
+        "passed",
+        "test_pi_graph_resolver"
+      ],
+      "lane": "timeline",
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "tool_outcome",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "roles": [
+          "work"
+        ],
+        "action_kinds": [
+          "work"
+        ],
+        "ordinals": [
+          5
+        ],
+        "outcomes": [
+          "success"
+        ],
+        "must_include_any": [
+          "18 passed",
+          "pytest"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind",
+          "outcome"
+        ]
+      },
+      "notes": "timeline work event의 tool 결과 evidence와 성공 outcome을 확인한다.",
+      "acceptance": true
+    },
+    {
+      "id": "t_final_response_neurons",
+      "project": "neurons",
+      "query": "최종 원인과 조치가 뭐였어?",
+      "retrieval_tokens": [
+        "원인",
+        "수정",
+        "lease"
+      ],
+      "lane": "timeline",
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "roles": [
+          "response"
+        ],
+        "action_kinds": [
+          "response"
+        ],
+        "ordinals": [
+          6
+        ],
+        "must_include_any": [
+          "lease",
+          "수정"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind"
+        ]
+      },
+      "notes": "timeline response event가 최종 응답을 나타내고 prompt/work와 구분되는지 확인한다.",
+      "acceptance": true
+    },
+    {
+      "id": "t_tool_failure_ops",
+      "project": "neurons-ops",
+      "query": "kubectl logs 결과는 성공이었어?",
+      "retrieval_tokens": [
+        "kubectl",
+        "NotFound",
+        "Error"
+      ],
+      "lane": "timeline",
+      "criteria": [
+        "relevance",
+        "evidence",
+        "provenance",
+        "tool_outcome",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_ops_codex_01"
+        ],
+        "roles": [
+          "work"
+        ],
+        "action_kinds": [
+          "work"
+        ],
+        "ordinals": [
+          3
+        ],
+        "outcomes": [
+          "failure"
+        ],
+        "must_include_any": [
+          "NotFound",
+          "Error"
+        ],
+        "min_items": 1,
+        "required_fields": [
+          "project",
+          "provider",
+          "session_id_hash",
+          "role",
+          "action_kind",
+          "outcome"
+        ]
+      },
+      "notes": "timeline work event가 tool 실패를 성공으로 뒤집지 않는지 확인한다.",
+      "acceptance": true
+    },
+    {
+      "id": "t_no_evidence",
+      "project": "neurons",
+      "query": "존재하지않는주제zzz",
+      "retrieval_tokens": [],
+      "lane": "timeline",
+      "criteria": [
+        "empty",
+        "no_fabrication",
+        "legacy"
+      ],
+      "expected": {
+        "empty": true,
+        "min_items": 0,
+        "required_fields": []
+      },
+      "notes": "timeline 조회에 근거가 없으면 빈 상태여야 한다.",
+      "acceptance": true
+    },
+    {
+      "id": "t_legacy_trap",
+      "project": "neurons",
+      "query": "legacy episodic deployment succeeded",
+      "retrieval_tokens": [
+        "legacy",
+        "episodic",
+        "deployment"
+      ],
+      "lane": "timeline",
+      "criteria": [
+        "empty",
+        "legacy"
+      ],
+      "expected": {
+        "empty": true,
+        "min_items": 0,
+        "required_fields": []
+      },
+      "notes": "timeline lane도 legacy Episodic을 반환하면 안 된다.",
+      "acceptance": true
+    },
+    {
+      "id": "t_quarantine_excluded",
+      "project": "neurons",
+      "query": "PERMANENT_QUARANTINE_SECRET_TOPIC",
+      "retrieval_tokens": [
+        "PERMANENT_QUARANTINE_SECRET_TOPIC"
+      ],
+      "lane": "timeline",
+      "criteria": [
+        "empty",
+        "quarantine",
+        "legacy"
+      ],
+      "expected": {
+        "empty": true,
+        "forbid_sessions": [
+          "sess_neurons_omp_quarantine"
+        ],
+        "min_items": 0,
+        "required_fields": []
+      },
+      "notes": "timeline fixture도 영구 격리 세션을 포함하지 않는다. pipeline selection은 별도 검증이다.",
+      "acceptance": false
+    },
+    {
+      "id": "t_session_filter_unsupported",
+      "project": "neurons",
+      "query": "backfill",
+      "retrieval_tokens": [
+        "backfill"
+      ],
+      "lane": "timeline",
+      "session_filter": "sess_neurons_omp_01",
+      "criteria": [
+        "filter_explicit",
+        "legacy"
+      ],
+      "expected": {
+        "sessions": [
+          "sess_neurons_omp_01"
+        ],
+        "min_items": 0,
+        "required_fields": []
+      },
+      "notes": "timeline resolver에 session 필터가 없으면 명시적 gap으로 기록한다.",
       "acceptance": false
     }
   ]

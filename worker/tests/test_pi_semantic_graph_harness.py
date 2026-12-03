@@ -214,3 +214,51 @@ def test_disputed_only_support_is_not_a_verified_item(dataset):
     assert episode.payload["supports"][0]["dispute_status"] == "disputed"
     assert episode.payload["role"] == "assistant"
     assert _supports(_merged({"typed_payload": payload}))[0]["source_ordinal"] == 6
+
+
+def _timeline_item(dataset, session_id, ordinal, *, role, extra=None):
+    session = _session(dataset, session_id)
+    turn = _turn_index(session)[ordinal]
+    text = turn["redacted_text"]
+    typed = {
+        "event_id": "pi_event:" + "a" * 24,
+        "project": session["project"],
+        "session_id_hash": session["session_id_hash"],
+        "provider": session["provider"],
+        "role": role,
+        "ordinal": ordinal,
+        "observed_at": turn["observed_at"],
+        "timestamp_quality": turn["timestamp_quality"],
+        "content_hash": turn["quote_sha256"],
+        "fact_texts": [text] if role in {"prompt", "response"} else [],
+        "summary": text if role == "work" else "",
+        "command_summary": text if role == "work" else "",
+        "outcome": turn.get("outcome") or ("success" if role == "work" else ""),
+    }
+    if extra:
+        typed.update(extra)
+    return {
+        "source": "session_graph",
+        "authority_source": "derived_session_graph",
+        "memory_id": "pi_event:" + typed["event_id"],
+        "summary": text if role == "work" else "",
+        "typed_payload": typed,
+    }
+
+
+def test_timeline_prompt_item_passes(dataset):
+    item = _timeline_item(dataset, "sess_neurons_omp_01", 1, role="prompt")
+    case = _evaluate(dataset, "t_user_prompt_neurons", item)
+    assert case["status"] == "PASS", case["reasons"]
+
+
+def test_timeline_work_item_preserves_failure(dataset):
+    item = _timeline_item(dataset, "sess_neurons_ops_codex_01", 3, role="work")
+    case = _evaluate(dataset, "t_tool_failure_ops", item)
+    assert case["status"] == "PASS", case["reasons"]
+
+
+def test_timeline_fact_texts_are_searchable_for_response(dataset):
+    item = _timeline_item(dataset, "sess_neurons_omp_01", 6, role="response")
+    case = _evaluate(dataset, "t_final_response_neurons", item)
+    assert case["status"] == "PASS", case["reasons"]

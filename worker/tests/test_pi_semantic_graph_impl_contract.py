@@ -85,3 +85,236 @@ def test_session_filter_is_explicit_not_silently_ignored():
     else:
         assert gap["status"] == "UNVERIFIED", gap
         assert "session_filter_unsupported" in gap["reasons"]
+
+
+def _hash(char: str) -> str:
+    return "sha256:" + char * 64
+
+
+class _FeedStore:
+    def __init__(self, documents):
+        self.documents = list(documents)
+
+    def iter_by_type(self, doc_type):
+        return list(self.documents)
+
+
+def _session_doc(session_hash: str, *, status: str = "active") -> dict:
+    return {
+        "_id": f"transcript_session:{session_hash[-8:]}",
+        "session_id_hash": session_hash,
+        "project": "neurons",
+        "provider": "opencode",
+        "source_status": status,
+        "source_locator_hash": _hash("b"),
+        "content_hash": _hash("c"),
+        "observed_at_start": "2026-11-28T09:00:00+00:00",
+        "observed_at_end": "2026-11-28T09:05:00+00:00",
+    }
+
+
+def _chunk(session_hash: str) -> dict:
+    body = (
+        f"session_id_hash: {session_hash}\n"
+        "turn_start_index: 1\n\n"
+        "user: backfill이 왜 멈췄어?\n\n"
+        "assistant: lease 갱신 누락을 수정했어."
+    )
+    return {
+        "session_id_hash": session_hash,
+        "content_hash": _hash("d"),
+        "body": body,
+        "turn_start_index": 1,
+        "turn_end_index": 2,
+        "observed_at_start": "2026-11-28T09:00:00+00:00",
+    }
+
+
+def _patch_revision(monkeypatch, feed_module, chunks, bundles=()):
+    from types import SimpleNamespace
+
+    def resolve(*, session_id_hash, store):
+        return SimpleNamespace(
+            source_hash=_hash("e"),
+            conversation_chunks=tuple(chunks),
+            sessions=(
+                {
+                    "observed_at_start": "2026-11-28T09:00:00+00:00",
+                    "observed_at_end": "2026-11-28T09:05:00+00:00",
+                },
+            ),
+            tool_evidence_bundles=tuple(bundles),
+        )
+
+    monkeypatch.setattr(feed_module, "resolve_active_source_revision", resolve)
+
+
+def test_couchdb_feed_selects_normal_session_and_excludes_permanent_quarantine(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_feed
+
+    normal = _hash("a")
+    quarantined = _hash("f")
+    _patch_revision(monkeypatch, couchdb_feed, [_chunk(normal)])
+    selection = couchdb_feed.iter_eligible_session_candidates(
+        _FeedStore([_session_doc(normal), _session_doc(quarantined, status="quarantined")]),
+        project="neurons",
+        limit=10,
+    )
+    assert [candidate.session_id_hash for candidate in selection.candidates] == [normal]
+    assert any(
+        exclusion.session_id_hash == quarantined
+        and exclusion.reason_code == couchdb_feed.EXCLUSION_STATUS
+        for exclusion in selection.exclusions
+    )
+
+
+def test_couchdb_feed_explicit_exclusion_is_not_silent(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_feed
+
+    session_hash = _hash("a")
+    _patch_revision(monkeypatch, couchdb_feed, [_chunk(session_hash)])
+    selection = couchdb_feed.iter_eligible_session_candidates(
+        _FeedStore([_session_doc(session_hash)]),
+        project="neurons",
+        limit=10,
+        excluded_session_hashes=[session_hash],
+    )
+    assert selection.candidates == ()
+    assert any(
+        exclusion.reason_code == couchdb_feed.EXCLUSION_EXPLICIT
+        for exclusion in selection.exclusions
+    )
+
+
+def test_couchdb_feed_rejects_unstructured_chunk_instead_of_guessing(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_feed
+
+    session_hash = _hash("a")
+    bad_chunk = _chunk(session_hash)
+    bad_chunk["body"] = "free-form text without a role block"
+    _patch_revision(monkeypatch, couchdb_feed, [bad_chunk])
+    selection = couchdb_feed.iter_eligible_session_candidates(
+        _FeedStore([_session_doc(session_hash)]),
+        project="neurons",
+        limit=10,
+    )
+    assert selection.candidates == ()
+    assert any(
+        exclusion.reason_code == couchdb_feed.EXCLUSION_ROLE_STRUCTURE_MISSING
+        for exclusion in selection.exclusions
+    )
+
+
+def test_timeline_distinguishes_prompt_work_and_response(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_feed, timeline
+
+    session_hash = _hash("a")
+    bundle = {
+        "session_id_hash": session_hash,
+        "observed_at_start": "2026-11-28T09:02:00+00:00",
+        "body": (
+            "### 3 test/success\n"
+            "- tool: shell\n"
+            "- command: pytest worker/tests/test_pi_graph_resolver.py\n"
+            "- result: 18 passed\n"
+        ),
+    }
+    _patch_revision(monkeypatch, couchdb_feed, [_chunk(session_hash)], bundles=(bundle,))
+    selection = couchdb_feed.iter_eligible_session_candidates(
+        _FeedStore([_session_doc(session_hash)]),
+        project="neurons",
+        limit=10,
+    )
+    candidate = selection.candidates[0]
+    snapshot = couchdb_feed.build_source_snapshot(candidate)
+    session_timeline = timeline.build_session_timeline(candidate, snapshot)
+    roles = {event.role for event in session_timeline.events}
+    assert roles == {"prompt", "work", "response"}
+    work = next(event for event in session_timeline.events if event.role == "work")
+    assert work.work_kind == "test"
+    assert work.tool_name == "shell"
+    assert work.outcome == "success"
+    assert work.ordinal == 3
+    response = next(event for event in session_timeline.events if event.role == "response")
+    assert response.ordinal == 2
+    assert response.content_hash.startswith("sha256:")
+
+
+def test_timeline_adapter_exposes_prompt_work_and_response():
+    from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
+    from pi_semantic_graph_harness import FixtureTimelineStore, build_timeline_events
+
+    dataset = load_query_set(DEFAULT_QUERY_SET)
+    store = FixtureTimelineStore(build_timeline_events(dataset), dataset)
+    adapter = PiNeo4jGraphMemoryAdapter(store=store, pg=object())
+    result = adapter.search_context(
+        brain_id="/project/neurons",
+        query="*",
+        limit=20,
+        entity_types=["PiTimelineEvent"],
+    )
+    assert result.status == "available", result.details
+    roles = {episode.payload.get("role") for episode in result.episodes}
+    assert roles == {"prompt", "work", "response"}
+    prompt = next(
+        episode for episode in result.episodes if episode.payload.get("role") == "prompt"
+    )
+    assert prompt.entity_type == "PiTimelineEvent"
+    assert prompt.payload.get("session_id_hash") == dataset["sessions"][0]["session_id_hash"]
+    assert prompt.payload.get("provider") == "opencode"
+
+
+def test_timeline_resolver_returns_prompt_work_response_items():
+    from pi_semantic_graph_harness import FixtureTimelineStore, _resolve_timeline, build_timeline_events
+
+    dataset = load_query_set(DEFAULT_QUERY_SET)
+    store = FixtureTimelineStore(build_timeline_events(dataset), dataset)
+    query = next(item for item in dataset["queries"] if item["id"] == "t_user_prompt_neurons")
+    result = _resolve_timeline(query, store)
+    assert result["items"], "GraphFirstResolver dropped PiTimelineEvent candidates"
+    item = result["items"][0]
+    payload = item.get("typed_payload") or {}
+    assert payload.get("role") == "prompt"
+    assert payload.get("session_id_hash") == dataset["sessions"][0]["session_id_hash"]
+    assert payload.get("ordinal") == 1
+
+
+def test_timeline_event_is_not_classified_as_a_pi_fact():
+    from agent_knowledge.llm_brain_core.graph_first_resolver import (
+        is_session_graph_event,
+        is_session_graph_fact,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
+    from pi_semantic_graph_harness import FixtureTimelineStore, build_timeline_events
+
+    dataset = load_query_set(DEFAULT_QUERY_SET)
+    store = FixtureTimelineStore(build_timeline_events(dataset), dataset)
+    adapter = PiNeo4jGraphMemoryAdapter(store=store, pg=object())
+    result = adapter.search_context(
+        brain_id="/project/neurons", query="*", limit=20, entity_types=["PiTimelineEvent"]
+    )
+    episode = next(item for item in result.episodes if item.payload.get("role") == "prompt")
+    assert is_session_graph_event(episode)
+    assert not is_session_graph_fact(episode), (
+        "PiTimelineEvent is being treated as PiFact; _join_graph_candidates will drop it "
+        "because session_graph_fact_card returns None"
+    )
+
+
+def test_timeline_card_exposes_project_provenance():
+    from agent_knowledge.llm_brain_core.graph_first_resolver import (
+        session_graph_timeline_card,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
+    from pi_semantic_graph_harness import FixtureTimelineStore, build_timeline_events
+
+    dataset = load_query_set(DEFAULT_QUERY_SET)
+    store = FixtureTimelineStore(build_timeline_events(dataset), dataset)
+    adapter = PiNeo4jGraphMemoryAdapter(store=store, pg=object())
+    result = adapter.search_context(
+        brain_id="/project/neurons", query="*", limit=20, entity_types=["PiTimelineEvent"]
+    )
+    episode = next(item for item in result.episodes if item.payload.get("role") == "prompt")
+    card = session_graph_timeline_card(episode)
+    assert card is not None
+    assert card["typed_payload"].get("project") == "neurons"

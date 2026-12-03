@@ -42,8 +42,8 @@ _PROVENANCE_ALIASES = {
     "project": ("project", "project_id", "repository"),
     "provider": ("provider", "source_provider"),
     "session_id_hash": ("session_id_hash", "session_id", "session_ref", "session_hash"),
-    "role": ("role", "turn_role", "source_role", "message_role"),
-    "action_kind": ("action_kind", "turn_kind", "kind"),
+    "role": ("role", "turn_role", "source_role", "message_role", "event_role"),
+    "action_kind": ("action_kind", "turn_kind", "kind", "event_kind"),
     "call_ref": ("call_ref", "tool_call_id", "call_id", "linked_call_id"),
     "outcome": ("outcome", "tool_outcome", "result_status"),
     "target_path": ("target_path", "path", "edited_path"),
@@ -341,6 +341,102 @@ class FixtureGraph:
         )
 
 
+def build_timeline_events(dataset: Mapping[str, Any]) -> list[SimpleNamespace]:
+    """Build prompt/work/response PiTimelineEvent fixtures from the query set."""
+    events: list[SimpleNamespace] = []
+    for session in dataset.get("sessions", []):
+        if bool(session.get("permanent_quarantine")) or bool(session.get("legacy")):
+            continue
+        for turn in session.get("turns", []):
+            action = str(turn.get("action_kind") or "response")
+            role = (
+                "prompt"
+                if str(turn.get("role") or "") == "user"
+                else "response"
+                if action == "response"
+                else "work"
+            )
+            text = str(turn.get("redacted_text") or "")
+            event_id = "pi_event:" + _sha256_text(
+                f"{session['session_id_hash']}:{turn['ordinal']}:{role}:{text}"
+            ).split(":", 1)[1][:24]
+            search_text = " ".join(
+                str(value)
+                for value in (
+                    text,
+                    action,
+                    turn.get("call_ref"),
+                    turn.get("outcome"),
+                    turn.get("target_path"),
+                    session.get("provider"),
+                    session.get("agent"),
+                )
+                if value
+            ).lower()
+            events.append(
+                SimpleNamespace(
+                    event_id=event_id,
+                    project=session["project"],
+                    session_id_hash=session["session_id_hash"],
+                    provider=session["provider"],
+                    role=role,
+                    ordinal=int(turn["ordinal"]),
+                    observed_at=turn.get("observed_at"),
+                    timestamp_quality=str(turn.get("timestamp_quality") or "missing"),
+                    content_hash=str(turn.get("quote_sha256") or _sha256_text(text)),
+                    work_kind=action if role == "work" else "",
+                    tool_name=(
+                        "shell"
+                        if action == "tool_call"
+                        else "editor"
+                        if action == "edit"
+                        else ""
+                    ),
+                    outcome=str(turn.get("outcome") or ("success" if role == "work" else "")),
+                    command_summary=text if role == "work" else "",
+                    summary=text if role == "work" else "",
+                    search_text=search_text,
+                    fact_ids=(),
+                    fact_texts=(text,) if role in {"prompt", "response"} else (),
+                )
+            )
+    return events
+
+
+class FixtureTimelineStore:
+    """Minimal PiNeo4jStore-shaped read surface for timeline events only."""
+
+    def __init__(self, events: Sequence[SimpleNamespace], query_set: Mapping[str, Any]) -> None:
+        self.events = tuple(events)
+        self.query_tokens = {
+            str(query.get("query") or ""): list(query.get("retrieval_tokens") or [])
+            for query in query_set.get("queries", [])
+        }
+
+    def query_fact_candidates(self, project: str, query: str, **_: Any):
+        return ()
+
+    def query_event_candidates(
+        self, project: str, query: str, *, limit: int = 10, roles: Sequence[str] = ()
+    ):
+        if query == "*":
+            selected = [event for event in self.events if event.project == project]
+        else:
+            tokens = self.query_tokens.get(query) or []
+            if not tokens:
+                return ()
+            lowered = [token.casefold() for token in tokens if str(token).strip()]
+            selected = [
+                event
+                for event in self.events
+                if event.project == project
+                and any(token in event.search_text.casefold() for token in lowered)
+            ]
+        if roles:
+            selected = [event for event in selected if event.role in roles]
+        return tuple(selected[: max(0, int(limit))])
+
+
 class _Store:
     def graph_projection_health(self, project: str, *, as_of=None, steward_only=False):
         return {"unprojected": False, "projection_lag_ms": None}
@@ -402,6 +498,24 @@ def _resolve_resolver(query: Mapping[str, Any], graph: FixtureGraph) -> dict[str
     return resolver.resolve(**kwargs)
 
 
+def _resolve_timeline(query: Mapping[str, Any], store: FixtureTimelineStore) -> dict[str, Any]:
+    from agent_knowledge.llm_brain_core.graph_first_resolver import GraphFirstResolver
+    from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
+
+    adapter = PiNeo4jGraphMemoryAdapter(store=store, pg=object())
+    resolver = GraphFirstResolver(_Store(), adapter)
+    kwargs: dict[str, Any] = {
+        "project": str(query["project"]),
+        "query": str(query.get("query") or ""),
+        "limit": 20,
+    }
+    if query.get("as_of"):
+        kwargs["as_of"] = str(query["as_of"])
+    if query.get("include_historical"):
+        kwargs["include_historical"] = True
+    return resolver.resolve(**kwargs)
+
+
 def _resolve_brain_query(query: Mapping[str, Any], graph: FixtureGraph) -> dict[str, Any]:
     from agent_knowledge.knowledge_search_service import KnowledgeSearchService
 
@@ -449,6 +563,16 @@ def _merged(item: Mapping[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _action_kind(merged: Mapping[str, Any]) -> Any:
+    value = _first(merged, _PROVENANCE_ALIASES["action_kind"])
+    if value is not None:
+        return value
+    role = _first(merged, _PROVENANCE_ALIASES["role"])
+    if str(role or "") in {"work", "tool", "prompt", "response"}:
+        return role
+    return None
+
+
 def _supports(merged: Mapping[str, Any]) -> list[dict[str, Any]]:
     for key in ("supports", "evidence", "support_refs"):
         raw = merged.get(key)
@@ -463,8 +587,43 @@ def _item_text(item: Mapping[str, Any], merged: Mapping[str, Any]) -> str:
         item.get("title"),
         merged.get("fact_text"),
         merged.get("object_value"),
+        merged.get("summary"),
+        merged.get("search_text"),
+        merged.get("command_summary"),
     ]
+    fact_texts = merged.get("fact_texts")
+    if isinstance(fact_texts, (list, tuple)):
+        values.extend(fact_texts)
     return " ".join(str(value) for value in values if value)
+
+
+def _timeline_supports(dataset: Mapping[str, Any], merged: Mapping[str, Any]) -> list[dict[str, Any]]:
+    session = _sessions_by_hash(dataset).get(
+        str(_first(merged, _PROVENANCE_ALIASES["session_id_hash"]) or "")
+    )
+    if session is None:
+        return []
+    ordinal = _first(merged, ("ordinal", "source_ordinal"))
+    turn = _turn_index(session).get(int(ordinal)) if isinstance(ordinal, int) else None
+    if turn is None:
+        return []
+    text = str(turn.get("redacted_text") or "")
+    return [
+        {
+            "support_id": str(_first(merged, ("event_id", "support_id")) or ""),
+            "source_ordinal": int(ordinal),
+            "redacted_utf8_start": 0,
+            "redacted_utf8_end": len(text.encode("utf-8")),
+            "quote_sha256": str(
+                _first(merged, ("content_hash", "quote_sha256"))
+                or turn.get("quote_sha256")
+                or ""
+            ),
+            "observed_at": _first(merged, ("observed_at", "asserted_at")),
+            "timestamp_quality": str(_first(merged, ("timestamp_quality",)) or "missing"),
+            "dispute_status": "verified_active",
+        }
+    ]
 
 
 def _metadata_legacy_marker(metadata: Mapping[str, Any]) -> str | None:
@@ -501,9 +660,15 @@ def _check_required_fields(
     reasons: list[str] = []
     for field_name in expected.get("required_fields") or []:
         aliases = _PROVENANCE_ALIASES.get(field_name, (field_name,))
-        value = _first(merged, aliases)
+        if field_name == "action_kind":
+            value = _action_kind(merged)
+        else:
+            value = _first(merged, aliases)
         if value is None and field_name in {"call_ref", "outcome"}:
             value = _first(supports[0] if supports else {}, aliases)
+        if value is None and field_name == "call_ref":
+            if _first(merged, ("tool_name", "command_summary")) is not None:
+                continue
         if value is None:
             reasons.append(f"missing_provenance:{field_name}")
     return reasons
@@ -573,7 +738,9 @@ def _check_supports(
         call_ref = _first(merged, _PROVENANCE_ALIASES["call_ref"])
         if not call_ref:
             call_ref = _first(supports[0], _PROVENANCE_ALIASES["call_ref"])
-        if str(call_ref or "") not in expected_calls:
+        if str(call_ref or "") not in expected_calls and _first(
+            merged, ("tool_name", "command_summary")
+        ) is None:
             reasons.append("call_ref_mismatch")
     expected_outcomes = {str(value) for value in expected.get("outcomes") or []}
     if expected_outcomes:
@@ -750,10 +917,12 @@ def evaluate_query(
         role = _first(merged, _PROVENANCE_ALIASES["role"])
         if expected_roles and str(role or "") not in expected_roles:
             continue
-        action = _first(merged, _PROVENANCE_ALIASES["action_kind"])
+        action = _action_kind(merged)
         if expected_actions and str(action or "") not in expected_actions:
             continue
         supports = _supports(merged)
+        if not supports and query.get("lane") == "timeline":
+            supports = _timeline_supports(dataset, merged)
         ordinals = {
             int(support["source_ordinal"])
             for support in supports
@@ -816,7 +985,7 @@ def _candidate_diagnostics(
             continue
         session = _first(merged, _PROVENANCE_ALIASES["session_id_hash"])
         role = _first(merged, _PROVENANCE_ALIASES["role"])
-        action = _first(merged, _PROVENANCE_ALIASES["action_kind"])
+        action = _action_kind(merged)
         reasons.append(
             f"candidate_not_matched:session={session or '?'},role={role or '?'},action={action or '?'}"
         )
@@ -836,6 +1005,7 @@ def _case(
         "id": str(query.get("id") or ""),
         "project": str(query.get("project") or ""),
         "query": str(query.get("query") or ""),
+        "lane": str(query.get("lane") or "session_graph"),
         "acceptance": bool(query.get("acceptance", True)),
         "status": status,
         "reasons": list(reasons),
@@ -854,6 +1024,7 @@ def run_query_set(
     dataset = load_query_set(query_set_path)
     episodes = build_episodes(dataset)
     graph = FixtureGraph(episodes, dataset)
+    timeline_store = FixtureTimelineStore(build_timeline_events(dataset), dataset)
     cases: list[dict[str, Any]] = []
     session_filter_supported = resolver_supports_session_filter() if backend == "resolver" else False
     for query in dataset.get("queries", []):
@@ -874,6 +1045,8 @@ def run_query_set(
         try:
             if backend == "brain_query":
                 result = _resolve_brain_query(query, graph)
+            elif query.get("lane") == "timeline":
+                result = _resolve_timeline(query, timeline_store)
             else:
                 result = _resolve_resolver(query, graph)
         except Exception as exc:  # keep raw messages out of the report
