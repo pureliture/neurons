@@ -1,6 +1,6 @@
 # Pi 시멘틱 그래프 계약
 
-상태: 목표 계약 및 검증 계획. 확인된 구현 후보는 [PR #507](https://github.com/pureliture/neurons/pull/507)의 `feat/pi-semantic-graph`, head `a130109c35c82a0e63a0e6462c1127d396daef99`이다. 문서 브랜치 기준은 `origin/main`의 `2139121035d553489a27a02d8cecdd9e55903906`이며 구현 후보는 아직 merge되지 않았다. fixture와 제한된 live read 결과는 아래와 같이 구분하며, 전체 목표나 운영 적용의 완료를 뜻하지 않는다.
+상태: 목표 계약 및 검증 계획. 확인된 구현 후보는 [PR #507](https://github.com/pureliture/neurons/pull/507)의 `feat/pi-semantic-graph`, head `2d997281ed7cac59847102eddcb2a6efc8244258`이다. 문서 브랜치 기준은 `origin/main`의 `2139121035d553489a27a02d8cecdd9e55903906`이며 구현 후보는 아직 merge되지 않았다. fixture와 제한된 live read 결과는 아래와 같이 구분하며, 전체 목표나 운영 적용의 완료를 뜻하지 않는다.
 
 ## ADR: 목적과 경계
 
@@ -26,7 +26,7 @@ legacy Episodic은 이 목표의 입력, fallback, 결과 근거 또는 성공 �
 | `PiFact` | 주체·관계·대상과 서술, 발생 또는 주장 시점, 현재성 및 충돌 상태를 담는 semantic fact lane의 파생 주장. 역할·작업 메타데이터는 timeline에서 다룬다. |
 | `PiSupport` | fact/entity와 redacted 원천의 검증 가능한 연결. source ordinal, UTF-8 범위, 인용 해시, 관측 시점 및 시간 품질과 유효·분쟁 상태를 보존한다. tool 결과는 해당 호출/작업의 support로 연결한다. |
 
-`PiTimelineEvent`는 `role`, `action_kind`, `call_ref`, `outcome`의 소유 lane이다. `PiFact`에 이 필드를 중복 추가하지 않는다. 구현 후보는 `PiSession`과 `PiEvent` timeline으로 `prompt`·`work`·`response`를 구분하고 tool evidence를 `work` 이벤트에 반영한다.
+`PiTimelineEvent`는 `role`, `action_kind`, `call_ref`, `outcome`의 소유 lane이다. `PiFact`에 이 필드를 중복 추가하지 않는다. 구현 후보는 `PiSession`과 `PiEvent` timeline으로 `prompt`·`work`·`response`를 구분하고 tool evidence를 `work` 이벤트에 반영한다. `agent_knowledge_document.v2`의 `## Transcript` JSONL에 tool call/output이 있으면 이를 직접 읽어 evidence를 생성하며 별도의 bundle body는 필수가 아니다.
 
 목표 계약에서 `call_ref`는 동일 tool call과 그 result 또는 failure를 연결한다. 확인 가능한 연결 근거가 없으면 누락으로 표시한다. `NEXT`는 근거 있는 순서 관계만 표현한다. turn ordinal이 없으면 tool event와 대화의 선후를 날조하지 않으며, `call_ref`로 연결된다는 사실만으로 전체 timeline 순서가 증명되지는 않는다. 확인된 구현 후보의 `NEXT`는 prompt/response 경로에만 적용된다.
 
@@ -51,7 +51,7 @@ PR #507은 CouchDB feed/backfill, prompt/work/response timeline, PiSupport evide
 - session filter와 timeline 라우팅·`call_ref`/`NEXT`/`as_of`는 아래 fixture 검증 결과에 한해 PASS다. provider·시간 범위 등 다른 목표 필터와 실제 work evidence의 연결은 각각 별도 검증이 필요하다.
 - `PiFact`에 역할 필드를 추가하지 않는 것은 확정 계약이다. timeline은 근거가 없는 호출·결과의 연결이나 순서를 보장하지 않는다.
 - 원천 chunk의 canonical role 구조가 없으면 `role_structure_missing`으로 제외한다. 역할을 추측하지 않고 원천에 근거한 re-import 또는 ledger repair 대상으로 남긴다. 복구와 재처리 완료 전까지 정상 세션 전체 조회에는 공백이 있다.
-- 제한된 live read에서 prompt/response fallback과 Neo4j fact 조회는 PASS했지만, work는 `FAIL_WORK_MISSING`이다. 실제 tool evidence 연결과 전체 시멘틱 품질은 미검증이며 전체 커버리지를 주장하지 않는다.
+- 제한된 v2 live read에서 prompt/work/response와 별도의 Neo4j fact 조회는 PASS했다. 이전에 work 원천을 찾지 못한 세션은 별도 gap으로 남는다. PG promotion, 전체 시멘틱 품질과 전체 커버리지는 이 read만으로 입증되지 않는다.
 
 ## 운영 runbook
 
@@ -66,7 +66,7 @@ PR #507은 CouchDB feed/backfill, prompt/work/response timeline, PiSupport evide
 
 ### Work evidence 복구 조건
 
-조회한 bundle이 metadata만 갖거나 body가 없으면 `work=0`은 성공이 아니라 `FAIL_WORK_MISSING`/`work_unavailable`이다. conversation chunk의 prompt/response만으로 tool 결과를 복원하거나 역할을 추측하지 않는다. 복구에는 대상 session에 대응하는 접근 가능한 provider 원천 또는 검증 가능한 tool evidence를 가진 ledger/source가 필요하다. 확인된 host에는 해당 provider 원천이 없고, 조회한 PG ledger의 transcript/tool tables는 비어 있어 그 관찰만으로 복구할 수 없다.
+v2 transcript에 tool call/output이 있으면 bundle body 없이도 work evidence를 만들 수 있다. 해당 원천과 유효한 bundle이 모두 없어서 work가 누락되었다면 `work=0`은 성공이 아니라 `FAIL_WORK_MISSING`/`work_unavailable`이다. prompt/response만으로 tool 결과를 복원하거나 역할을 추측하지 않는다. 그런 세션의 복구에는 대상 session에 대응하는 접근 가능한 provider 원천 또는 검증 가능한 tool evidence를 가진 ledger/source가 필요하다. 이전 점검 대상에서는 provider 원천이 없고 조회한 PG ledger의 transcript/tool tables도 비어 있어 그 관찰만으로 복구할 수 없었다.
 
 원천이 확보되면 대상 session과 source revision, redaction 및 provenance를 확인하고 session 한정 repair dry-run의 선택·누락 결과를 검토한다. 실제 re-import/ledger repair, CouchDB 등의 production 쓰기 및 후속 격리 pilot은 범위와 rollback을 확정한 별도 승인 후에만 수행한다. 복구 후에는 유효한 tool call/result/failure evidence와 조회 연결을 다시 검증해야 work를 PASS로 바꿀 수 있다. 원천이 없거나 승인·검증이 미완료면 gap을 유지한다.
 
@@ -89,10 +89,10 @@ PR #507은 CouchDB feed/backfill, prompt/work/response timeline, PiSupport evide
 
 pilot의 합성 검증, 구현 branch 테스트, 실제 CouchDB readback 및 운영 적용은 서로 다른 증거다. 각각 revision, 환경, 실행 범위와 결과를 따로 기록한다. 아직 확인되지 않은 항목은 PASS로 승격하지 않는다.
 
-- 구현 PR #507의 head `a130109c35c82a0e63a0e6462c1127d396daef99`: 보고된 fixture 검증은 resolver와 `brain.query` 각각 **16/16 PASS**, `call_ref`/`NEXT`/`as_of` **PASS**다. 이 문서 갱신에서 해당 검증을 재실행하지 않았다.
-- CI: 해당 head의 [Tests run 47014688330](https://github.com/pureliture/neurons/actions/runs/47014688330)은 `worker pytest`를 포함한 모든 job이 PASS했고 PR #507 mergeState는 확인 시점에 `CLEAN`이다. CI 환경의 성공은 실제 운영 경로 전체의 검증을 뜻하지 않는다.
-- Atlas live read 보고: CouchDB prompt/response fallback은 **PASS**다. 제한된 5세션에서 prompt 11, response 30을 확인했고 그중 대상 세션 하나는 prompt 2, response 7이었다. 이는 해당 fallback read 범위의 결과다.
-- 같은 live work 검증은 **FAIL_WORK_MISSING**이다. 조회한 `tool_evidence_bundle` 표본 1,000개 모두 body가 null이었고 대상 provider 원천은 확인된 host에 없었다. 이는 전체 데이터의 부재를 증명하지 않지만 해당 검증 범위의 work 성공을 막는다.
-- 별도의 live Neo4j read는 확인 대상의 fact 3건으로 **PASS**했다. 조회한 PG `neuron_ledger`의 transcript/tool tables는 0 rows였다. 이 결과는 CouchDB→Pi 전체 적재나 work lane의 PASS가 아니다.
+- 구현 PR #507 최종 head `2d997281ed7cac59847102eddcb2a6efc8244258`: 보고된 fixture 검증은 resolver와 `brain.query` 각각 **16/16 PASS**, `call_ref`/`NEXT`/`as_of` **PASS**다. 이 문서 갱신에서 해당 검증을 재실행하지 않았다.
+- CI: 최종 head의 check는 문서 갱신 시점에 일부 진행 중이며 전체 결과는 미확정이다. 이전 head의 PASS를 최종 head의 PASS로 취급하지 않는다.
+- Atlas live read 보고: CouchDB의 제한된 v2 대상 세션에서 59개 chunk를 읽어 **prompt 27 / work 154 / response 67**, gaps `[]`, bundle 0으로 prompt/work/response **PASS**였다. Tool evidence는 v2 transcript의 tool call/output에서 직접 생성되었다. 이는 해당 source의 read 및 timeline 범위 결과다.
+- 이전 별도 세션들의 prompt/response fallback은 PASS했으나 work는 `FAIL_WORK_MISSING`이었다. 조회한 bundle 표본의 body와 해당 provider 원천을 확보하지 못한 결과이며, v2 대상의 PASS가 이전 세션의 복구를 증명하지는 않는다.
+- 별도의 live Neo4j `pi-lease-verify` read는 fact 3건으로 **PASS**했다. 조회한 PG `neuron_ledger`의 transcript/tool tables는 0 rows였으며 v2 CouchDB read 경로에는 PG가 필요하지 않다. 이 read 결과들은 PG checkpoint/commit·promotion의 end-to-end 성공을 증명하지 않는다.
 - 기존 `origin/main` 기준 `pi-pilot --case all`: 합성 fake 환경의 모든 사례가 `ok`였다. 실제 CouchDB, 모델 또는 저장소의 end-to-end 증명은 아니다.
-- G1과 격리 pilot은 별도 단계다. 제한된 read 결과와 fixture 결과를 pilot 또는 production backfill/live import의 성공으로 승격하지 않는다. Work는 원천 복구와 재검증 전까지 **FAIL/gap**이다.
+- PG promotion과 격리 pilot은 별도 검증 단계다. 제한된 read 결과와 fixture 결과를 production backfill/live import 성공으로 승격하지 않는다. 이전 work 누락 세션은 원천 복구와 재검증 전까지 **FAIL/gap**이다. 전달된 결과에 따르면 scoped bundle 실험은 rollback을 마쳤고 추가 production write나 merge는 없었다.
