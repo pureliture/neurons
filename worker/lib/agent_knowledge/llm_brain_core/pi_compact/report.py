@@ -20,27 +20,40 @@ PI_RUN_COUNT_KEYS: tuple[str, ...] = (
     "cursor_advances",
 )
 
-_HEALTHY_STATUSES = frozenset({"ok", "already_running"})
+_HEALTHY_STATUSES = frozenset({"ok"})
+_LEASE_REFUSED_STATUSES = frozenset({"already_running"})
 _FAILED_STATUSES = frozenset({"gap", "failed"})
 
 
 @dataclass(frozen=True)
 class PiRunReport:
-    """Derived aggregation of one Pi backfill run."""
+    """Derived aggregation of one Pi backfill run.
+
+    ``already_running`` is a benign lease-refusal outcome: it is neither
+    healthy work performed by this run nor a failure. A run composed only of
+    lease refusals renders as ``already_running``; mixing lease refusals with
+    completed sessions renders as ``partial`` so approval cannot confuse the
+    run with a fully successful one.
+    """
 
     sessions: tuple[Mapping[str, Any], ...]
     counts: dict[str, int]
     gaps: tuple[str, ...]
     failures: int
     healthy: int
+    lease_refused: int
 
     @property
     def status(self) -> str:
         total = len(self.sessions)
-        if not total or not self.healthy:
+        if not total:
             return "failed"
         if self.healthy == total:
             return "ok"
+        if self.lease_refused == total:
+            return "already_running"
+        if not self.healthy:
+            return "failed"
         return "partial"
 
     def to_dict(
@@ -111,6 +124,15 @@ class PiRunReport:
                 "engine": "pi_window_pipeline",
                 "source_lane": source_lane,
                 "counts": dict(self.counts),
+                "session_counts": {
+                    "total": total,
+                    "healthy": self.healthy,
+                    "lease_refused": self.lease_refused,
+                    "failed": self.failures,
+                    "incomplete": (
+                        total - self.healthy - self.lease_refused - self.failures
+                    ),
+                },
                 "gaps": sorted(set(self.gaps)),
             },
             "raw_paths_printed": False,
@@ -123,6 +145,9 @@ def aggregate_pi_run_report(
     """Aggregate pipeline session reports into a single PiRunReport."""
     statuses = [str(item.get("status") or "failed") for item in sessions]
     healthy = sum(1 for item_status in statuses if item_status in _HEALTHY_STATUSES)
+    lease_refused = sum(
+        1 for item_status in statuses if item_status in _LEASE_REFUSED_STATUSES
+    )
     failures = sum(1 for item_status in statuses if item_status in _FAILED_STATUSES)
     counts = {key: 0 for key in PI_RUN_COUNT_KEYS}
     gaps: list[str] = []
@@ -138,4 +163,5 @@ def aggregate_pi_run_report(
         gaps=tuple(gaps),
         failures=failures,
         healthy=healthy,
+        lease_refused=lease_refused,
     )

@@ -36,7 +36,7 @@ from .report import aggregate_pi_run_report
 from .timeline import SessionTimeline, build_session_timeline
 
 PI_COUCHDB_BACKFILL_SCHEMA_VERSION = "neuron_pi_couchdb_backfill.v1"
-_HEALTHY = frozenset({"ok", "already_running"})
+_HEALTHY = frozenset({"ok"})
 
 
 def _safe_session_ref(session_id_hash: str) -> str:
