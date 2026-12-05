@@ -159,6 +159,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pi-state-db", default="")
     parser.add_argument("--pi-couchdb", action="store_true")
     parser.add_argument("--pi-limit", type=int, default=100)
+    parser.add_argument(
+        "--pi-scan-limit",
+        type=int,
+        default=10000,
+        help="Upper bound on session documents inspected during selection. "
+        "When the bound is hit the selection is marked scan_truncated.",
+    )
     parser.add_argument("--pi-cursor", default="")
     parser.add_argument("--pi-excluded-hashes", default="")
     parser.add_argument(
@@ -217,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
                     excluded_session_hashes=excluded,
                     allowlist_session_hashes=allowlist,
                     require_tool_evidence=bool(args.require_tool_evidence),
+                    scan_limit=int(args.pi_scan_limit),
                     run_id=str(args.run_id or ""),
                     dry_run_select=True,
                 )
@@ -242,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
                 excluded_session_hashes=excluded,
                 allowlist_session_hashes=allowlist,
                 require_tool_evidence=bool(args.require_tool_evidence),
+                scan_limit=int(args.pi_scan_limit),
                 run_id=str(args.run_id or ""),
                 owner=str(args.pi_owner or ""),
                 budget_bytes=int(args.pi_budget_bytes),

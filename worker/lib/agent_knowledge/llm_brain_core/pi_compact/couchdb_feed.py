@@ -210,6 +210,7 @@ class FeedSelection:
     next_cursor: FeedCursor
     truncated: bool
     scanned_sessions: int
+    scan_truncated: bool = False
 
 
 def _v2_front_matter(body: str) -> dict[str, str]:
@@ -598,8 +599,14 @@ def iter_eligible_session_candidates(
     excluded_session_hashes: Iterable[str] = (),
     allowlist_session_hashes: Iterable[str] = (),
     require_tool_evidence: bool = False,
+    scan_limit: int = 0,
 ) -> FeedSelection:
-    """Select CouchDB sessions in deterministic ``(project, hash)`` order."""
+    """Select CouchDB sessions in deterministic ``(project, hash)`` order.
+
+    ``scan_limit`` bounds how many session documents the scan phase inspects;
+    ``0`` disables the bound.  When the bound is hit the selection is marked
+    ``scan_truncated`` so callers can refuse to treat coverage as complete.
+    """
 
     scope_project = str(project or "")
     scope_provider = str(provider or "")
@@ -619,11 +626,13 @@ def iter_eligible_session_candidates(
     exclusions: list[FeedExclusion] = []
     scanned = 0
     truncated = False
+    scan_truncated = False
+    scan_cap = max(0, int(scan_limit or 0))
     last = position
     if allowlist:
         def _documents():
             for wanted_hash in sorted(allowlist):
-                if (last.project, wanted_hash) <= (last.project, last.session_id_hash):
+                if (position.project, wanted_hash) <= (position.project, position.session_id_hash):
                     continue
                 try:
                     found = store.find_by_session(
@@ -639,12 +648,32 @@ def iter_eligible_session_candidates(
         documents = _documents()
     else:
         documents = store.iter_by_type(SourceDocType.TRANSCRIPT_SESSION)
+    # Bounded scan phase: collect session documents first, then process them in
+    # sorted ``(project, session_id_hash)`` order.  Store iteration order is a
+    # CouchDB implementation detail, so processing while scanning made both the
+    # selection order and cursor resume depend on it.  Session documents carry
+    # metadata only; transcript bodies live in chunk documents that are
+    # resolved per session in the processing loop below.
+    collected: list[Mapping[str, Any]] = []
     for document in documents:
         if not isinstance(document, Mapping):
             continue
         if _is_revision_copy(document):
             continue
+        if scan_cap and scanned >= scan_cap:
+            truncated = True
+            scan_truncated = True
+            break
         scanned += 1
+        collected.append(document)
+    collected.sort(
+        key=lambda item: (
+            str(item.get("project") or ""),
+            str(item.get("session_id_hash") or ""),
+            str(item.get("_id") or ""),
+        )
+    )
+    for document in collected:
         session_hash = str(document.get("session_id_hash") or "")
         session_project = str(document.get("project") or "")
         session_provider = str(document.get("provider") or "")
@@ -815,6 +844,7 @@ def iter_eligible_session_candidates(
         next_cursor=last,
         truncated=truncated,
         scanned_sessions=scanned,
+        scan_truncated=scan_truncated,
     )
 
 

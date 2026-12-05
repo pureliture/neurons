@@ -9,6 +9,8 @@ facts; it marks the session ``partial`` so the missing provenance stays visible.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
@@ -39,6 +41,26 @@ _HEALTHY = frozenset({"ok", "already_running"})
 
 def _safe_session_ref(session_id_hash: str) -> str:
     return session_id_hash[:15] + "…" if len(session_id_hash) > 16 else session_id_hash
+
+
+def _selection_digest(candidates: Sequence[CouchSessionCandidate]) -> str:
+    """Content digest pinning the exact selection for manifest approval.
+
+    Full internal session/source identities feed the digest, but only the
+    digest itself is printed, so reports stay opaque while an approver can
+    bind a run to one exact selection and detect any drift.
+    """
+    entries = sorted(
+        [
+            candidate.project,
+            candidate.provider,
+            candidate.session_id_hash,
+            candidate.source_hash,
+        ]
+        for candidate in candidates
+    )
+    canonical = json.dumps(entries, ensure_ascii=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _pipeline_report(
@@ -144,6 +166,7 @@ def run_couchdb_pi_backfill(
     excluded_session_hashes: Sequence[str] = (),
     allowlist_session_hashes: Sequence[str] = (),
     require_tool_evidence: bool = False,
+    scan_limit: int = 0,
     run_id: str = "",
     dry_run_select: bool = False,
     owner: str = DEFAULT_OWNER,
@@ -163,8 +186,50 @@ def run_couchdb_pi_backfill(
         excluded_session_hashes=excluded_session_hashes,
         allowlist_session_hashes=allowlist_session_hashes,
         require_tool_evidence=require_tool_evidence,
+        scan_limit=scan_limit,
     )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
+    exclusions = Counter(item.reason_code for item in selection.exclusions)
+    if dry_run_select:
+        # Read-only contract: report the selection without touching leases,
+        # checkpoints, PG, Neo4j, or the model.  The per-candidate pipeline
+        # below must not run in this mode, even if real runtime clients were
+        # passed by mistake.
+        return {
+            "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
+            "status": "ok",
+            "dry_run": True,
+            "mutation_performed": False,
+            "run_ref": safe_run_id,
+            "selection": {
+                "scanned_sessions": selection.scanned_sessions,
+                "eligible_sessions": len(selection.candidates),
+                "sessions": [
+                    {
+                        "session_ref": _safe_session_ref(candidate.session_id_hash),
+                        "project": candidate.project,
+                        "provider": candidate.provider,
+                        "user_turns": sum(1 for turn in candidate.turns if turn.role == "user"),
+                        "assistant_turns": sum(1 for turn in candidate.turns if turn.role == "assistant"),
+                        "tool_evidence_bundles": len(candidate.tool_evidence_bundles),
+                        "tool_evidence_state": candidate.tool_evidence_state,
+                    }
+                    for candidate in selection.candidates
+                ],
+                "excluded_sessions": len(selection.exclusions),
+                "exclusion_reasons": dict(sorted(exclusions.items())),
+                "truncated": selection.truncated,
+                "scan_truncated": selection.scan_truncated,
+                "next_cursor": selection.next_cursor.token(),
+                "selection_digest": _selection_digest(selection.candidates),
+            },
+            "source": {
+                "lane": "couchdb",
+                "session_document": "transcript_session",
+                "chunk_document": "conversation_chunk",
+                "tool_evidence_document": "tool_evidence_bundle",
+            },
+        }
     sessions: list[dict[str, Any]] = []
     timeline_gaps: list[str] = []
     timeline_events = 0
@@ -218,42 +283,6 @@ def run_couchdb_pi_backfill(
         sessions.append(report)
 
     aggregate = aggregate_pi_run_report(sessions)
-    exclusions = Counter(item.reason_code for item in selection.exclusions)
-    if dry_run_select:
-        result = {
-            "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
-            "status": "ok",
-            "dry_run": True,
-            "mutation_performed": False,
-            "run_ref": safe_run_id,
-            "selection": {
-                "scanned_sessions": selection.scanned_sessions,
-                "eligible_sessions": len(selection.candidates),
-                "sessions": [
-                    {
-                        "session_ref": _safe_session_ref(candidate.session_id_hash),
-                        "project": candidate.project,
-                        "provider": candidate.provider,
-                        "user_turns": sum(1 for turn in candidate.turns if turn.role == "user"),
-                        "assistant_turns": sum(1 for turn in candidate.turns if turn.role == "assistant"),
-                        "tool_evidence_bundles": len(candidate.tool_evidence_bundles),
-                        "tool_evidence_state": candidate.tool_evidence_state,
-                    }
-                    for candidate in selection.candidates
-                ],
-                "excluded_sessions": len(selection.exclusions),
-                "exclusion_reasons": dict(sorted(exclusions.items())),
-                "truncated": selection.truncated,
-                "next_cursor": selection.next_cursor.token(),
-            },
-            "source": {
-                "lane": "couchdb",
-                "session_document": "transcript_session",
-                "chunk_document": "conversation_chunk",
-                "tool_evidence_document": "tool_evidence_bundle",
-            },
-        }
-        return result
     result = aggregate.to_dict(
         schema_version=PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
         projection_schema_version=PI_PIPELINE_SCHEMA_VERSION,
@@ -273,6 +302,8 @@ def run_couchdb_pi_backfill(
         "exclusion_reasons": dict(sorted(exclusions.items())),
         "unresolved_snapshots": aggregate.failures,
         "truncated": selection.truncated,
+        "scan_truncated": selection.scan_truncated,
+        "selection_digest": _selection_digest(selection.candidates),
     }
     result["scheduler"] = {
         "persistent_cursor_enabled": bool(selection.next_cursor.session_id_hash),

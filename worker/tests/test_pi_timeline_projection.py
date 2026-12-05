@@ -591,3 +591,100 @@ def test_source_work_sanitizes_before_content_hash() -> None:
         content_hash=expected,
     )
 
+
+
+def test_dry_run_selection_digest_is_stable_and_selection_sensitive(monkeypatch) -> None:
+    def _selection(candidates) -> FeedSelection:
+        return FeedSelection(
+            candidates=candidates,
+            exclusions=(),
+            next_cursor=FeedCursor(),
+            truncated=False,
+            scanned_sessions=1,
+        )
+
+    state = {"candidates": (_candidate(),)}
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: _selection(state["candidates"]),
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("dry-run must not invoke the pipeline")
+        ),
+    )
+
+    first = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None, dry_run_select=True
+    )
+    second = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None, dry_run_select=True
+    )
+
+    digest = first["selection"]["selection_digest"]
+    assert digest.startswith("sha256:")
+    assert digest == second["selection"]["selection_digest"]
+    assert _SESSION not in digest
+    assert first["selection"]["scan_truncated"] is False
+
+    state["candidates"] = ()
+    empty = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None, dry_run_select=True
+    )
+    assert empty["selection"]["selection_digest"] != digest
+
+
+def test_dry_run_with_real_clients_still_performs_no_pipeline(monkeypatch) -> None:
+    """Regression: the pipeline loop must be skipped, not merely fail closed."""
+
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    calls: list[str] = []
+
+    class _RecordingPg:
+        def __getattr__(self, name):
+            def _record(*args, **kwargs):
+                calls.append(name)
+                raise AssertionError(f"dry-run touched pg.{name}")
+
+            return _record
+
+    class _RecordingStore:
+        def __getattr__(self, name):
+            def _record(*args, **kwargs):
+                calls.append(name)
+                raise AssertionError(f"dry-run touched store.{name}")
+
+            return _record
+
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("dry-run must not invoke the pipeline")
+        ),
+    )
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_RecordingPg(),
+        store=_RecordingStore(),
+        client=object(),
+        dry_run_select=True,
+    )
+
+    assert report["mutation_performed"] is False
+    assert calls == []

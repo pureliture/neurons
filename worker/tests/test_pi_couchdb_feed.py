@@ -605,3 +605,85 @@ def test_invalid_cursor_is_rejected_without_echoing_input() -> None:
         FeedCursor.from_token("not-a-cursor")
     assert excinfo.value.reason_code == "pi_cursor_invalid"
     assert "not-a-cursor" not in str(excinfo.value)
+
+
+def test_scan_limit_bounds_scanning_and_marks_scan_truncated() -> None:
+    store, _ = _store_with_session(label="scan-a")
+    for label in ("scan-b", "scan-c"):
+        other, _ = _store_with_session(label=label)
+        for doc_id, doc in other._docs.items():
+            store._docs[doc_id] = doc
+
+    selection = iter_eligible_session_candidates(store, limit=10, scan_limit=2)
+
+    assert selection.scanned_sessions == 2
+    assert selection.scan_truncated is True
+    assert selection.truncated is True
+    # The scan bound caps inspection cost; processing still covers everything
+    # collected inside the bound, in sorted order.
+    hashes = sorted(item.session_id_hash for item in selection.candidates)
+    assert [item.session_id_hash for item in selection.candidates] == hashes
+
+
+def test_scan_limit_zero_leaves_scanning_unbounded() -> None:
+    store, _ = _store_with_session(label="scan-zero")
+
+    selection = iter_eligible_session_candidates(store, limit=10, scan_limit=0)
+
+    assert selection.scanned_sessions == 1
+    assert selection.scan_truncated is False
+
+
+class _ReversedScanStore:
+    """Proxy that serves scan documents in reverse store order."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    def iter_by_type(self, doc_type, **kwargs):
+        documents = list(self._inner.iter_by_type(doc_type, **kwargs))
+        yield from reversed(documents)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_selection_order_is_independent_of_store_scan_order() -> None:
+    store, _ = _store_with_session(label="order-a")
+    for label in ("order-b", "order-c", "order-d"):
+        other, _ = _store_with_session(label=label)
+        for doc_id, doc in other._docs.items():
+            store._docs[doc_id] = doc
+
+    forward = iter_eligible_session_candidates(store, limit=10)
+    reversed_store = _ReversedScanStore(store)
+    backward = iter_eligible_session_candidates(reversed_store, limit=10)
+
+    forward_order = [item.session_id_hash for item in forward.candidates]
+    backward_order = [item.session_id_hash for item in backward.candidates]
+    assert len(forward_order) == 4
+    assert forward_order == backward_order
+    assert forward_order == sorted(forward_order)
+
+
+def test_cursor_resume_walks_sorted_order_across_pages() -> None:
+    store, _ = _store_with_session(label="page-a")
+    for label in ("page-b", "page-c"):
+        other, _ = _store_with_session(label=label)
+        for doc_id, doc in other._docs.items():
+            store._docs[doc_id] = doc
+
+    expected = sorted(
+        item.session_id_hash
+        for item in iter_eligible_session_candidates(store, limit=10).candidates
+    )
+    seen: list[str] = []
+    token = ""
+    for _ in range(3):
+        page = iter_eligible_session_candidates(store, limit=1, cursor=token)
+        assert len(page.candidates) == 1
+        seen.append(page.candidates[0].session_id_hash)
+        token = page.next_cursor.token()
+    final = iter_eligible_session_candidates(store, limit=1, cursor=token)
+    assert list(final.candidates) == []
+    assert seen == expected
