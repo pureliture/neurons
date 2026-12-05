@@ -497,7 +497,7 @@ def test_correction_carryover_rejects_partially_disputed_owning_supports(pg_proj
             graph.stage_operation(lease, window, corrected, pg=store, ticket=ticket)
     finally:
         with driver.session() as session:
-            session.run("MATCH (n {project:$project}) DETACH DELETE n", p=project).consume()
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
 
 
 def test_event_recall_excludes_history_facts_after_cross_session_supersession(pg_project, isolated_graph) -> None:
@@ -526,4 +526,4 @@ def test_event_recall_excludes_history_facts_after_cross_session_supersession(pg
         assert found.episodes[0].payload["fact_texts"] == ["synthetic beta fact"]
     finally:
         with driver.session() as session:
-            session.run("MATCH (n {project:$project}) DETACH DELETE n", p=project).consume()
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
