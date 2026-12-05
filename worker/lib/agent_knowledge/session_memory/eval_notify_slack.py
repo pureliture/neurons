@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import urllib.error
 import urllib.request
@@ -183,6 +184,16 @@ def _redact(text: object) -> str:
     return re.sub(r"xox[baprs]-[A-Za-z0-9-]+|xapp-[A-Za-z0-9-]+", "[REDACTED]", str(text))
 
 
+def _retry_after_seconds(value: object, *, default: float = 1.0) -> float:
+    try:
+        seconds = default if value in (None, "") else float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(seconds) or seconds < 0:
+        return default
+    return seconds
+
+
 def post_slack_message(token: str, payload: dict, timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS) -> dict:
     """Slack contract: 2xx AND ok:true; returns ts; 429 honored once via Retry-After."""
     body = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -200,7 +211,11 @@ def post_slack_message(token: str, payload: dict, timeout_seconds: int = DEFAULT
             method="POST",
         )
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
-            return int(getattr(response, "status", 0) or 0), response.read().decode("utf-8", "replace"), float(response.headers.get("Retry-After") or 0)
+            return (
+                int(getattr(response, "status", 0) or 0),
+                response.read().decode("utf-8", "replace"),
+                _retry_after_seconds(response.headers.get("Retry-After")),
+            )
 
     retried = False
     while True:
@@ -210,7 +225,8 @@ def post_slack_message(token: str, payload: dict, timeout_seconds: int = DEFAULT
             if int(exc.code) == 429 and not retried:
                 retried = True
                 import time
-                time.sleep(min(float(exc.headers.get("Retry-After") or 1), 10.0))
+                headers = exc.headers or {}
+                time.sleep(_retry_after_seconds(headers.get("Retry-After")))
                 continue
             return {"status": "http_error", "http_status": int(exc.code)}
         except Exception as exc:  # noqa: BLE001 - sanitize to type only
@@ -218,7 +234,7 @@ def post_slack_message(token: str, payload: dict, timeout_seconds: int = DEFAULT
         if status == 429 and not retried:
             retried = True
             import time
-            time.sleep(min(retry_after or 1.0, 10.0))
+            time.sleep(retry_after)
             continue
         if not (200 <= status < 300):
             return {"status": "http_error", "http_status": status}
