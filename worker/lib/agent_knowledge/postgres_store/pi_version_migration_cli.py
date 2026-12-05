@@ -12,22 +12,69 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import sys
-from typing import Any
-from urllib.parse import urlparse
+from typing import Any, Mapping
+from urllib.parse import parse_qsl, urlparse
+
+from psycopg.conninfo import conninfo_to_dict
 
 from ..public_safe_util import ensure_public_safe
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
-def _loopback_only(value: str, field: str) -> str:
+
+def _pg_loopback_only(value: str, field: str = "pg-dsn", environ: Mapping[str, str] | None = None) -> str:
     text = str(value or "").strip()
     if not text:
         raise ValueError(f"{field} is required")
-    parsed = urlparse(text if "://" in text else f"postgresql://{text}")
+    env = os.environ if environ is None else environ
+    if env.get("PGHOSTADDR") or env.get("PGSERVICE"):
+        raise ValueError(f"{field} cannot use PGHOSTADDR or PGSERVICE")
+    try:
+        config = conninfo_to_dict(text)
+    except Exception:
+        raise ValueError(f"{field} must be valid PostgreSQL conninfo") from None
+    if "://" in text:
+        query_keys = {key.lower() for key, _ in parse_qsl(urlparse(text).query, keep_blank_values=True)}
+        if query_keys & {"host", "hostaddr", "service"}:
+            raise ValueError(f"{field} must not override host, hostaddr, or service in URI query parameters")
+    if "hostaddr" in config or "service" in config:
+        raise ValueError(f"{field} must not use hostaddr or service")
+    host = str(config.get("host") or "").strip().lower()
+    port = str(config.get("port") or "").strip()
+    if not host or "," in host or "," in port or host not in _LOOPBACK_HOSTS:
+        raise ValueError(f"{field} must target exactly one loopback host")
+    return text
+
+
+def _neo4j_loopback_only(value: str, field: str = "neo4j-uri") -> str:
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{field} is required")
+    parsed = urlparse(text)
     host = (parsed.hostname or "").strip().lower()
-    if host not in ("127.0.0.1", "localhost", "::1"):
+    try:
+        parsed.port
+    except ValueError:
+        raise ValueError(f"{field} has an invalid port") from None
+    if parsed.scheme != "bolt":
+        raise ValueError(f"{field} must use a direct bolt:// URI")
+    if host not in _LOOPBACK_HOSTS:
         raise ValueError(f"{field} must target a loopback host")
     return text
+
+
+def _neo4j_password(args: argparse.Namespace, environ: Mapping[str, str] | None = None) -> str:
+    if args.neo4j_password is not None:
+        return str(args.neo4j_password)
+    env = os.environ if environ is None else environ
+    name = str(args.neo4j_password_env or "")
+    if not _ENV_NAME_RE.fullmatch(name):
+        raise ValueError("neo4j-password-env must be an environment variable name")
+    return str(env.get(name, "") or "")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -39,7 +86,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--pg-dsn", required=True, help="Loopback PostgreSQL DSN.")
     parser.add_argument("--neo4j-uri", required=True, help="Loopback Neo4j bolt URI.")
     parser.add_argument("--neo4j-user", default="neo4j")
-    parser.add_argument("--neo4j-password", default="")
+    credentials = parser.add_mutually_exclusive_group()
+    credentials.add_argument("--neo4j-password", default=None,
+                             help="Neo4j password (legacy argv input; prefer --neo4j-password-env).")
+    credentials.add_argument("--neo4j-password-env", default="LLM_BRAIN_NEO4J_PASSWORD",
+                             help="Environment variable containing the Neo4j password.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="Run the full migration pipeline.")
     mode.add_argument("--rollback", action="store_true", help="Remove versioned copies under fingerprint gates.")
@@ -49,8 +100,9 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        dsn = _loopback_only(args.pg_dsn, "pg-dsn")
-        uri = _loopback_only(args.neo4j_uri, "neo4j-uri")
+        dsn = _pg_loopback_only(args.pg_dsn, "pg-dsn")
+        uri = _neo4j_loopback_only(args.neo4j_uri, "neo4j-uri")
+        password = _neo4j_password(args)
     except ValueError as exc:
         print(json.dumps({"status": "refused", "reason": str(exc)}, sort_keys=True), file=sys.stderr)
         return 2
@@ -65,7 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     pg = PgVectorStore(dsn=dsn)
-    graph = PiNeo4jStore(uri=uri, user=args.neo4j_user, password=args.neo4j_password)
+    graph = PiNeo4jStore(uri=uri, user=args.neo4j_user, password=password)
     try:
         try:
             if args.rollback:

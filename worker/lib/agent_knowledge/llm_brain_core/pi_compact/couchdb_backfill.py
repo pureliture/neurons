@@ -24,6 +24,7 @@ from .couchdb_feed import (
     PI_CURSOR_LEGACY_SCAN_RESTART,
     PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE,
     CouchSessionCandidate,
+    FeedCursor,
     FeedSelection,
     build_source_snapshot,
     iter_eligible_session_candidates,
@@ -450,12 +451,24 @@ def run_couchdb_pi_backfill(
     cursor_advance = selection.cursor_advance_count
     if cursor_advance is None:
         cursor_advance = len(selection.candidates)
+    next_cursor = selection.next_cursor
+    busy_index = next(
+        (index for index, item in enumerate(sessions) if str(item.get("status") or "") == "busy"),
+        None,
+    )
+    if busy_index is not None:
+        cursor_advance = busy_index
+        if busy_index == 0:
+            next_cursor = FeedCursor.from_token(cursor)
+        else:
+            previous = selection.candidates[busy_index - 1]
+            next_cursor = FeedCursor.from_scan_position(previous.project, previous.session_id_hash)
     result["scheduler"] = {
-        "persistent_cursor_enabled": bool(selection.next_cursor.token()),
+        "persistent_cursor_enabled": bool(next_cursor.token()),
         "scope_ref": "",
         "cursor_offset": 0,
         "cursor_advance": cursor_advance,
-        "next_cursor": selection.next_cursor.token(),
+        "next_cursor": next_cursor.token(),
         "run_id": safe_run_id,
     }
     made_scan_progress = cursor_advance > 0 or not selection.truncated

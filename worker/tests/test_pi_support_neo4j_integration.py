@@ -106,27 +106,110 @@ def isolated_graph(disposable_identity):
     uri, nonce = disposable_identity
     driver = GraphDatabase.driver(uri, auth=None)
     project = "pi-test-" + uuid4().hex
-    with driver.session() as session:
-        try:
+    try:
+        with driver.session() as session:
             _require_disposable_marker(session, nonce)
-        except BaseException:
+            session.run("CREATE CONSTRAINT pi_test_support IF NOT EXISTS FOR (s:PiSupport) REQUIRE (s.project, s.support_id) IS UNIQUE").consume()
+            session.run("CREATE CONSTRAINT pi_test_fence IF NOT EXISTS FOR (s:PiSupportFence) REQUIRE (s.project, s.support_id) IS UNIQUE").consume()
+            session.run("CREATE CONSTRAINT pi_test_operation IF NOT EXISTS FOR (s:PiOperation) REQUIRE (s.project, s.operation_id) IS UNIQUE").consume()
+            session.run("CREATE CONSTRAINT pi_test_operation_fence IF NOT EXISTS FOR (s:PiOperationFence) REQUIRE (s.project, s.operation_id) IS UNIQUE").consume()
+            session.run("CREATE CONSTRAINT pi_test_fact_v IF NOT EXISTS FOR (f:PiFact) REQUIRE (f.project, f.version_key, f.fact_id) IS UNIQUE").consume()
+            session.run("CREATE CONSTRAINT pi_test_entity_v IF NOT EXISTS FOR (e:PiEntity) REQUIRE (e.project, e.version_key, e.canonical_key) IS UNIQUE").consume()
+            session.run("CREATE CONSTRAINT pi_test_session IF NOT EXISTS FOR (s:PiSession) REQUIRE (s.project, s.version_key, s.session_id_hash) IS UNIQUE").consume()
+            session.run("CREATE CONSTRAINT pi_test_event IF NOT EXISTS FOR (s:PiEvent) REQUIRE (s.project, s.version_key, s.event_id) IS UNIQUE").consume()
+            session.run("CREATE CONSTRAINT pi_test_timeline_fence IF NOT EXISTS FOR (s:PiTimelineFence) REQUIRE (s.project, s.version_key, s.session_id_hash) IS UNIQUE").consume()
+            session.run("CREATE CONSTRAINT pi_test_event_fence IF NOT EXISTS FOR (s:PiEventFence) REQUIRE (s.project, s.version_key, s.event_id) IS UNIQUE").consume()
+            session.run("CALL db.awaitIndexes(60)").consume()
+    except BaseException:
+        driver.close()
+        raise
+    try:
+        yield driver, project
+    finally:
+        try:
+            with driver.session() as session:
+                session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+        finally:
             driver.close()
-            raise
-        session.run("CREATE CONSTRAINT pi_test_support IF NOT EXISTS FOR (s:PiSupport) REQUIRE (s.project, s.support_id) IS UNIQUE").consume()
-        session.run("CREATE CONSTRAINT pi_test_fence IF NOT EXISTS FOR (s:PiSupportFence) REQUIRE (s.project, s.support_id) IS UNIQUE").consume()
-        session.run("CREATE CONSTRAINT pi_test_operation IF NOT EXISTS FOR (s:PiOperation) REQUIRE (s.project, s.operation_id) IS UNIQUE").consume()
-        session.run("CREATE CONSTRAINT pi_test_operation_fence IF NOT EXISTS FOR (s:PiOperationFence) REQUIRE (s.project, s.operation_id) IS UNIQUE").consume()
-        session.run("CREATE CONSTRAINT pi_test_fact_v IF NOT EXISTS FOR (f:PiFact) REQUIRE (f.project, f.version_key, f.fact_id) IS UNIQUE").consume()
-        session.run("CREATE CONSTRAINT pi_test_entity_v IF NOT EXISTS FOR (e:PiEntity) REQUIRE (e.project, e.version_key, e.canonical_key) IS UNIQUE").consume()
-        session.run("CREATE CONSTRAINT pi_test_session IF NOT EXISTS FOR (s:PiSession) REQUIRE (s.project, s.version_key, s.session_id_hash) IS UNIQUE").consume()
-        session.run("CREATE CONSTRAINT pi_test_event IF NOT EXISTS FOR (s:PiEvent) REQUIRE (s.project, s.version_key, s.event_id) IS UNIQUE").consume()
-        session.run("CREATE CONSTRAINT pi_test_timeline_fence IF NOT EXISTS FOR (s:PiTimelineFence) REQUIRE (s.project, s.version_key, s.session_id_hash) IS UNIQUE").consume()
-        session.run("CREATE CONSTRAINT pi_test_event_fence IF NOT EXISTS FOR (s:PiEventFence) REQUIRE (s.project, s.version_key, s.event_id) IS UNIQUE").consume()
-        session.run("CALL db.awaitIndexes(60)").consume()
-    yield driver, project
-    with driver.session() as session:
-        session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
-    driver.close()
+
+
+def test_isolated_graph_fixture_closes_driver_when_setup_fails(monkeypatch):
+    closed = []
+
+    class Result:
+        def consume(self):
+            return None
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def run(self, query, **kwargs):
+            if "pi_test_fence" in query:
+                raise RuntimeError("constraint failed")
+            return Result()
+
+    class Driver:
+        def session(self):
+            return Session()
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Driver())
+    monkeypatch.setattr(
+        "test_pi_support_neo4j_integration._require_disposable_marker",
+        lambda session, nonce: None,
+    )
+    fixture = isolated_graph.__wrapped__(("bolt://127.0.0.1:7687", "a" * 32))
+
+    with pytest.raises(RuntimeError, match="constraint failed"):
+        next(fixture)
+
+    assert closed == [True]
+
+
+def test_isolated_graph_fixture_closes_driver_when_teardown_delete_fails(monkeypatch):
+    closed = []
+
+    class Result:
+        def consume(self):
+            return None
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def run(self, query, **kwargs):
+            if "DETACH DELETE" in query:
+                raise RuntimeError("cleanup failed")
+            return Result()
+
+    class Driver:
+        def session(self):
+            return Session()
+
+        def close(self):
+            closed.append(True)
+
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Driver())
+    monkeypatch.setattr(
+        "test_pi_support_neo4j_integration._require_disposable_marker",
+        lambda session, nonce: None,
+    )
+    fixture = isolated_graph.__wrapped__(("bolt://127.0.0.1:7687", "a" * 32))
+    next(fixture)
+
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        next(fixture)
+
+    assert closed == [True]
 
 
 def _payload(project: str, version: str, quote: str = "sha256:" + "a" * 64):

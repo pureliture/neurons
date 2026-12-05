@@ -18,8 +18,12 @@ Phases:
   Neo4j property backfill.
 * ``verify_pi_migration`` — re-runs both inventories and compares fingerprints.
 * ``commit_pi_migration`` — inserts the registry row and verifies the real
-  runtime read path (support verification plus adapter recall) inside that
-  same transaction, so the registry only becomes durable when reads work.
+  runtime read path (support verification plus adapter recall) inside one
+  transaction, so the registry only becomes durable when reads work. The
+  all-project legacy fence is re-acquired only for the final fingerprint
+  recheck, and versioned tables are never locked: versioned writers require
+  the registry row, so publication itself is the fence for the versioned
+  lane and other projects' writers progress independently.
 * ``rollback_pi_migration`` — removes the versioned copies and the backfilled
   properties only when every byte still matches the expected fingerprints and
   no registry row exists. Legacy data is never touched.
@@ -27,6 +31,7 @@ Phases:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
@@ -69,6 +74,7 @@ _VERSIONED_COPY_TABLES = (
     "pi_version_session_leases",
 )
 _VERSIONED_ALL_TABLES = _VERSIONED_COPY_TABLES + ("pi_version_graph_actions", "pi_version_disputes")
+_PI_SUPPORT_VERIFY_BATCH_SIZE = (65535 - 9) // 3
 _KEY_COLUMNS = {
     "pi_version_extraction_outputs": ("window_id", "operation_id"),
     "pi_version_window_operations": ("window_id", "operation_id"),
@@ -81,6 +87,60 @@ _KEY_COLUMNS = {
 
 class PiMigrationError(RuntimeError):
     """Migration validation or execution failed; nothing half-committed."""
+
+
+def _pi_migration_advisory_lock_id(project: str) -> int:
+    canonical = json.dumps(["pi-version-migration", project], ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
+
+
+def _lock_pi_migration(cur: Any, project: str) -> None:
+    """Serialize migration operations for one project without touching tables.
+
+    The advisory key is derived from the project, so concurrent writers and
+    migrations of *other* projects never wait on it. Commit, rollback and
+    execute all take this lock first, which is what makes their mutual
+    exclusion project-scoped: rollback cannot delete a copy while commit
+    publishes it, and a re-execute cannot interleave with either.
+    """
+
+    cur.execute("SELECT pg_advisory_xact_lock(%s)", (_pi_migration_advisory_lock_id(project),))
+
+
+def _fence_legacy_writer_tables(cur: Any) -> None:
+    """Block legacy writes in every project until the transaction ends.
+
+    This table-wide fence is the only non-cooperative mechanism that stops
+    legacy INSERTs, because row locks cannot cover rows that do not exist yet
+    and the legacy write paths predate any advisory-lock participation. The
+    contract authorizes it for the execute copy; commit re-acquires it only
+    for the final fingerprint recheck so the all-project blocking window is
+    one scan instead of the whole verification. Versioned tables are never
+    locked: versioned writers require the registry row, so none can exist for
+    a project before publication, and rows of other projects never affect the
+    project-scoped fingerprints or deletes.
+    """
+
+    for table in _LEGACY_TABLES:
+        cur.execute(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+
+
+def _execution_fingerprint(execution: Mapping[str, Any], key: str) -> str:
+    try:
+        return require_sha256(str(execution.get(key) or ""), key)
+    except ValueError as exc:
+        raise PiMigrationError("pi migration execution fingerprint unavailable") from exc
+
+
+def _verify_fenced_supports_batched(
+    scoped: Any, project: str, triples: Sequence[tuple[str, str, str]], version: str,
+) -> set[str]:
+    verified: set[str] = set()
+    for offset in range(0, len(triples), _PI_SUPPORT_VERIFY_BATCH_SIZE):
+        batch = triples[offset:offset + _PI_SUPPORT_VERIFY_BATCH_SIZE]
+        verified.update(scoped.verify_fenced_pi_supports(project, batch, version_key=version, generation=1))
+    return verified
 
 
 def _canonical_value(value: Any) -> Any:
@@ -144,6 +204,23 @@ def _expected_fingerprint(project: str, expected: Mapping[str, list[dict[str, An
     snapshot["pi_version_graph_actions"] = []
     snapshot["pi_version_disputes"] = []
     return _fingerprint_snapshot(project, snapshot)
+
+
+def _recheck_execution_fingerprints(
+    pg: Any, graph: Any, project: str, conn: Any, execution: Mapping[str, Any],
+) -> None:
+    expected_legacy = _execution_fingerprint(execution, "legacy_fingerprint")
+    expected_graph = _execution_fingerprint(execution, "graph_post_fingerprint")
+    expected_pg = _execution_fingerprint(execution, "pg_versioned_fingerprint")
+    legacy = pg.legacy_pi_provenance_inventory(project)
+    if legacy["fingerprint"] != expected_legacy:
+        raise PiMigrationError("pi legacy provenance changed before registry publication")
+    graph_inventory = graph.legacy_graph_provenance_inventory(pg, project)
+    if graph_inventory["fingerprint"] != expected_graph:
+        raise PiMigrationError("pi graph provenance changed before registry publication")
+    _, fingerprint = _versioned_fingerprint(conn, project)
+    if fingerprint != expected_pg:
+        raise PiMigrationError("pi versioned copy fingerprint mismatch before registry publication")
 
 
 def _graph_provenance(graph: Any, project: str) -> dict[str, Any]:
@@ -405,12 +482,15 @@ def execute_pi_migration(
 
     with pg.transaction() as conn:
         with conn.cursor() as cur:
-            # SHARE ROW EXCLUSIVE conflicts with ROW EXCLUSIVE. Every legacy write
-            # path (lease acquire/renew, durable save, receipt commit, promotion
-            # marker, dispute) writes or row-locks one of these four tables, so
-            # locking all of them in the writers' own order fences the legacy lane.
-            for table in _LEGACY_TABLES:
-                cur.execute(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+            # The advisory lock serializes this copy against rollback/commit of
+            # the same project. SHARE ROW EXCLUSIVE then conflicts with ROW
+            # EXCLUSIVE: every legacy write path (lease acquire/renew, durable
+            # save, receipt commit, promotion marker, dispute) writes or
+            # row-locks one of these four tables, so locking all of them in the
+            # writers' own order fences the legacy lane during the copy, which
+            # is the fence the version-isolation contract authorizes.
+            _lock_pi_migration(cur, project)
+            _fence_legacy_writer_tables(cur)
             cur.execute(
                 "SELECT count(*) FROM pi_session_leases WHERE project=%s AND lease_until > clock_timestamp()",
                 (project,),
@@ -549,16 +629,11 @@ def _verify_runtime_reads(conn: Any, graph: Any, project: str, version: str) -> 
         for row in rows
         if not bool(_row_value(row, "disputed", 4)) and _row_value(row, "receipt_state", 5) == "committed"
     }
-    undisputed_facts = {
-        str(_row_value(row, "support_id", 2))
-        for row in rows
-        if str(_row_value(row, "fact_id", 3)) and not bool(_row_value(row, "disputed", 4))
-        and _row_value(row, "receipt_state", 5) == "committed"
-    }
+    verified: set[str] = set()
     verified_count = 0
     if triples:
-        verified = scoped.verify_fenced_pi_supports(project, triples, version_key=version, generation=1)
-        if set(verified) != committed_undisputed:
+        verified = _verify_fenced_supports_batched(scoped, project, triples, version)
+        if verified != committed_undisputed:
             raise PiMigrationError("pi versioned support verification mismatch")
         verified_count = len(verified)
     adapter = PiNeo4jGraphMemoryAdapter(graph, scoped)
@@ -568,18 +643,25 @@ def _verify_runtime_reads(conn: Any, graph: Any, project: str, version: str) -> 
     fact_episodes = [episode for episode in result.episodes if episode.entity_type == "PiFact"]
     event_episodes = [episode for episode in result.episodes if episode.entity_type == "PiTimelineEvent"]
     with graph._session() as session:
-        if undisputed_facts and not fact_episodes:
-            # Recall correctly returns nothing when every migrated fact is
-            # history (all superseded); that is not a broken read path. Only
-            # fail when the graph still holds current facts recall should
-            # have served.
-            current_facts = session.run(
-                """MATCH (f:PiFact {project:$project})
+        if not fact_episodes:
+            current_rows = list(session.run(
+                """MATCH (o:PiOperation {project:$project, version_key:$version, status:'PROMOTED'})
+                   MATCH (f:PiFact {project:$project, version_key:$version, operation_id:o.operation_id})
                    WHERE f.status='PROMOTED' AND f.currentness IN ['current','conflict']
-                   RETURN count(f) AS n""",
+                   OPTIONAL MATCH (f)<-[:SUPPORTS]-(s:PiSupport)
+                   WHERE s.active=true AND s.disputed=false
+                   WITH f, collect(DISTINCT s.support_id) AS support_ids
+                   RETURN support_ids""",
                 project=project,
-            ).single()
-            if current_facts is not None and int(current_facts.get("n") or 0):
+                version=version,
+            ))
+            eligible = False
+            for row in current_rows:
+                support_ids = {str(item) for item in (row.get("support_ids") or ()) if item}
+                if support_ids and support_ids <= verified:
+                    eligible = True
+                    break
+            if eligible:
                 raise PiMigrationError("pi versioned recall returns no facts")
         event_count = session.run(
             "MATCH (e:PiEvent {project:$project}) WHERE e.status='PROMOTED' RETURN count(e) AS n",
@@ -595,9 +677,18 @@ def commit_pi_migration(pg: Any, graph: Any, project: str, execution: Mapping[st
     """Publish the registry row only if the runtime read path verifies in-tx."""
 
     project = _pi_require_text(project, "project")
-    version = require_sha256(str(execution.get("version_key") or ""), "version_key")
+    try:
+        version = require_sha256(str(execution.get("version_key") or ""), "version_key")
+    except ValueError as exc:
+        raise PiMigrationError("pi migration execution version unavailable") from exc
     with pg.transaction() as conn:
         with conn.cursor() as cur:
+            # Project-scoped advisory serialization against rollback/execute.
+            # No versioned table lock is taken anywhere in this transaction:
+            # versioned writers require the registry row that only this
+            # transaction can create, and rows of other projects are invisible
+            # to the project-scoped fingerprints.
+            _lock_pi_migration(cur, project)
             cur.execute(
                 """INSERT INTO pi_project_version_registry
                      (project, active_version_key, write_version_key, generation, transition_state, registry_epoch)
@@ -615,7 +706,17 @@ def commit_pi_migration(pg: Any, graph: Any, project: str, execution: Mapping[st
                     or _row_value(row, "generation", 2) != 1
                     or _row_value(row, "transition_state", 3) != "stable"):
                 raise PiMigrationError("pi project registry conflicts with migration")
+        # Runtime verification runs before the legacy fence: it is slow
+        # (Neo4j round trips) and does not depend on legacy writes, so it must
+        # not extend the all-project blocking window.
         reads = _verify_runtime_reads(conn, graph, project, version)
+        with conn.cursor() as cur:
+            # The only correctness-critical fence: no legacy write may commit
+            # between the final fingerprint recheck and transaction end, or the
+            # copy would silently diverge from the published legacy state.
+            # Acquiring the fence here keeps the window to one recheck scan.
+            _fence_legacy_writer_tables(cur)
+        _recheck_execution_fingerprints(pg, graph, project, conn, execution)
     report = {"project": project, "version_key": version, "generation": 1,
               "registry": "registered", **reads}
     ensure_public_safe(report, "pi_migration_commit")
@@ -658,6 +759,7 @@ def rollback_pi_migration(
 
     with pg.transaction() as conn:
         with conn.cursor() as cur:
+            _lock_pi_migration(cur, project)
             cur.execute("SELECT 1 FROM pi_project_version_registry WHERE project=%s", (project,))
             if cur.fetchone() is not None:
                 raise PiMigrationError("pi rollback refused: version registry already exists")
@@ -700,10 +802,11 @@ def _strip_backfill(graph: Any, project: str, version: str, generation: int) -> 
                 raise PiMigrationError("pi graph nodes carry a conflicting version")
         counts: dict[str, int] = {}
         for label in _BACKFILL_LABELS:
+            removable = "n.version_key, n.generation" if label in _GENERATION_LABELS else "n.version_key"
             result = tx.run(
                 f"""MATCH (n:{label} {{project:$project}})
                     WHERE n.version_key = $version
-                    REMOVE n.version_key, n.generation
+                    REMOVE {removable}
                     RETURN count(n) AS n""",
                 project=project, version=version, generation=generation,
             ).single()

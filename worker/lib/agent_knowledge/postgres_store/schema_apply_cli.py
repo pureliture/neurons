@@ -21,7 +21,7 @@ from ..public_safe_util import require_sha256
 from .pgvector_store import PgVectorStore
 
 _SCHEMA_VERSION = "lbrain_pg_schema_apply.v1"
-_SCHEMA_PATH = "pgvector_schema.sql"
+_SCHEMA_PATHS = ("pgvector_schema.sql", "pi_isolation_schema.sql")
 _DSN_ENV_NAMES = (
     "NEURON_LBRAIN_PGVECTOR_DSN",
     "LLM_BRAIN_PGVECTOR_DSN",
@@ -180,7 +180,8 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
         "schema_version": _SCHEMA_VERSION,
         "status": "planned",
         "target": args.target,
-        "schema_path": _SCHEMA_PATH,
+        "schema_path": _SCHEMA_PATHS[0],
+        "schema_paths": list(_SCHEMA_PATHS),
         "schema_name": None,
         "schema_sha256": schema_hash,
         "tables": manifest["tables"],

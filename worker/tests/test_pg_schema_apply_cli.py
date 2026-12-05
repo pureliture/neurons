@@ -37,6 +37,7 @@ def test_plan_mode_lists_review_bundle_objects(capsys):
     assert report["mutation_performed"] is False
     assert report["network_used"] is False
     assert report["schema_sha256"].startswith("sha256:")
+    assert report["schema_paths"] == ["pgvector_schema.sql", "pi_isolation_schema.sql"]
     assert "memory_cards" in report["tables"]
     assert "steward_bundle_decisions" in report["tables"]
     assert "idx_steward_bundle_decisions_scope" in report["indexes"]

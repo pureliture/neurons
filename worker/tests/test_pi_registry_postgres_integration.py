@@ -215,12 +215,14 @@ def test_drain_denies_admission_and_version_cursor_starts_at_genesis(pg_project)
     next_version = stable_pi_version_key("synthetic-extractor", "synthetic-prompt-next")
     with psycopg.connect(dsn) as conn:
         conn.execute("UPDATE pi_version_session_leases SET committed_cursor=jsonb_set(committed_cursor, '{source_ordinal}', '42'::jsonb) WHERE project=%s", (project,))
-        conn.execute("UPDATE pi_project_version_registry SET transition_state='draining' WHERE project=%s", (project,))
+    epoch = store.begin_pi_version_drain(project, 1)
     with pytest.raises(RuntimeError, match="generation"):
         store.acquire_fenced_pi_lease(project, session, "other", 30, version_key=version, generation=1)
-    with psycopg.connect(dsn) as conn:
-        conn.execute("UPDATE pi_project_version_registry SET active_version_key=%s, write_version_key=%s, generation=2, transition_state='stable' WHERE project=%s", (next_version, next_version, project))
-    second = store.acquire_fenced_pi_lease(project, session, "owner", 30, version_key=next_version, generation=2)
+    _expire_leases(dsn, project)
+    store.complete_pi_version_transition(
+        project, registry_epoch=epoch, active_version_key=version, write_version_key=next_version
+    )
+    second = store.acquire_fenced_pi_lease(project, session, "owner", 30, version_key=next_version, generation=1)
     assert second is not None and second["committed_cursor"]["source_ordinal"] == 0
     with psycopg.connect(dsn) as conn:
         old_cursor = conn.execute("SELECT committed_cursor FROM pi_version_session_leases WHERE project=%s AND version_key=%s", (project, version)).fetchone()[0]
@@ -652,12 +654,13 @@ def test_timeline_actions_rejected_during_staged_fill(pg_project, phase):
     store.save_fenced_pi_extraction(lease2, window, result2, cursor)
     store.commit_fenced_pi_window(lease2, window["window_id"], result2["operation_id"], cursor)
     lease2["committed_cursor"] = cursor
+    stage_action = "sha256:" + "7" * 64
+    store.begin_fenced_pi_graph_action(lease2, window["window_id"], result2["operation_id"], phase="stage", action_id=stage_action)
+    store.finish_fenced_pi_graph_action(project, v2, 1, window["window_id"], result2["operation_id"], phase="stage", action_id=stage_action)
     store.begin_fenced_pi_graph_action(lease2, window["window_id"], result2["operation_id"], phase="promote", action_id=action)
     store.finish_fenced_pi_graph_action(project, v2, 1, window["window_id"], result2["operation_id"], phase="promote", action_id=action)
     with pytest.raises(RuntimeError, match="admission is closed"):
-        store.begin_fenced_pi_graph_action(lease2, window["window_id"], result2["operation_id"], phase=phase, action_id="sha256:" + "7" * 64)
-    store.begin_fenced_pi_graph_action(lease2, window["window_id"], result2["operation_id"], phase="stage", action_id="sha256:" + "7" * 64)
-    store.finish_fenced_pi_graph_action(project, v2, 1, window["window_id"], result2["operation_id"], phase="stage", action_id="sha256:" + "7" * 64)
+        store.begin_fenced_pi_graph_action(lease2, window["window_id"], result2["operation_id"], phase=phase, action_id="sha256:" + "6" * 64)
 
 
 def test_commit_blocked_while_graph_action_inflight(pg_project):

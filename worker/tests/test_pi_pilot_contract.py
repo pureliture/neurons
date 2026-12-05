@@ -197,3 +197,60 @@ def test_correction_cli_forwards_pi_version_arguments(monkeypatch):
     ]) == 0
     assert captured["extractor_version"] == "pi-window.v9"
     assert captured["prompt_version"] == "pi-graph.v9"
+
+
+def test_pilot_neo4j_fake_models_superseded_support_selection_and_deactivation():
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
+        _DEACTIVATE_SUPERSEDED,
+        _SUPERSEDED_SUPPORT_IDS,
+        _SUPERSEDED_WINDOW_SUPPORT_IDS,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.pilot_fakes import _FakeDriver
+
+    def hashed(label):
+        import hashlib
+        return "sha256:" + hashlib.sha256(label.encode()).hexdigest()
+
+    project = "pilot-project"
+    version = hashed("version")
+    old_window = hashed("old-window")
+    old_operation = hashed("old-operation")
+    new_operation = hashed("new-operation")
+    old_support = hashed("old-support")
+    new_support = hashed("new-support")
+    driver = _FakeDriver()
+    driver.supports[old_support] = {
+        "support_id": old_support,
+        "project": project,
+        "version_key": version,
+        "window_id": old_window,
+        "operation_id": old_operation,
+        "active": True,
+        "disputed": False,
+    }
+    driver.supports[new_support] = {
+        "support_id": new_support,
+        "project": project,
+        "version_key": version,
+        "window_id": old_window,
+        "operation_id": new_operation,
+        "active": True,
+        "disputed": False,
+    }
+    params = {
+        "project": project,
+        "version_key": version,
+        "window_ids": [old_window],
+        "operation_id": new_operation,
+    }
+
+    rows = driver.response(_SUPERSEDED_SUPPORT_IDS, dict(params))
+    assert [row["support_id"] for row in rows] == [old_support]
+
+    driver.response(_DEACTIVATE_SUPERSEDED, {**params, "support_ids": [old_support]})
+    assert driver.supports[old_support]["active"] is False
+    assert driver.supports[old_support]["superseded"] is True
+    assert driver.supports[old_support]["disputed"] is False
+
+    retired = driver.response(_SUPERSEDED_WINDOW_SUPPORT_IDS, dict(params))
+    assert [row["support_id"] for row in retired] == [old_support]

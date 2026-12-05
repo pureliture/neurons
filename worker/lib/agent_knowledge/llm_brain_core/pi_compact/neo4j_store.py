@@ -56,6 +56,14 @@ _VERBATIM_FIELDS = (
 )
 
 
+def _require_exact_non_empty(value: str, field: str) -> str:
+    """Reject blank versions without changing the approved identifier string."""
+    text = str(value or "")
+    if not text.strip():
+        raise ValueError(f"{field} is required")
+    return text
+
+
 class PiStoreError(RuntimeError):
     """Base class for fail-closed Pi graph errors (no raw content in messages)."""
 
@@ -70,6 +78,10 @@ class PiStaleEpochError(PiStoreError):
 
 class PiOperationStateError(PiStoreError):
     """Operation is missing or in an unexpected lifecycle state."""
+
+
+class PiFactOwnershipConflictError(PiStoreError):
+    """A correction replacement cannot safely claim the existing fact owner."""
 
 
 @dataclass(frozen=True)
@@ -101,6 +113,8 @@ class PiEventCandidate(TimelineEventCandidate):
     version_key: str = ""
     generation: int = 0
     support_triples: tuple[tuple[str, str, str], ...] = ()
+    support_fact_ids: tuple[tuple[str, str], ...] = ()
+    fact_text_by_id: tuple[tuple[str, str], ...] = ()
 
 
 class PiPgAuthority(Protocol):
@@ -330,6 +344,70 @@ _FACT_PROJECTION_FIELDS = (
     "fact_text", "search_text", "slot_cardinality", "state_change", "prior_value_hint", "asserted_at", "timestamp_quality",
 )
 _ENTITY_PROJECTION_FIELDS = ("canonical_key", "name", "entity_type", "summary")
+
+
+def _correction_carryover_permitted(owning_supports: Sequence[Any], correction_id: str) -> bool:
+    """A correction target whose owning supports are only partly deactivated
+    must never transfer ownership through supersession carry-over.
+
+    Deactivation evidence is exact: supports of facts outside the dispute are
+    never stamped with this correction id, and fully disputed targets have no
+    live owning support left.  A mix of both states therefore means the dispute
+    did not cover the whole owning representation, and retiring the remaining
+    live support at promotion would silently drop verified provenance.
+    """
+    touched = any(_field(support, "deactivated_by") == correction_id for support in owning_supports)
+    live = any(
+        _field(support, "active") is True and _field(support, "disputed") is False
+        for support in owning_supports
+    )
+    return not (touched and live)
+
+
+def _cached_event_fact_projection_matches(
+    candidates: Sequence[Mapping[str, Any]],
+    cached_fact_ids: Sequence[str],
+    cached_fact_texts: Sequence[str],
+    cached_search_text: str,
+) -> bool:
+    """Validate cached event facts without requiring pre-existing history.
+
+    Current/conflict facts are mandatory because timeline promotion attaches
+    them. Facts already outside that lane may honestly be absent; if they are
+    cached, their active support chain still has to explain the cache entry.
+    """
+    cached_ids = [str(item) for item in cached_fact_ids]
+    cached_texts = [str(item) for item in cached_fact_texts]
+    if len(set(cached_ids)) != len(cached_ids) or len(set(cached_texts)) != len(cached_texts):
+        return False
+    eligible: dict[str, Mapping[str, Any]] = {}
+    for candidate in candidates:
+        fact_id = str(candidate.get("fact_id") or "")
+        if not fact_id:
+            return False
+        if fact_id in eligible:
+            if dict(candidate) != dict(eligible[fact_id]):
+                return False
+            continue
+        eligible[fact_id] = candidate
+    if any(fact_id not in eligible for fact_id in cached_ids):
+        return False
+    mandatory = {
+        fact_id for fact_id, candidate in eligible.items()
+        if str(candidate.get("currentness") or "") in ("current", "conflict")
+    }
+    if not mandatory.issubset(set(cached_ids)):
+        return False
+    ordered = sorted(
+        eligible.values(),
+        key=lambda candidate: (str(candidate.get("asserted_at") or ""), str(candidate.get("fact_id") or "")),
+    )
+    cached_order = [candidate for candidate in ordered if str(candidate.get("fact_id") or "") in set(cached_ids)]
+    if [str(candidate.get("fact_id") or "") for candidate in cached_order] != cached_ids:
+        return False
+    expected_texts = list(dict.fromkeys(str(candidate.get("fact_text") or "") for candidate in cached_order))
+    expected_search = ("".join(" " + text for text in expected_texts))[:4000]
+    return cached_texts == expected_texts and str(cached_search_text or "") == expected_search
 
 _LOCK_OPERATION_FENCE = """
 MERGE (l:PiOperationFence {project:$project, operation_id:$operation_id})
@@ -681,13 +759,14 @@ WITH e, s
 WHERE e.status='PROMOTED'
   AND ($session_filter = '' OR e.session_id_hash = $session_filter)
   AND ($roles = [] OR e.role IN $roles)
-  AND ($q = ''
+  AND (($exact AND e.event_id = $q)
+       OR (NOT $exact AND ($q = ''
        OR e.event_id = $q
        OR toLower(coalesce(e.search_text,'')) CONTAINS $q
        OR toLower(coalesce(e.summary,'')) CONTAINS $q
        OR toLower(coalesce(e.command_summary,'')) CONTAINS $q
        OR toLower(coalesce(e.tool_name,'')) CONTAINS $q
-       OR toLower(coalesce(e.work_kind,'')) CONTAINS $q)
+       OR toLower(coalesce(e.work_kind,'')) CONTAINS $q)))
 RETURN e AS event, s AS session
 ORDER BY coalesce(e.observed_at,'') DESC, e.ordinal ASC
 LIMIT $limit
@@ -763,6 +842,8 @@ def _event_candidate(raw: Mapping[str, Any]) -> PiEventCandidate:
         version_key=str(event.get("version_key") or ""),
         generation=_as_int(event.get("generation"), "generation"),
         support_triples=tuple(tuple(item) for item in event.get("support_triples", ())),
+        support_fact_ids=tuple(tuple(item) for item in event.get("support_fact_ids", ())),
+        fact_text_by_id=tuple(tuple(item) for item in event.get("fact_text_by_id", ())),
     )
 
 
@@ -1007,11 +1088,21 @@ class PiNeo4jStore:
                 if owner is None or owner["props"].get("session_id_hash") != props.get("session_id_hash"):
                     continue
                 candidates.append(target)
-            candidates.sort(key=lambda n: (str(n["props"].get("asserted_at") or ""), n["id"]))
-            fact_ids = list(dict.fromkeys(n["id"] for n in candidates))
-            fact_texts = list(dict.fromkeys(str(n["props"].get("fact_text") or "") for n in candidates))
-            if (list(props.get("fact_ids") or ()) != fact_ids or list(props.get("fact_texts") or ()) != fact_texts
-                    or str(props.get("search_text") or "") != ("".join(" " + text for text in fact_texts))[:4000]):
+            projection_rows = [
+                {
+                    "fact_id": n["id"],
+                    "fact_text": str(n["props"].get("fact_text") or ""),
+                    "asserted_at": str(n["props"].get("asserted_at") or ""),
+                    "currentness": str(n["props"].get("currentness") or ""),
+                }
+                for n in candidates
+            ]
+            if not _cached_event_fact_projection_matches(
+                projection_rows,
+                list(props.get("fact_ids") or ()),
+                list(props.get("fact_texts") or ()),
+                str(props.get("search_text") or ""),
+            ):
                 raise PiStoreError("pi legacy event fact provenance mismatch")
         node_records = [{"label": n["label"], "id": n["id"], "version_key": n["version"],
                          "property_keys": sorted(n["props"]), "property_hash": hash_payload(n["props"])}
@@ -1041,10 +1132,10 @@ class PiNeo4jStore:
             str(_field(window, "session_id_hash") or _field(lease, "session_id_hash") or ""),
             "session_id_hash",
         )
-        extractor_version = require_non_empty(
+        extractor_version = _require_exact_non_empty(
             str(_field(result, "extractor_version") or ""), "extractor_version"
         )
-        prompt_version = require_non_empty(
+        prompt_version = _require_exact_non_empty(
             str(_field(result, "prompt_version") or ""), "prompt_version"
         )
         operation_kind = str(_field(result, "operation_kind") or "")
@@ -1293,6 +1384,23 @@ class PiNeo4jStore:
         write(tx, *args)
         PiNeo4jStore._set_action_outcome(tx, ticket, "applied")
 
+    def revoke_action_witness(self, ticket: PiGraphAction) -> str:
+        """Seal an uncommitted action witness as revoked; never revoke applied work."""
+        if not isinstance(ticket, PiGraphAction):
+            raise PiStoreError("pi graph action ticket unavailable")
+
+        def seal(tx: Any) -> str:
+            state = PiNeo4jStore._lock_action_witness(tx, ticket)
+            if state == "open":
+                PiNeo4jStore._set_action_outcome(tx, ticket, "revoked")
+                return "revoked"
+            if state == "revoked":
+                return "revoked"
+            raise PiStoreError("pi graph action witness already applied")
+
+        with self._session() as session:
+            return session.execute_write(seal)
+
     def reconcile_session_action(
         self, pg: Any, project: str, version_key: str, generation: int, session_id_hash: str,
     ) -> bool:
@@ -1402,7 +1510,8 @@ class PiNeo4jStore:
                                  correction_id=payload["correction_id"], support_ids=owning_ids)
                 )
                 carryover = False
-                if not disputed_replacement and correction_identity:
+                if (not disputed_replacement and correction_identity
+                        and _correction_carryover_permitted(owning_supports, payload["correction_id"])):
                     supersession_verifier = getattr(pg, "verify_fenced_fact_supersession", None)
                     live_supports = [
                         s for s in old_supports
@@ -1426,7 +1535,7 @@ class PiNeo4jStore:
                         )
                     )
                 if not disputed_replacement and not carryover:
-                    raise PiStoreError("pi fact already belongs to another operation")
+                    raise PiFactOwnershipConflictError("pi fact already belongs to another operation")
         for row in supports:
             locked = tx.run(_LOCK_SUPPORT, {**payload, "row": row}).single()
             stored = _field(locked, "support") if locked is not None else None
@@ -1843,6 +1952,21 @@ class PiNeo4jStore:
 
     @staticmethod
     def _deactivate_tx(tx: Any, payload: dict[str, Any], pg: PiPgAuthority) -> None:
+        # Deactivation is deterministic.  When recovery replays a dispute whose
+        # graph write already committed, the original receipt may since have
+        # been superseded, so PG can no longer prove it as a live committed
+        # receipt.  The exact locally committed end state is already the
+        # intended outcome; treat it as an idempotent no-op instead of leaving
+        # the durable dispute inflight forever.  Any deviation still requires
+        # the normal PG-verified write path below.
+        existing = PiNeo4jStore._validated_supports(tx, payload, payload["support_ids"])
+        if existing and all(
+            _field(support, "active") is False
+            and _field(support, "disputed") is True
+            and _field(support, "deactivated_by") == payload["correction_id"]
+            for support in existing
+        ):
+            return
         PiNeo4jStore._validated_supports(
             tx, payload, payload["support_ids"], pg=pg, allow_disputed=True,
         )
@@ -1865,6 +1989,86 @@ class PiNeo4jStore:
         }
         with self._session() as session:
             session.execute_write(self._deactivate_tx, payload, pg)
+
+    @staticmethod
+    def _correction_blocked_tx(tx: Any, payload: dict[str, Any], coverage: frozenset[str]) -> bool:
+        """True only when the stage ownership guard would certainly reject this
+        correction replacement given the current graph state and the receipt's
+        own supersession coverage.
+
+        The verdict is conservative: any doubt returns False so the authoritative
+        write-path guard decides.  A True verdict is re-evaluated on every replay
+        pass, so a later dispute or supersession that changes the graph state
+        makes the same receipt stageable again; nothing is discarded.
+        """
+        if payload.get("operation_kind") != "correction" or not payload.get("correction_id"):
+            return False
+        correction = payload["correction_id"]
+        for fact_id in sorted(row["fact_id"] for row in payload.get("facts", ())):
+            owners = list(tx.run(_FACT_IDENTITY_OWNER, {**payload, "fact_id": fact_id}))
+            if (len(owners) != 1
+                    or _field(owners[0], "owning_operation") == payload["operation_id"]):
+                continue
+            old_operation = _field(owners[0], "owning_operation")
+            old_ids = [row["support_id"] for row in tx.run(
+                _FACT_EXISTING_SUPPORT_IDS, {**payload, "fact_id": fact_id})]
+            try:
+                old_supports = PiNeo4jStore._validated_supports(tx, payload, old_ids)
+            except PiStoreError:
+                return False
+            owning = [item for item in old_supports if _field(item, "operation_id") == old_operation]
+            historic = [item for item in old_supports if _field(item, "operation_id") != old_operation]
+            historic_clean = all(
+                _field(item, "active") is False
+                and (_field(item, "disputed") is True or _field(item, "superseded") is True)
+                for item in historic
+            )
+            all_owning_deactivated = bool(owning) and all(
+                _field(item, "active") is False and _field(item, "disputed") is True
+                and _field(item, "deactivated_by") == correction
+                for item in owning
+            )
+            replacement_possible = historic_clean and all_owning_deactivated
+            live = [
+                item for item in old_supports
+                if _field(item, "active") is True and _field(item, "disputed") is False
+            ]
+            states_clean = all(
+                (_field(item, "active") is True and _field(item, "disputed") is False)
+                or (_field(item, "active") is False
+                    and (_field(item, "disputed") is True or _field(item, "superseded") is True))
+                for item in old_supports
+            )
+            live_covered = all(
+                str(_field(item, "window_id") or "") in coverage for item in live
+            )
+            carryover_possible = (
+                _correction_carryover_permitted(owning, correction)
+                and states_clean and bool(live) and live_covered
+            )
+            if not replacement_possible and not carryover_possible:
+                return True
+        return False
+
+    def correction_replacement_is_blocked(
+        self, *, project: str, lease: Mapping[str, Any], window: Any, result: Any,
+        superseded_window_ids: Sequence[str] = (),
+    ) -> bool:
+        """Read-only certain-rejection probe for replayed correction receipts.
+
+        Never writes to either store; the authoritative guard inside the stage
+        transaction stays the only writer-side decision, so a state change
+        between this probe and the write attempt cannot weaken safety.
+        """
+        payload = self._prepare(lease, window, result)
+        if require_non_empty(str(project or ""), "project") != payload["project"]:
+            raise PiOperationStateError("pi correction probe project mismatch")
+        coverage = frozenset(
+            require_sha256(str(item), "superseded_window_id")
+            for item in (superseded_window_ids or ()) if str(item)
+        )
+        with self._session() as session:
+            return bool(session.execute_read(self._correction_blocked_tx, payload, coverage))
 
     def resume_unpromoted(
         self, *, pg: PiPgAuthority, project: str, session_id_hash: str,
@@ -1892,14 +2096,31 @@ class PiNeo4jStore:
                 version_key=version_key, generation=generation,
                 expected_payload_hash=self.receipt_payload_hash(receipt_lease, window, result),
             )
+            superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
             if status is None:
+                if self.correction_replacement_is_blocked(
+                    project=project, lease=receipt_lease, window=window, result=result,
+                    superseded_window_ids=superseded,
+                ):
+                    # Conservative read-only exclusion: a certainly rejected
+                    # correction replacement does not open a session-wide
+                    # inflight action, but its durable receipt is retained and
+                    # re-probed on every later recovery pass.
+                    continue
                 action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
                 ticket = pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase="stage", action_id=action_id)
-                self.stage_operation(receipt_lease, window, result, pg=pg, ticket=ticket)
+                try:
+                    self.stage_operation(receipt_lease, window, result, pg=pg, ticket=ticket)
+                except PiFactOwnershipConflictError:
+                    # The read-only probe cannot remove the cross-store race;
+                    # if the authoritative transaction still rejects, seal the
+                    # witness before removing only the inflight action row.
+                    self.revoke_action_witness(ticket)
+                    pg.finish_revoked_pi_graph_action(ticket)
+                    continue
                 pg.finish_fenced_pi_graph_action(project, version_key, generation, window_id, operation_id,
                                                  phase="stage", action_id=action_id)
             action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
-            superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
             ticket = pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase="promote", action_id=action_id,
                                                      superseded_window_ids=superseded)
             self.promote_operation(
@@ -2095,6 +2316,7 @@ class PiNeo4jStore:
             fact_texts = tuple(_field(event, "fact_texts", ()) or ())
             if not fact_ids and not fact_texts:
                 row["support_triples"] = ()
+                row["support_fact_ids"] = ()
                 row["live_fact_ids"] = ()
                 row["live_fact_texts"] = ()
                 continue
@@ -2109,6 +2331,7 @@ class PiNeo4jStore:
             supports = PiNeo4jStore._validated_supports(tx, scoped, ids)
             by_id = {canonical_support_id(_field(s, "support_id")): s for s in supports}
             triples = set()
+            support_facts = set()
             live_facts: dict[str, Any] = {}
             for item in relations:
                 fact, sid = item["fact"], canonical_support_id(item["support_id"])
@@ -2119,8 +2342,10 @@ class PiNeo4jStore:
                         or _field(support, "operation_id") != _field(fact, "operation_id")
                         or _field(support, "window_id") != _field(fact, "window_id")):
                     raise PiStoreError("pi event support target mismatch")
-                live_facts[str(_field(fact, "fact_id") or "")] = fact
+                fact_id = str(_field(fact, "fact_id") or "")
+                live_facts[fact_id] = fact
                 triples.add((_field(support, "window_id"), _field(support, "operation_id"), sid))
+                support_facts.add((sid, fact_id))
             ordered_facts = sorted(
                 live_facts.values(),
                 key=lambda fact: (str(_field(fact, "asserted_at") or ""), str(_field(fact, "fact_id") or "")),
@@ -2130,7 +2355,12 @@ class PiNeo4jStore:
                 str(_field(fact, "fact_text") or "") for fact in ordered_facts
                 if str(_field(fact, "fact_text") or "")
             ))
+            row["live_fact_text_by_id"] = tuple(
+                (str(_field(fact, "fact_id") or ""), str(_field(fact, "fact_text") or ""))
+                for fact in ordered_facts
+            )
             row["support_triples"] = tuple(sorted(triples))
+            row["support_fact_ids"] = tuple(sorted(support_facts))
         return rows
 
     def query_event_candidates(
@@ -2143,12 +2373,14 @@ class PiNeo4jStore:
         session_id_hash: str = "",
         version_key: str = "",
         generation: int = 0,
+        exact: bool = False,
     ) -> tuple[PiEventCandidate, ...]:
         bounded = max(1, min(int(limit), 100))
         payload = {
             "project": require_non_empty(str(project or ""), "project"),
             **_version_scope(version_key, generation),
-            "q": str(query or "").strip().lower(),
+            "q": str(query or "") if exact else str(query or "").strip().lower(),
+            "exact": bool(exact),
             "roles": [role for role in roles if role in ("prompt", "work", "response")],
             "limit": bounded,
             "session_filter": str(session_id_hash or ""),
@@ -2172,5 +2404,7 @@ class PiNeo4jStore:
                 "fact_ids": row.get("live_fact_ids", _field(event, "fact_ids", ())),
                 "fact_texts": row.get("live_fact_texts", _field(event, "fact_texts", ())),
                 "support_triples": row.get("support_triples", ()),
+                "support_fact_ids": row.get("support_fact_ids", ()),
+                "fact_text_by_id": row.get("live_fact_text_by_id", ()),
             }))
         return tuple(events)
