@@ -20,6 +20,8 @@ from .._util import public_safe_text
 from .couchdb_feed import (
     COUCHDB_FEED_SCHEMA_VERSION,
     EXCLUSION_CLASSIFICATIONS,
+    PI_CURSOR_LEGACY_SCAN_RESTART,
+    PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE,
     CouchSessionCandidate,
     FeedSelection,
     build_source_snapshot,
@@ -47,6 +49,18 @@ _EXCLUSION_CLASSIFICATION_REPORT = {
     }
     for reason, (classification, justification) in EXCLUSION_CLASSIFICATIONS.items()
 }
+
+
+def _cursor_migration_payload(selection: FeedSelection) -> dict[str, Any]:
+    if not selection.cursor_migration_reason:
+        return {}
+    return {
+        "reason_code": PI_CURSOR_LEGACY_SCAN_RESTART,
+        "severity": "warning",
+        "message": PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE,
+        "scan_restarted": True,
+        "positional_resume": False,
+    }
 
 
 def _safe_session_ref(session_id_hash: str) -> str:
@@ -239,13 +253,14 @@ def run_couchdb_pi_backfill(
         excluded_sessions_total = len(selection.exclusions)
     exclusion_entries_reported = len(selection.exclusions)
     exclusions_truncated = excluded_sessions_total > exclusion_entries_reported
+    cursor_migration = _cursor_migration_payload(selection)
     if dry_run_select:
         # Read-only contract: report the selection without touching leases,
         # checkpoints, PG, Neo4j, or the model.  The per-candidate pipeline
         # below reconciles graph actions, writes witnesses, and commits PG rows,
         # so it must not run in this mode even if real runtime clients were
         # passed by mistake.
-        return {
+        report = {
             "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
             "status": "ok",
             "dry_run": True,
@@ -283,6 +298,9 @@ def run_couchdb_pi_backfill(
                 "tool_evidence_document": "tool_evidence_bundle",
             },
         }
+        if cursor_migration:
+            report["cursor_migration"] = cursor_migration
+        return report
     sessions: list[dict[str, Any]] = []
     timeline_gaps: list[str] = []
     timeline_events = 0
@@ -364,6 +382,8 @@ def run_couchdb_pi_backfill(
         runtime_lock_enabled=False,
         elapsed_ms=0,
     )
+    if cursor_migration:
+        result["cursor_migration"] = cursor_migration
     result["selection"] = {
         "scanned_sessions": selection.scanned_sessions,
         "eligible_sessions": len(selection.candidates),

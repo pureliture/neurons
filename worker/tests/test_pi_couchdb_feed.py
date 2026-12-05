@@ -214,6 +214,7 @@ def test_cursor_resume_returns_the_next_session() -> None:
     second_page = iter_eligible_session_candidates(store, limit=1, cursor=token)
     assert [item.session_id_hash for item in second_page.candidates] == [expected[1]]
     assert second_page.next_cursor.session_id_hash == expected[1]
+    assert second_page.cursor_migration_reason == ""
 
 
 def test_tool_evidence_becomes_work_event_without_prompt_text() -> None:
@@ -610,6 +611,112 @@ def test_invalid_cursor_is_rejected_without_echoing_input() -> None:
         FeedCursor.from_token("not-a-cursor")
     assert excinfo.value.reason_code == "pi_cursor_invalid"
     assert "not-a-cursor" not in str(excinfo.value)
+
+
+def _legacy_cursor_token(project: str, session_id_hash: str) -> str:
+    raw = json.dumps(
+        [project, session_id_hash],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def test_legacy_cursor_token_restarts_scan_and_marks_migration() -> None:
+    store, _ = _store_with_session(label="legacy-restart-a")
+    for label in ("legacy-restart-b", "legacy-restart-c"):
+        other, _ = _store_with_session(label=label)
+        _copy_store_documents(store, other)
+    token = _legacy_cursor_token("cursor-only-project", _hash("cursor-only-session"))
+
+    assert FeedCursor.from_token(token) == FeedCursor()
+
+    baseline = iter_eligible_session_candidates(store, limit=2)
+    migrated = iter_eligible_session_candidates(store, limit=2, cursor=token)
+
+    assert baseline.cursor_migration_reason == ""
+    assert migrated.cursor_migration_reason == "pi_cursor_legacy_scan_restart"
+    assert migrated.candidates == baseline.candidates
+    assert migrated.exclusions == baseline.exclusions
+    assert migrated.next_cursor == baseline.next_cursor
+    assert migrated.truncated == baseline.truncated
+    assert migrated.scan_truncated == baseline.scan_truncated
+    assert migrated.scanned_sessions == baseline.scanned_sessions
+
+    reparsed = iter_eligible_session_candidates(
+        store,
+        limit=2,
+        cursor=FeedCursor.from_token(token),
+    )
+    assert reparsed.cursor_migration_reason == "pi_cursor_legacy_scan_restart"
+    assert reparsed.candidates == baseline.candidates
+
+
+def test_legacy_cursor_migration_is_public_safe_in_backfill_report() -> None:
+    store, _ = _store_with_session(label="legacy-report")
+    legacy_project = "cursor-only-project"
+    legacy_session = _hash("cursor-only-session")
+    token = _legacy_cursor_token(legacy_project, legacy_session)
+
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_backfill import (
+        run_couchdb_pi_backfill,
+    )
+
+    report = run_couchdb_pi_backfill(
+        source_store=store,
+        pg=None,
+        store=None,
+        client=None,
+        limit=10,
+        cursor=token,
+        dry_run_select=True,
+    )
+    baseline = run_couchdb_pi_backfill(
+        source_store=store,
+        pg=None,
+        store=None,
+        client=None,
+        limit=10,
+        dry_run_select=True,
+    )
+
+    assert "cursor_migration" not in baseline
+    migration = report["cursor_migration"]
+    assert migration["reason_code"] == "pi_cursor_legacy_scan_restart"
+    assert migration["severity"] == "warning"
+    assert migration["scan_restarted"] is True
+    assert migration["positional_resume"] is False
+    assert "cannot be honored positionally" in migration["message"]
+    assert "restarts from the beginning" in migration["message"]
+    assert (
+        report["selection"]["selection_digest"]
+        == baseline["selection"]["selection_digest"]
+    )
+    assert report["selection"]["next_cursor"] == baseline["selection"]["next_cursor"]
+    serialized = json.dumps(report, sort_keys=True)
+    assert legacy_project not in serialized
+    assert legacy_session not in serialized
+
+
+def test_legacy_cursor_migration_is_in_non_dry_run_report() -> None:
+    token = _legacy_cursor_token("cursor-only-project", _hash("cursor-only-session"))
+
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_backfill import (
+        run_couchdb_pi_backfill,
+    )
+
+    report = run_couchdb_pi_backfill(
+        source_store=InMemoryCouchDBSourceStore(),
+        pg=None,
+        store=None,
+        client=None,
+        limit=10,
+        cursor=token,
+    )
+
+    assert report["status"] == "no_work"
+    assert report["cursor_migration"]["reason_code"] == "pi_cursor_legacy_scan_restart"
+    assert report["cursor_migration"]["scan_restarted"] is True
 
 
 def _copy_store_documents(destination, source) -> str:

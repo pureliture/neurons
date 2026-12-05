@@ -249,6 +249,11 @@ class FeedExclusion:
 
 _CURSOR_TOKEN_VERSION = "pi-couchdb-feed-cursor.v2"
 _CURSOR_KEY_DOMAIN = "pi-couchdb-feed-cursor-key.v1"
+PI_CURSOR_LEGACY_SCAN_RESTART = "pi_cursor_legacy_scan_restart"
+PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE = (
+    "Legacy Pi cursor accepted, but it cannot be honored positionally "
+    "because scan ordering changed; the scan restarts from the beginning."
+)
 
 
 def _cursor_key_digest(component: str, value: str) -> str:
@@ -295,10 +300,15 @@ class FeedCursor:
     to domain-separated SHA-256 digests before they can enter a cursor token or
     diagnostic exclusion.  The wire format is therefore fixed-length and never
     reversible to a malformed raw source identifier.
+
+    ``cursor_migration_reason`` is non-positional input metadata for the legacy
+    token migration path.  It is excluded from equality/repr and is never
+    serialized into a new cursor token.
     """
 
     project: str = ""
     session_id_hash: str = ""
+    cursor_migration_reason: str = field(default="", compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if not self.project and not self.session_id_hash:
@@ -324,17 +334,26 @@ class FeedCursor:
         return base64.urlsafe_b64encode(raw).decode("ascii")
 
     @classmethod
-    def from_token(cls, token: str) -> "FeedCursor":
+    def _parse_token(cls, token: str) -> tuple["FeedCursor", str]:
         text = str(token or "").strip()
         if not text:
-            return cls()
+            return cls(), ""
         if len(text) > 512:
             raise CouchFeedError("pi_cursor_invalid")
         try:
-            raw = base64.urlsafe_b64decode(text.encode("ascii"))
+            raw = base64.b64decode(text.encode("ascii"), altchars=b"-_", validate=True)
             value = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
             raise CouchFeedError("pi_cursor_invalid") from exc
+        if (
+            isinstance(value, list)
+            and len(value) == 2
+            and all(isinstance(item, str) for item in value)
+        ):
+            return (
+                cls(cursor_migration_reason=PI_CURSOR_LEGACY_SCAN_RESTART),
+                PI_CURSOR_LEGACY_SCAN_RESTART,
+            )
         if (
             not isinstance(value, list)
             or len(value) != 3
@@ -344,7 +363,11 @@ class FeedCursor:
             or not _is_hash(value[2])
         ):
             raise CouchFeedError("pi_cursor_invalid")
-        return cls(project=value[1], session_id_hash=value[2])
+        return cls(project=value[1], session_id_hash=value[2]), ""
+
+    @classmethod
+    def from_token(cls, token: str) -> "FeedCursor":
+        return cls._parse_token(token)[0]
 
 
 class _ScanBarrier(Exception):
@@ -362,6 +385,7 @@ class FeedSelection:
     excluded_sessions_total: int | None = None
     exclusion_reason_counts: tuple[tuple[str, int], ...] | None = None
     cursor_advance_count: int | None = None
+    cursor_migration_reason: str = ""
 
 
 def _v2_front_matter(body: str) -> dict[str, str]:
@@ -773,7 +797,15 @@ def iter_eligible_session_candidates(
     scope_project = str(project or "")
     scope_provider = str(provider or "")
     remaining = max(0, int(limit))
-    position = cursor if isinstance(cursor, FeedCursor) else FeedCursor.from_token(cursor)
+    if isinstance(cursor, FeedCursor):
+        position = cursor
+        cursor_migration_reason = (
+            cursor.cursor_migration_reason
+            if cursor.cursor_migration_reason == PI_CURSOR_LEGACY_SCAN_RESTART
+            else ""
+        )
+    else:
+        position, cursor_migration_reason = FeedCursor._parse_token(cursor)
     excluded = {
         str(value)
         for value in excluded_session_hashes
@@ -790,7 +822,7 @@ def iter_eligible_session_candidates(
     truncated = False
     scan_truncated = False
     scan_cap = max(0, int(scan_limit or 0))
-    last = position
+    last = FeedCursor(project=position.project, session_id_hash=position.session_id_hash)
     position_key = (position.project, position.session_id_hash)
 
     def make_documents() -> Iterable[Mapping[str, Any]]:
@@ -1238,6 +1270,7 @@ def iter_eligible_session_candidates(
         excluded_sessions_total=terminal_watermark_count + validation_exclusions_total,
         exclusion_reason_counts=tuple(sorted(exclusion_counts.items())),
         cursor_advance_count=cursor_positions_advanced,
+        cursor_migration_reason=cursor_migration_reason,
     )
 
 def build_source_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]:
@@ -1355,6 +1388,8 @@ def load_candidate_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, An
 
 __all__ = [
     "COUCHDB_FEED_SCHEMA_VERSION",
+    "PI_CURSOR_LEGACY_SCAN_RESTART",
+    "PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE",
     "CouchFeedError",
     "EXCLUSION_CLASSIFICATIONS",
     "CouchSessionCandidate",
