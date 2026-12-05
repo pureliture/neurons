@@ -176,6 +176,20 @@ def pi_support_id(
     )
 
 
+def _pi_dispute_correction_id(
+    project: str,
+    version: str,
+    generation: int,
+    fact_id: str,
+    support_ids: Sequence[str],
+    reason: str,
+) -> str:
+    payload = [project, version, generation, fact_id, list(support_ids), reason]
+    return "pi-correction:" + hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
 def _pi_timestamp_text(value: Any, field: str = "lease_until") -> str:
     """Canonical WindowLease stores lease_until as an ISO-8601 string."""
     if isinstance(value, datetime):
@@ -331,6 +345,7 @@ class PiVersionSnapshot:
     write_version_key: str
     generation: int
     registry_epoch: int
+    transition_state: str = "stable"
 
 
 class PiCheckpointStore:
@@ -456,8 +471,7 @@ class PiCheckpointStore:
                 ensure_public_safe(snapshot, "pi_legacy_provenance_inventory")
                 return {**snapshot, "fingerprint": hash_payload(snapshot)}
 
-    def read_pi_version_snapshot(self, project: str) -> PiVersionSnapshot:
-        """Read the registered stable version; absent or draining is unavailable."""
+    def _read_pi_version_snapshot(self, project: str, *, allow_draining: bool) -> PiVersionSnapshot:
         project = _pi_require_text(project, "project")
         with self._scope(write=False) as db:
             with db.cursor() as cur:
@@ -467,7 +481,8 @@ class PiCheckpointStore:
                     (project,),
                 )
                 row = cur.fetchone()
-        if row is None or _row_value(row, "transition_state", 3) != "stable":
+        state = _row_value(row, "transition_state", 3) if row is not None else None
+        if row is None or state != "stable" and not (allow_draining and state == "draining"):
             raise RuntimeError("PI project version registry unavailable")
         active = require_sha256(_row_value(row, "active_version_key", 0), "active_version_key")
         write = require_sha256(_row_value(row, "write_version_key", 1), "write_version_key")
@@ -477,7 +492,15 @@ class PiCheckpointStore:
         epoch = _row_value(row, "registry_epoch", 4)
         if type(epoch) is not int or epoch < 1:
             raise RuntimeError("PI project version registry epoch is invalid")
-        return PiVersionSnapshot(project, active, write, generation, epoch)
+        return PiVersionSnapshot(project, active, write, generation, epoch, str(state))
+
+    def read_pi_version_snapshot(self, project: str) -> PiVersionSnapshot:
+        """Read the registered stable version; absent or draining is unavailable."""
+        return self._read_pi_version_snapshot(project, allow_draining=False)
+
+    def read_pi_version_recovery_snapshot(self, project: str) -> PiVersionSnapshot:
+        """Read the registered version for recovery while stable or draining."""
+        return self._read_pi_version_snapshot(project, allow_draining=True)
 
     @staticmethod
     def _lock_fenced_pi_lease(cur: Any, lease: Mapping[str, Any]) -> tuple[str, str, str, int, int]:
@@ -1506,11 +1529,11 @@ class PiCheckpointStore:
                     (project, generation, project, generation))
                 return int(_row_value(cur.fetchone(), "n", 0) or 0)
 
-    def dispute_fenced_supports(
+    def ensure_fenced_pi_dispute(
         self, project: str, fact_id: str, support_ids: Sequence[str], reason_code: str, *,
         version_key: str, generation: int,
-    ) -> str:
-        """Record a scoped dispute and its pending graph action atomically."""
+    ) -> dict[str, Any]:
+        """Record or load a scoped dispute and report its durable action state."""
         project = _pi_require_text(project, "project")
         fact_id = _pi_require_text(fact_id, "fact_id")
         version = require_sha256(version_key, "version_key")
@@ -1520,9 +1543,7 @@ class PiCheckpointStore:
         ids = tuple(sorted(set(require_sha256(item, "support_id") for item in support_ids)))
         if not ids:
             raise ValueError("PI dispute requires support ids")
-        correction_id = "pi-correction:" + hashlib.sha256(
-            json.dumps([project, version, generation, fact_id, ids, reason], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+        correction_id = _pi_dispute_correction_id(project, version, generation, fact_id, ids, reason)
         with self._scope(write=True) as db:
             with db.cursor() as cur:
                 cur.execute("""SELECT active_version_key, write_version_key, generation, transition_state
@@ -1533,6 +1554,21 @@ class PiCheckpointStore:
                         or _row_value(registry, "generation", 2) != generation
                         or _row_value(registry, "transition_state", 3) != "stable"):
                     raise RuntimeError("PI dispute version or generation is unavailable")
+                cur.execute("""SELECT fact_id, reason_code, support_ids, state, action_id FROM pi_version_disputes
+                                 WHERE project=%s AND version_key=%s AND generation=%s AND correction_id=%s
+                                 FOR UPDATE""",
+                            (project, version, generation, correction_id))
+                existing = cur.fetchone()
+                if existing is not None:
+                    if (_row_value(existing, "fact_id", 0) != fact_id
+                            or _row_value(existing, "reason_code", 1) != reason
+                            or _json_value(_row_value(existing, "support_ids", 2)) != list(ids)
+                            or _row_value(existing, "state", 3) not in ("pending", "inflight", "completed")):
+                        raise RuntimeError("PI dispute identity changed")
+                    if _row_value(existing, "state", 3) == "completed":
+                        return {"correction_id": correction_id, "fact_id": fact_id, "reason_code": reason,
+                                "support_ids": ids, "state": "completed",
+                                "action_id": str(_row_value(existing, "action_id", 4) or "")}
                 cur.execute("""SELECT s.support_id, s.dispute_correction_id, s.disputed_at FROM pi_version_fact_supports s
                     JOIN pi_version_window_operations o ON o.project=s.project AND o.version_key=s.version_key
                      AND o.generation=s.generation AND o.session_id_hash=s.session_id_hash
@@ -1568,15 +1604,28 @@ class PiCheckpointStore:
                                VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb,'pending')
                                ON CONFLICT (project,version_key,generation,correction_id) DO NOTHING""",
                             (project, version, generation, correction_id, fact_id, reason, _json_text(list(ids))))
-                cur.execute("""SELECT fact_id, reason_code, support_ids FROM pi_version_disputes
+                cur.execute("""SELECT fact_id, reason_code, support_ids, state, action_id FROM pi_version_disputes
                                  WHERE project=%s AND version_key=%s AND generation=%s AND correction_id=%s""",
                             (project, version, generation, correction_id))
                 receipt = cur.fetchone()
                 if (receipt is None or _row_value(receipt, "fact_id", 0) != fact_id
                         or _row_value(receipt, "reason_code", 1) != reason
-                        or _json_value(_row_value(receipt, "support_ids", 2)) != list(ids)):
+                        or _json_value(_row_value(receipt, "support_ids", 2)) != list(ids)
+                        or _row_value(receipt, "state", 3) not in ("pending", "inflight", "completed")):
                     raise RuntimeError("PI dispute identity changed")
-        return correction_id
+                return {"correction_id": correction_id, "fact_id": fact_id, "reason_code": reason,
+                        "support_ids": ids, "state": str(_row_value(receipt, "state", 3)),
+                        "action_id": str(_row_value(receipt, "action_id", 4) or "")}
+
+    def dispute_fenced_supports(
+        self, project: str, fact_id: str, support_ids: Sequence[str], reason_code: str, *,
+        version_key: str, generation: int,
+    ) -> str:
+        """Record a scoped dispute and its pending graph action atomically."""
+        return str(self.ensure_fenced_pi_dispute(
+            project, fact_id, support_ids, reason_code,
+            version_key=version_key, generation=generation,
+        )["correction_id"])
 
     def begin_fenced_pi_dispute_action(
         self, project: str, correction_id: str, *, version_key: str, generation: int, action_id: str,
@@ -1660,21 +1709,25 @@ class PiCheckpointStore:
                 if (registry is None or _row_value(registry, "generation", 0) != generation
                         or _row_value(registry, "transition_state", 1) not in ("stable", "draining")):
                     raise RuntimeError("PI dispute action generation unavailable")
-                cur.execute("""SELECT correction_id, fact_id, support_ids, action_id FROM pi_version_disputes
-                                 WHERE project=%s AND version_key=%s AND generation=%s AND state='inflight'
+                cur.execute("""SELECT correction_id, fact_id, support_ids, action_id, state FROM pi_version_disputes
+                                 WHERE project=%s AND version_key=%s AND generation=%s AND state IN ('pending','inflight')
                                  ORDER BY correction_id""",
                             (project, version, generation))
                 rows = cur.fetchall()
         recovered: list[tuple[str, str, tuple[str, ...], str]] = []
         for row in rows:
             support_ids = _json_value(_row_value(row, "support_ids", 2))
-            if not isinstance(support_ids, list):
+            state = str(_row_value(row, "state", 4) or "")
+            action = _row_value(row, "action_id", 3)
+            if (not isinstance(support_ids, list) or state not in ("pending", "inflight")
+                    or (state == "pending" and action is not None)
+                    or (state == "inflight" and not isinstance(action, str))):
                 raise RuntimeError("PI dispute action support identity is malformed")
             recovered.append((
                 _pi_require_text(_row_value(row, "correction_id", 0), "correction_id"),
                 _pi_require_text(_row_value(row, "fact_id", 1), "fact_id"),
                 tuple(require_sha256(item, "support_id") for item in support_ids),
-                require_sha256(_row_value(row, "action_id", 3), "action_id"),
+                require_sha256(action, "action_id") if state == "inflight" else "",
             ))
         return tuple(recovered)
 
