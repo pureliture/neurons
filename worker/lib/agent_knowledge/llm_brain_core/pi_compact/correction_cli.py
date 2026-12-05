@@ -776,6 +776,23 @@ def _pick_env(environ: Mapping[str, str], names: Sequence[str]) -> str:
     return ""
 
 
+def build_pi_pg_authority(
+    *,
+    environ: Mapping[str, str] | None = None,
+    pg: Any = None,
+    pg_dsn: str = "",
+) -> Any:
+    """Construct only the Pi PostgreSQL authority used for checkpoint reads/writes."""
+
+    if pg is not None:
+        return pg
+    env = os.environ if environ is None else environ
+    dsn = str(pg_dsn or "").strip() or _pick_env(env, _DSN_ENV_NAMES)
+    if not dsn:
+        raise PiPipelineError("pi pg dsn is not configured")
+    return PiPgAuthorityAdapter(PgVectorStore(dsn=dsn))
+
+
 def build_pi_runtime(
     *,
     environ: Mapping[str, str] | None = None,
@@ -791,11 +808,7 @@ def build_pi_runtime(
 ) -> tuple[Any, Any, Any]:
     """Construct real runtime collaborators; configuration is never reported."""
     env = os.environ if environ is None else environ
-    if pg is None:
-        dsn = str(pg_dsn or "").strip() or _pick_env(env, _DSN_ENV_NAMES)
-        if not dsn:
-            raise PiPipelineError("pi pg dsn is not configured")
-        pg = PiPgAuthorityAdapter(PgVectorStore(dsn=dsn))
+    pg = build_pi_pg_authority(environ=env, pg=pg, pg_dsn=pg_dsn)
     if store is None:
         uri = str(neo4j_uri or "").strip() or _pick_env(env, _NEO4J_URI_ENV_NAMES)
         if not uri:
@@ -982,6 +995,7 @@ __all__ = [
     "PI_PIPELINE_SCHEMA_VERSION",
     "PiPgAuthorityAdapter",
     "PiPipelineError",
+    "build_pi_pg_authority",
     "build_pi_runtime",
     "canonical_window",
     "cursor_from_mapping",

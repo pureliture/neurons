@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import heapq
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -41,6 +42,13 @@ from ...couchdb_source.source_revision import (
 )
 from .slicer import PI_SOURCE_PREFIX_SEED
 from .models import SourceStreamAttestation
+from .pi_pending import (
+    EXCLUSION_PI_CHECKPOINT_COMPLETED,
+    EXCLUSION_PI_CHECKPOINT_HOLD,
+    EXCLUSION_PI_CHECKPOINT_VERSION_MISMATCH,
+    EXCLUSION_PI_LEASE_IN_FLIGHT,
+    PI_CHECKPOINT_EXCLUSION_REASONS,
+)
 
 COUCHDB_FEED_SCHEMA_VERSION = "pi_couchdb_feed.v1"
 PI_SOURCE_SNAPSHOT_KIND = "pi_source_snapshot"
@@ -63,6 +71,7 @@ EXCLUSION_NOT_ALLOWLISTED = "not_allowlisted"
 EXCLUSION_STATUS = "source_status_excluded"
 EXCLUSION_LIMIT = "selection_limit_reached"
 
+_EXCLUSION_REPORT_LIMIT = 1000
 _EXCLUDED_SOURCE_STATUSES = frozenset(
     {"abandoned", "failed", "quarantined", "rejected", "retired", "revoked"}
 )
@@ -211,6 +220,7 @@ class FeedSelection:
     truncated: bool
     scanned_sessions: int
     scan_truncated: bool = False
+    timeline_candidates: tuple[CouchSessionCandidate, ...] = ()
 
 
 def _v2_front_matter(body: str) -> dict[str, str]:
@@ -589,6 +599,17 @@ def _has_usable_tool_evidence(bundles: Iterable[Mapping[str, Any]]) -> bool:
     )
 
 
+def _turn_prefix_step(previous: str, turn: ParsedTurn) -> str:
+    return sha256_hash(f"{previous}\n{turn.ordinal}\nturn\n{turn.chunk_body_hash}")
+
+
+def _candidate_terminal_prefix_digest(candidate: CouchSessionCandidate) -> str:
+    digest = PI_SOURCE_PREFIX_SEED
+    for turn in candidate.turns:
+        digest = _turn_prefix_step(digest, turn)
+    return digest
+
+
 def iter_eligible_session_candidates(
     store: Any,
     *,
@@ -600,12 +621,22 @@ def iter_eligible_session_candidates(
     allowlist_session_hashes: Iterable[str] = (),
     require_tool_evidence: bool = False,
     scan_limit: int = 0,
+    checkpoint_admission: Any = None,
 ) -> FeedSelection:
     """Select CouchDB sessions in deterministic ``(project, hash)`` order.
 
-    ``scan_limit`` bounds how many session documents the scan phase inspects;
-    ``0`` disables the bound.  When the bound is hit the selection is marked
-    ``scan_truncated`` so callers can refuse to treat coverage as complete.
+    ``scan_limit`` bounds how many potentially selectable in-scope post-cursor
+    session documents may enter the selection window; ``0`` disables the bound.
+    When more such documents exist the selection is marked ``scan_truncated``
+    so callers can refuse to treat coverage as complete.  ``scanned_sessions``
+    is the number admitted to that bounded window, not the number of store
+    documents transported while establishing deterministic order.
+
+    ``checkpoint_admission`` is an optional dependency-inverted lookup object.
+    When supplied, selection calls its ``prepare`` hook once with exactly the
+    bounded selection-window session references and then admits only sessions
+    its ``classify`` hook marks selectable.  Omitting it preserves the
+    pre-pending-only selection behavior.
     """
 
     scope_project = str(project or "")
@@ -623,6 +654,7 @@ def iter_eligible_session_candidates(
         if _is_hash(str(value))
     }
     candidates: list[CouchSessionCandidate] = []
+    timeline_candidates: list[CouchSessionCandidate] = []
     exclusions: list[FeedExclusion] = []
     scanned = 0
     truncated = False
@@ -632,8 +664,6 @@ def iter_eligible_session_candidates(
     if allowlist:
         def _documents():
             for wanted_hash in sorted(allowlist):
-                if (position.project, wanted_hash) <= (position.project, position.session_id_hash):
-                    continue
                 try:
                     found = store.find_by_session(
                         session_id_hash=wanted_hash,
@@ -648,31 +678,104 @@ def iter_eligible_session_candidates(
         documents = _documents()
     else:
         documents = store.iter_by_type(SourceDocType.TRANSCRIPT_SESSION)
-    # Bounded scan phase: collect session documents first, then process them in
-    # sorted ``(project, session_id_hash)`` order.  Store iteration order is a
-    # CouchDB implementation detail, so processing while scanning made both the
-    # selection order and cursor resume depend on it.  Session documents carry
-    # metadata only; transcript bodies live in chunk documents that are
-    # resolved per session in the processing loop below.
-    collected: list[Mapping[str, Any]] = []
-    for document in documents:
-        if not isinstance(document, Mapping):
-            continue
-        if _is_revision_copy(document):
-            continue
-        if scan_cap and scanned >= scan_cap:
-            truncated = True
-            scan_truncated = True
-            break
-        scanned += 1
-        collected.append(document)
-    collected.sort(
-        key=lambda item: (
-            str(item.get("project") or ""),
-            str(item.get("session_id_hash") or ""),
-            str(item.get("_id") or ""),
+    # Bounded scan phase: choose the first ``scan_cap`` potentially selectable
+    # in-scope post-cursor documents in sorted ``(project, session_id_hash)``
+    # order, then process that bounded window.  Store iteration order is a
+    # CouchDB implementation detail, so scope and cursor filtering must happen
+    # before budget accounting; otherwise the first store-ordered page can starve
+    # every later page.  There is intentionally no store-level startkey
+    # continuation: the public cursor is in sorted selection order, not store
+    # key order.  Establishing the correct window therefore costs O(store)
+    # iteration transport per invocation.  That transport was never bounded by
+    # ``scan_cap`` (page size is independent); the bound protects memory and
+    # per-invocation processing, not CouchDB transfer.
+    def scan_sort_key(document: Mapping[str, Any]) -> tuple[str, str, str]:
+        return (
+            str(document.get("project") or ""),
+            str(document.get("session_id_hash") or ""),
+            str(document.get("_id") or ""),
         )
-    )
+
+    terminal_scan_documents: list[dict[str, str]] = []
+    budgeted_scan_total = 0
+
+    def scan_budgeted_documents() -> Iterable[Mapping[str, Any]]:
+        nonlocal budgeted_scan_total
+        for document in documents:
+            if not isinstance(document, Mapping):
+                continue
+            if _is_revision_copy(document):
+                continue
+            session_hash = str(document.get("session_id_hash") or "")
+            session_project = str(document.get("project") or "")
+            session_provider = str(document.get("provider") or "")
+            if scope_project and session_project != scope_project:
+                continue
+            if scope_provider and session_provider != scope_provider:
+                continue
+            valid_hash = _is_hash(session_hash)
+            if valid_hash and (session_project, session_hash) <= (
+                position.project,
+                position.session_id_hash,
+            ):
+                continue
+            terminal = (
+                not valid_hash
+                or not session_project
+                or not session_provider
+                or session_hash in excluded
+                or (allowlist and session_hash not in allowlist)
+                or str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES
+            )
+            if terminal:
+                # Terminal metadata exclusions cannot become candidates, so they
+                # do not consume the selection-window budget.  Keep only enough
+                # metadata to preserve their public reason codes, capped by the
+                # existing diagnostic report bound.
+                if len(terminal_scan_documents) < _EXCLUSION_REPORT_LIMIT:
+                    terminal_scan_documents.append(
+                        {
+                            "_id": str(document.get("_id") or ""),
+                            "project": session_project,
+                            "provider": session_provider,
+                            "session_id_hash": session_hash,
+                            "source_status": str(document.get("source_status") or ""),
+                        }
+                    )
+                continue
+            budgeted_scan_total += 1
+            yield document
+
+    scan_documents = scan_budgeted_documents()
+    if scan_cap:
+        selected_scan_documents = heapq.nsmallest(
+            scan_cap,
+            scan_documents,
+            key=scan_sort_key,
+        )
+        scan_truncated = budgeted_scan_total > scan_cap
+    else:
+        selected_scan_documents = list(scan_documents)
+    selected_scan_documents.sort(key=scan_sort_key)
+    scanned = len(selected_scan_documents)
+    truncated = scan_truncated
+    if checkpoint_admission is not None:
+        prepare = getattr(checkpoint_admission, "prepare", None)
+        if callable(prepare):
+            prepare(
+                tuple(
+                    (
+                        str(document.get("project") or ""),
+                        str(document.get("session_id_hash") or ""),
+                    )
+                    for document in selected_scan_documents
+                )
+            )
+    collected: list[Mapping[str, Any]] = [
+        *selected_scan_documents,
+        *terminal_scan_documents,
+    ]
+    collected.sort(key=scan_sort_key)
     for document in collected:
         session_hash = str(document.get("session_id_hash") or "")
         session_project = str(document.get("project") or "")
@@ -686,7 +789,7 @@ def iter_eligible_session_candidates(
                 continue
 
         def exclude(reason: str) -> None:
-            if len(exclusions) < 1000:
+            if len(exclusions) < _EXCLUSION_REPORT_LIMIT:
                 exclusions.append(
                     FeedExclusion(
                         session_id_hash=session_hash,
@@ -832,6 +935,23 @@ def iter_eligible_session_candidates(
             turn_gaps=tuple("split_turn_incomplete" for _ in incomplete_ordinals),
             source_work_events=tuple(source_work),
         )
+        if checkpoint_admission is not None:
+            decision = checkpoint_admission.classify(
+                project=session_project,
+                session_id_hash=session_hash,
+                terminal_prefix_digest=_candidate_terminal_prefix_digest(candidate),
+            )
+            if not bool(getattr(decision, "selectable", False)):
+                reason = str(
+                    getattr(decision, "reason_code", "")
+                    or EXCLUSION_PI_CHECKPOINT_HOLD
+                )
+                if reason not in PI_CHECKPOINT_EXCLUSION_REASONS:
+                    reason = EXCLUSION_PI_CHECKPOINT_HOLD
+                if bool(getattr(decision, "timeline_eligible", False)):
+                    timeline_candidates.append(candidate)
+                exclude(reason)
+                continue
         candidates.append(candidate)
         last = FeedCursor(project=session_project, session_id_hash=session_hash)
         if remaining and len(candidates) >= remaining:
@@ -845,6 +965,7 @@ def iter_eligible_session_candidates(
         truncated=truncated,
         scanned_sessions=scanned,
         scan_truncated=scan_truncated,
+        timeline_candidates=tuple(timeline_candidates),
     )
 
 
@@ -860,7 +981,7 @@ def build_source_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]
     for index, turn in enumerate(candidate.turns):
         text = turn.redacted_text
         raw_hash = turn.chunk_body_hash
-        digest = sha256_hash(f"{digest}\n{turn.ordinal}\nturn\n{raw_hash}")
+        digest = _turn_prefix_step(digest, turn)
         encoded_len = len(text.encode("utf-8"))
         start = byte_offset
         end = byte_offset + encoded_len
@@ -963,6 +1084,10 @@ def load_candidate_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, An
 
 __all__ = [
     "COUCHDB_FEED_SCHEMA_VERSION",
+    "EXCLUSION_PI_CHECKPOINT_COMPLETED",
+    "EXCLUSION_PI_CHECKPOINT_HOLD",
+    "EXCLUSION_PI_CHECKPOINT_VERSION_MISMATCH",
+    "EXCLUSION_PI_LEASE_IN_FLIGHT",
     "CouchFeedError",
     "CouchSessionCandidate",
     "FeedCursor",
