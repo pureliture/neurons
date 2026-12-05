@@ -65,8 +65,12 @@ EXCLUSION_STATUS = "source_status_excluded"
 EXCLUSION_LIMIT = "selection_limit_reached"
 
 _EXCLUSION_REPORT_LIMIT = 1000
+_TERMINAL_SCAN_REASON_FIELD = "_pi_terminal_scan_reason"
 _EXCLUDED_SOURCE_STATUSES = frozenset(
     {"abandoned", "failed", "quarantined", "rejected", "retired", "revoked"}
+)
+_TRANSIENT_EXCLUSION_REASONS = frozenset(
+    {EXCLUSION_SOURCE_UNRESOLVED, EXCLUSION_LIMIT}
 )
 
 _HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -166,16 +170,26 @@ class FeedExclusion:
 
 @dataclass(frozen=True)
 class FeedCursor:
-    """Stable resume position in ``(project, session_id_hash)`` order."""
+    """Stable resume position in ``(project, session_id_hash)`` order.
+
+    Values are normally valid session hashes.  A malformed source value may
+    still be represented so a terminal malformed document is not scanned
+    repeatedly; cursor tokens remain opaque and length-bounded.
+    """
 
     project: str = ""
     session_id_hash: str = ""
 
     def token(self) -> str:
-        if not self.session_id_hash:
+        if not self.project and not self.session_id_hash:
             return ""
+        value = [self.project, self.session_id_hash]
+        if (self.session_id_hash and not _is_hash(self.session_id_hash)) or (
+            self.project and not self.session_id_hash
+        ):
+            value.append("raw-session-key")
         raw = json.dumps(
-            [self.project, self.session_id_hash],
+            value,
             ensure_ascii=True,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -195,13 +209,18 @@ class FeedCursor:
             raise CouchFeedError("pi_cursor_invalid") from exc
         if (
             not isinstance(value, list)
-            or len(value) != 2
+            or len(value) not in (2, 3)
             or not all(isinstance(item, str) for item in value)
         ):
             raise CouchFeedError("pi_cursor_invalid")
-        project, session_id_hash = value
-        if session_id_hash and not _is_hash(session_id_hash):
-            raise CouchFeedError("pi_cursor_invalid")
+        if len(value) == 2:
+            project, session_id_hash = value
+            if session_id_hash and not _is_hash(session_id_hash):
+                raise CouchFeedError("pi_cursor_invalid")
+        else:
+            project, session_id_hash, marker = value
+            if marker != "raw-session-key":
+                raise CouchFeedError("pi_cursor_invalid")
         return cls(project=project, session_id_hash=session_id_hash)
 
 
@@ -213,6 +232,9 @@ class FeedSelection:
     truncated: bool
     scanned_sessions: int
     scan_truncated: bool = False
+    excluded_sessions_total: int | None = None
+    exclusion_reason_counts: tuple[tuple[str, int], ...] | None = None
+    cursor_advance_count: int | None = None
 
 
 def _v2_front_matter(body: str) -> dict[str, str]:
@@ -611,6 +633,13 @@ def iter_eligible_session_candidates(
     so callers can refuse to treat coverage as complete.  ``scanned_sessions``
     is the number admitted to that bounded window, not the number of store
     documents transported while establishing deterministic order.
+
+    The resume cursor advances only through the examined prefix of candidates
+    and terminal exclusions.  A transient exclusion is a fail-closed barrier:
+    later documents in the window are not consumed behind its back.  When the
+    bounded window is truncated, advancement is capped at the greatest sort key
+    admitted to that window; when the candidate limit stops processing early,
+    the cursor remains at the last examined candidate.
     """
 
     scope_project = str(project or "")
@@ -670,10 +699,15 @@ def iter_eligible_session_candidates(
         )
 
     terminal_scan_documents: list[dict[str, str]] = []
+    terminal_scan_counts: dict[str, int] = {}
+    validation_exclusion_counts: dict[str, int] = {}
+    terminal_scan_exclusions = 0
+    validation_exclusions_total = 0
+    cursor_positions_advanced = 0
     budgeted_scan_total = 0
 
     def scan_budgeted_documents() -> Iterable[Mapping[str, Any]]:
-        nonlocal budgeted_scan_total
+        nonlocal budgeted_scan_total, terminal_scan_exclusions
         for document in documents:
             if not isinstance(document, Mapping):
                 continue
@@ -687,24 +721,33 @@ def iter_eligible_session_candidates(
             if scope_provider and session_provider != scope_provider:
                 continue
             valid_hash = _is_hash(session_hash)
-            if valid_hash and (session_project, session_hash) <= (
+            if (position.project or position.session_id_hash) and (session_project, session_hash) <= (
                 position.project,
                 position.session_id_hash,
             ):
                 continue
-            terminal = (
-                not valid_hash
-                or not session_project
-                or not session_provider
-                or session_hash in excluded
-                or (allowlist and session_hash not in allowlist)
-                or str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES
-            )
-            if terminal:
+            terminal_reason = ""
+            if not valid_hash:
+                terminal_reason = EXCLUSION_HASH_INVALID
+            elif not session_project:
+                terminal_reason = EXCLUSION_PROJECT_MISSING
+            elif not session_provider:
+                terminal_reason = EXCLUSION_PROVIDER_MISSING
+            elif session_hash in excluded:
+                terminal_reason = EXCLUSION_EXPLICIT
+            elif allowlist and session_hash not in allowlist:
+                terminal_reason = EXCLUSION_NOT_ALLOWLISTED
+            elif str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES:
+                terminal_reason = EXCLUSION_STATUS
+            if terminal_reason:
                 # Terminal metadata exclusions cannot become candidates, so they
                 # do not consume the selection-window budget.  Keep only enough
                 # metadata to preserve their public reason codes, capped by the
                 # existing diagnostic report bound.
+                terminal_scan_exclusions += 1
+                terminal_scan_counts[terminal_reason] = (
+                    terminal_scan_counts.get(terminal_reason, 0) + 1
+                )
                 if len(terminal_scan_documents) < _EXCLUSION_REPORT_LIMIT:
                     terminal_scan_documents.append(
                         {
@@ -713,6 +756,7 @@ def iter_eligible_session_candidates(
                             "provider": session_provider,
                             "session_id_hash": session_hash,
                             "source_status": str(document.get("source_status") or ""),
+                            _TERMINAL_SCAN_REASON_FIELD: terminal_reason,
                         }
                     )
                 continue
@@ -731,6 +775,16 @@ def iter_eligible_session_candidates(
         selected_scan_documents = list(scan_documents)
     scanned = len(selected_scan_documents)
     truncated = scan_truncated
+    scan_window_end = max(
+        (
+            (
+                str(document.get("project") or ""),
+                str(document.get("session_id_hash") or ""),
+            )
+            for document in selected_scan_documents
+        ),
+        default=("", ""),
+    )
     collected: list[Mapping[str, Any]] = [
         *selected_scan_documents,
         *terminal_scan_documents,
@@ -744,11 +798,25 @@ def iter_eligible_session_candidates(
             continue
         if scope_provider and session_provider != scope_provider:
             continue
-        if _is_hash(session_hash):
-            if (session_project, session_hash) <= (last.project, last.session_id_hash):
-                continue
+        if (last.project or last.session_id_hash) and (session_project, session_hash) <= (
+            last.project,
+            last.session_id_hash,
+        ):
+            continue
 
-        def exclude(reason: str) -> None:
+        def can_advance_to_current() -> bool:
+            if scan_truncated and (session_project, session_hash) > scan_window_end:
+                return False
+            position = FeedCursor(project=session_project, session_id_hash=session_hash)
+            return len(position.token()) <= 512
+
+        def exclude(reason: str, *, count_validation: bool = True) -> None:
+            nonlocal last, validation_exclusions_total, cursor_positions_advanced
+            if count_validation:
+                validation_exclusions_total += 1
+                validation_exclusion_counts[reason] = (
+                    validation_exclusion_counts.get(reason, 0) + 1
+                )
             if len(exclusions) < _EXCLUSION_REPORT_LIMIT:
                 exclusions.append(
                     FeedExclusion(
@@ -757,7 +825,19 @@ def iter_eligible_session_candidates(
                         reason_code=reason,
                     )
                 )
+            if reason not in _TRANSIENT_EXCLUSION_REASONS and can_advance_to_current():
+                next_position = FeedCursor(project=session_project, session_id_hash=session_hash)
+                if (next_position.project, next_position.session_id_hash) != (
+                    last.project,
+                    last.session_id_hash,
+                ):
+                    cursor_positions_advanced += 1
+                    last = next_position
 
+        terminal_scan_reason = str(document.get(_TERMINAL_SCAN_REASON_FIELD) or "")
+        if terminal_scan_reason:
+            exclude(terminal_scan_reason, count_validation=False)
+            continue
         if not _is_hash(session_hash):
             exclude(EXCLUSION_HASH_INVALID)
             continue
@@ -783,7 +863,8 @@ def iter_eligible_session_candidates(
             )
         except (SourceRevisionResolutionError, ValueError, KeyError, TypeError):
             exclude(EXCLUSION_SOURCE_UNRESOLVED)
-            continue
+            truncated = True
+            break
 
         source_hash = str(getattr(resolved, "source_hash", "") or "")
         source_locator_hash = str(document.get("source_locator_hash") or "")
@@ -896,11 +977,16 @@ def iter_eligible_session_candidates(
             source_work_events=tuple(source_work),
         )
         candidates.append(candidate)
+        if (session_project, session_hash) != (last.project, last.session_id_hash):
+            cursor_positions_advanced += 1
         last = FeedCursor(project=session_project, session_id_hash=session_hash)
         if remaining and len(candidates) >= remaining:
             truncated = True
             break
 
+    exclusion_counts = dict(terminal_scan_counts)
+    for reason, count in validation_exclusion_counts.items():
+        exclusion_counts[reason] = exclusion_counts.get(reason, 0) + count
     return FeedSelection(
         candidates=tuple(candidates),
         exclusions=tuple(exclusions),
@@ -908,6 +994,9 @@ def iter_eligible_session_candidates(
         truncated=truncated,
         scanned_sessions=scanned,
         scan_truncated=scan_truncated,
+        excluded_sessions_total=terminal_scan_exclusions + validation_exclusions_total,
+        exclusion_reason_counts=tuple(sorted(exclusion_counts.items())),
+        cursor_advance_count=cursor_positions_advanced,
     )
 
 

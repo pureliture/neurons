@@ -222,7 +222,15 @@ def run_couchdb_pi_backfill(
         scan_limit=scan_limit,
     )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
-    exclusions = Counter(item.reason_code for item in selection.exclusions)
+    if selection.exclusion_reason_counts is None:
+        exclusions = Counter(item.reason_code for item in selection.exclusions)
+    else:
+        exclusions = Counter(dict(selection.exclusion_reason_counts))
+    excluded_sessions_total = selection.excluded_sessions_total
+    if excluded_sessions_total is None:
+        excluded_sessions_total = len(selection.exclusions)
+    exclusion_entries_reported = len(selection.exclusions)
+    exclusions_truncated = excluded_sessions_total > exclusion_entries_reported
     if dry_run_select:
         # Read-only contract: report the selection without touching leases,
         # checkpoints, PG, Neo4j, or the model.  The per-candidate pipeline
@@ -250,7 +258,9 @@ def run_couchdb_pi_backfill(
                     }
                     for candidate in selection.candidates
                 ],
-                "excluded_sessions": len(selection.exclusions),
+                "excluded_sessions": excluded_sessions_total,
+                "exclusion_entries_reported": exclusion_entries_reported,
+                "exclusions_truncated": exclusions_truncated,
                 "exclusion_reasons": dict(sorted(exclusions.items())),
                 "truncated": selection.truncated,
                 "scan_truncated": selection.scan_truncated,
@@ -348,18 +358,23 @@ def run_couchdb_pi_backfill(
     result["selection"] = {
         "scanned_sessions": selection.scanned_sessions,
         "eligible_sessions": len(selection.candidates),
-        "excluded_sessions": len(selection.exclusions),
+        "excluded_sessions": excluded_sessions_total,
+        "exclusion_entries_reported": exclusion_entries_reported,
+        "exclusions_truncated": exclusions_truncated,
         "exclusion_reasons": dict(sorted(exclusions.items())),
         "unresolved_snapshots": aggregate.failures,
         "truncated": selection.truncated,
         "scan_truncated": selection.scan_truncated,
         "selection_digest": _selection_digest(selection.candidates),
     }
+    cursor_advance = selection.cursor_advance_count
+    if cursor_advance is None:
+        cursor_advance = len(selection.candidates)
     result["scheduler"] = {
-        "persistent_cursor_enabled": bool(selection.next_cursor.session_id_hash),
+        "persistent_cursor_enabled": bool(selection.next_cursor.token()),
         "scope_ref": "",
         "cursor_offset": 0,
-        "cursor_advance": len(selection.candidates),
+        "cursor_advance": cursor_advance,
         "next_cursor": selection.next_cursor.token(),
         "run_id": safe_run_id,
     }

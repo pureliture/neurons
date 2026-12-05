@@ -10,6 +10,7 @@ import pytest
 from agent_knowledge.public_safe_util import ensure_public_safe
 from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
 from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+    EXCLUSION_NO_USER_TURN,
     CouchSessionCandidate,
     FeedCursor,
     FeedExclusion,
@@ -737,6 +738,42 @@ def test_dry_run_selection_digest_is_stable_and_selection_sensitive(monkeypatch)
         source_store=object(), pg=None, store=None, client=None, dry_run_select=True
     )
     assert empty["selection"]["selection_digest"] != digest
+
+
+def test_scheduler_cursor_advance_includes_terminal_exclusions(monkeypatch) -> None:
+    cursor = FeedCursor(project=_PROJECT, session_id_hash=_SESSION)
+    selection = FeedSelection(
+        candidates=(),
+        exclusions=(
+            FeedExclusion(
+                session_id_hash=_SESSION,
+                project=_PROJECT,
+                reason_code=EXCLUSION_NO_USER_TURN,
+            ),
+        ),
+        next_cursor=cursor,
+        truncated=False,
+        scanned_sessions=1,
+        excluded_sessions_total=1,
+        exclusion_reason_counts=((EXCLUSION_NO_USER_TURN, 1),),
+        cursor_advance_count=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None
+    )
+
+    assert report["scheduler"]["persistent_cursor_enabled"] is True
+    assert report["scheduler"]["cursor_advance"] == 1
+    assert report["scheduler"]["next_cursor"] == cursor.token()
+    assert report["selection"]["excluded_sessions"] == 1
+    assert report["selection"]["exclusion_entries_reported"] == 1
+    assert report["selection"]["exclusions_truncated"] is False
 
 
 def test_dry_run_with_real_clients_still_performs_no_pipeline(monkeypatch) -> None:
