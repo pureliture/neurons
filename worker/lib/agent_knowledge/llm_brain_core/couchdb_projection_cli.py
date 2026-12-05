@@ -1656,22 +1656,6 @@ def _mark_session_source_invalid(
     )
 
 
-def _filter_sessions(
-    sessions: list[dict[str, Any]],
-    *,
-    project: str,
-    provider: str,
-) -> list[dict[str, Any]]:
-    """Filter an already bounded/status-only source list by scope."""
-    return [
-        session
-        for session in sessions
-        if str(session.get("session_id_hash") or "")
-        and (not project or str(session.get("project") or "") == project)
-        and (not provider or str(session.get("provider") or "") == provider)
-    ]
-
-
 def _project_one_with_diagnostics(
     worker: GraphProjectionWorker, episode: Any
 ) -> tuple[str, str, dict[str, Any], int, int, int, int]:
@@ -1713,13 +1697,6 @@ def _project_one_with_diagnostics(
         0,
         0,
     )
-
-
-def _project_one(worker: GraphProjectionWorker, episode: Any) -> tuple[str, str, int, int, int, int]:
-    status, reason, _diag_meta, projected, duplicates, skipped_disabled, failed = (
-        _project_one_with_diagnostics(worker, episode)
-    )
-    return status, reason, projected, duplicates, skipped_disabled, failed
 
 
 def _write_dead_letter(

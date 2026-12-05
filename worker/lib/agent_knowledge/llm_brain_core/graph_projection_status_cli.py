@@ -24,7 +24,6 @@ from agent_knowledge.ledger_base import _table_exists
 
 from .couchdb_projection_cli import (
     _build_source_store,
-    _filter_sessions,
     _iter_authoritative_source_sessions,
     _project_ref,
     _selection_error_code,

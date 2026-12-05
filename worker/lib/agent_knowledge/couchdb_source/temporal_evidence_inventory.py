@@ -107,11 +107,6 @@ def _revision_generation(document: Mapping[str, object]) -> tuple[str, str]:
     return "valid", f"current:{scope}"
 
 
-def _is_revision_scoped_copy(document: Mapping[str, object]) -> bool:
-    state, _generation = _revision_generation(document)
-    return state == "valid"
-
-
 def _load_active_generation_controls(
     source_store: object,
     *,
