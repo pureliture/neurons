@@ -727,3 +727,38 @@ def test_load_reuses_stored_revision_and_rejects_scope_or_digest_drift(pg_projec
         conn.execute("UPDATE pi_version_extraction_outputs SET output_json=jsonb_set(output_json, '{facts,0,fact_text}', '\"tampered fact\"'::jsonb) WHERE project=%s", (project,))
     with pytest.raises(RuntimeError, match="integrity mismatch"):
         store.load_fenced_pi_extraction(lease, newer, result["operation_id"], cursor)
+
+
+def test_completed_dispute_reopen_rejected_after_version_transition(pg_project):
+    """A completed v1 dispute cannot reopen once active/write moved to v2."""
+    dsn, project, v1 = pg_project
+    v2 = stable_pi_version_key("second-extractor", "synthetic-prompt")
+    store, lease, window, result, cursor = _commit_case(dsn, project, v1)
+    store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
+    lease["committed_cursor"] = cursor
+    action = "sha256:" + "8" * 64
+    store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="promote", action_id=action)
+    store.finish_fenced_pi_graph_action(project, v1, 1, window["window_id"], result["operation_id"], phase="promote", action_id=action)
+    support_id = _pi_safe_output(window, result)["supports"][0]["support_id"]
+    dispute = store.dispute_fenced_supports(project, "fact", (support_id,),
+                                            "pi_fact_correction", version_key=v1, generation=1)
+    begin_action = "sha256:" + "9" * 64
+    assert store.begin_fenced_pi_dispute_action(project, dispute, version_key=v1, generation=1,
+                                                action_id=begin_action) == begin_action
+    store.finish_fenced_pi_dispute_action(project, dispute, version_key=v1, generation=1, action_id=begin_action)
+    # a completed dispute may reopen while v1 is still the active write version
+    reopen = "sha256:" + "a" * 64
+    assert store.begin_fenced_pi_dispute_action(project, dispute, version_key=v1, generation=1,
+                                                action_id=reopen) == reopen
+    store.finish_fenced_pi_dispute_action(project, dispute, version_key=v1, generation=1, action_id=reopen)
+    # version transition with an unchanged generation: reopening must close
+    with psycopg.connect(dsn) as conn:
+        conn.execute("UPDATE pi_project_version_registry SET active_version_key=%s, write_version_key=%s WHERE project=%s",
+                     (v2, v2, project))
+    with pytest.raises(RuntimeError, match="version unavailable"):
+        store.begin_fenced_pi_dispute_action(project, dispute, version_key=v1, generation=1,
+                                             action_id="sha256:" + "b" * 64)
+    with psycopg.connect(dsn) as conn:
+        row = conn.execute("SELECT state FROM pi_version_disputes WHERE project=%s AND correction_id=%s",
+                           (project, dispute)).fetchone()
+        assert row[0] == "completed"

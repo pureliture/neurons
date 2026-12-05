@@ -522,30 +522,43 @@ def _verify_runtime_reads(conn: Any, graph: Any, project: str, version: str) -> 
     scoped = PgVectorStore(connection=conn)
     with conn.cursor() as cur:
         cur.execute(
-            """SELECT window_id, operation_id, support_id, fact_id, disputed_at IS NOT NULL AS disputed
-                 FROM pi_version_fact_supports WHERE project=%s ORDER BY support_id""",
+            """SELECT s.window_id, s.operation_id, s.support_id, s.fact_id,
+                      s.disputed_at IS NOT NULL AS disputed, o.state AS receipt_state
+                 FROM pi_version_fact_supports s
+                 LEFT JOIN pi_version_window_operations o
+                   ON o.project=s.project AND o.version_key=s.version_key
+                  AND o.generation=s.generation AND o.session_id_hash=s.session_id_hash
+                  AND o.window_id=s.window_id AND o.operation_id=s.operation_id
+                WHERE s.project=%s ORDER BY s.support_id""",
             (project,),
         )
         rows = cur.fetchall()
+    if any(_row_value(row, "receipt_state", 5) not in ("committed", "superseded") for row in rows):
+        raise PiMigrationError("pi versioned support receipt provenance unavailable")
     triples = [
         (str(_row_value(row, "window_id", 0)), str(_row_value(row, "operation_id", 1)),
          str(_row_value(row, "support_id", 2)))
         for row in rows
     ]
-    undisputed = {
+    # Only committed receipts are verifiable through the runtime read path:
+    # verify_fenced_pi_supports scopes to state='committed'. Superseded
+    # receipts keep their supports preserved in the table as history, but they
+    # are not part of the live verification expectation.
+    committed_undisputed = {
         str(_row_value(row, "support_id", 2))
         for row in rows
-        if not bool(_row_value(row, "disputed", 4))
+        if not bool(_row_value(row, "disputed", 4)) and _row_value(row, "receipt_state", 5) == "committed"
     }
     undisputed_facts = {
         str(_row_value(row, "support_id", 2))
         for row in rows
         if str(_row_value(row, "fact_id", 3)) and not bool(_row_value(row, "disputed", 4))
+        and _row_value(row, "receipt_state", 5) == "committed"
     }
     verified_count = 0
     if triples:
         verified = scoped.verify_fenced_pi_supports(project, triples, version_key=version, generation=1)
-        if set(verified) != undisputed:
+        if set(verified) != committed_undisputed:
             raise PiMigrationError("pi versioned support verification mismatch")
         verified_count = len(verified)
     adapter = PiNeo4jGraphMemoryAdapter(graph, scoped)

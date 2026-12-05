@@ -199,6 +199,44 @@ def run_couchdb_pi_backfill(
         require_tool_evidence=require_tool_evidence,
     )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
+    if dry_run_select:
+        # Selection-only report: the candidate loop below reconciles graph
+        # actions, writes witnesses and commits PG rows, so a dry run must
+        # return before any of that work is even considered.
+        exclusions = Counter(item.reason_code for item in selection.exclusions)
+        return {
+            "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
+            "status": "ok",
+            "dry_run": True,
+            "mutation_performed": False,
+            "run_ref": safe_run_id,
+            "selection": {
+                "scanned_sessions": selection.scanned_sessions,
+                "eligible_sessions": len(selection.candidates),
+                "sessions": [
+                    {
+                        "session_ref": _safe_session_ref(candidate.session_id_hash),
+                        "project": candidate.project,
+                        "provider": candidate.provider,
+                        "user_turns": sum(1 for turn in candidate.turns if turn.role == "user"),
+                        "assistant_turns": sum(1 for turn in candidate.turns if turn.role == "assistant"),
+                        "tool_evidence_bundles": len(candidate.tool_evidence_bundles),
+                        "tool_evidence_state": candidate.tool_evidence_state,
+                    }
+                    for candidate in selection.candidates
+                ],
+                "excluded_sessions": len(selection.exclusions),
+                "exclusion_reasons": dict(sorted(exclusions.items())),
+                "truncated": selection.truncated,
+                "next_cursor": selection.next_cursor.token(),
+            },
+            "source": {
+                "lane": "couchdb",
+                "session_document": "transcript_session",
+                "chunk_document": "conversation_chunk",
+                "tool_evidence_document": "tool_evidence_bundle",
+            },
+        }
     sessions: list[dict[str, Any]] = []
     timeline_gaps: list[str] = []
     timeline_events = 0
@@ -269,41 +307,6 @@ def run_couchdb_pi_backfill(
 
     aggregate = aggregate_pi_run_report(sessions)
     exclusions = Counter(item.reason_code for item in selection.exclusions)
-    if dry_run_select:
-        result = {
-            "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
-            "status": "ok",
-            "dry_run": True,
-            "mutation_performed": False,
-            "run_ref": safe_run_id,
-            "selection": {
-                "scanned_sessions": selection.scanned_sessions,
-                "eligible_sessions": len(selection.candidates),
-                "sessions": [
-                    {
-                        "session_ref": _safe_session_ref(candidate.session_id_hash),
-                        "project": candidate.project,
-                        "provider": candidate.provider,
-                        "user_turns": sum(1 for turn in candidate.turns if turn.role == "user"),
-                        "assistant_turns": sum(1 for turn in candidate.turns if turn.role == "assistant"),
-                        "tool_evidence_bundles": len(candidate.tool_evidence_bundles),
-                        "tool_evidence_state": candidate.tool_evidence_state,
-                    }
-                    for candidate in selection.candidates
-                ],
-                "excluded_sessions": len(selection.exclusions),
-                "exclusion_reasons": dict(sorted(exclusions.items())),
-                "truncated": selection.truncated,
-                "next_cursor": selection.next_cursor.token(),
-            },
-            "source": {
-                "lane": "couchdb",
-                "session_document": "transcript_session",
-                "chunk_document": "conversation_chunk",
-                "tool_evidence_document": "tool_evidence_bundle",
-            },
-        }
-        return result
     result = aggregate.to_dict(
         schema_version=PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
         projection_schema_version=PI_PIPELINE_SCHEMA_VERSION,

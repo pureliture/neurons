@@ -514,14 +514,31 @@ def test_dry_run_select_returns_selection_without_pipeline_or_writes(monkeypatch
         lambda *args, **kwargs: selection,
     )
 
+    calls: list[str] = []
+
     def _must_not_run(**kwargs):
+        calls.append("pipeline")
         raise AssertionError("dry-run must not invoke the pipeline")
 
+    def _must_not_snapshot(candidate):
+        calls.append("snapshot")
+        raise AssertionError("dry-run must not build source snapshots")
+
+    class _RecordingStore:
+        def session_timeline_is_current(self, *args, **kwargs):
+            calls.append("timeline_probe")
+            return False
+
+        def reconcile_session_action(self, *args, **kwargs):
+            calls.append("reconcile")
+            raise AssertionError("dry-run must not reconcile graph actions")
+
     monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _must_not_run)
+    monkeypatch.setattr(couchdb_backfill, "build_source_snapshot", _must_not_snapshot)
     report = couchdb_backfill.run_couchdb_pi_backfill(
         source_store=object(),
         pg=None,
-        store=None,
+        store=_RecordingStore(),
         client=None,
         run_id="pilot-2026-12-03",
         dry_run_select=True,
@@ -533,6 +550,7 @@ def test_dry_run_select_returns_selection_without_pipeline_or_writes(monkeypatch
     assert report["run_ref"] == "pilot-2026-12-03"
     assert report["selection"]["eligible_sessions"] == 1
     assert report["selection"]["next_cursor"]
+    assert calls == []
 
 
 def test_cli_session_hash_normalization_rejects_raw_values() -> None:

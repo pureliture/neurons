@@ -732,3 +732,99 @@ def test_register_refuses_legacy_project_and_runtime_works_after_migration(migra
     finally:
         with driver.session() as session:
             session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def _seed_legacy_superseded(dsn, driver, project):
+    """One session, two windows: window2's commit supersedes window1. The graph
+    mirrors what the legacy lane left: window1 supports active=false,
+    superseded=true; window2 supports live."""
+
+    store = PgVectorStore(dsn=dsn)
+    window1, window2 = WINDOW, "sha256:" + "9" * 64
+    lease = store.acquire_pi_session_lease(project, SESSION, "legacy-owner", 90)
+    result1 = _result(window1, facts=[_fact("fact-old", "slot", "synthetic superseded fact", _evidence())])
+    result2 = _result(window2, facts=[_fact("fact-new", "slot", "synthetic current fact", _evidence(digit="4"))])
+    w1 = {"project": project, "session_id_hash": SESSION, "window_id": window1}
+    w2 = {"project": project, "session_id_hash": SESSION, "window_id": window2}
+    cursor1 = SourceCursor(source_ordinal=1, redacted_utf8_offset=2, prefix_digest="sha256:" + "5" * 64)
+    cursor2 = SourceCursor(source_ordinal=2, redacted_utf8_offset=4, prefix_digest="sha256:" + "5" * 64)
+    store.save_durable_pi_extraction(lease, w1, result1)
+    store.commit_pi_window_operation(lease, window1, result1["operation_id"], cursor1)
+    store.mark_pi_operation_promoted(project, window1, result1["operation_id"])
+    store.save_durable_pi_extraction(lease, w2, result2)
+    store.commit_pi_window_operation(lease, window2, result2["operation_id"], cursor2,
+                                     superseded_window_ids=(window1,))
+    store.mark_pi_operation_promoted(project, window2, result2["operation_id"])
+    with psycopg.connect(dsn) as conn:
+        conn.execute("UPDATE pi_session_leases SET lease_until=clock_timestamp()-interval '1 second' WHERE project=%s",
+                     (project,))
+
+    version = stable_pi_version_key(EXTRACTOR, PROMPT)
+    prepared1 = PiNeo4jStore._prepare(
+        {"project": project, "session_id_hash": SESSION, "version_key": version,
+         "generation": 1, "lease_epoch": 1}, w1, result1)
+    prepared2 = PiNeo4jStore._prepare(
+        {"project": project, "session_id_hash": SESSION, "version_key": version,
+         "generation": 1, "lease_epoch": 1}, w2, result2)
+    fact1 = {**prepared1["facts"][0], "project": project, "operation_id": result1["operation_id"],
+             "window_id": window1, "status": "PROMOTED", "currentness": "current"}
+    fact2 = {**prepared2["facts"][0], "project": project, "operation_id": result2["operation_id"],
+             "window_id": window2, "status": "PROMOTED", "currentness": "current"}
+    with driver.session() as graph_session:
+        graph_session.run(
+            """CREATE (o1:PiOperation {project:$p, operation_id:$op1, window_id:$w1, session_id_hash:$session,
+                    lease_epoch:1, status:'PROMOTED', extractor_version:$extractor,
+                    prompt_version:$prompt, source_hash:$source, source_locator_hash:$locator,
+                    provider:'synthetic-provider'})
+               CREATE (o2:PiOperation {project:$p, operation_id:$op2, window_id:$w2, session_id_hash:$session,
+                    lease_epoch:1, status:'PROMOTED', extractor_version:$extractor,
+                    prompt_version:$prompt, source_hash:$source, source_locator_hash:$locator,
+                    provider:'synthetic-provider'})
+               CREATE (f1:PiFact) SET f1 += $fact1
+               CREATE (f2:PiFact) SET f2 += $fact2
+               CREATE (s1:PiSupport {project:$p, support_id:$sid1, operation_id:$op1, window_id:$w1,
+                session_id_hash:$session, lease_epoch:1, fact_id:'fact-old', entity_key:'', source_ordinal:1,
+                redacted_utf8_start:0, redacted_utf8_end:2, quote_sha256:$quote,
+                timestamp_quality:'missing', active:false, disputed:false, superseded:true})-[:SUPPORTS]->(f1)
+               CREATE (s2:PiSupport {project:$p, support_id:$sid2, operation_id:$op2, window_id:$w2,
+                session_id_hash:$session, lease_epoch:1, fact_id:'fact-new', entity_key:'', source_ordinal:1,
+                redacted_utf8_start:0, redacted_utf8_end:2, quote_sha256:$quote4,
+                timestamp_quality:'missing', active:true, disputed:false})-[:SUPPORTS]->(f2)
+               CREATE (t:PiSession {project:$p, session_id_hash:$session, source_hash:$source,
+                source_locator_hash:$locator, status:'PROMOTED'})""",
+            p=project, op1=result1["operation_id"], op2=result2["operation_id"], w1=window1, w2=window2,
+            session=SESSION, extractor=EXTRACTOR, prompt=PROMPT, source=SOURCE, locator=LOCATOR,
+            sid1=prepared1["fact_supports"][0]["support_id"], sid2=prepared2["fact_supports"][0]["support_id"],
+            quote="sha256:" + "3" * 64, quote4="sha256:" + "4" * 64, fact1=fact1, fact2=fact2).consume()
+    return store, (result1, result2)
+
+
+def test_migration_end_to_end_with_superseded_window(migration_project, isolated_graph):
+    """A legacy fixture whose first window was superseded migrates end-to-end:
+    superseded receipt supports are preserved as history but excluded from the
+    live verification expectation, and recall still serves the current fact."""
+
+    dsn, project = migration_project
+    driver, _ = isolated_graph
+    store, _ = _seed_legacy_superseded(dsn, driver, project)
+    graph = PiNeo4jStore(driver=driver)
+    window1 = WINDOW
+    try:
+        report = migrate_pi_project(store, graph, project)
+        assert report["status"] == "migrated"
+
+        with psycopg.connect(dsn) as conn:
+            states = dict(conn.execute(
+                "SELECT window_id, state FROM pi_version_window_operations WHERE project=%s",
+                (project,)).fetchall())
+        assert states[window1] == "superseded"
+        assert len(states) == 2 and "committed" in states.values()
+
+        recalled = _recall(store, graph, project)
+        assert recalled.status == "available"
+        texts = [e.payload.get("fact_text") for e in recalled.episodes]
+        assert "synthetic current fact" in texts
+        assert "synthetic superseded fact" not in texts
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$p}) DETACH DELETE n", p=project).consume()

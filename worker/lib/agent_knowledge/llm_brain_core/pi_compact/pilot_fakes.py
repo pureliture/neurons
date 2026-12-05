@@ -24,14 +24,21 @@ class _FakePg:
     def __init__(self) -> None:
         self.leases: dict[tuple[str, str], Any] = {}
         self.outputs: dict[tuple[str, str], Any] = {}
+        self.windows: dict[tuple[str, str], Any] = {}
         self.operations: dict[tuple[str, str, str], dict[str, Any]] = {}
         self.supports: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self.last_result: Any = SimpleNamespace(facts=(), entities=())
         self.commit_calls = 0
         self.verify_calls = 0
         self.version = stable_pi_version_key(DEFAULT_EXTRACTOR_VERSION, DEFAULT_PROMPT_VERSION)
         self.generation = 1
         self.graph_actions: dict[tuple[str, str, str], str] = {}
+
+    @staticmethod
+    def _stored_result(stored: Any) -> Any:
+        """Read the durable output row exactly as committed, never a caller-held copy."""
+        if isinstance(stored, tuple):
+            return stored[0]
+        return stored
 
     def read_pi_version_snapshot(self, project: str) -> Any:
         return SimpleNamespace(project=project, active_version_key=self.version,
@@ -53,15 +60,34 @@ class _FakePg:
         return value if isinstance(value, tuple) else None
 
     def save_fenced_pi_extraction(self, lease, window, result, target_cursor):
-        self.last_result = result
         revision = str((window.get("observed_source_revision") if isinstance(window, dict) else getattr(window, "observed_source_revision", "")) or "")
-        self.outputs[(str(result.operation_id), str(window.window_id))] = (result, revision)
+        key = (str(result.operation_id), str(window.window_id))
+        self.outputs[key] = (result, revision)
+        self.windows[key] = window
 
     def commit_fenced_pi_window(self, lease, window_id, operation_id, new_cursor, superseded_window_ids=()):
         self.commit_pi_window_operation(SimpleNamespace(**lease), window_id, operation_id, new_cursor, superseded_window_ids)
 
     def load_fenced_unpromoted_pi_operations(self, lease):
         return self.load_unpromoted_pi_operations(lease["project"], lease["session_id_hash"])
+
+    def load_fenced_committed_pi_receipt(self, lease, window_id, operation_id):
+        row = self.operations.get((lease["project"], str(window_id), str(operation_id)))
+        if row is None:
+            return None
+        output_key = (str(operation_id), str(window_id))
+        return {
+            "window_id": str(window_id),
+            "operation_id": str(operation_id),
+            "lease_epoch": row["epoch"],
+            "window": self.windows.get(output_key) or SimpleNamespace(
+                window_id=str(window_id), project=lease["project"],
+                session_id_hash=lease["session_id_hash"],
+            ),
+            "result": self._stored_result(self.outputs.get(output_key)),
+            "superseded_window_ids": tuple(row["superseded"]),
+            "promoted": bool(row["promoted"]),
+        }
 
     def begin_fenced_pi_graph_action(self, lease, window_id, operation_id, *, phase, action_id, **kwargs):
         key = (lease["project"], window_id, operation_id)
@@ -183,11 +209,11 @@ class _FakePg:
         return lease
 
     def save_durable_pi_extraction(self, lease: Any, window: Any, result: Any) -> None:
-        self.last_result = result
         key = (str(result.operation_id), str(window.window_id))
-        if key in self.outputs and self.outputs[key] != result.operation_id:
+        if key in self.outputs and getattr(self._stored_result(self.outputs[key]), "operation_id", None) != result.operation_id:
             raise RuntimeError("durable output identity changed")
-        self.outputs[key] = result.operation_id
+        self.outputs[key] = result
+        self.windows[key] = window
 
     def commit_pi_window_operation(
         self,
@@ -197,8 +223,12 @@ class _FakePg:
         new_cursor: Any,
         superseded_window_ids: Sequence[str] = (),
     ) -> None:
-        if (operation_id, window_id) not in self.outputs:
+        output_key = (str(operation_id), str(window_id))
+        if output_key not in self.outputs:
             raise RuntimeError("durable output is missing")
+        result = self._stored_result(self.outputs[output_key])
+        if str(getattr(result, "operation_id", "") or "") != str(operation_id):
+            raise RuntimeError("durable output identity changed")
         key = self._key(lease)
         current = self.leases[key].committed_cursor
         if (new_cursor.source_ordinal, new_cursor.redacted_utf8_offset) < (
@@ -217,7 +247,7 @@ class _FakePg:
         }
         fake_window = SimpleNamespace(window_id=window_id)
         for _, _, support in _support_triples(
-            lease.project, fake_window, self.last_result
+            lease.project, fake_window, result
         ):
             self.supports[(support, window_id, operation_id)] = {
                 "disputed": False,
@@ -225,7 +255,7 @@ class _FakePg:
                 "operation_id": operation_id,
             }
         from .neo4j_store import support_id_for
-        for entity in getattr(self.last_result, "entities", ()):
+        for entity in getattr(result, "entities", ()):
             for evidence in entity.evidence:
                 support = support_id_for(lease.project, window_id, operation_id, "", evidence, entity.canonical_key)
                 self.supports[(support, window_id, operation_id)] = {
@@ -241,13 +271,17 @@ class _FakePg:
         for (op_project, window_id, operation_id), row in self.operations.items():
             if op_project != project or row["promoted"]:
                 continue
+            output_key = (str(operation_id), str(window_id))
+            result = self._stored_result(self.outputs.get(output_key))
+            window = self.windows.get(output_key) or SimpleNamespace(
+                window_id=window_id, project=project, session_id_hash=session_id_hash
+            )
             entries.append(
                 SimpleNamespace(
                     lease=lease,
-                    window=SimpleNamespace(
-                        window_id=window_id, project=project, session_id_hash=session_id_hash
-                    ),
-                    result=SimpleNamespace(operation_id=operation_id, entities=(), facts=()),
+                    lease_epoch=row["epoch"],
+                    window=window,
+                    result=result,
                     cursor=row["cursor"],
                     window_id=window_id,
                     operation_id=operation_id,

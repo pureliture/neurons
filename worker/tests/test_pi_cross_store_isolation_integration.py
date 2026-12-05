@@ -1284,3 +1284,90 @@ def test_revision_reuse_stages_original_source_hash(pg_project, isolated_graph):
     finally:
         with driver.session() as session:
             session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_hold_cursor_correction_crash_before_finish_resumes_without_reextraction(pg_project, isolated_graph):
+    """Crash after the promote graph commit but before PG finish: the retry of
+    the hold-cursor correction must complete with zero model calls."""
+    from agent_knowledge.llm_brain_core.pi_compact import pilot_runner
+    from agent_knowledge.llm_brain_core.pi_compact.correction_cli import run_pi_window_pipeline
+
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store = PgVectorStore(dsn=dsn)
+    graph = PiNeo4jStore(driver=driver)
+    client = pilot_runner._FixtureClient()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="rev-1")
+    base = dict(pg=store, store=graph, client=client, snapshot=snapshot, project=project,
+                owner="owner", extractor_version="synthetic-extractor", prompt_version="synthetic-prompt")
+
+    initial = run_pi_window_pipeline(**base)
+    assert initial["status"] == "ok", initial
+    initial_calls = len(client.calls)
+    assert initial_calls == 1
+
+    with psycopg.connect(dsn) as conn:
+        row = conn.execute(
+            "SELECT window_id FROM pi_version_window_operations WHERE project=%s LIMIT 1",
+            (project,)).fetchone()
+        assert row is not None
+        window_id = row[0]
+        support = conn.execute(
+            "SELECT support_id, fact_id FROM pi_version_fact_supports WHERE project=%s AND window_id=%s LIMIT 1",
+            (project, window_id)).fetchone()
+    assert support is not None
+    dispute = store.dispute_fenced_supports(project, support[1], (support[0],), "pi_fact_correction",
+                                            version_key=version, generation=1)
+    dispute_action = "sha256:" + "c" * 64
+    store.begin_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+    graph.deactivate_supports(project, (support[0],), dispute, version_key=version, generation=1, pg=store)
+    store.finish_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+    correction = dict(base, operation_kind="correction", correction_id=dispute, cursor_policy="hold",
+                      superseded_window_ids=(window_id,), window_id_filter=window_id, verify_supports=True)
+
+    real_finish = store.finish_fenced_pi_graph_action
+    injected = {"raised": False}
+
+    def flaky_finish(*args, **kwargs):
+        phase = kwargs.get("phase")
+        if phase == "promote" and not injected["raised"]:
+            injected["raised"] = True
+            raise RuntimeError("injected crash after graph commit before pg finish")
+        return real_finish(*args, **kwargs)
+
+    store.finish_fenced_pi_graph_action = flaky_finish
+    crashed = run_pi_window_pipeline(**correction)
+    assert injected["raised"] is True
+    assert crashed["status"] == "failed", crashed
+    correction_calls = len(client.calls)
+    assert correction_calls == initial_calls + 1
+    del store.finish_fenced_pi_graph_action
+
+    # the durable receipt exists and the graph already holds the operation
+    correction_operation = stable_operation_id(
+        window_id, "synthetic-extractor", "synthetic-prompt", "correction", dispute)
+    with psycopg.connect(dsn) as conn:
+        row = conn.execute(
+            """SELECT o.state, o.promoted_at, a.state FROM pi_version_window_operations o
+                 JOIN pi_version_graph_actions a ON a.project=o.project AND a.window_id=o.window_id
+                   AND a.operation_id=o.operation_id AND a.phase='promote'
+                WHERE o.project=%s AND o.window_id=%s AND o.operation_id=%s""",
+            (project, window_id, correction_operation)).fetchone()
+    assert row is not None and row[0] == "committed" and row[1] is None and row[2] == "inflight"
+
+    _expire_pg_leases(dsn, project)
+    retried = run_pi_window_pipeline(**correction)
+    assert retried["status"] == "ok", retried
+    assert retried["counts"]["model_calls"] == 0
+    assert len(client.calls) == correction_calls
+    assert retried["verified_supports"] >= 1
+    assert retried["counts"]["windows_resumed"] >= 1
+
+    recalled = _read(graph, store, project)
+    assert recalled["status"] == "available"
+    assert "synthetic pi fact" in recalled["facts"]
+    _expire_pg_leases(dsn, project)
+    epoch = store.begin_pi_version_drain(project, 1)
+    blockers = store.pi_version_drain_blockers(project, 1)
+    assert not any(blockers.values()), blockers
+    store.abort_pi_version_drain(project, registry_epoch=epoch)

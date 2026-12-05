@@ -606,6 +606,62 @@ class PiCheckpointStore:
                                     "superseded_window_ids": tuple(superseded)})
                 return tuple(entries)
 
+    def load_fenced_committed_pi_receipt(
+        self, lease: Mapping[str, Any], window_id: str, operation_id: str,
+    ) -> dict[str, Any] | None:
+        """Load one committed receipt and its verified output, promoted or not.
+
+        Unlike the durable-extraction loader this read never rebinds a lease
+        epoch: a committed receipt permanently pins its output, so recovery can
+        always read it back through the receipt's own epoch. Returns ``None``
+        when no committed receipt exists; anything malformed is a hard error.
+        """
+        window_id = require_sha256(window_id, "window_id")
+        operation_id = require_sha256(operation_id, "operation_id")
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                project, version, session, generation, epoch = self._lock_fenced_pi_lease(cur, lease)
+                cur.execute("""SELECT o.lease_epoch, o.promoted_at, o.cursor_json,
+                                      o.output_hash, x.window_metadata, x.target_cursor, x.output_json,
+                                      x.output_hash AS stored_hash, x.lease_epoch AS output_epoch,
+                                      o.superseded_window_ids
+                                 FROM pi_version_window_operations o
+                                 LEFT JOIN pi_version_extraction_outputs x
+                                   ON x.project=o.project AND x.version_key=o.version_key
+                                  AND x.window_id=o.window_id AND x.operation_id=o.operation_id
+                                WHERE o.project=%s AND o.version_key=%s AND o.session_id_hash=%s
+                                  AND o.generation=%s AND o.window_id=%s AND o.operation_id=%s
+                                  AND o.state='committed'""",
+                            (project, version, session, generation, window_id, operation_id))
+                row = cur.fetchone()
+                if row is None:
+                    return None
+                metadata = _json_value(_row_value(row, "window_metadata", 4))
+                output = _json_value(_row_value(row, "output_json", 6))
+                if (not isinstance(metadata, Mapping) or not isinstance(output, Mapping)
+                        or type(_row_value(row, "lease_epoch", 0)) is not int
+                        or not 1 <= _row_value(row, "lease_epoch", 0) <= epoch
+                        or _row_value(row, "output_epoch", 8) != _row_value(row, "lease_epoch", 0)
+                        or _row_value(row, "output_hash", 3) != _row_value(row, "stored_hash", 7)
+                        or _pi_cursor_dict(_row_value(row, "cursor_json", 2)) != _pi_cursor_dict(_row_value(row, "target_cursor", 5))
+                        or metadata.get("project") != project or metadata.get("session_id_hash") != session
+                        or metadata.get("window_id") != window_id):
+                    raise RuntimeError("PI committed receipt requires fenced recovery")
+                rebuilt = _pi_version_safe_output(metadata, output)
+                expected_metadata = _pi_window_metadata(metadata, project, session, window_id)
+                target = _pi_cursor_dict(_row_value(row, "target_cursor", 5))
+                if (dict(metadata) != expected_metadata or rebuilt != output or rebuilt["operation_id"] != operation_id
+                        or stable_pi_version_key(rebuilt["extractor_version"], rebuilt["prompt_version"]) != version
+                        or _pi_version_output_hash(rebuilt, expected_metadata, target) != _row_value(row, "stored_hash", 7)):
+                    raise RuntimeError("PI committed receipt output integrity mismatch")
+                superseded = _json_value(_row_value(row, "superseded_window_ids", 9))
+                if not isinstance(superseded, list):
+                    raise RuntimeError("PI committed receipt supersession malformed")
+                return {"window_id": window_id, "operation_id": operation_id,
+                        "lease_epoch": _row_value(row, "lease_epoch", 0), "window": dict(metadata),
+                        "result": rebuilt, "superseded_window_ids": tuple(superseded),
+                        "promoted": _row_value(row, "promoted_at", 1) is not None}
+
     def acquire_fenced_pi_lease(
         self, project: str, session_id_hash: str, owner: str, ttl_seconds: int,
         *, version_key: str, generation: int,
@@ -924,7 +980,7 @@ class PiCheckpointStore:
     def begin_fenced_pi_graph_action(
         self, lease: Mapping[str, Any], window_id: str, operation_id: str,
         *, phase: str, action_id: str, superseded_window_ids: Sequence[str] = (),
-    ) -> None:
+    ) -> PiGraphAction:
         """Admit a graph action only while its committed PG receipt is current."""
         project = _pi_require_text(lease.get("project"), "project")
         version = require_sha256(lease.get("version_key"), "version_key")
@@ -1092,10 +1148,15 @@ class PiCheckpointStore:
                         or _row_value(registry, "generation", 1) != generation
                         or _row_value(registry, "transition_state", 2) not in ("stable", "draining")):
                     raise RuntimeError("PI graph action registry scope unavailable")
-                cur.execute("""SELECT window_id, operation_id, phase, action_id, owner, lease_epoch, cursor_json
-                                 FROM pi_version_graph_actions
-                                WHERE project=%s AND version_key=%s AND generation=%s
-                                  AND session_id_hash=%s AND state='inflight'""",
+                cur.execute("""SELECT a.window_id, a.operation_id, a.phase, a.action_id, a.owner, a.lease_epoch,
+                                      a.cursor_json, l.owner AS lease_owner, l.lease_epoch AS lease_epoch_row,
+                                      l.committed_cursor, l.lease_until <= clock_timestamp() AS expired
+                                 FROM pi_version_graph_actions a
+                                 LEFT JOIN pi_version_session_leases l
+                                   ON l.project=a.project AND l.version_key=a.version_key
+                                  AND l.session_id_hash=a.session_id_hash AND l.generation=a.generation
+                                WHERE a.project=%s AND a.version_key=%s AND a.generation=%s
+                                  AND a.session_id_hash=%s AND a.state='inflight'""",
                             (project, version, generation, session))
                 rows = cur.fetchall()
                 if not rows:
@@ -1103,15 +1164,10 @@ class PiCheckpointStore:
                 if len(rows) != 1:
                     raise RuntimeError("PI graph action ownership is ambiguous")
                 row = rows[0]
-                cur.execute("""SELECT owner, lease_epoch, committed_cursor,
-                                      lease_until <= clock_timestamp() AS expired
-                                 FROM pi_version_session_leases
-                                WHERE project=%s AND version_key=%s AND session_id_hash=%s AND generation=%s""",
-                            (project, version, session, generation))
-                lease = cur.fetchone()
-                if (lease is None or _row_value(lease, "owner", 0) != _row_value(row, "owner", 4)
-                        or _row_value(lease, "lease_epoch", 1) != _row_value(row, "lease_epoch", 5)
-                        or _pi_cursor_dict(_row_value(lease, "committed_cursor", 2)) != _pi_cursor_dict(_row_value(row, "cursor_json", 6))):
+                if (_row_value(row, "lease_owner", 7) is None
+                        or _row_value(row, "lease_owner", 7) != _row_value(row, "owner", 4)
+                        or _row_value(row, "lease_epoch_row", 8) != _row_value(row, "lease_epoch", 5)
+                        or _pi_cursor_dict(_row_value(row, "committed_cursor", 9)) != _pi_cursor_dict(_row_value(row, "cursor_json", 6))):
                     raise RuntimeError("PI graph action lease ownership is ambiguous")
                 ticket = PiGraphAction(
                     project=project, version_key=version, generation=generation,
@@ -1123,7 +1179,7 @@ class PiCheckpointStore:
                     owner=_pi_require_text(_row_value(row, "owner", 4), "owner"),
                     lease_epoch=int(_row_value(row, "lease_epoch", 5)),
                 )
-                return ticket, bool(_row_value(lease, "expired", 3))
+                return ticket, bool(_row_value(row, "expired", 10))
 
     def reconcile_expired_pi_graph_action(self, ticket: PiGraphAction, outcome: str) -> None:
         """Settle an expired action exactly as the sealed Neo4j witness requires."""
@@ -1545,12 +1601,16 @@ class PiCheckpointStore:
             raise ValueError("PI generation must be a positive integer")
         with self._scope(write=True) as db:
             with db.cursor() as cur:
-                cur.execute("""SELECT generation, transition_state FROM pi_project_version_registry
+                cur.execute("""SELECT generation, transition_state, active_version_key, write_version_key
+                                 FROM pi_project_version_registry
                                  WHERE project=%s FOR UPDATE""", (project,))
                 registry = cur.fetchone()
                 if (registry is None or _row_value(registry, "generation", 0) != generation
                         or _row_value(registry, "transition_state", 1) not in ("stable", "draining")):
                     raise RuntimeError("PI dispute action generation unavailable")
+                if begin and (_row_value(registry, "active_version_key", 2) != version
+                              or _row_value(registry, "write_version_key", 3) != version):
+                    raise RuntimeError("PI dispute action version unavailable")
                 cur.execute("""SELECT state, action_id FROM pi_version_disputes
                                  WHERE project=%s AND version_key=%s AND generation=%s AND correction_id=%s
                                  FOR UPDATE""",

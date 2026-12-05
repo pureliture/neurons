@@ -656,29 +656,31 @@ def run_pi_window_pipeline(
                 phase=phase, action_id=action_id,
             )
 
-        prior_entries: tuple[Any, ...] = ()
-        if cursor_policy == "advance":
-            prior_entries = tuple(pg.load_fenced_unpromoted_pi_operations(lease) or ())
-            for entry in prior_entries:
-                window_id = str(_field(entry, "window_id", ""))
-                operation_id = str(_field(entry, "operation_id", ""))
-                receipt_lease = {**lease, "lease_epoch": int(_field(entry, "lease_epoch"))}
-                graph_status = store.fenced_operation_status(
-                    project, window_id, operation_id, int(_field(entry, "lease_epoch")),
-                    version_key=version_key, generation=generation,
-                    expected_payload_hash=store.receipt_payload_hash(receipt_lease, _field(entry, "window"), _field(entry, "result")),
-                )
-                if graph_status is None:
-                    graph_action("stage", window_id, operation_id, lambda ticket: store.stage_operation(
-                        receipt_lease, _field(entry, "window"), _field(entry, "result"), pg=pg, ticket=ticket,
-                    ))
-                superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
-                graph_action("promote", window_id, operation_id, lambda ticket: store.promote_operation(
-                    project, window_id, operation_id, int(_field(entry, "lease_epoch")),
-                    superseded,
-                    version_key=version_key, generation=generation, pg=pg, ticket=ticket,
-                ), superseded)
-                counts["windows_resumed"] += 1
+        # Committed-but-unpromoted receipts are replayed for every cursor
+        # policy: a hold-cursor correction can crash between graph commit and
+        # PG finish exactly like an advance window can, and the durable
+        # receipt must be promoted without re-extraction either way.
+        prior_entries: tuple[Any, ...] = tuple(pg.load_fenced_unpromoted_pi_operations(lease) or ())
+        for entry in prior_entries:
+            window_id = str(_field(entry, "window_id", ""))
+            operation_id = str(_field(entry, "operation_id", ""))
+            receipt_lease = {**lease, "lease_epoch": int(_field(entry, "lease_epoch"))}
+            graph_status = store.fenced_operation_status(
+                project, window_id, operation_id, int(_field(entry, "lease_epoch")),
+                version_key=version_key, generation=generation,
+                expected_payload_hash=store.receipt_payload_hash(receipt_lease, _field(entry, "window"), _field(entry, "result")),
+            )
+            if graph_status is None:
+                graph_action("stage", window_id, operation_id, lambda ticket: store.stage_operation(
+                    receipt_lease, _field(entry, "window"), _field(entry, "result"), pg=pg, ticket=ticket,
+                ))
+            superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
+            graph_action("promote", window_id, operation_id, lambda ticket: store.promote_operation(
+                project, window_id, operation_id, int(_field(entry, "lease_epoch")),
+                superseded,
+                version_key=version_key, generation=generation, pg=pg, ticket=ticket,
+            ), superseded)
+            counts["windows_resumed"] += 1
 
         committed = {
             str(_field(entry, "window_id", "")): entry for entry in prior_entries
@@ -724,6 +726,39 @@ def run_pi_window_pipeline(
             entry = committed.get(window.window_id)
             if entry is not None and str(_field(entry, "operation_id", "")) == operation_id:
                 counts["windows_reused"] += 1
+                continue
+            # A committed receipt for this exact operation is terminal work the
+            # pipeline must never redo: the replay above already promoted every
+            # unpromoted receipt, so anything still committed here is promoted
+            # and the graph operation must read PROMOTED. This is what lets a
+            # hold-cursor correction finish after a crash between the promote
+            # graph commit and the PG finish, without re-extracting,
+            # re-committing or re-staging.
+            receipt_entry = pg.load_fenced_committed_pi_receipt(lease, window.window_id, operation_id)
+            if receipt_entry is not None:
+                receipt_epoch = int(_field(receipt_entry, "lease_epoch"))
+                receipt_lease = {**lease, "lease_epoch": receipt_epoch}
+                receipt_window = _field(receipt_entry, "window")
+                receipt_result = _field(receipt_entry, "result")
+                graph_status = store.fenced_operation_status(
+                    project, window.window_id, operation_id, receipt_epoch,
+                    version_key=version_key, generation=generation,
+                    expected_payload_hash=store.receipt_payload_hash(receipt_lease, receipt_window, receipt_result),
+                )
+                if not _field(receipt_entry, "promoted", False) or graph_status != "PROMOTED":
+                    raise PiPipelineError("pi committed receipt and graph state are inconsistent")
+                counts["windows_resumed"] += 1
+                if verify_supports:
+                    triples = _support_triples(project, window, receipt_result)
+                    if not triples:
+                        raise PiPipelineError("pi correction produced no evidence")
+                    accepted = set(pg.verify_fenced_pi_supports(
+                        project, triples, version_key=version_key, generation=generation,
+                        session_id_hash=session_id_hash,
+                    ) or ())
+                    if any(support not in accepted for _, _, support in triples):
+                        raise PiPipelineError("pi support re-verification failed")
+                    report["verified_supports"] = len(triples)
                 continue
             new_cursor = (
                 window.end_cursor if cursor_policy == "advance" else cursor_from_mapping(lease["committed_cursor"])
@@ -913,6 +948,11 @@ def run_graph_fact_correction(
         ) or "").strip()
         if not dispute_id:
             raise PiPipelineError("pi dispute was not recorded")
+        # The dispute rows are durable at this point: the bad evidence is already
+        # excluded from recall. Later graph or finish failures must keep these
+        # flags accurate even though the overall status stays failed.
+        report["dispute_recorded"] = True
+        report["mutation_performed"] = True
         requested_action_id = "sha256:" + __import__("hashlib").sha256(uuid4().bytes).hexdigest()
         action_id = str(pg.begin_fenced_pi_dispute_action(
             project, dispute_id, version_key=version_key, generation=generation, action_id=requested_action_id,
@@ -925,8 +965,6 @@ def run_graph_fact_correction(
         pg.finish_fenced_pi_dispute_action(
             project, dispute_id, version_key=version_key, generation=generation, action_id=action_id,
         )
-        report["mutation_performed"] = True
-        report["dispute_recorded"] = True
         if source_snapshot is None:
             report["status"] = "excluded_source_missing"
             return report
