@@ -11,7 +11,7 @@ import pytest
 from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
 from agent_knowledge.llm_brain_core.pi_compact.correction import resume_corrections
 from agent_knowledge.llm_brain_core.pi_compact.correction import correct_fact
-from agent_knowledge.llm_brain_core.pi_compact.models import stable_operation_id
+from agent_knowledge.llm_brain_core.pi_compact.models import stable_operation_id, stable_pi_version_key
 from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
     PiNeo4jStore,
     PiEventCandidate,
@@ -39,6 +39,38 @@ _VERSION = "sha256:" + "d" * 64
 
 def _hash(label: str) -> str:
     return "sha256:" + hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def test_prepare_preserves_exact_version_strings_for_lease_key_matching() -> None:
+    extractor_version = " extractor-v1 "
+    prompt_version = " prompt-v2 "
+    expected_version_key = stable_pi_version_key(extractor_version, prompt_version)
+    lease = {
+        "version_key": expected_version_key,
+        "generation": 3,
+        "lease_epoch": 1,
+        "project": _PROJECT,
+        "session_id_hash": _SESSION,
+    }
+    window = {
+        "window_id": _hash("window"),
+        "project": _PROJECT,
+        "session_id_hash": _SESSION,
+        "provider": "synthetic",
+    }
+    result = {
+        "operation_id": _hash("operation"),
+        "extractor_version": extractor_version,
+        "prompt_version": prompt_version,
+        "entities": [],
+        "facts": [],
+    }
+
+    payload = PiNeo4jStore._prepare(lease, window, result)
+
+    assert payload["extractor_version"] == extractor_version
+    assert payload["prompt_version"] == prompt_version
+    assert payload["version_key"] == expected_version_key
 
 
 def _projection_fact(fact_id: str, currentness: str, text: str, asserted_at: str = ""):

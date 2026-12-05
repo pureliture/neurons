@@ -8,7 +8,7 @@
 
 ## 목표 계약
 
-- `version_key`는 `stable_pi_version_key`가 `["pi_version.v1", extractor_version, prompt_version]`의 canonical JSON을 SHA-256 해시한 값이다. 같은 쌍은 재실행해도 같고 한쪽이 다르면 달라야 한다. 배열 인코딩으로 extractor/prompt 경계와 구분자 모호성을 피한다. SHA-256 충돌은 불가능하다고 단정하지 않는다. 두 값은 비어 있거나 공백만 있어서는 안 되며, 승인된 식별자의 정확한 문자열을 사용한다. 대소문자·공백·Unicode 정규화나 암묵적 버전 변환은 하지 않는다. 모델명은 이미 생성된 operation의 정체성을 변경하지 않는다. 이 helper는 아직 storage, reader 또는 fencing에 연결되지 않았다.
+- `version_key`는 `stable_pi_version_key`가 `["pi_version.v1", extractor_version, prompt_version]`의 canonical JSON을 SHA-256 해시한 값이다. 같은 쌍은 재실행해도 같고 한쪽이 다르면 달라야 한다. 배열 인코딩으로 extractor/prompt 경계와 구분자 모호성을 피한다. SHA-256 충돌은 불가능하다고 단정하지 않는다. 두 값은 비어 있거나 공백만 있어서는 안 되며, 승인된 식별자의 정확한 문자열을 사용한다. 대소문자·공백·Unicode 정규화나 암묵적 버전 변환은 하지 않는다. 모델명은 이미 생성된 operation의 정체성을 변경하지 않는다. 이 helper는 storage, reader 및 fencing 검증의 공통 version-key derivation 계약이다.
 - `PiFact` identity는 `(project, version_key, fact_id)`, `PiEntity` identity는 `(project, version_key, canonical_key)`다. 같은 논리 ID의 v1/v2 node는 공존해야 한다. `PiOperation`과 `PiSupport`에도 version_key를 보존하고, support 관계는 동일 project와 version의 대상만 가리킨다.
 - stage, promote, currentness, supersession, correction, support 비활성화 및 candidate 조회는 동일 version_key만 다룬다. 같은 version의 재실행은 안정적인 operation/support identity로 중복 없이 재개한다. 다른 version의 node, 속성, 관계와 상태는 바꾸지 않는다.
 - reader와 timeline fact 부착은 project의 **단일 active version**을 명시적으로 사용한다. 버전 미지정, 미등록 또는 불일치는 fail-closed다. 단순히 중복 fact_id를 제거하거나 두 버전의 support를 합쳐서는 안 된다. source ordinal이 같은 다른 세션의 support도 결합하지 않는다.
@@ -40,7 +40,7 @@ timeline stage·currentness 검사·promotion·fact 부착·event 조회도 acti
 
 ### Resolver API와 caller
 
-`PiGraphAdapter.search_context` 및 `get_episodes_by_ids`의 진입점은 PG project version registry에서 active version과 generation을 읽고, 그 값을 fact 및 event 후보 조회와 PG support 검증에 일관되게 전달한다. 응답을 공개하기 전에 generation이 바뀌지 않았음을 재검증한다. 이중 저장소 사이에서 원자적 snapshot이 보장되지 않으므로 전환 중이거나 재검증이 실패하면 결과를 폐기하고 unavailable로 반환한다. 전환 중 자동으로 v1로 fallback하거나 v1/v2 support를 합성하지 않는다.
+`PiGraphAdapter.search_context` 및 `get_episodes_by_ids`의 진입점은 PG project version registry에서 active version, write version, generation, registry_epoch를 읽고, 그 값을 fact 및 event 후보 조회와 PG support 검증에 일관되게 전달한다. 응답을 공개하기 전에 active/write/generation/registry_epoch 전체가 바뀌지 않았음을 재검증한다. 이중 저장소 사이에서 원자적 snapshot이 보장되지 않으므로 전환 중이거나 재검증이 실패하면 결과를 폐기하고 unavailable로 반환한다. 전환 중 자동으로 v1로 fallback하거나 v1/v2 support를 합성하지 않는다.
 
 기존 caller의 논리 fact/event ID와 기본 응답 형태는 유지하되 한 요청은 단일 active version만 본다. 미등록 project, version 불일치, ambiguous identity 또는 registry 접근 실패는 성공한 빈 결과와 구분되는 fail-closed 오류다. cache를 사용할 경우 project와 generation을 key에 포함하고 전환 후 오래된 결과를 재사용하지 않는다. 외부 API에 version 선택을 노출하는 경우 권한과 호환성은 별도 계약으로 검토하며, caller가 임의의 inactive version을 자동 선택하게 하지 않는다.
 
@@ -88,7 +88,7 @@ timeline event의 cached `fact_ids`·`fact_texts`는 structural cache이며 auth
 5. 아래 constraint 전환을 적용하고 버전별 identity constraint와 관계 일관성, PG receipt 결합, timeline/reader scope를 검증한다. 같은 migration을 재실행해도 결과가 바뀌지 않아야 한다. v1-only read 결과와 수·fingerprint가 기준과 다르면 active version을 바꾸지 않는다.
 6. version-aware writer와 reader 및 fencing을 배포하고 v1 단독 검증을 마친 후에만 별도 승인된 방식으로 active/write version을 전환한다. v2 재처리와 품질 평가에는 별도 gate가 필요하다.
 
-전환 전에 실패하면 writer를 계속 차단하고 v1 데이터 및 receipt를 보존한다. 전환 후 rollback은 먼저 writer를 fence하고 in-flight 작업을 종료한 뒤, 검증된 이전 generation의 reader와 cursor로 되돌리는 절차로 수행한다. v2 데이터 삭제나 shared node 삭제를 자동 rollback으로 취급하지 않는다. 구버전 writer 재시작은 v2 node가 존재하는 동안 금지한다.
+전환 전에 실패하면 writer를 계속 차단하고 v1 데이터 및 receipt를 보존한다. 전환 후 rollback은 먼저 writer를 fence하고 in-flight 작업을 종료한 뒤, 동일 generation 아래 검증된 prior active/write version keys와 cursor로 되돌리는 절차로 수행한다. v2 데이터 삭제나 shared node 삭제를 자동 rollback으로 취급하지 않는다. 구버전 writer 재시작은 v2 node가 존재하는 동안 금지한다.
 
 migration executor(`pi-version-migrate`)는 이 계약의 비파괴 전환 절차를 구현한다. legacy writer fence(4개 legacy 테이블 SHARE ROW EXCLUSIVE) 아래 단일 PG 트랜잭션으로 versioned 복사를 수행하고, Neo4j에는 version_key·generation 속성만 멱등하게 추가하며, fingerprint 재검증과 실제 읽기 경로 검증이 통과하는 같은 트랜잭션에서만 registry row를 기록한다. registry 기록 전 crash는 runtime을 계속 fail-closed로 두고 모든 단계는 멱등 재실행 가능하다. rollback library에 execute 시점 execution record를 제공하면 versioned 복사분의 PG fingerprint와 backfill 이후 graph fingerprint를 그 record와 비교한다. 그러나 현재 `pi-version-migrate --rollback` CLI는 execution record를 보존·전달하지 않으므로, execute 시점 fingerprint 대신 현재 legacy row에서 기대 복사분을 다시 계산해 versioned 복사분과 비교하고 execute 시점 graph fingerprint는 비교하지 않는다. 두 경로 모두 registry가 없을 때만 복사분과 backfill 속성을 제거하며, legacy 테이블과 graph 구조는 어떤 경우에도 변경하지 않는다. executor는 구현·격리 환경 검증이 완료됐지만 운영 실행과 backup 일치 확인은 별도 승인 대상이며, CLI는 loopback 대상으로 제한된다.
 

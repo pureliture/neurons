@@ -56,6 +56,14 @@ _VERBATIM_FIELDS = (
 )
 
 
+def _require_exact_non_empty(value: str, field: str) -> str:
+    """Reject blank versions without changing the approved identifier string."""
+    text = str(value or "")
+    if not text.strip():
+        raise ValueError(f"{field} is required")
+    return text
+
+
 class PiStoreError(RuntimeError):
     """Base class for fail-closed Pi graph errors (no raw content in messages)."""
 
@@ -1113,10 +1121,10 @@ class PiNeo4jStore:
             str(_field(window, "session_id_hash") or _field(lease, "session_id_hash") or ""),
             "session_id_hash",
         )
-        extractor_version = require_non_empty(
+        extractor_version = _require_exact_non_empty(
             str(_field(result, "extractor_version") or ""), "extractor_version"
         )
-        prompt_version = require_non_empty(
+        prompt_version = _require_exact_non_empty(
             str(_field(result, "prompt_version") or ""), "prompt_version"
         )
         operation_kind = str(_field(result, "operation_kind") or "")
