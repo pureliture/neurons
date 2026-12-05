@@ -16,6 +16,7 @@ from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
     FeedSelection,
     ParsedTurn,
 )
+from agent_knowledge.llm_brain_core.pi_compact.models import PiGraphAction
 from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
 from agent_knowledge.llm_brain_core.pi_compact.timeline import (
     SessionTimeline,
@@ -32,6 +33,8 @@ def _hash(label: str) -> str:
 _SESSION = _hash("session")
 _PROJECT = "neurons"
 _CONTENT = _hash("content")
+_VERSION = _hash("version")
+_GENERATION = 1
 
 
 class _Result:
@@ -51,7 +54,7 @@ class _Tx:
 
     def run(self, cypher: str, params: dict | None = None) -> _Result:
         self._driver.calls.append((cypher, dict(params or {})))
-        return _Result(self._driver.response(cypher))
+        return _Result(self._driver.response(cypher, dict(params or {})))
 
 
 class _Session:
@@ -75,16 +78,47 @@ class _FakeDriver:
     def __init__(self, *, current: int = 0, events: tuple[dict, ...] = ()) -> None:
         self.current = current
         self.events = list(events)
+        self.witnesses: dict[tuple[str, str], dict] = {}
         self.calls: list[tuple[str, dict]] = []
 
     def session(self, **kwargs):
         return _Session(self)
 
-    def response(self, cypher: str) -> list[dict]:
+    def response(self, cypher: str, params: dict | None = None) -> list[dict]:
+        params = params or {}
+        scope = {"project": _PROJECT, "version_key": _VERSION, "generation": _GENERATION, "session_id_hash": _SESSION}
+        if "SHOW CONSTRAINTS" in cypher:
+            return [{"session_count": 1, "event_count": 1, "timeline_fence_count": 1, "event_fence_count": 1,
+                     "operation_count": 1, "fence_count": 1, "fact_count": 1, "entity_count": 1}]
+        if "SHOW INDEXES" in cypher:
+            return [{"session_count": 1, "event_count": 1, "timeline_fence_count": 1, "event_fence_count": 1,
+                     "operation_count": 1, "operation_fence_count": 1, "fact_count": 1, "entity_count": 1,
+                     "support_count": 1, "support_fence_count": 1}]
+        if "ON CREATE SET l.binding=$binding" in cypher:
+            key = (str(params.get("project") or ""), str(params.get("key") or ""))
+            witness = self.witnesses.get(key)
+            if witness is None:
+                witness = {"binding": str(params.get("binding") or ""), "outcome": "open"}
+                self.witnesses[key] = witness
+            return [{"binding": witness["binding"], "outcome": witness["outcome"]}]
+        if "SET l.outcome=$outcome" in cypher:
+            key = (str(params.get("project") or ""), str(params.get("key") or ""))
+            witness = self.witnesses.get(key)
+            if (witness is not None and witness["binding"] == str(params.get("binding") or "")
+                    and witness["outcome"] == "open"):
+                witness["outcome"] = str(params.get("outcome") or "")
+                return [{"updated": 1}]
+            return [{"updated": 0}]
+        if "RETURN l.serial AS serial" in cypher:
+            return [{"serial": 1}]
+        if "AS invalid" in cypher:
+            return [{"invalid": 0}]
+        if "RETURN s AS session, e AS event, n AS next_event" in cypher:
+            return [{"session": scope, "event": None, "next_event": None}]
         if "RETURN count(s) AS current" in cypher:
             return [{"current": self.current}]
         if "RETURN e AS event" in cypher:
-            return [{"event": event} for event in self.events]
+            return [{"event": {**event, "version_key": _VERSION, "generation": _GENERATION}, "session": scope} for event in self.events]
         return []
 
 
@@ -158,11 +192,25 @@ def _timeline() -> SessionTimeline:
     )
 
 
+def _ticket(phase: str) -> PiGraphAction:
+    return PiGraphAction(
+        project=_PROJECT, version_key=_VERSION, generation=_GENERATION,
+        session_id_hash=_SESSION, window_id=_hash("window"), operation_id=_hash("operation"),
+        phase=phase, action_id="sha256:" + "9" * 64, owner="worker-1", lease_epoch=1,
+    )
+
+
+class _TicketPg:
+    def verify_pi_action_ticket(self, ticket) -> bool:
+        return True
+
+
 def test_stage_timeline_writes_structural_nodes_and_next_pairs() -> None:
     driver = _FakeDriver()
     store = PiNeo4jStore(driver=driver)
 
-    store.stage_session_timeline(_timeline())
+    store.stage_session_timeline(_timeline(), version_key=_VERSION, generation=_GENERATION,
+                                 pg=_TicketPg(), ticket=_ticket("timeline_stage"))
 
     labels = " ".join(cypher for cypher, _ in driver.calls)
     assert "PiSession" in labels
@@ -179,7 +227,8 @@ def test_promote_timeline_runs_fact_attachment() -> None:
     driver = _FakeDriver()
     store = PiNeo4jStore(driver=driver)
 
-    store.promote_session_timeline(_PROJECT, _SESSION)
+    store.promote_session_timeline(_PROJECT, _SESSION, version_key=_VERSION, generation=_GENERATION,
+                                   pg=_TicketPg(), ticket=_ticket("timeline_promote"))
 
     cyphers = [cypher for cypher, _ in driver.calls]
     assert any("SET s.status='PROMOTED'" in cypher for cypher in cyphers)
@@ -189,7 +238,7 @@ def test_promote_timeline_runs_fact_attachment() -> None:
 def test_session_timeline_current_short_circuits() -> None:
     store = PiNeo4jStore(driver=_FakeDriver(current=1))
 
-    assert store.session_timeline_is_current(_PROJECT, _SESSION, _hash("source")) is True
+    assert store.session_timeline_is_current(_PROJECT, _SESSION, _hash("source"), version_key=_VERSION, generation=_GENERATION) is True
 
 
 def test_query_event_candidates_parses_structural_rows() -> None:
@@ -208,19 +257,19 @@ def test_query_event_candidates_parses_structural_rows() -> None:
         "outcome": "ok",
         "command_summary": "edited worker.py",
         "summary": "edit applied",
-        "fact_ids": [_hash("fact")],
-        "fact_texts": ["worker.py changed"],
+        "fact_ids": [],
+        "fact_texts": [],
     }
     driver = _FakeDriver(events=(event,))
     store = PiNeo4jStore(driver=driver)
 
     rows = store.query_event_candidates(
-        _PROJECT, "edit", limit=5, session_id_hash=_SESSION
+        _PROJECT, "edit", limit=5, session_id_hash=_SESSION, version_key=_VERSION, generation=_GENERATION
     )
 
     assert len(rows) == 1
     assert rows[0].role == "work"
-    assert rows[0].fact_texts == ("worker.py changed",)
+    assert rows[0].fact_texts == ()
     query_call = next(call for call in driver.calls if "RETURN e AS event" in call[0])
     assert query_call[1]["session_filter"] == _SESSION
 
@@ -270,24 +319,59 @@ class _TimelineStore:
         self.staged = 0
         self.promoted = 0
 
-    def session_timeline_is_current(self, *args) -> bool:
+    def session_timeline_is_current(self, *args, **kwargs) -> bool:
         return self.current
 
-    def stage_session_timeline(self, timeline) -> None:
+    def reconcile_session_action(self, *args, **kwargs) -> bool:
+        return True
+
+    def stage_session_timeline(self, timeline, **kwargs) -> None:
         if self.fail:
             raise RuntimeError("boom")
         self.staged += 1
 
-    def promote_session_timeline(self, *args) -> None:
+    def promote_session_timeline(self, *args, **kwargs) -> None:
         self.promoted += 1
 
 
 class _SupportPg:
     def __init__(self, ordinals: tuple[int, ...] = (1, 2)) -> None:
         self.ordinals = set(ordinals)
+        self.actions = []
 
-    def promoted_pi_support_ordinals(
-        self, project: str, session_id_hash: str
+    def read_pi_version_snapshot(self, project: str):
+        version = couchdb_backfill.stable_pi_version_key(
+            couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+            couchdb_backfill.DEFAULT_PROMPT_VERSION,
+        )
+        return SimpleNamespace(active_version_key=version, write_version_key=version, generation=1, registry_epoch=1)
+
+    def acquire_fenced_pi_lease(self, *args, **kwargs):
+        return {"lease": "test"}
+
+    def find_fenced_timeline_receipt(self, lease):
+        return _hash("window"), _hash("operation")
+
+    def begin_fenced_pi_graph_action(self, lease, window_id, operation_id, *, phase, action_id, **kwargs):
+        self.actions.append(("begin", phase))
+        version = couchdb_backfill.stable_pi_version_key(
+            couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+            couchdb_backfill.DEFAULT_PROMPT_VERSION,
+        )
+        return PiGraphAction(
+            project=_PROJECT, version_key=version, generation=1, session_id_hash=_SESSION,
+            window_id=window_id, operation_id=operation_id, phase=phase,
+            action_id=action_id, owner="worker-1", lease_epoch=1,
+        )
+
+    def pending_pi_graph_action(self, *args, **kwargs):
+        return None
+
+    def finish_fenced_pi_graph_action(self, *args, **kwargs):
+        self.actions.append(("finish", kwargs["phase"]))
+
+    def fenced_promoted_pi_support_ordinals(
+        self, project: str, session_id_hash: str, **kwargs
     ) -> set[int]:
         return set(self.ordinals)
 
@@ -430,14 +514,31 @@ def test_dry_run_select_returns_selection_without_pipeline_or_writes(monkeypatch
         lambda *args, **kwargs: selection,
     )
 
+    calls: list[str] = []
+
     def _must_not_run(**kwargs):
+        calls.append("pipeline")
         raise AssertionError("dry-run must not invoke the pipeline")
 
+    def _must_not_snapshot(candidate):
+        calls.append("snapshot")
+        raise AssertionError("dry-run must not build source snapshots")
+
+    class _RecordingStore:
+        def session_timeline_is_current(self, *args, **kwargs):
+            calls.append("timeline_probe")
+            return False
+
+        def reconcile_session_action(self, *args, **kwargs):
+            calls.append("reconcile")
+            raise AssertionError("dry-run must not reconcile graph actions")
+
     monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _must_not_run)
+    monkeypatch.setattr(couchdb_backfill, "build_source_snapshot", _must_not_snapshot)
     report = couchdb_backfill.run_couchdb_pi_backfill(
         source_store=object(),
         pg=None,
-        store=None,
+        store=_RecordingStore(),
         client=None,
         run_id="pilot-2026-12-03",
         dry_run_select=True,
@@ -449,6 +550,7 @@ def test_dry_run_select_returns_selection_without_pipeline_or_writes(monkeypatch
     assert report["run_ref"] == "pilot-2026-12-03"
     assert report["selection"]["eligible_sessions"] == 1
     assert report["selection"]["next_cursor"]
+    assert calls == []
 
 
 def test_cli_session_hash_normalization_rejects_raw_values() -> None:

@@ -30,6 +30,7 @@ from .models import (
     SourcePosition,
     SourceRecord,
     SourceStreamAttestation,
+    stable_pi_version_key,
 )
 from .neo4j_store import PiNeo4jStore
 from .pilot_fakes import _FakeDriver, _FakePg
@@ -346,8 +347,9 @@ def case_late_backfill_as_of() -> dict[str, Any]:
         _record(4, observed_at=_T_AT_08),
     )
     result = _run(_snapshot(records, revision="pilot-rev-1"), pg, store, client)
-    at_0930 = store.query_fact_candidates(_PROJECT, "pi", as_of="2026-11-28T09:30:00+00:00")
-    unrestricted = store.query_fact_candidates(_PROJECT, "pi")
+    version_key = stable_pi_version_key(DEFAULT_EXTRACTOR_VERSION, DEFAULT_PROMPT_VERSION)
+    at_0930 = store.query_fact_candidates(_PROJECT, "pi", as_of="2026-11-28T09:30:00+00:00", version_key=version_key, generation=1)
+    unrestricted = store.query_fact_candidates(_PROJECT, "pi", version_key=version_key, generation=1)
     ok = (
         result.get("status") == "ok"
         and result["counts"]["windows_sliced"] == 1
