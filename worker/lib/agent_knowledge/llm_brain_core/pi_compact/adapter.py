@@ -35,6 +35,7 @@ PI_VERSION_SCHEMA_MISSING = "registry_schema_missing"
 PI_VERSION_PROJECT_NOT_REGISTERED = "project_not_registered"
 PI_VERSION_NOT_STABLE = "registry_not_stable"
 PI_VERSION_UNAVAILABLE = "registry_unavailable"
+_PI_SUPPORT_VERIFY_BATCH_SIZE = (65535 - 9) // 3
 _PI_VERSION_REASONS = frozenset(
     {
         PI_VERSION_AVAILABLE,
@@ -273,8 +274,17 @@ class PiNeo4jGraphMemoryAdapter:
         missing = expected - verified
         if not missing:
             return candidate
-        if len(candidate.fact_ids) != len(candidate.fact_texts):
-            raise PiVerificationError("pi timeline fact projection is inconsistent")
+        text_pairs = tuple(tuple(item) for item in getattr(candidate, "fact_text_by_id", ()))
+        if text_pairs:
+            if any(len(item) != 2 for item in text_pairs):
+                raise PiVerificationError("pi timeline fact projection is inconsistent")
+            text_by_fact = dict(text_pairs)
+            if len(text_by_fact) != len(text_pairs) or set(text_by_fact) != set(candidate.fact_ids):
+                raise PiVerificationError("pi timeline fact projection is inconsistent")
+        else:
+            if len(candidate.fact_ids) != len(candidate.fact_texts):
+                raise PiVerificationError("pi timeline fact projection is inconsistent")
+            text_by_fact = dict(zip(candidate.fact_ids, candidate.fact_texts))
         links = tuple(tuple(item) for item in getattr(candidate, "support_fact_ids", ()))
         if not links:
             raise PiVerificationError("pi timeline fact support association unavailable")
@@ -298,11 +308,13 @@ class PiNeo4jGraphMemoryAdapter:
                 kept_indexes.append(index)
             elif not all(sid in disputed for sid in linked):
                 raise PiVerificationError("pi timeline support verification failed")
-        kept_ids = {candidate.fact_ids[index] for index in kept_indexes}
+        kept_fact_ids = tuple(candidate.fact_ids[index] for index in kept_indexes)
+        kept_ids = set(kept_fact_ids)
         filtered = replace(
             candidate,
-            fact_ids=tuple(candidate.fact_ids[index] for index in kept_indexes),
-            fact_texts=tuple(candidate.fact_texts[index] for index in kept_indexes),
+            fact_ids=kept_fact_ids,
+            fact_texts=tuple(dict.fromkeys(text_by_fact[fact_id] for fact_id in kept_fact_ids if text_by_fact[fact_id])),
+            fact_text_by_id=tuple((fact_id, text_by_fact[fact_id]) for fact_id in kept_fact_ids),
             support_triples=tuple(
                 item for item in triples
                 if item[2] in verified and fact_by_support[item[2]] in kept_ids
@@ -335,10 +347,15 @@ class PiNeo4jGraphMemoryAdapter:
         for session_id_hash, session_triples in grouped.items():
             triples = tuple(sorted(session_triples))
             expected = {support_id for _, _, support_id in triples}
-            verified = set(self._pg.verify_fenced_pi_supports(
-                project, triples, version_key=version_key, generation=generation,
-                session_id_hash=session_id_hash,
-            ) or ())
+            verified: set[str] = set()
+            for offset in range(0, len(triples), _PI_SUPPORT_VERIFY_BATCH_SIZE):
+                verified.update(self._pg.verify_fenced_pi_supports(
+                    project,
+                    triples[offset:offset + _PI_SUPPORT_VERIFY_BATCH_SIZE],
+                    version_key=version_key,
+                    generation=generation,
+                    session_id_hash=session_id_hash,
+                ) or ())
             if verified - expected:
                 raise PiVerificationError("pi timeline support verification failed")
             verified_by_session[session_id_hash] = verified

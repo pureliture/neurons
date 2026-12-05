@@ -235,6 +235,28 @@ def test_state_cli_retry_quarantine_dry_run_does_not_create_state_db(tmp_path, c
     assert state_db_path.exists() is False
 
 
+def test_state_cli_retry_quarantine_dry_run_missing_parent_returns_controlled_error(tmp_path, capsys):
+    state_db_path = tmp_path / "missing-parent" / "state.db"
+
+    rc = main([
+        "retry-quarantine",
+        "--state-db",
+        str(state_db_path),
+        "--reason",
+        "cause remediated",
+        "--operator",
+        "test-op",
+        "--redact-paths",
+        "--dry-run",
+    ])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert str(state_db_path) not in captured.err
+    assert state_db_path.parent.exists() is False
+
+
 def test_state_cli_retry_quarantine_live_blocked_returns_failure(tmp_path, capsys):
     import sqlite3
 

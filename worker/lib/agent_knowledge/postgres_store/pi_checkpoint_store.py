@@ -1579,12 +1579,13 @@ class PiCheckpointStore:
                      AND x.lease_epoch=o.lease_epoch AND x.output_hash=o.output_hash
                     WHERE s.project=%s AND s.version_key=%s AND s.generation=%s AND s.fact_id=%s
                       AND s.entity_key='' AND s.support_id=ANY(%s::text[])
-                      AND o.state='committed' AND o.promoted_at IS NOT NULL
+                      AND ((o.state='committed' AND o.promoted_at IS NOT NULL)
+                           OR (%s AND o.state='superseded'))
                       AND EXISTS (SELECT 1 FROM jsonb_array_elements(x.output_json->'supports') AS e
                                    WHERE e->>'support_id'=s.support_id AND e->>'fact_id'=s.fact_id
                                      AND e->>'entity_key'=s.entity_key AND e->'evidence'=s.evidence_json)
                     ORDER BY s.support_id FOR UPDATE OF s""",
-                    (project, version, generation, fact_id, list(ids)))
+                    (project, version, generation, fact_id, list(ids), existing is not None))
                 rows = cur.fetchall()
                 if (len(rows) != len(ids) or {str(_row_value(row, "support_id", 0)) for row in rows} != set(ids)
                         or any(not ((_row_value(row, "disputed_at", 2) is None and _row_value(row, "dispute_correction_id", 1) is None)

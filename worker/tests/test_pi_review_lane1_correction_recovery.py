@@ -113,3 +113,43 @@ def test_correct_fact_completed_dispute_does_not_reopen_or_deactivate():
     assert receipt.dispute_id == _CORRECTION
     assert receipt.correction_id == "caller-correction"
     assert receipt.support_ids == (_SUPPORT,)
+
+
+def test_resume_corrections_skips_dispute_completed_during_admission():
+    calls = []
+
+    class Pg:
+        def __init__(self):
+            self.pending_calls = 0
+
+        def read_pi_version_recovery_snapshot(self, project):
+            return SimpleNamespace(project=project, active_version_key=_VERSION,
+                                   write_version_key=_VERSION, generation=1,
+                                   registry_epoch=2, transition_state="draining")
+
+        def pending_pi_dispute_actions(self, project, version_key, generation):
+            self.pending_calls += 1
+            if self.pending_calls == 1:
+                return ((_CORRECTION, "fact", (_SUPPORT,), ""),)
+            return ()
+
+        def begin_fenced_pi_dispute_action(self, project, correction_id, *, version_key, generation, action_id):
+            calls.append(("begin", correction_id))
+            raise RuntimeError("PI dispute action is unavailable or unowned")
+
+        def finish_fenced_pi_dispute_action(self, *args, **kwargs):
+            raise AssertionError("completed dispute must not finish again")
+
+    class Store:
+        def deactivate_supports(self, *args, **kwargs):
+            raise AssertionError("completed dispute must not deactivate again")
+
+        def resume_unpromoted(self, **kwargs):
+            raise AssertionError("draining recovery must not reopen write-lane replay")
+
+    recovered = resume_corrections(
+        pg=Pg(), store=Store(), project="project", session_id_hash="sha256:" + "1" * 64, lease={},
+    )
+
+    assert recovered == 0
+    assert calls == [("begin", _CORRECTION)]

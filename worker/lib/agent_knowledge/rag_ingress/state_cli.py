@@ -140,6 +140,9 @@ def _run_retry_quarantine(args: argparse.Namespace) -> int:
             expected_candidate_set_digest=args.candidate_set_digest,
             max_runtime_seconds=args.max_runtime_seconds,
         )
+    except OSError:
+        print("state database unavailable", file=sys.stderr)
+        return 2
     except (sqlite3.Error, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

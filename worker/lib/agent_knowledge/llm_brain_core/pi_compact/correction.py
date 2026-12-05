@@ -120,10 +120,16 @@ def resume_corrections(
     ):
         if not action_id:
             requested_action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
-            action_id = str(pg.begin_fenced_pi_dispute_action(
-                scope, correction_id, version_key=dispute_version, generation=generation,
-                action_id=requested_action_id,
-            ) or "").strip()
+            try:
+                action_id = str(pg.begin_fenced_pi_dispute_action(
+                    scope, correction_id, version_key=dispute_version, generation=generation,
+                    action_id=requested_action_id,
+                ) or "").strip()
+            except RuntimeError:
+                remaining = pg.pending_pi_dispute_actions(scope, dispute_version, generation)
+                if correction_id not in {str(row[0]) for row in remaining}:
+                    continue
+                raise
         store.deactivate_supports(
             scope, support_ids, correction_id, version_key=dispute_version, generation=generation, pg=pg,
         )

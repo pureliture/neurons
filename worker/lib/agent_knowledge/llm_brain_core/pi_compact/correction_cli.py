@@ -696,7 +696,7 @@ def run_pi_window_pipeline(
                 superseded,
                 version_key=version_key, generation=generation, pg=pg, ticket=ticket,
             ), superseded)
-            if verify_supports:
+            if verify_supports and window_id == window_id_filter:
                 verify_output_supports(_field(entry, "window"), _field(entry, "result"))
             counts["windows_resumed"] += 1
 

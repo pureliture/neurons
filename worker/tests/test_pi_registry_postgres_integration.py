@@ -218,6 +218,7 @@ def test_drain_denies_admission_and_version_cursor_starts_at_genesis(pg_project)
     epoch = store.begin_pi_version_drain(project, 1)
     with pytest.raises(RuntimeError, match="generation"):
         store.acquire_fenced_pi_lease(project, session, "other", 30, version_key=version, generation=1)
+    _expire_leases(dsn, project)
     store.complete_pi_version_transition(
         project, registry_epoch=epoch, active_version_key=version, write_version_key=next_version
     )

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import psycopg
 import pytest
 
+import agent_knowledge.llm_brain_core.pi_compact.adapter as pi_adapter
 from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
 from agent_knowledge.llm_brain_core.pi_compact.correction import resume_corrections
 from agent_knowledge.llm_brain_core.pi_compact.correction import correct_fact
@@ -237,6 +238,94 @@ def test_recall_still_fails_closed_when_missing_support_is_not_disputed() -> Non
     assert result.status == "error"
     assert result.episodes == ()
     assert result.details == ("pi_unavailable",)
+
+
+def test_event_verification_chunks_large_session_support_batches(monkeypatch) -> None:
+    support_a, support_b = _hash("support-a"), _hash("support-b")
+    first = _recall_event(support_a, support_b)
+    calls = []
+
+    class Pg(_RecallPg):
+        def verify_fenced_pi_supports(self, project, triples, **kwargs):
+            calls.append(tuple(triples))
+            return {item[2] for item in triples}
+
+    monkeypatch.setattr(pi_adapter, "_PI_SUPPORT_VERIFY_BATCH_SIZE", 1)
+    adapter = PiNeo4jGraphMemoryAdapter(_RecallStore([]), Pg(accepted=set(), disputed=()))
+    episodes = adapter._verified_events(_PROJECT, [first], version_key=_VERSION, generation=7)
+
+    assert len(episodes) == 1
+    assert len(calls) == 2
+    assert all(len(call) == 1 for call in calls)
+
+
+def test_recall_filters_duplicate_fact_text_by_fact_id() -> None:
+    support_a, support_b = _hash("support-a"), _hash("support-b")
+    event = replace(
+        _recall_event(support_a, support_b),
+        fact_texts=("shared fact",),
+        fact_text_by_id=(("fact-a", "shared fact"), ("fact-b", "shared fact")),
+    )
+    adapter = PiNeo4jGraphMemoryAdapter(
+        _RecallStore([event]),
+        _RecallPg(accepted={support_b}, disputed=(support_a,)),
+    )
+
+    result = adapter.search_context(brain_id=_PROJECT, query="fact", entity_types=["PiTimelineEvent"])
+
+    assert result.status == "available"
+    assert result.episodes[0].payload["fact_ids"] == ["fact-b"]
+    assert result.episodes[0].payload["fact_texts"] == ["shared fact"]
+
+
+def test_recall_keeps_verified_facts_while_dispute_is_pending() -> None:
+    support_a, support_b = _hash("support-a"), _hash("support-b")
+
+    class Pg(_RecallPg):
+        def pending_pi_dispute_actions(self, project, version_key, generation):
+            return (("pi-correction:test", "fact-a", self.disputed, ""),)
+
+    adapter = PiNeo4jGraphMemoryAdapter(
+        _RecallStore([_recall_event(support_a, support_b)]),
+        Pg(accepted={support_b}, disputed=(support_a,)),
+    )
+
+    result = adapter.search_context(brain_id=_PROJECT, query="fact", entity_types=["PiTimelineEvent"])
+
+    assert result.status == "available"
+    assert result.episodes[0].payload["fact_ids"] == ["fact-b"]
+
+
+def test_exact_event_query_preserves_identifier_spelling() -> None:
+    captured = {}
+
+    class Session:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def execute_read(self, work, payload):
+            captured.update(payload)
+            return []
+
+    store = PiNeo4jStore(driver=object())
+    store._session = lambda: Session()
+    assert store.query_event_candidates(_PROJECT, "  MIXED-Case-ID  ", exact=True, version_key=_VERSION, generation=7) == ()
+    assert captured["q"] == "  MIXED-Case-ID  "
+
+    captured.clear()
+    assert store.query_event_candidates(_PROJECT, "  MIXED-Case-ID  ", exact=False, version_key=_VERSION, generation=7) == ()
+    assert captured["q"] == "mixed-case-id"
+
+
+def test_cached_event_projection_allows_repeated_support_candidate_rows() -> None:
+    candidate = {
+        "fact_id": "fact-a", "fact_text": "shared fact", "asserted_at": "2026-01-01T00:00:00Z",
+        "currentness": "current",
+    }
+    assert _cached_event_fact_projection_matches(
+        [candidate, dict(candidate)], ["fact-a"], ["shared fact"], " shared fact",
+    )
 
 
 def test_get_episode_by_id_requests_exact_event_match() -> None:

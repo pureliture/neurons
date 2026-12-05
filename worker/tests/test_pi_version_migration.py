@@ -906,7 +906,7 @@ def _seed_legacy_current_fact_disputed(dsn, driver, project):
                WITH 1 AS _
                UNWIND $fact_props AS props
                CREATE (f:PiFact) SET f += props
-               WITH 1 AS _
+               WITH DISTINCT 1 AS _
                UNWIND $support_props AS props
                CREATE (s:PiSupport) SET s += props
                WITH s, props

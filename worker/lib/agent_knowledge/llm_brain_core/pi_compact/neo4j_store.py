@@ -110,6 +110,7 @@ class PiEventCandidate(TimelineEventCandidate):
     generation: int = 0
     support_triples: tuple[tuple[str, str, str], ...] = ()
     support_fact_ids: tuple[tuple[str, str], ...] = ()
+    fact_text_by_id: tuple[tuple[str, str], ...] = ()
 
 
 class PiPgAuthority(Protocol):
@@ -378,8 +379,12 @@ def _cached_event_fact_projection_matches(
     eligible: dict[str, Mapping[str, Any]] = {}
     for candidate in candidates:
         fact_id = str(candidate.get("fact_id") or "")
-        if not fact_id or fact_id in eligible:
+        if not fact_id:
             return False
+        if fact_id in eligible:
+            if dict(candidate) != dict(eligible[fact_id]):
+                return False
+            continue
         eligible[fact_id] = candidate
     if any(fact_id not in eligible for fact_id in cached_ids):
         return False
@@ -834,6 +839,7 @@ def _event_candidate(raw: Mapping[str, Any]) -> PiEventCandidate:
         generation=_as_int(event.get("generation"), "generation"),
         support_triples=tuple(tuple(item) for item in event.get("support_triples", ())),
         support_fact_ids=tuple(tuple(item) for item in event.get("support_fact_ids", ())),
+        fact_text_by_id=tuple(tuple(item) for item in event.get("fact_text_by_id", ())),
     )
 
 
@@ -2231,6 +2237,10 @@ class PiNeo4jStore:
                 str(_field(fact, "fact_text") or "") for fact in ordered_facts
                 if str(_field(fact, "fact_text") or "")
             ))
+            row["live_fact_text_by_id"] = tuple(
+                (str(_field(fact, "fact_id") or ""), str(_field(fact, "fact_text") or ""))
+                for fact in ordered_facts
+            )
             row["support_triples"] = tuple(sorted(triples))
             row["support_fact_ids"] = tuple(sorted(support_facts))
         return rows
@@ -2251,7 +2261,7 @@ class PiNeo4jStore:
         payload = {
             "project": require_non_empty(str(project or ""), "project"),
             **_version_scope(version_key, generation),
-            "q": str(query or "").strip().lower(),
+            "q": str(query or "") if exact else str(query or "").strip().lower(),
             "exact": bool(exact),
             "roles": [role for role in roles if role in ("prompt", "work", "response")],
             "limit": bounded,
@@ -2277,5 +2287,6 @@ class PiNeo4jStore:
                 "fact_texts": row.get("live_fact_texts", _field(event, "fact_texts", ())),
                 "support_triples": row.get("support_triples", ()),
                 "support_fact_ids": row.get("support_fact_ids", ()),
+                "fact_text_by_id": row.get("live_fact_text_by_id", ()),
             }))
         return tuple(events)
