@@ -155,3 +155,43 @@ def test_seam_selection_filters_by_kind_and_profile(tmp_path):
     _seed_job(tmp_path / "state.db", job_id="job_i", kind="repo_usage_pattern", profile="index-procedural-memory")
     rows = select_retry_candidates(db, document_kind="conversation_chunk", target_profile="index-transcript-memory")
     assert [r["job_id"] for r in rows] == ["job_h"]
+
+
+def test_selection_filters_before_limit_window(tmp_path):
+    db = RAGIngressStateDB(str(tmp_path / "state.db"))
+    for index in range(4):
+        _seed_job(tmp_path / "state.db", job_id=f"job_prefetch_{index}", kind="conversation_chunk")
+    _seed_job(
+        tmp_path / "state.db",
+        job_id="job_target",
+        kind="repo_usage_pattern",
+        profile="index-procedural-memory",
+    )
+    rows = select_retry_candidates(db, target_profile="index-procedural-memory", limit=1)
+    assert [r["job_id"] for r in rows] == ["job_target"]
+
+
+def test_selection_rejects_nonpositive_limit(tmp_path):
+    db = RAGIngressStateDB(str(tmp_path / "state.db"))
+    _seed_job(tmp_path / "state.db", job_id="job_l")
+    with pytest.raises(ValueError, match="limit must be positive"):
+        select_retry_candidates(db, limit=0)
+
+
+def test_retry_rejects_correction_history_pending_reconcile(tmp_path):
+    db = RAGIngressStateDB(str(tmp_path / "state.db"))
+    _seed_job(tmp_path / "state.db", job_id="job_corr")
+    conn = sqlite3.connect(str(tmp_path / "state.db"))
+    conn.execute(
+        "INSERT INTO domain_records (domain_record_id, command_id, resource_id_hash, domain_kind,"
+        " lifecycle_status, version, payload_hash, projection_json, created_at, updated_at)"
+        " VALUES ('source-correction:job_corr', 'cmd-job_corr', 'job_corr', 'procedural_source_correction',"
+        " 'preserved', 1, 'sha256:ph', '{}', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')"
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(StateDBError, match="correction_reconcile_required"):
+        db.retry_quarantined_delivery_job(
+            "job_corr", expected_updated_at="2026-01-01T00:00:01+00:00", reason="r", operator="o",
+        )
+    assert _job(db, "job_corr")["status"] == "quarantined"

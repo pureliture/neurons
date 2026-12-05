@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 
 from ..ledger import Ledger
@@ -126,7 +127,7 @@ def _run_retry_quarantine(args: argparse.Namespace) -> int:
         print("retry-quarantine live execution requires --approval", file=sys.stderr)
         return 2
     try:
-        state_db = RAGIngressStateDB(args.state_db)
+        state_db = RAGIngressStateDB(args.state_db, read_only=bool(args.dry_run))
         result = retry_quarantined_deliveries(
             state_db,
             reason=args.reason,
@@ -139,11 +140,15 @@ def _run_retry_quarantine(args: argparse.Namespace) -> int:
             expected_candidate_set_digest=args.candidate_set_digest,
             max_runtime_seconds=args.max_runtime_seconds,
         )
-    except ValueError as exc:
+    except (sqlite3.Error, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))
-    return 0 if not result.get("error_count") else 1
+    if result.get("error_count"):
+        return 1
+    if not args.dry_run and result.get("execution_status") in {"blocked", "partial_failure"}:
+        return 1
+    return 0
 
 
 def _print_live_blocked(command: str) -> int:

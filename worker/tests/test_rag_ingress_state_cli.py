@@ -213,6 +213,57 @@ def test_state_cli_reconcile_deliveries_dry_run(tmp_path, capsys):
     assert report["mutation_performed"] is False
 
 
+def test_state_cli_retry_quarantine_dry_run_does_not_create_state_db(tmp_path, capsys):
+    state_db_path = _state_db_path(tmp_path)
+
+    rc = main([
+        "retry-quarantine",
+        "--state-db",
+        str(state_db_path),
+        "--reason",
+        "cause remediated",
+        "--operator",
+        "test-op",
+        "--redact-paths",
+        "--dry-run",
+    ])
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out) if captured.out else {}
+    assert rc == 2
+    assert report == {}
+    assert state_db_path.exists() is False
+
+
+def test_state_cli_retry_quarantine_live_blocked_returns_failure(tmp_path, capsys):
+    import sqlite3
+
+    _seed_state_db(tmp_path, _payload(key="retry1", body="retry body"))
+    state_db_path = _state_db_path(tmp_path)
+    conn = sqlite3.connect(str(state_db_path))
+    conn.execute("UPDATE delivery_jobs SET status = 'quarantined'")
+    conn.commit()
+    conn.close()
+
+    rc = main([
+        "retry-quarantine",
+        "--state-db",
+        str(state_db_path),
+        "--reason",
+        "cause remediated",
+        "--operator",
+        "test-op",
+        "--approval",
+        "test-approval",
+        "--redact-paths",
+    ])
+
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert report["execution_status"] == "blocked"
+    assert report["mutation_performed"] is False
+
+
 def test_state_cli_couchdb_factory_receives_process_environment(tmp_path, monkeypatch):
     import agent_knowledge.rag_ingress.couchdb_delivery_backend as couchdb_delivery_backend
     import agent_knowledge.rag_ingress.state_cli as state_cli

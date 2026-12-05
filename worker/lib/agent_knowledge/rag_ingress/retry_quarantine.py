@@ -34,20 +34,16 @@ def select_retry_candidates(
     limit: int = 50,
 ) -> list[dict]:
     """Quarantined delivery jobs matching the operator-supplied filters."""
-    rows = state_db.list_delivery_jobs(status="quarantined", limit=max(int(limit), 1) * 4)
-    selected: list[dict] = []
-    wanted = set(job_ids)
-    for row in rows:
-        if wanted and str(row.get("job_id") or "") not in wanted:
-            continue
-        if document_kind and str(row.get("document_kind") or "") != document_kind:
-            continue
-        if target_profile and str(row.get("target_profile") or "") != target_profile:
-            continue
-        selected.append(row)
-        if len(selected) >= limit:
-            break
-    return selected
+    limit_value = int(limit)
+    if limit_value <= 0:
+        raise ValueError("retry quarantine limit must be positive")
+    return state_db.list_delivery_jobs(
+        status="quarantined",
+        limit=limit_value,
+        document_kind=document_kind,
+        target_profile=target_profile,
+        job_ids=job_ids,
+    )
 
 
 def retry_candidate_digest(rows: list[dict]) -> str:
@@ -99,6 +95,8 @@ def retry_quarantined_deliveries(
     }
     if not selected:
         report["blockers"].append("no_candidates")
+        if not dry_run:
+            report["execution_status"] = "blocked"
         return report
     if dry_run:
         return report

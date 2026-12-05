@@ -909,6 +909,9 @@ class RAGIngressStateDB:
         status: str,
         limit: int = 50,
         due_at: datetime | None = None,
+        document_kind: str = "",
+        target_profile: str = "",
+        job_ids: Iterable[str] = (),
     ) -> list[dict]:
         query = """
             SELECT * FROM delivery_jobs
@@ -918,6 +921,17 @@ class RAGIngressStateDB:
         if due_at is not None:
             query += " AND (next_retry_at = '' OR next_retry_at <= ?)"
             arguments.append(_iso(due_at))
+        if document_kind:
+            query += " AND document_kind = ?"
+            arguments.append(document_kind)
+        if target_profile:
+            query += " AND target_profile = ?"
+            arguments.append(target_profile)
+        normalized_job_ids = _normalized_job_ids(job_ids)
+        if normalized_job_ids:
+            placeholders = ", ".join("?" for _ in normalized_job_ids)
+            query += f" AND job_id IN ({placeholders})"
+            arguments.extend(normalized_job_ids)
         query += " ORDER BY created_at ASC, rowid ASC LIMIT ?"
         arguments.append(int(limit))
         with self.connect() as connection:
@@ -1053,6 +1067,12 @@ class RAGIngressStateDB:
             ).fetchone()
             if retained is None:
                 raise StateDBError("retry_quarantine_payload_missing")
+            correction = connection.execute(
+                "SELECT 1 FROM domain_records WHERE domain_record_id = ?",
+                ("source-correction:" + job_id,),
+            ).fetchone()
+            if correction is not None:
+                raise StateDBError("retry_quarantine_correction_reconcile_required")
             prior_attempts = connection.execute(
                 "SELECT COUNT(*) FROM domain_records WHERE resource_id_hash = ? AND domain_kind = 'delivery_retry'",
                 (job_id,),
@@ -1614,6 +1634,12 @@ def _iso(value: datetime | None = None) -> str:
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
     return stamp.astimezone(timezone.utc).isoformat()
+
+
+def _normalized_job_ids(job_ids: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(job_ids, str):
+        job_ids = (job_ids,)
+    return tuple(dict.fromkeys(str(job_id or "") for job_id in job_ids))
 
 
 def _assert_safe_identifier(value: str) -> None:
