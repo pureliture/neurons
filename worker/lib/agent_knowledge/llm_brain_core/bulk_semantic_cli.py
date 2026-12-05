@@ -72,27 +72,6 @@ from .runtime import (
 )
 
 
-def _source_authority_sources(manifest: Any, chunk_hash: str) -> list[dict[str, str]]:
-    """Return source-declared card provenance matching this exact chunk only."""
-    if not isinstance(manifest, Mapping):
-        return []
-    project_authority = manifest.get("project_authority")
-    if not isinstance(project_authority, Mapping):
-        return []
-    declared = project_authority.get("authority_sources")
-    if not isinstance(declared, (list, tuple)):
-        return []
-    sources: list[dict[str, str]] = []
-    for item in declared:
-        if not isinstance(item, Mapping):
-            continue
-        memory_id = str(item.get("authority_memory_id") or "")
-        content_hash = str(item.get("content_hash") or "")
-        if memory_id and content_hash == chunk_hash:
-            sources.append({"authority_memory_id": memory_id, "content_hash": content_hash})
-    return sources
-
-
 def _pg_authority_by_hash(dsn: str, project: str, hashes: list[str], *, as_of=None):
     return authorized_sources_by_hash(dsn, project, hashes, as_of=as_of)
 
