@@ -19,6 +19,7 @@ from .._util import public_safe_text
 from .couchdb_feed import (
     COUCHDB_FEED_SCHEMA_VERSION,
     CouchSessionCandidate,
+    FeedCursor,
     FeedSelection,
     build_source_snapshot,
     iter_eligible_session_candidates,
@@ -327,12 +328,26 @@ def run_couchdb_pi_backfill(
         "unresolved_snapshots": aggregate.failures,
         "truncated": selection.truncated,
     }
+    busy_index = next(
+        (index for index, item in enumerate(sessions) if str(item.get("status") or "") == "busy"),
+        None,
+    )
+    if busy_index is None:
+        cursor_advance = len(selection.candidates)
+        next_cursor = selection.next_cursor
+    else:
+        cursor_advance = busy_index
+        if busy_index == 0:
+            next_cursor = FeedCursor.from_token(cursor)
+        else:
+            previous = selection.candidates[busy_index - 1]
+            next_cursor = FeedCursor(project=previous.project, session_id_hash=previous.session_id_hash)
     result["scheduler"] = {
-        "persistent_cursor_enabled": bool(selection.next_cursor.session_id_hash),
+        "persistent_cursor_enabled": bool(next_cursor.session_id_hash),
         "scope_ref": "",
         "cursor_offset": 0,
-        "cursor_advance": len(selection.candidates),
-        "next_cursor": selection.next_cursor.token(),
+        "cursor_advance": cursor_advance,
+        "next_cursor": next_cursor.token(),
         "run_id": safe_run_id,
     }
     result["pi"]["timeline"] = {
