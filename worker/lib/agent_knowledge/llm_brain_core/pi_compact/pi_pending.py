@@ -40,15 +40,21 @@ class PiAdmissionDecision:
     selectable: bool
     state: str
     reason_code: str = ""
+    timeline_eligible: bool = False
 
 
 def _decision(
-    selectable: bool, state: str, reason_code: str = ""
+    selectable: bool,
+    state: str,
+    reason_code: str = "",
+    *,
+    timeline_eligible: bool = False,
 ) -> PiAdmissionDecision:
     return PiAdmissionDecision(
         selectable=selectable,
         state=state,
         reason_code=reason_code,
+        timeline_eligible=timeline_eligible,
     )
 
 
@@ -150,6 +156,7 @@ def classify_pi_checkpoint_snapshot(
             False,
             STATE_COMPLETE_FOR_CONTRACT,
             EXCLUSION_PI_CHECKPOINT_COMPLETED,
+            timeline_eligible=True,
         )
     return _pending()
 

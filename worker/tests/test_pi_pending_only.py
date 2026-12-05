@@ -459,14 +459,30 @@ def test_live_lease_exclusion_does_not_consume_candidate_limit() -> None:
 
 
 class _TimelineStore:
+    def __init__(
+        self,
+        *,
+        current_sessions: set[str] | None = None,
+        fail_sessions: set[str] | None = None,
+    ) -> None:
+        self.current_sessions = set(current_sessions or ())
+        self.fail_sessions = set(fail_sessions or ())
+        self.current_checks: list[str] = []
+        self.staged_sessions: list[str] = []
+        self.promoted_sessions: list[str] = []
+
     def session_timeline_is_current(self, *args) -> bool:
-        return False
+        session_hash = str(args[1]) if len(args) > 1 else ""
+        self.current_checks.append(session_hash)
+        return session_hash in self.current_sessions
 
     def stage_session_timeline(self, timeline) -> None:
-        pass
+        if timeline.session_id_hash in self.fail_sessions:
+            raise RuntimeError("boom")
+        self.staged_sessions.append(timeline.session_id_hash)
 
     def promote_session_timeline(self, *args) -> None:
-        pass
+        self.promoted_sessions.append(str(args[1]) if len(args) > 1 else "")
 
 
 class _BackfillPg:
@@ -537,12 +553,21 @@ def test_pending_only_dry_run_and_execution_report_checkpoint_exclusions(monkeyp
     assert dry["selection"]["pending_selected_sessions"] == 1
     assert dry["selection"]["eligible_sessions"] == 1
     assert len(dry["selection"]["sessions"]) == 1
+    assert dry["selection"]["checkpoint_complete_timeline_sessions"] == 1
+    dry_lane = dry["checkpoint_complete_timeline"]
+    assert dry_lane["eligible_sessions"] == 1
+    assert dry_lane["checked_sessions"] == 0
+    assert dry_lane["current_sessions"] == 0
+    assert dry_lane["repaired_sessions"] == 0
+    assert dry_lane["failed_sessions"] == 0
+    assert [item["timeline_status"] for item in dry_lane["sessions"]] == ["would_check"]
 
     execution_pg = _BackfillPg(snapshots)
+    execution_store = _TimelineStore()
     result = couchdb_backfill.run_couchdb_pi_backfill(
         source_store=store,
         pg=execution_pg,
-        store=_TimelineStore(),
+        store=execution_store,
         client=object(),
         project=PROJECT,
         limit=1,
@@ -554,6 +579,8 @@ def test_pending_only_dry_run_and_execution_report_checkpoint_exclusions(monkeyp
 
     assert pipeline_calls == [pending]
     assert complete not in pipeline_calls
+    assert complete in execution_store.staged_sessions
+    assert complete in execution_store.promoted_sessions
     assert len(execution_pg.loader.calls) == 1
     assert result["selection"]["scanned_sessions"] == 2
     assert result["selection"]["materialized_candidates"] == 2
@@ -563,6 +590,170 @@ def test_pending_only_dry_run_and_execution_report_checkpoint_exclusions(monkeyp
     }
     assert result["selection"]["pending_selected_sessions"] == 1
     assert result["selection"]["eligible_sessions"] == 1
+    assert result["selection"]["checkpoint_complete_timeline_sessions"] == 1
+    lane = result["checkpoint_complete_timeline"]
+    assert lane["eligible_sessions"] == 1
+    assert lane["checked_sessions"] == 1
+    assert lane["current_sessions"] == 0
+    assert lane["repaired_sessions"] == 1
+    assert lane["failed_sessions"] == 0
+    assert [item["timeline_status"] for item in lane["sessions"]] == ["repaired"]
+    assert lane["sessions"][0]["session_ref"] == complete[:15] + "…"
+
+
+def test_pending_only_complete_only_timeline_repair_is_successful_without_extraction(monkeypatch) -> None:
+    store, complete = _store_with_session(label="complete-only")
+    terminal = _terminal_prefixes(store)[complete]
+    snapshots = {
+        (PROJECT, complete): _checkpoint_snapshot(terminal_prefix=terminal),
+    }
+
+    def _must_not_extract(**kwargs):
+        raise AssertionError("complete checkpoint must not enter extraction")
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _must_not_extract)
+    timeline_store = _TimelineStore()
+
+    result = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=store,
+        pg=_BackfillPg(snapshots),
+        store=timeline_store,
+        client=object(),
+        project=PROJECT,
+        limit=1,
+        scan_limit=1,
+        pending_only=True,
+        extractor_version=EXTRACTOR,
+        prompt_version=PROMPT,
+    )
+
+    assert result["status"] == "ok"
+    assert timeline_store.staged_sessions == [complete]
+    assert timeline_store.promoted_sessions == [complete]
+    lane = result["checkpoint_complete_timeline"]
+    assert lane["eligible_sessions"] == 1
+    assert lane["checked_sessions"] == 1
+    assert lane["repaired_sessions"] == 1
+    assert lane["failed_sessions"] == 0
+
+
+def test_pending_only_complete_current_timeline_short_circuits_without_duplicate_writes(monkeypatch) -> None:
+    store, complete, _pending, snapshots = _two_session_backfill_fixture()
+
+    def _pipeline(**kwargs):
+        return {"status": "ok", "counts": {"windows_promoted": 1}, "gaps": ()}
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _pipeline)
+    timeline_store = _TimelineStore(current_sessions={complete})
+
+    result = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=store,
+        pg=_BackfillPg(snapshots),
+        store=timeline_store,
+        client=object(),
+        project=PROJECT,
+        limit=1,
+        scan_limit=2,
+        pending_only=True,
+        extractor_version=EXTRACTOR,
+        prompt_version=PROMPT,
+    )
+
+    assert complete in timeline_store.current_checks
+    assert complete not in timeline_store.staged_sessions
+    assert complete not in timeline_store.promoted_sessions
+    lane = result["checkpoint_complete_timeline"]
+    assert lane["eligible_sessions"] == 1
+    assert lane["checked_sessions"] == 1
+    assert lane["current_sessions"] == 1
+    assert lane["repaired_sessions"] == 0
+    assert lane["failed_sessions"] == 0
+    assert [item["timeline_status"] for item in lane["sessions"]] == ["current"]
+
+
+def test_pending_only_complete_timeline_failure_is_reported_without_extraction(monkeypatch) -> None:
+    store, complete = _store_with_session(label="complete-fails")
+    terminal = _terminal_prefixes(store)[complete]
+    snapshots = {
+        (PROJECT, complete): _checkpoint_snapshot(terminal_prefix=terminal),
+    }
+
+    def _must_not_extract(**kwargs):
+        raise AssertionError("complete checkpoint must not enter extraction")
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _must_not_extract)
+    timeline_store = _TimelineStore(fail_sessions={complete})
+
+    result = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=store,
+        pg=_BackfillPg(snapshots),
+        store=timeline_store,
+        client=object(),
+        project=PROJECT,
+        limit=1,
+        scan_limit=1,
+        pending_only=True,
+        extractor_version=EXTRACTOR,
+        prompt_version=PROMPT,
+    )
+
+    assert result["status"] == "failed"
+    assert timeline_store.staged_sessions == []
+    assert timeline_store.promoted_sessions == []
+    lane = result["checkpoint_complete_timeline"]
+    assert lane["eligible_sessions"] == 1
+    assert lane["checked_sessions"] == 1
+    assert lane["current_sessions"] == 0
+    assert lane["repaired_sessions"] == 0
+    assert lane["failed_sessions"] == 1
+    assert lane["sessions"][0]["timeline_status"] == "failed"
+    assert lane["sessions"][0]["reason_code"] == "pi_timeline_projection_failed"
+
+
+def test_pending_only_noncomplete_checkpoint_exclusions_get_no_timeline_attempt(monkeypatch) -> None:
+    store, session_hashes = _combined_store(["in-flight", "hold", "mismatch"])
+    terminal = _terminal_prefixes(store)
+    in_flight, hold, mismatch = session_hashes
+    snapshots = {
+        (PROJECT, in_flight): _checkpoint_snapshot(lease_live=True),
+        (PROJECT, mismatch): _checkpoint_snapshot(
+            terminal_prefix=terminal[mismatch],
+            version_pairs=(_pair("extractor-old", PROMPT),),
+        ),
+    }
+
+    def _must_not_extract(**kwargs):
+        raise AssertionError("non-complete exclusions must not enter extraction")
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _must_not_extract)
+    timeline_store = _TimelineStore()
+
+    result = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=store,
+        pg=_BackfillPg(snapshots),
+        store=timeline_store,
+        client=object(),
+        project=PROJECT,
+        limit=3,
+        scan_limit=3,
+        pending_only=True,
+        extractor_version=EXTRACTOR,
+        prompt_version=PROMPT,
+    )
+
+    assert timeline_store.current_checks == []
+    assert timeline_store.staged_sessions == []
+    assert timeline_store.promoted_sessions == []
+    assert result["selection"]["checkpoint_exclusion_reasons"] == {
+        EXCLUSION_PI_LEASE_IN_FLIGHT: 1,
+        EXCLUSION_PI_CHECKPOINT_HOLD: 1,
+        EXCLUSION_PI_CHECKPOINT_VERSION_MISMATCH: 1,
+    }
+    lane = result["checkpoint_complete_timeline"]
+    assert lane["eligible_sessions"] == 0
+    assert lane["checked_sessions"] == 0
+    assert lane["sessions"] == []
+    assert hold not in timeline_store.current_checks
 
 
 def test_pending_only_off_does_not_read_checkpoint_and_preserves_selection(monkeypatch) -> None:
@@ -597,6 +788,7 @@ def test_pending_only_off_does_not_read_checkpoint_and_preserves_selection(monke
     assert result["selection"]["eligible_sessions"] == 2
     assert "checkpoint_exclusion_reasons" not in result["selection"]
     assert "pending_selected_sessions" not in result["selection"]
+    assert "checkpoint_complete_timeline" not in result
 
 
 def test_cli_pending_only_dry_run_uses_pg_snapshot_reader_without_runtime(monkeypatch, capsys) -> None:

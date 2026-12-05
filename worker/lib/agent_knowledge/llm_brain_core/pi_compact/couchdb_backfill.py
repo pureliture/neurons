@@ -71,12 +71,14 @@ def _checkpoint_selection_report(selection: FeedSelection) -> dict[str, Any]:
         if item.reason_code in PI_CHECKPOINT_EXCLUSION_REASONS
     )
     checkpoint_excluded = sum(checkpoint_exclusions.values())
+    timeline_candidates = tuple(getattr(selection, "timeline_candidates", ()) or ())
     return {
         "pending_only": True,
         "materialized_candidates": len(selection.candidates) + checkpoint_excluded,
         "checkpoint_excluded_sessions": checkpoint_excluded,
         "checkpoint_exclusion_reasons": dict(sorted(checkpoint_exclusions.items())),
         "pending_selected_sessions": len(selection.candidates),
+        "checkpoint_complete_timeline_sessions": len(timeline_candidates),
     }
 
 
@@ -170,6 +172,98 @@ def _project_timeline(
         return "failed", None, "pi_timeline_projection_failed"
 
 
+def _checkpoint_complete_timeline_lane_report(
+    *,
+    candidates: Sequence[CouchSessionCandidate],
+    store: Any,
+    pg: Any,
+    execute: bool,
+) -> tuple[dict[str, Any], int, list[str]]:
+    session_reports: list[dict[str, Any]] = []
+    timeline_events = 0
+    timeline_gaps: list[str] = []
+    for candidate in candidates:
+        outcome = "would_check"
+        reason = ""
+        if execute:
+            try:
+                snapshot = build_source_snapshot(candidate)
+            except Exception:
+                status, timeline, reason = "failed", None, "pi_timeline_snapshot_failed"
+            else:
+                status, timeline, reason = _project_timeline(
+                    candidate=candidate,
+                    snapshot=snapshot,
+                    store=store,
+                    pg=pg,
+                )
+            if status == "duplicate":
+                outcome = "current"
+                reason = ""
+            elif status == "ok":
+                outcome = "repaired"
+                reason = ""
+            else:
+                outcome = "failed"
+                reason = reason or "pi_timeline_projection_failed"
+            if timeline is not None:
+                timeline_events += len(timeline.events)
+                timeline_gaps.extend(timeline.gaps)
+            if outcome == "failed":
+                timeline_gaps.append(reason)
+        session_reports.append(
+            {
+                "session_ref": _safe_session_ref(candidate.session_id_hash),
+                "project": candidate.project,
+                "provider": candidate.provider,
+                "timeline_status": outcome,
+                "reason_code": reason,
+            }
+        )
+    report = {
+        "eligible_sessions": len(session_reports),
+        "checked_sessions": len(session_reports) if execute else 0,
+        "current_sessions": sum(
+            1 for item in session_reports if item["timeline_status"] == "current"
+        ),
+        "repaired_sessions": sum(
+            1 for item in session_reports if item["timeline_status"] == "repaired"
+        ),
+        "failed_sessions": sum(
+            1 for item in session_reports if item["timeline_status"] == "failed"
+        ),
+        "events": timeline_events,
+        "gaps": sorted(set(timeline_gaps)),
+        "selection_digest": _selection_digest(candidates),
+        "sessions": session_reports,
+    }
+    return report, timeline_events, timeline_gaps
+
+
+def _checkpoint_complete_timeline_status(report: Mapping[str, Any]) -> str:
+    total = int(report.get("eligible_sessions") or 0)
+    if not total:
+        return ""
+    failed = int(report.get("failed_sessions") or 0)
+    if not failed:
+        return "ok"
+    if failed == total:
+        return "failed"
+    return "partial"
+
+
+def _merge_lane_statuses(statuses: Sequence[str]) -> str:
+    if not statuses:
+        return "failed"
+    if all(status == "ok" for status in statuses):
+        return "ok"
+    if all(status == "already_running" for status in statuses):
+        return "already_running"
+    if all(status == "failed" for status in statuses):
+        return "failed"
+    return "partial"
+
+
 def run_couchdb_pi_backfill(
     *,
     source_store: Any,
@@ -223,6 +317,7 @@ def run_couchdb_pi_backfill(
     )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
     exclusions = Counter(item.reason_code for item in selection.exclusions)
+    timeline_candidates = tuple(getattr(selection, "timeline_candidates", ()) or ())
     if dry_run_select:
         # Read-only contract: report the selection without mutating leases,
         # checkpoints, PG, Neo4j, or the model.  A pending-only checkpoint
@@ -252,7 +347,7 @@ def run_couchdb_pi_backfill(
         }
         if pending_only:
             selection_report.update(_checkpoint_selection_report(selection))
-        return {
+        dry_result: dict[str, Any] = {
             "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
             "status": "ok",
             "dry_run": True,
@@ -266,9 +361,30 @@ def run_couchdb_pi_backfill(
                 "tool_evidence_document": "tool_evidence_bundle",
             },
         }
+        if pending_only:
+            lane_report, _, _ = _checkpoint_complete_timeline_lane_report(
+                candidates=timeline_candidates,
+                store=store,
+                pg=pg,
+                execute=False,
+            )
+            dry_result["checkpoint_complete_timeline"] = lane_report
+        return dry_result
     sessions: list[dict[str, Any]] = []
     timeline_gaps: list[str] = []
     timeline_events = 0
+    checkpoint_complete_report: dict[str, Any] | None = None
+    if pending_only:
+        checkpoint_complete_report, repair_events, repair_gaps = (
+            _checkpoint_complete_timeline_lane_report(
+                candidates=timeline_candidates,
+                store=store,
+                pg=pg,
+                execute=True,
+            )
+        )
+        timeline_events += repair_events
+        timeline_gaps.extend(repair_gaps)
     for candidate in selection.candidates:
         if hasattr(store, "session_timeline_is_current"):
             try:
@@ -364,6 +480,16 @@ def run_couchdb_pi_backfill(
         "chunk_document": "conversation_chunk",
         "tool_evidence_document": "tool_evidence_bundle",
     }
+    if pending_only and checkpoint_complete_report is not None:
+        result["checkpoint_complete_timeline"] = checkpoint_complete_report
+        repair_status = _checkpoint_complete_timeline_status(
+            checkpoint_complete_report
+        )
+        statuses = [repair_status] if repair_status else []
+        if sessions:
+            statuses.insert(0, aggregate.status)
+        if statuses:
+            result["status"] = _merge_lane_statuses(statuses)
     return result
 
 

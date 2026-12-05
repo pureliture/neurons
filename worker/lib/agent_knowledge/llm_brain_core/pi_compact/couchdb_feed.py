@@ -218,6 +218,7 @@ class FeedSelection:
     truncated: bool
     scanned_sessions: int
     scan_truncated: bool = False
+    timeline_candidates: tuple[CouchSessionCandidate, ...] = ()
 
 
 def _v2_front_matter(body: str) -> dict[str, str]:
@@ -647,6 +648,7 @@ def iter_eligible_session_candidates(
         if _is_hash(str(value))
     }
     candidates: list[CouchSessionCandidate] = []
+    timeline_candidates: list[CouchSessionCandidate] = []
     exclusions: list[FeedExclusion] = []
     scanned = 0
     truncated = False
@@ -893,6 +895,8 @@ def iter_eligible_session_candidates(
                 )
                 if reason not in PI_CHECKPOINT_EXCLUSION_REASONS:
                     reason = EXCLUSION_PI_CHECKPOINT_HOLD
+                if bool(getattr(decision, "timeline_eligible", False)):
+                    timeline_candidates.append(candidate)
                 exclude(reason)
                 continue
         candidates.append(candidate)
@@ -908,6 +912,7 @@ def iter_eligible_session_candidates(
         truncated=truncated,
         scanned_sessions=scanned,
         scan_truncated=scan_truncated,
+        timeline_candidates=tuple(timeline_candidates),
     )
 
 
