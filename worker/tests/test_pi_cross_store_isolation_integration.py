@@ -146,7 +146,7 @@ def test_two_versions_really_stage_and_promote_without_overwriting(pg_project, i
         with psycopg.connect(dsn) as conn:
             conn.execute("UPDATE pi_project_version_registry SET active_version_key=%s, write_version_key=%s, generation=2 WHERE project=%s", (v2, v2, project))
         lease2 = store.acquire_fenced_pi_lease(project, lease1["session_id_hash"], "second-owner", 30, version_key=v2, generation=2)
-        result2 = {**result1, "operation_id": "sha256:" + "6" * 64, "extractor_version": "second-extractor",
+        result2 = {**result1, "operation_id": stable_operation_id(window["window_id"], "second-extractor", "synthetic-prompt", "window"), "extractor_version": "second-extractor",
                    "entities": [{**result1["entities"][0], "name": "Second"}],
                    "facts": [{**result1["facts"][0], "fact_text": "synthetic second fact"}]}
         store.save_fenced_pi_extraction(lease2, window, result2, cursor)
@@ -507,7 +507,7 @@ def test_staged_fill_activation_and_rollback_use_transition_api(pg_project, isol
         _transition(store, dsn, project, v1, v2)
         assert _read(graph, store, project)["facts"] == ["synthetic fact"]
         lease2 = store.acquire_fenced_pi_lease(project, lease1["session_id_hash"], "second-owner", 30, version_key=v2, generation=1)
-        result2 = {**result1, "operation_id": "sha256:" + "6" * 64, "extractor_version": "second-extractor",
+        result2 = {**result1, "operation_id": stable_operation_id(window["window_id"], "second-extractor", "synthetic-prompt", "window"), "extractor_version": "second-extractor",
                    "entities": [{**result1["entities"][0], "name": "Second"}],
                    "facts": [{**result1["facts"][0], "fact_text": "synthetic second fact"}]}
         store.save_fenced_pi_extraction(lease2, window, result2, cursor)

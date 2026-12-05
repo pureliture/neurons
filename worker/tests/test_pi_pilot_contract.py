@@ -178,3 +178,22 @@ def test_backfill_defaults_defer_to_canonical_constants() -> None:
     params = inspect.signature(couchdb_projection_cli.run_pi_backfill).parameters
     assert params["budget_bytes"].default is None
     assert params["ttl_seconds"].default is None
+
+
+def test_correction_cli_forwards_pi_version_arguments(monkeypatch):
+    captured = {}
+
+    def fake_run(**kwargs):
+        captured.update(kwargs)
+        return {"status": "dry_run"}
+
+    monkeypatch.setattr(correction_cli, "run_graph_fact_correction", fake_run)
+    assert correction_cli.main(["--project", "p", "--fact-id", "f"]) == 0
+    assert captured["extractor_version"] == correction_cli.DEFAULT_EXTRACTOR_VERSION
+    assert captured["prompt_version"] == correction_cli.DEFAULT_PROMPT_VERSION
+    assert correction_cli.main([
+        "--project", "p", "--fact-id", "f",
+        "--pi-extractor-version", "pi-window.v9", "--pi-prompt-version", "pi-graph.v9",
+    ]) == 0
+    assert captured["extractor_version"] == "pi-window.v9"
+    assert captured["prompt_version"] == "pi-graph.v9"

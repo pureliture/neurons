@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
-from dataclasses import fields
+from dataclasses import fields, replace
 import json
 import os
 from pathlib import Path
@@ -726,8 +726,11 @@ def run_pi_window_pipeline(
                 window.end_cursor if cursor_policy == "advance" else cursor_from_mapping(lease["committed_cursor"])
             )
             result: Any = None
-            result = pg.load_fenced_pi_extraction(lease, window, operation_id, new_cursor)
-            extracted_now = result is None
+            saved = pg.load_fenced_pi_extraction(lease, window, operation_id, new_cursor)
+            extracted_now = saved is None
+            if not extracted_now:
+                result, observed_revision = saved
+                window = replace(window, observed_source_revision=observed_revision)
             if extracted_now:
                 if cursor_policy == "advance":
                     pg.renew_fenced_pi_lease(lease, ttl_seconds)
@@ -970,6 +973,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--neo4j-password-env", default="LLM_BRAIN_NEO4J_PASSWORD")
     parser.add_argument("--provider", default="")
     parser.add_argument("--model", default="")
+    parser.add_argument("--pi-extractor-version", default=DEFAULT_EXTRACTOR_VERSION)
+    parser.add_argument("--pi-prompt-version", default=DEFAULT_PROMPT_VERSION)
     parser.add_argument("--pi-budget-bytes", type=int, default=DEFAULT_BUDGET_BYTES)
     parser.add_argument("--pi-ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
     parser.add_argument("--dry-run", action="store_true")
@@ -1002,6 +1007,8 @@ def main(argv: list[str] | None = None) -> int:
         provider=str(args.provider),
         model=str(args.model),
         owner=str(args.owner),
+        extractor_version=str(args.pi_extractor_version),
+        prompt_version=str(args.pi_prompt_version),
         budget_bytes=int(args.pi_budget_bytes),
         ttl_seconds=int(args.pi_ttl_seconds),
         dry_run=bool(args.dry_run),

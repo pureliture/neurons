@@ -294,6 +294,8 @@ def _pi_version_safe_output(window: Any, result: Any) -> dict[str, Any]:
             or (output["operation_kind"] != "correction" and correction_id)):
         raise ValueError("PI correction identity is invalid")
     output["correction_id"] = correction_id
+    if output["operation_id"] != stable_operation_id(output["window_id"], output["extractor_version"], output["prompt_version"], output["operation_kind"], correction_id or None):
+        raise ValueError("PI derived operation identity mismatch")
     project = _pi_require_text(_pi_get(window, "project"), "window project")
     for support in output["supports"]:
         support["entity_key"] = ""
@@ -505,7 +507,7 @@ class PiCheckpointStore:
     def load_fenced_pi_extraction(
         self, lease: Mapping[str, Any], window: ExtractionWindow, operation_id: str,
         target_cursor: SourceCursor,
-    ) -> dict[str, Any] | None:
+    ) -> tuple[dict[str, Any], str] | None:
         """Load a saved output only when its full scope, bytes and cursor match."""
         operation_id = require_sha256(operation_id, "operation_id")
         window_id = require_sha256(_pi_get(window, "window_id"), "window_id")
@@ -524,18 +526,22 @@ class PiCheckpointStore:
                 if row is None:
                     return None
                 metadata = _pi_window_metadata(window, project, session, window_id)
+                stored_metadata = _json_value(_row_value(row, "window_metadata", 3))
                 output = _json_value(_row_value(row, "output_json", 5))
                 output_epoch = _row_value(row, "lease_epoch", 2)
+                if not isinstance(stored_metadata, Mapping) or not isinstance(stored_metadata.get("observed_source_revision"), str):
+                    raise RuntimeError("PI fenced durable output scope is unavailable")
+                expected_metadata = {**metadata, "observed_source_revision": stored_metadata["observed_source_revision"]}
                 if (not isinstance(output, Mapping) or _row_value(row, "session_id_hash", 0) != session
                         or _row_value(row, "generation", 1) != generation
                         or type(output_epoch) is not int or not 1 <= output_epoch <= epoch
-                        or _json_value(_row_value(row, "window_metadata", 3)) != metadata
+                        or dict(stored_metadata) != expected_metadata
                         or _pi_cursor_dict(_row_value(row, "target_cursor", 4)) != target):
                     raise RuntimeError("PI fenced durable output scope is unavailable")
                 rebuilt = _pi_version_safe_output(window, output)
                 if (rebuilt != output or rebuilt["operation_id"] != operation_id
                         or stable_pi_version_key(rebuilt["extractor_version"], rebuilt["prompt_version"]) != version
-                        or _pi_version_output_hash(rebuilt, metadata, target) != _row_value(row, "output_hash", 6)):
+                        or _pi_version_output_hash(rebuilt, expected_metadata, target) != _row_value(row, "output_hash", 6)):
                     raise RuntimeError("PI fenced durable output integrity mismatch")
                 if output_epoch != epoch:
                     cur.execute("""UPDATE pi_version_extraction_outputs x SET lease_epoch=%s
@@ -550,7 +556,7 @@ class PiCheckpointStore:
                                 (epoch, project, version, session, generation, output_epoch, window_id, operation_id))
                     if cur.rowcount != 1:
                         raise RuntimeError("PI fenced durable output cannot be rebound")
-                return rebuilt
+                return rebuilt, stored_metadata["observed_source_revision"]
 
     def load_fenced_unpromoted_pi_operations(self, lease: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
         """Load verified same-generation receipts under the current lease fence."""
@@ -846,6 +852,12 @@ class PiCheckpointStore:
                             or _json_value(_row_value(existing, "superseded_window_ids", 6)) != list(superseded)):
                         raise RuntimeError("PI version receipt identity changed")
                 else:
+                    cur.execute("""SELECT 1 FROM pi_version_graph_actions
+                                     WHERE project=%s AND version_key=%s AND generation=%s
+                                       AND session_id_hash=%s AND state='inflight' LIMIT 1""",
+                                (project, version, generation, session))
+                    if cur.fetchone() is not None:
+                        raise RuntimeError("PI graph action is already inflight")
                     if superseded:
                         cur.execute("""SELECT DISTINCT window_id FROM pi_version_window_operations
                                          WHERE project=%s AND version_key=%s AND session_id_hash=%s
@@ -921,12 +933,13 @@ class PiCheckpointStore:
             raise ValueError("PI graph action identity is invalid")
         with self._scope(write=True) as db:
             with db.cursor() as cur:
-                cur.execute("""SELECT write_version_key, generation, transition_state
+                cur.execute("""SELECT write_version_key, generation, transition_state, active_version_key
                                  FROM pi_project_version_registry WHERE project=%s FOR UPDATE""", (project,))
                 registry = cur.fetchone()
                 if (registry is None or _row_value(registry, "write_version_key", 0) != version
                         or _row_value(registry, "generation", 1) != generation
-                        or _row_value(registry, "transition_state", 2) != "stable"):
+                        or _row_value(registry, "transition_state", 2) != "stable"
+                        or (phase.startswith("timeline_") and _row_value(registry, "active_version_key", 3) != version)):
                     raise RuntimeError("PI graph action admission is closed")
                 cur.execute("""SELECT lease_epoch, committed_cursor FROM pi_version_session_leases
                                  WHERE project=%s AND version_key=%s AND session_id_hash=%s
@@ -1144,8 +1157,8 @@ class PiCheckpointStore:
                     raise RuntimeError("PI version transition changes nothing")
                 if active != current_active:
                     cur.execute("""SELECT 1 FROM pi_version_window_operations
-                                     WHERE project=%s AND version_key=%s AND state='committed'
-                                       AND promoted_at IS NOT NULL LIMIT 1""", (project, active))
+                                     WHERE project=%s AND version_key=%s AND generation=%s AND state='committed'
+                                       AND promoted_at IS NOT NULL LIMIT 1""", (project, active, generation))
                     if cur.fetchone() is None:
                         raise RuntimeError("PI version has no promoted data to activate")
                 cur.execute("""UPDATE pi_project_version_registry

@@ -149,7 +149,7 @@ def test_stale_generation_rolls_back_when_transition_wins_registry_lock(pg_proje
         attempted.set()
         return store.acquire_fenced_pi_lease(project, "sha256:" + "a" * 64, "owner", 30,
                                              version_key=version, generation=1)
-    with psycopg.connect(dsn) as transition, ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(dsn) as transition:
         transition.execute("SELECT project FROM pi_project_version_registry WHERE project=%s FOR UPDATE", (project,))
         future = pool.submit(acquire)
         assert attempted.wait(5)
@@ -180,7 +180,7 @@ def test_other_project_acquires_while_registry_row_is_locked(pg_project):
     with psycopg.connect(dsn) as conn:
         conn.execute("INSERT INTO pi_project_version_registry (project, active_version_key, write_version_key, generation, transition_state) VALUES (%s,%s,%s,1,'stable')", (other, version, version))
     try:
-        with psycopg.connect(dsn) as locked, ThreadPoolExecutor(max_workers=1) as pool:
+        with ThreadPoolExecutor(max_workers=1) as pool, psycopg.connect(dsn) as locked:
             locked.execute("SELECT project FROM pi_project_version_registry WHERE project=%s FOR UPDATE", (project,))
             future = pool.submit(PgVectorStore(dsn=dsn).acquire_fenced_pi_lease, other,
                                  "sha256:" + "b" * 64, "owner", 30, version_key=version, generation=1)
@@ -250,18 +250,19 @@ def test_durable_output_rejects_conflict_stale_cursor_and_generation(pg_project)
                                           version_key=version, generation=1)
     assert lease is not None
     window = {"project": project, "session_id_hash": session, "window_id": window_id}
-    result = {"window_id": window_id, "operation_id": "sha256:" + "b" * 64,
+    result = {"window_id": window_id, "operation_id": stable_operation_id(window_id, "synthetic-extractor", "synthetic-prompt", "window"),
               "extractor_version": "synthetic-extractor", "prompt_version": "synthetic-prompt",
               "operation_kind": "window", "entities": [], "facts": []}
     target = SourceCursor(**lease["committed_cursor"])
     store.save_fenced_pi_extraction(lease, window, result, target)
     store.save_fenced_pi_extraction(lease, window, result, target)
+    conflict_entity = {"canonical_key": "entity", "name": "synthetic", "entity_type": "concept", "summary": "", "evidence": []}
     with pytest.raises(RuntimeError, match="output identity changed"):
-        store.save_fenced_pi_extraction(lease, window, {**result, "operation_kind": "correction", "correction_id": "pi-correction:" + "f" * 64}, target)
+        store.save_fenced_pi_extraction(lease, window, {**result, "entities": [conflict_entity]}, target)
     with psycopg.connect(dsn) as conn:
         conn.execute("UPDATE pi_version_session_leases SET committed_cursor=jsonb_set(committed_cursor, '{source_ordinal}', '1'::jsonb) WHERE project=%s", (project,))
     with pytest.raises(RuntimeError, match="cursor is stale"):
-        store.save_fenced_pi_extraction(lease, window, {**result, "operation_id": "sha256:" + "c" * 64}, target)
+        store.save_fenced_pi_extraction(lease, window, result, target)
     with psycopg.connect(dsn) as conn:
         conn.execute("UPDATE pi_project_version_registry SET generation=2 WHERE project=%s", (project,))
     with pytest.raises(RuntimeError, match="generation"):
@@ -276,7 +277,7 @@ def test_durable_output_checks_payload_even_if_stored_hash_matches(pg_project):
     session, window_id = "sha256:" + "a" * 64, "sha256:" + "b" * 64
     lease = store.acquire_fenced_pi_lease(project, session, "owner", 30, version_key=version, generation=1)
     window = {"project": project, "session_id_hash": session, "window_id": window_id}
-    result = {"window_id": window_id, "operation_id": "sha256:" + "c" * 64,
+    result = {"window_id": window_id, "operation_id": stable_operation_id(window_id, "synthetic-extractor", "synthetic-prompt", "window"),
               "extractor_version": "synthetic-extractor", "prompt_version": "synthetic-prompt",
               "operation_kind": "window", "entities": [], "facts": []}
     target = SourceCursor(**lease["committed_cursor"])
@@ -298,7 +299,7 @@ def _commit_case(dsn, project, version, *, include_entity=False):
             "object_value": "value", "object_entity_key": None, "fact_text": "synthetic fact",
             "slot_cardinality": "one", "state_change": "asserted", "prior_value_hint": None,
             "asserted_at": None, "timestamp_quality": "missing", "evidence": [evidence]}
-    result = {"window_id": window_id, "operation_id": "sha256:" + "4" * 64,
+    result = {"window_id": window_id, "operation_id": stable_operation_id(window_id, "synthetic-extractor", "synthetic-prompt", "window"),
               "extractor_version": "synthetic-extractor", "prompt_version": "synthetic-prompt",
               "operation_kind": "window", "entities": [], "facts": [fact]}
     if include_entity:
@@ -334,7 +335,7 @@ def test_saved_output_recovery_requires_no_committed_receipt(pg_project, committ
             store.load_fenced_pi_extraction(fresh, window, result["operation_id"], cursor)
     else:
         recovered = store.load_fenced_pi_extraction(fresh, window, result["operation_id"], cursor)
-        assert recovered["operation_id"] == result["operation_id"]
+        assert recovered[0]["operation_id"] == result["operation_id"]
         store.commit_fenced_pi_window(fresh, window["window_id"], result["operation_id"], cursor)
     with psycopg.connect(dsn) as conn:
         epoch = conn.execute("SELECT lease_epoch FROM pi_version_extraction_outputs WHERE project=%s", (project,)).fetchone()[0]
@@ -391,7 +392,7 @@ def test_entity_support_is_durable_and_version_scoped(pg_project):
     evidence = {"source_ordinal": 1, "redacted_utf8_start": 0, "redacted_utf8_end": 2,
                 "quote_sha256": "sha256:" + "c" * 64, "observed_at": None, "timestamp_quality": "missing"}
     window = {"project": project, "session_id_hash": session, "window_id": window_id}
-    result = {"window_id": window_id, "operation_id": "sha256:" + "d" * 64,
+    result = {"window_id": window_id, "operation_id": stable_operation_id(window_id, "synthetic-extractor", "synthetic-prompt", "window"),
               "extractor_version": "synthetic-extractor", "prompt_version": "synthetic-prompt",
               "operation_kind": "window", "facts": [], "entities": [{"canonical_key": "entity",
                   "name": "synthetic", "entity_type": "tool", "summary": "", "evidence": [evidence]}]}
@@ -574,6 +575,12 @@ def test_activation_requires_promoted_data_for_new_active_version(pg_project):
     dsn, project, v1 = pg_project
     v2 = stable_pi_version_key("second-extractor", "synthetic-prompt")
     store = PgVectorStore(dsn=dsn)
+    with psycopg.connect(dsn) as conn:
+        conn.execute("""INSERT INTO pi_version_window_operations
+            (project, version_key, session_id_hash, generation, lease_epoch, window_id, operation_id,
+             cursor_json, output_hash, state, promoted_at)
+            VALUES (%s,%s,%s,2,1,%s,%s,'{}'::jsonb,%s,'committed',NOW())""",
+            (project, v2, "sha256:" + "9" * 64, "sha256:" + "a" * 64, "sha256:" + "b" * 64, "0" * 64))
     epoch = store.begin_pi_version_drain(project, 1)
     with pytest.raises(RuntimeError, match="no promoted data"):
         store.complete_pi_version_transition(project, registry_epoch=epoch, active_version_key=v2, write_version_key=v2)
@@ -600,3 +607,116 @@ def test_transition_rejects_noop(pg_project):
     epoch = store.begin_pi_version_drain(project, 1)
     with pytest.raises(RuntimeError, match="changes nothing"):
         store.complete_pi_version_transition(project, registry_epoch=epoch, active_version_key=v1, write_version_key=v1)
+
+
+def test_forged_operation_identity_is_rejected_before_save(pg_project):
+    dsn, project, version = pg_project
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    forged_window_id = "sha256:" + "9" * 64
+    forged_window = {"project": project, "session_id_hash": lease["session_id_hash"], "window_id": forged_window_id}
+    forged = {"window_id": forged_window_id, "operation_id": "sha256:" + "0" * 64,
+              "extractor_version": "synthetic-extractor", "prompt_version": "synthetic-prompt",
+              "operation_kind": "window", "entities": [], "facts": []}
+    with pytest.raises(ValueError, match="derived operation identity"):
+        store.save_fenced_pi_extraction(lease, forged_window, forged, cursor)
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM pi_version_extraction_outputs WHERE project=%s", (project,)).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("phase", ["timeline_stage", "timeline_promote"])
+def test_timeline_actions_rejected_during_staged_fill(pg_project, phase):
+    dsn, project, v1 = pg_project
+    v2 = stable_pi_version_key("second-extractor", "synthetic-prompt")
+    store, lease1, window, result1, cursor = _commit_case(dsn, project, v1)
+    store.commit_fenced_pi_window(lease1, window["window_id"], result1["operation_id"], cursor)
+    lease1["committed_cursor"] = cursor
+    action = "sha256:" + "8" * 64
+    store.begin_fenced_pi_graph_action(lease1, window["window_id"], result1["operation_id"], phase="promote", action_id=action)
+    store.finish_fenced_pi_graph_action(project, v1, 1, window["window_id"], result1["operation_id"], phase="promote", action_id=action)
+    _expire_leases(dsn, project)
+    epoch = store.begin_pi_version_drain(project, 1)
+    store.complete_pi_version_transition(project, registry_epoch=epoch, active_version_key=v1, write_version_key=v2)
+    lease2 = store.acquire_fenced_pi_lease(project, lease1["session_id_hash"], "second-owner", 30, version_key=v2, generation=1)
+    assert lease2 is not None
+    result2 = {"window_id": window["window_id"],
+               "operation_id": stable_operation_id(window["window_id"], "second-extractor", "synthetic-prompt", "window"),
+               "extractor_version": "second-extractor", "prompt_version": "synthetic-prompt",
+               "operation_kind": "window", "entities": [], "facts": result1["facts"]}
+    store.save_fenced_pi_extraction(lease2, window, result2, cursor)
+    store.commit_fenced_pi_window(lease2, window["window_id"], result2["operation_id"], cursor)
+    lease2["committed_cursor"] = cursor
+    store.begin_fenced_pi_graph_action(lease2, window["window_id"], result2["operation_id"], phase="promote", action_id=action)
+    store.finish_fenced_pi_graph_action(project, v2, 1, window["window_id"], result2["operation_id"], phase="promote", action_id=action)
+    with pytest.raises(RuntimeError, match="admission is closed"):
+        store.begin_fenced_pi_graph_action(lease2, window["window_id"], result2["operation_id"], phase=phase, action_id="sha256:" + "7" * 64)
+    store.begin_fenced_pi_graph_action(lease2, window["window_id"], result2["operation_id"], phase="stage", action_id="sha256:" + "7" * 64)
+    store.finish_fenced_pi_graph_action(project, v2, 1, window["window_id"], result2["operation_id"], phase="stage", action_id="sha256:" + "7" * 64)
+
+
+def test_commit_blocked_while_graph_action_inflight(pg_project):
+    dsn, project, version = pg_project
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
+    lease["committed_cursor"] = cursor
+    action = "sha256:" + "8" * 64
+    store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+    store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
+    second_window_id = "sha256:" + "9" * 64
+    second_window = {"project": project, "session_id_hash": lease["session_id_hash"], "window_id": second_window_id}
+    second_result = {"window_id": second_window_id,
+                     "operation_id": stable_operation_id(second_window_id, "synthetic-extractor", "synthetic-prompt", "window"),
+                     "extractor_version": "synthetic-extractor", "prompt_version": "synthetic-prompt",
+                     "operation_kind": "window", "entities": [], "facts": []}
+    second_cursor = SourceCursor(source_ordinal=2, redacted_utf8_offset=4, prefix_digest="sha256:" + "5" * 64)
+    store.save_fenced_pi_extraction(lease, second_window, second_result, second_cursor)
+    with pytest.raises(RuntimeError, match="already inflight"):
+        store.commit_fenced_pi_window(lease, second_window_id, second_result["operation_id"], second_cursor)
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM pi_version_window_operations WHERE project=%s", (project,)).fetchone()[0] == 1
+        assert conn.execute("SELECT committed_cursor->>'source_ordinal' FROM pi_version_session_leases WHERE project=%s", (project,)).fetchone()[0] == "1"
+    store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+    store.commit_fenced_pi_window(lease, second_window_id, second_result["operation_id"], second_cursor)
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT count(*) FROM pi_version_window_operations WHERE project=%s", (project,)).fetchone()[0] == 2
+
+
+def test_load_reuses_stored_revision_and_rejects_scope_or_digest_drift(pg_project):
+    dsn, project, version = pg_project
+    store = PgVectorStore(dsn=dsn)
+    session, window_id = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+    lease = store.acquire_fenced_pi_lease(project, session, "owner", 30, version_key=version, generation=1)
+    locator = "sha256:" + "6" * 64
+    window = {"project": project, "session_id_hash": session, "window_id": window_id,
+              "provider": "synthetic", "observed_source_revision": "rev-1", "source_locator_hash": locator}
+    evidence = {"source_ordinal": 1, "redacted_utf8_start": 0, "redacted_utf8_end": 2,
+                "quote_sha256": "sha256:" + "3" * 64, "observed_at": None, "timestamp_quality": "missing"}
+    fact = {"fact_id": "fact", "slot_key": "slot", "subject_key": "subject", "predicate": "is",
+            "object_value": "value", "object_entity_key": None, "fact_text": "synthetic fact",
+            "slot_cardinality": "one", "state_change": "asserted", "prior_value_hint": None,
+            "asserted_at": None, "timestamp_quality": "missing", "evidence": [evidence]}
+    result = {"window_id": window_id, "operation_id": stable_operation_id(window_id, "synthetic-extractor", "synthetic-prompt", "window"),
+              "extractor_version": "synthetic-extractor", "prompt_version": "synthetic-prompt",
+              "operation_kind": "window", "entities": [], "facts": [fact]}
+    cursor = SourceCursor(source_ordinal=1, redacted_utf8_offset=2, prefix_digest="sha256:" + "5" * 64)
+    store.save_fenced_pi_extraction(lease, window, result, cursor)
+    newer = {**window, "observed_source_revision": "rev-2"}
+    recovered, revision = store.load_fenced_pi_extraction(lease, newer, result["operation_id"], cursor)
+    assert revision == "rev-1" and recovered["operation_id"] == result["operation_id"]
+    store.commit_fenced_pi_window(lease, window_id, result["operation_id"], cursor)
+    lease["committed_cursor"] = cursor
+    action = "sha256:" + "8" * 64
+    store.begin_fenced_pi_graph_action(lease, window_id, result["operation_id"], phase="stage", action_id=action)
+    with psycopg.connect(dsn) as conn:
+        digest_before = conn.execute("SELECT output_hash FROM pi_version_extraction_outputs WHERE project=%s", (project,)).fetchone()[0]
+    store.finish_fenced_pi_graph_action(project, version, 1, window_id, result["operation_id"], phase="stage", action_id=action)
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT output_hash FROM pi_version_extraction_outputs WHERE project=%s", (project,)).fetchone()[0] == digest_before
+    with pytest.raises(RuntimeError, match="scope is unavailable"):
+        store.load_fenced_pi_extraction(lease, {**newer, "source_locator_hash": "sha256:" + "7" * 64}, result["operation_id"], cursor)
+    moved = SourceCursor(source_ordinal=2, redacted_utf8_offset=4, prefix_digest="sha256:" + "5" * 64)
+    with pytest.raises(RuntimeError, match="scope is unavailable"):
+        store.load_fenced_pi_extraction(lease, newer, result["operation_id"], moved)
+    with psycopg.connect(dsn) as conn:
+        conn.execute("UPDATE pi_version_extraction_outputs SET output_json=jsonb_set(output_json, '{facts,0,fact_text}', '\"tampered fact\"'::jsonb) WHERE project=%s", (project,))
+    with pytest.raises(RuntimeError, match="integrity mismatch"):
+        store.load_fenced_pi_extraction(lease, newer, result["operation_id"], cursor)

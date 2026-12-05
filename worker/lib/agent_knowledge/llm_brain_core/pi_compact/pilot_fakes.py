@@ -50,11 +50,12 @@ class _FakePg:
 
     def load_fenced_pi_extraction(self, lease, window, operation_id, new_cursor):
         value = self.outputs.get((str(operation_id), str(window.window_id)))
-        return value if not isinstance(value, str) else None
+        return value if isinstance(value, tuple) else None
 
     def save_fenced_pi_extraction(self, lease, window, result, target_cursor):
         self.last_result = result
-        self.outputs[(str(result.operation_id), str(window.window_id))] = result
+        revision = str((window.get("observed_source_revision") if isinstance(window, dict) else getattr(window, "observed_source_revision", "")) or "")
+        self.outputs[(str(result.operation_id), str(window.window_id))] = (result, revision)
 
     def commit_fenced_pi_window(self, lease, window_id, operation_id, new_cursor, superseded_window_ids=()):
         self.commit_pi_window_operation(SimpleNamespace(**lease), window_id, operation_id, new_cursor, superseded_window_ids)
