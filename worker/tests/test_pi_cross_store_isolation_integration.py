@@ -1625,7 +1625,15 @@ def test_rejected_correction_replay_is_revoked_without_blocking_or_deleting(pg_p
         correction_operation = stable_operation_id(
             window_id, "synthetic-extractor", "synthetic-prompt", "correction", dispute,
         )
-        rejected = run_pi_window_pipeline(**correction)
+        # Force the first attempt past the conservative pre-probe so the
+        # cross-store race path exercises immediate witness revocation.  Later
+        # retries use the real probe and therefore never open an action.
+        real_probe = graph.correction_replacement_is_blocked
+        graph.correction_replacement_is_blocked = lambda **kwargs: False
+        try:
+            rejected = run_pi_window_pipeline(**correction)
+        finally:
+            graph.correction_replacement_is_blocked = real_probe
         assert rejected["status"] == "failed", rejected
         calls_after_rejection = len(client.calls)
 
