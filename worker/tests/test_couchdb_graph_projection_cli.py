@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import json
+import base64
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -2180,3 +2181,154 @@ def test_projection_cli_and_status_deduplicate_immutable_snapshot_session_copies
     assert status["source"]["unresolved_sessions"] == 1
     assert status["source"]["unresolved_reasons"] == {"SourceRevisionResolutionError": 1}
 
+
+
+def test_pi_couchdb_dry_run_scan_barrier_exits_one(tmp_path, monkeypatch, capsys):
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _seed_session(store, raw_id="pi-scan-barrier")
+    session_doc = next(
+        doc
+        for doc in store._docs.values()
+        if doc.get("doc_type") == dm.SourceDocType.TRANSCRIPT_SESSION
+        and doc.get("session_id_hash") == session_hash
+    )
+    session_doc["provider"] = ""
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: store,
+    )
+
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--dry-run-select",
+    ]
+    assert couchdb_projection_cli.main(argv) == 1
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["status"] == "failed"
+    assert report["selection"]["scan_barrier"] is True
+    assert report["selection"]["scan_barrier_reason_code"] == "provider_missing"
+
+
+def test_pi_couchdb_no_work_exits_zero(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_couchdb_pi_backfill",
+        lambda **_kwargs: {"status": "no_work"},
+    )
+
+    argv = ["--ledger", str(tmp_path / "ledger.sqlite3"), "--pi-couchdb"]
+    assert couchdb_projection_cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "no_work"
+
+
+def _b64_json_payload(value: object) -> str:
+    raw = json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def test_pi_couchdb_legacy_cursor_migration_warning_goes_to_stderr(
+    tmp_path, monkeypatch, capsys
+):
+    store = InMemoryCouchDBSourceStore()
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: store,
+    )
+    legacy_project = "cursor-only-project"
+    legacy_session = "sha256:" + hashlib.sha256(b"cursor-only-session").hexdigest()
+    token = _b64_json_payload([legacy_project, legacy_session])
+
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--dry-run-select",
+        "--pi-cursor",
+        token,
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    migration = report["cursor_migration"]
+    assert migration["reason_code"] == "pi_cursor_legacy_scan_restart"
+    assert "WARNING:" in captured.err
+    assert "cannot be honored positionally" in captured.err
+    assert "restarts from the beginning" in captured.err
+    combined_output = captured.out + captured.err
+    assert legacy_project not in combined_output
+    assert legacy_session not in combined_output
+
+
+_wrong_version_cursor = _b64_json_payload(
+    [
+        "pi-couchdb-feed-cursor.v1",
+        "sha256:" + "0" * 64,
+        "sha256:" + "1" * 64,
+    ]
+)
+
+
+@pytest.mark.parametrize(
+    "cursor_token",
+    [
+        "not-a-cursor",
+        "A" * 513,
+        _wrong_version_cursor,
+        "!" + _b64_json_payload(["project", "session"]),
+        _b64_json_payload(["project", 1]),
+        _b64_json_payload(["project", "not-a-hash"]),
+        _b64_json_payload({"project": "project", "session_id_hash": "session"}),
+        _b64_json_payload(
+            [
+                "pi-couchdb-feed-cursor.v2",
+                "not-a-hash",
+                "sha256:" + "1" * 64,
+            ]
+        ),
+    ],
+)
+def test_pi_couchdb_invalid_cursor_still_exits_one(
+    tmp_path, monkeypatch, capsys, cursor_token
+):
+    store = InMemoryCouchDBSourceStore()
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: store,
+    )
+
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--dry-run-select",
+        "--pi-cursor",
+        cursor_token,
+    ]
+    assert couchdb_projection_cli.main(argv) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    error_report = json.loads(captured.err)
+    assert error_report["status"] == "failed"
+    assert error_report["reason_code"]
+    assert cursor_token not in captured.err

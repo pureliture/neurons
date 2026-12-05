@@ -76,6 +76,15 @@ class GraphProjectionDeadlineExceeded(RuntimeError):
     reason_code = "graph_projection_deadline_exceeded"
 
 
+def _emit_pi_cursor_migration_warning(report: dict[str, Any]) -> None:
+    migration = report.get("cursor_migration")
+    if not isinstance(migration, dict):
+        return
+    message = migration.get("message")
+    if isinstance(message, str) and message:
+        print(f"WARNING: {message}", file=sys.stderr)
+
+
 def _projection_deadline_seconds(environ: dict[str, str] | None = None) -> float:
     env = os.environ if environ is None else environ
     try:
@@ -159,6 +168,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pi-state-db", default="")
     parser.add_argument("--pi-couchdb", action="store_true")
     parser.add_argument("--pi-limit", type=int, default=100)
+    parser.add_argument(
+        "--pi-scan-limit",
+        type=int,
+        default=10000,
+        help="Upper bound on potentially selectable in-scope post-cursor "
+        "session documents admitted per selection. When more such documents "
+        "exist the selection is marked scan_truncated.",
+    )
     parser.add_argument("--pi-cursor", default="")
     parser.add_argument("--pi-excluded-hashes", default="")
     parser.add_argument(
@@ -217,11 +234,13 @@ def main(argv: list[str] | None = None) -> int:
                     excluded_session_hashes=excluded,
                     allowlist_session_hashes=allowlist,
                     require_tool_evidence=bool(args.require_tool_evidence),
+                    scan_limit=int(args.pi_scan_limit),
                     run_id=str(args.run_id or ""),
                     dry_run_select=True,
                 )
+                _emit_pi_cursor_migration_warning(pi_report)
                 print(json.dumps(pi_report, sort_keys=True))
-                return 0
+                return 0 if pi_report.get("status") in ("ok", "already_running", "no_work") else 1
             pg, pi_store, client = build_pi_runtime(
                 pg_dsn=str(args.pg_dsn),
                 neo4j_uri=str(args.neo4j_uri),
@@ -242,6 +261,7 @@ def main(argv: list[str] | None = None) -> int:
                 excluded_session_hashes=excluded,
                 allowlist_session_hashes=allowlist,
                 require_tool_evidence=bool(args.require_tool_evidence),
+                scan_limit=int(args.pi_scan_limit),
                 run_id=str(args.run_id or ""),
                 owner=str(args.pi_owner or ""),
                 budget_bytes=int(args.pi_budget_bytes),
@@ -265,8 +285,9 @@ def main(argv: list[str] | None = None) -> int:
             close = getattr(getattr(pi_store, "_driver", None), "close", None) if "pi_store" in locals() else None
             if callable(close):
                 close()
+        _emit_pi_cursor_migration_warning(pi_report)
         print(json.dumps(pi_report, sort_keys=True))
-        return 0 if pi_report.get("status") in ("ok", "already_running") else 1
+        return 0 if pi_report.get("status") in ("ok", "already_running", "no_work") else 1
 
     if args.pi_source_jsonl or args.pi_state_db:
         try:

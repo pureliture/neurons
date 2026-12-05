@@ -81,6 +81,14 @@
 
 사전 승인 manifest는 `run-id`, 허용 project/provider, 정확한 세션 allowlist, source revision/hash, selector 버전, image digest/source SHA, 모델·prompt·extractor 버전, 예상 session/window/model-call 상한, 목표 DB fingerprint, backup ID, 승인자/시각을 묶는다. dry-run 결과 digest가 승인 manifest와 다르면 실행하지 않는다.
 
+### Selector scan 비용과 barrier 보고
+
+- `--pi-scan-limit N`은 scan window에 유지하는 후보 수 상한일 뿐 CouchDB transport/discovery 비용 상한이 아니다. selector는 호출마다 scoped store를 순회하므로 비용은 **O(store) transport per call**이다.
+- 이유는 구현 한계가 아니라 leak protection 설계다. digest-normalized ordering은 source-side CouchDB index ordering과 order-incommensurable하므로, raw project/session을 공개 scan position에 쓰지 않으면서 source-side index로 정렬을 밀어넣을 수 없다.
+- pilot scale에서는 이 비용을 감수할 수 있지만, 승인 manifest나 실행 보고서에서 scan-limit을 network/indexing 비용 상한으로 해석하지 않는다.
+- 장기 방향은 application-side normalized-position index를 두는 안 또는 raw-order scanning을 받아들이고 출력 position만 encoded-only로 유지하는 안이다. 둘 다 leak protection, provenance, 운영 비용 tradeoff가 있으므로 selector 패치가 아니라 별도 설계 결정이 필요하다.
+- `scan_barrier=true`이면 일부 세션이 선택돼도 aggregate status는 `partial`이고 선택이 없으면 `failed`다. `no_work`는 barrier가 없는 terminal-only/empty page에만 사용한다. `--dry-run-select`도 같은 status와 exit-code 규칙을 따른다.
+
 ## 5. 실행 순서
 
 ### A. 사전 확인 — 읽기 전용

@@ -9,15 +9,20 @@ facts; it marks the session ``partial`` so the missing provenance stays visible.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
-import hashlib
 from typing import Any, cast
 from uuid import uuid4
 
 from .._util import public_safe_text
 from .couchdb_feed import (
     COUCHDB_FEED_SCHEMA_VERSION,
+    EXCLUSION_CLASSIFICATIONS,
+    EXCLUSION_LIMIT,
+    PI_CURSOR_LEGACY_SCAN_RESTART,
+    PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE,
     CouchSessionCandidate,
     FeedSelection,
     build_source_snapshot,
@@ -38,10 +43,82 @@ from .timeline import SessionTimeline, build_session_timeline
 
 PI_COUCHDB_BACKFILL_SCHEMA_VERSION = "neuron_pi_couchdb_backfill.v1"
 _HEALTHY = frozenset({"ok", "already_running"})
+_EXCLUSION_CLASSIFICATION_REPORT = {
+    reason: {
+        "classification": classification,
+        "justification": justification,
+    }
+    for reason, (classification, justification) in EXCLUSION_CLASSIFICATIONS.items()
+}
+
+
+def _cursor_migration_payload(selection: FeedSelection) -> dict[str, Any]:
+    if not selection.cursor_migration_reason:
+        return {}
+    return {
+        "reason_code": PI_CURSOR_LEGACY_SCAN_RESTART,
+        "severity": "warning",
+        "message": PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE,
+        "scan_restarted": True,
+        "positional_resume": False,
+    }
+
+
+def _selection_scan_barrier(
+    selection: FeedSelection, exclusion_reasons: Counter
+) -> bool:
+    """Return the explicit barrier bit, with a compatibility inference fallback.
+
+    In this state machine every non-terminal validation exclusion is raised as
+    the first scan barrier, so older in-memory FeedSelection fixtures that lack
+    the explicit bit still carry equivalent information in their reason counts.
+    """
+
+    if selection.scan_barrier:
+        return True
+    return any(
+        reason != EXCLUSION_LIMIT
+        and EXCLUSION_CLASSIFICATIONS.get(reason, ("terminal", ""))[0] != "terminal"
+        for reason in exclusion_reasons
+    )
+
+
+def _scan_barrier_reason(
+    selection: FeedSelection, exclusion_reasons: Counter
+) -> str:
+    if selection.scan_barrier_reason_code:
+        return selection.scan_barrier_reason_code
+    for reason in sorted(exclusion_reasons):
+        if (
+            reason != EXCLUSION_LIMIT
+            and EXCLUSION_CLASSIFICATIONS.get(reason, ("terminal", ""))[0] != "terminal"
+        ):
+            return reason
+    return ""
 
 
 def _safe_session_ref(session_id_hash: str) -> str:
     return session_id_hash[:15] + "…" if len(session_id_hash) > 16 else session_id_hash
+
+
+def _selection_digest(candidates: Sequence[CouchSessionCandidate]) -> str:
+    """Content digest pinning the exact selection for manifest approval.
+
+    Full internal session/source identities feed the digest, but only the
+    digest itself is printed, so reports stay opaque while an approver can
+    bind a run to one exact selection and detect any drift.
+    """
+    entries = sorted(
+        [
+            candidate.project,
+            candidate.provider,
+            candidate.session_id_hash,
+            candidate.source_hash,
+        ]
+        for candidate in candidates
+    )
+    canonical = json.dumps(entries, ensure_ascii=True, separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _pipeline_report(
@@ -178,6 +255,7 @@ def run_couchdb_pi_backfill(
     excluded_session_hashes: Sequence[str] = (),
     allowlist_session_hashes: Sequence[str] = (),
     require_tool_evidence: bool = False,
+    scan_limit: int = 0,
     run_id: str = "",
     dry_run_select: bool = False,
     owner: str = DEFAULT_OWNER,
@@ -197,16 +275,36 @@ def run_couchdb_pi_backfill(
         excluded_session_hashes=excluded_session_hashes,
         allowlist_session_hashes=allowlist_session_hashes,
         require_tool_evidence=require_tool_evidence,
+        scan_limit=scan_limit,
     )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
-    if dry_run_select:
-        # Selection-only report: the candidate loop below reconciles graph
-        # actions, writes witnesses and commits PG rows, so a dry run must
-        # return before any of that work is even considered.
+    if selection.exclusion_reason_counts is None:
         exclusions = Counter(item.reason_code for item in selection.exclusions)
-        return {
+    else:
+        exclusions = Counter(dict(selection.exclusion_reason_counts))
+    excluded_sessions_total = selection.excluded_sessions_total
+    if excluded_sessions_total is None:
+        excluded_sessions_total = len(selection.exclusions)
+    exclusion_entries_reported = len(selection.exclusions)
+    exclusions_truncated = excluded_sessions_total > exclusion_entries_reported
+    scan_barrier = _selection_scan_barrier(selection, exclusions)
+    scan_barrier_reason = _scan_barrier_reason(selection, exclusions)
+    cursor_migration = _cursor_migration_payload(selection)
+    if dry_run_select:
+        # Read-only contract: report the selection without touching leases,
+        # checkpoints, PG, Neo4j, or the model.  The per-candidate pipeline
+        # below reconciles graph actions, writes witnesses, and commits PG rows,
+        # so it must not run in this mode even if real runtime clients were
+        # passed by mistake.
+        if scan_barrier:
+            selection_status = "partial" if selection.candidates else "failed"
+        elif selection.candidates:
+            selection_status = "ok"
+        else:
+            selection_status = "no_work"
+        report = {
             "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
-            "status": "ok",
+            "status": selection_status,
             "dry_run": True,
             "mutation_performed": False,
             "run_ref": safe_run_id,
@@ -225,10 +323,17 @@ def run_couchdb_pi_backfill(
                     }
                     for candidate in selection.candidates
                 ],
-                "excluded_sessions": len(selection.exclusions),
+                "excluded_sessions": excluded_sessions_total,
+                "exclusion_entries_reported": exclusion_entries_reported,
+                "exclusions_truncated": exclusions_truncated,
                 "exclusion_reasons": dict(sorted(exclusions.items())),
+                "exclusion_classifications": dict(_EXCLUSION_CLASSIFICATION_REPORT),
                 "truncated": selection.truncated,
+                "scan_truncated": selection.scan_truncated,
+                "scan_barrier": scan_barrier,
+                "scan_barrier_reason_code": scan_barrier_reason,
                 "next_cursor": selection.next_cursor.token(),
+                "selection_digest": _selection_digest(selection.candidates),
             },
             "source": {
                 "lane": "couchdb",
@@ -237,6 +342,13 @@ def run_couchdb_pi_backfill(
                 "tool_evidence_document": "tool_evidence_bundle",
             },
         }
+        if selection_status == "no_work":
+            report["reason_code"] = "no_eligible_work"
+        elif scan_barrier and scan_barrier_reason:
+            report["reason_code"] = scan_barrier_reason
+        if cursor_migration:
+            report["cursor_migration"] = cursor_migration
+        return report
     sessions: list[dict[str, Any]] = []
     timeline_gaps: list[str] = []
     timeline_events = 0
@@ -306,7 +418,6 @@ def run_couchdb_pi_backfill(
         sessions.append(report)
 
     aggregate = aggregate_pi_run_report(sessions)
-    exclusions = Counter(item.reason_code for item in selection.exclusions)
     result = aggregate.to_dict(
         schema_version=PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
         projection_schema_version=PI_PIPELINE_SCHEMA_VERSION,
@@ -319,22 +430,45 @@ def run_couchdb_pi_backfill(
         runtime_lock_enabled=False,
         elapsed_ms=0,
     )
+    if cursor_migration:
+        result["cursor_migration"] = cursor_migration
     result["selection"] = {
         "scanned_sessions": selection.scanned_sessions,
         "eligible_sessions": len(selection.candidates),
-        "excluded_sessions": len(selection.exclusions),
+        "excluded_sessions": excluded_sessions_total,
+        "exclusion_entries_reported": exclusion_entries_reported,
+        "exclusions_truncated": exclusions_truncated,
         "exclusion_reasons": dict(sorted(exclusions.items())),
+        "exclusion_classifications": dict(_EXCLUSION_CLASSIFICATION_REPORT),
         "unresolved_snapshots": aggregate.failures,
         "truncated": selection.truncated,
+        "scan_truncated": selection.scan_truncated,
+        "scan_barrier": scan_barrier,
+        "scan_barrier_reason_code": scan_barrier_reason,
+        "selection_digest": _selection_digest(selection.candidates),
     }
+    cursor_advance = selection.cursor_advance_count
+    if cursor_advance is None:
+        cursor_advance = len(selection.candidates)
     result["scheduler"] = {
-        "persistent_cursor_enabled": bool(selection.next_cursor.session_id_hash),
+        "persistent_cursor_enabled": bool(selection.next_cursor.token()),
         "scope_ref": "",
         "cursor_offset": 0,
-        "cursor_advance": len(selection.candidates),
+        "cursor_advance": cursor_advance,
         "next_cursor": selection.next_cursor.token(),
         "run_id": safe_run_id,
     }
+    made_scan_progress = cursor_advance > 0 or not selection.truncated
+    if not sessions and not scan_barrier and made_scan_progress:
+        result["status"] = "no_work"
+        result["reason_code"] = "no_eligible_work"
+    if scan_barrier:
+        if sessions and result.get("status") in ("ok", "already_running"):
+            result["status"] = "partial"
+        elif not sessions:
+            result["status"] = "failed"
+        if result["status"] in ("partial", "failed") and "reason_code" not in result:
+            result["reason_code"] = scan_barrier_reason or "pi_scan_barrier"
     result["pi"]["timeline"] = {
         "events": timeline_events,
         "gaps": sorted(set(timeline_gaps)),
