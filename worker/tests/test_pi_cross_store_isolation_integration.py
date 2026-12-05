@@ -1538,6 +1538,160 @@ def test_recovered_unpromoted_correction_is_reverified_without_reextraction(pg_p
             session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
 
 
+class _TwoEvidenceClient:
+    """Fixture client whose single fact has two distinct verified evidence spans."""
+
+    def __init__(self):
+        self.calls = []
+
+    def prompt(self, message: str) -> str:
+        import json as _json
+        self.calls.append(message)
+        _head, separator, payload_text = message.partition("\n")
+        if not separator:
+            raise RuntimeError("fixture prompt has no payload")
+        payload = _json.loads(payload_text)
+        target = list(payload.get("target_records") or ())
+        ordinal = int(target[0]["source_ordinal"])
+        window_id = str(payload.get("window_id") or "")
+        digest = __import__("hashlib").sha256(window_id.encode("utf-8")).hexdigest()[:12]
+        evidence = [
+            {"source_ordinal": ordinal, "exact_quote": "synthetic"},
+            {"source_ordinal": ordinal, "exact_quote": f"PI_EVIDENCE_{ordinal}"},
+        ]
+        return _json.dumps({
+            "entities": [],
+            "facts": [{
+                "fact_id": "pi_fact:" + digest,
+                "slot_key": "pi_slot",
+                "subject_key": "pi_subject:" + digest,
+                "predicate": "records",
+                "object_value": "pi_value",
+                "object_entity_key": None,
+                "fact_text": "synthetic pi fact",
+                "slot_cardinality": "one",
+                "state_change": "assert",
+                "prior_value_hint": None,
+                "evidence": evidence,
+            }],
+        }, separators=(",", ":"))
+
+
+def test_rejected_correction_replay_is_revoked_without_blocking_or_deleting(pg_project, isolated_graph):
+    """A deterministic ownership rejection is excluded for that replay pass.
+
+    The durable correction receipt and all evidence remain, the sibling support
+    is not retired, the witness is revoked, and a later normal replay is not
+    blocked by the rejected correction replacement.
+    """
+    from agent_knowledge.llm_brain_core.pi_compact import pilot_runner
+    from agent_knowledge.llm_brain_core.pi_compact.correction_cli import run_pi_window_pipeline
+
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store = PgVectorStore(dsn=dsn)
+    graph = PiNeo4jStore(driver=driver)
+    client = _TwoEvidenceClient()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="rev-1")
+    base = dict(pg=store, store=graph, client=client, snapshot=snapshot, project=project,
+                owner="owner", extractor_version="synthetic-extractor", prompt_version="synthetic-prompt")
+    try:
+        initial = run_pi_window_pipeline(**base)
+        assert initial["status"] == "ok", initial
+        with psycopg.connect(dsn) as conn:
+            window_id = conn.execute(
+                "SELECT window_id FROM pi_version_window_operations WHERE project=%s AND state='committed' LIMIT 1",
+                (project,),
+            ).fetchone()[0]
+            supports = conn.execute(
+                """SELECT support_id, fact_id FROM pi_version_fact_supports
+                    WHERE project=%s AND window_id=%s AND entity_key='' ORDER BY support_id""",
+                (project, window_id),
+            ).fetchall()
+        assert len(supports) == 2
+        disputed_support, sibling_support = supports[0][0], supports[1][0]
+        fact_id = supports[0][1]
+        dispute = store.dispute_fenced_supports(
+            project, fact_id, (disputed_support,), "pi_fact_correction",
+            version_key=version, generation=1,
+        )
+        dispute_action = "sha256:" + "c" * 64
+        store.begin_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+        graph.deactivate_supports(project, (disputed_support,), dispute, version_key=version, generation=1, pg=store)
+        store.finish_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+
+        correction = dict(base, operation_kind="correction", correction_id=dispute, cursor_policy="hold",
+                          superseded_window_ids=(window_id,), window_id_filter=window_id, verify_supports=True)
+        correction_operation = stable_operation_id(
+            window_id, "synthetic-extractor", "synthetic-prompt", "correction", dispute,
+        )
+        rejected = run_pi_window_pipeline(**correction)
+        assert rejected["status"] == "failed", rejected
+        calls_after_rejection = len(client.calls)
+
+        with psycopg.connect(dsn) as conn:
+            receipt = conn.execute(
+                """SELECT state, promoted_at FROM pi_version_window_operations
+                    WHERE project=%s AND window_id=%s AND operation_id=%s""",
+                (project, window_id, correction_operation),
+            ).fetchone()
+            assert receipt is not None and receipt[0] == "committed" and receipt[1] is None
+            output_count = conn.execute(
+                """SELECT count(*) FROM pi_version_extraction_outputs
+                    WHERE project=%s AND window_id=%s AND operation_id=%s""",
+                (project, window_id, correction_operation),
+            ).fetchone()[0]
+            support_count = conn.execute(
+                "SELECT count(*) FROM pi_version_fact_supports WHERE project=%s AND fact_id=%s",
+                (project, fact_id),
+            ).fetchone()[0]
+            inflight = conn.execute(
+                "SELECT count(*) FROM pi_version_graph_actions WHERE project=%s AND state='inflight'",
+                (project,),
+            ).fetchone()[0]
+        assert output_count == 1
+        assert support_count == 4
+        assert inflight == 0
+        with driver.session() as session:
+            revoked = session.run(
+                """MATCH (l:PiOperationFence {project:$p})
+                   WHERE l.operation_id STARTS WITH 'pi-action:' AND l.outcome='revoked'
+                   RETURN count(l) AS n""",
+                p=project,
+            ).single(strict=True)["n"]
+            original_states = session.run(
+                """MATCH (s:PiSupport {project:$p, version_key:$v})
+                   WHERE s.support_id IN [$disputed,$sibling]
+                   RETURN s.support_id AS support_id, s.active AS active, s.disputed AS disputed""",
+                p=project, v=version, disputed=disputed_support, sibling=sibling_support,
+            )
+            states = {row["support_id"]: (row["active"], row["disputed"]) for row in original_states}
+        assert revoked >= 1
+        assert states[disputed_support] == (False, True)
+        assert states[sibling_support] == (True, False)
+
+        retried = run_pi_window_pipeline(**correction)
+        assert retried["status"] == "failed", retried
+        assert len(client.calls) == calls_after_rejection
+        normal = run_pi_window_pipeline(**base)
+        assert normal["status"] == "ok", normal
+        with psycopg.connect(dsn) as conn:
+            inflight = conn.execute(
+                "SELECT count(*) FROM pi_version_graph_actions WHERE project=%s AND state='inflight'",
+                (project,),
+            ).fetchone()[0]
+            receipt = conn.execute(
+                """SELECT state, promoted_at FROM pi_version_window_operations
+                    WHERE project=%s AND window_id=%s AND operation_id=%s""",
+                (project, window_id, correction_operation),
+            ).fetchone()
+        assert inflight == 0
+        assert receipt[0] == "committed" and receipt[1] is None
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
 def test_graph_fact_correction_retry_after_completion_reuses_terminal_receipt(pg_project, isolated_graph):
     from agent_knowledge.llm_brain_core.pi_compact import pilot_runner
     from agent_knowledge.llm_brain_core.pi_compact.correction_cli import run_graph_fact_correction, run_pi_window_pipeline

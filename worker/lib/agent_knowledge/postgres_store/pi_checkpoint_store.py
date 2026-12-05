@@ -1274,6 +1274,59 @@ class PiCheckpointStore:
                 self._complete_graph_action(cur, project, version, generation, session,
                                             ticket.window_id, ticket.operation_id, ticket.phase, ticket.action_id)
 
+    def finish_revoked_pi_graph_action(self, ticket: PiGraphAction) -> None:
+        """Delete an inflight action only after Neo4j sealed its witness revoked."""
+        if not isinstance(ticket, PiGraphAction):
+            raise ValueError("PI graph action revoke identity is invalid")
+        project = ticket.project
+        version = ticket.version_key
+        generation = ticket.generation
+        session = ticket.session_id_hash
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                cur.execute("""SELECT write_version_key, generation, transition_state FROM pi_project_version_registry
+                                 WHERE project=%s FOR UPDATE""", (project,))
+                registry = cur.fetchone()
+                if (registry is None or _row_value(registry, "write_version_key", 0) != version
+                        or _row_value(registry, "generation", 1) != generation
+                        or _row_value(registry, "transition_state", 2) not in ("stable", "draining")):
+                    raise RuntimeError("PI graph action revoke registry is unavailable")
+                cur.execute("""SELECT state, cursor_json, session_id_hash, owner, lease_epoch FROM pi_version_graph_actions
+                                 WHERE project=%s AND version_key=%s AND generation=%s
+                                   AND window_id=%s AND operation_id=%s AND phase=%s AND action_id=%s
+                                 FOR UPDATE""",
+                            (project, version, generation, ticket.window_id, ticket.operation_id,
+                             ticket.phase, ticket.action_id))
+                action = cur.fetchone()
+                if (action is None or _row_value(action, "state", 0) != "inflight"
+                        or _row_value(action, "session_id_hash", 2) != session
+                        or _row_value(action, "owner", 3) != ticket.owner
+                        or _row_value(action, "lease_epoch", 4) != ticket.lease_epoch):
+                    raise RuntimeError("PI graph action revoke ownership mismatch")
+                cur.execute("""SELECT lease_epoch, committed_cursor FROM pi_version_session_leases
+                                 WHERE project=%s AND version_key=%s AND session_id_hash=%s
+                                   AND generation=%s AND owner=%s AND lease_epoch=%s
+                                 FOR UPDATE""",
+                            (project, version, session, generation, ticket.owner, ticket.lease_epoch))
+                lease = cur.fetchone()
+                if (lease is None or _pi_cursor_dict(_row_value(lease, "committed_cursor", 1))
+                        != _pi_cursor_dict(_row_value(action, "cursor_json", 1))):
+                    raise RuntimeError("PI graph action revoke lease ownership mismatch")
+                cur.execute("""SELECT 1 FROM pi_version_window_operations
+                                 WHERE project=%s AND version_key=%s AND generation=%s
+                                   AND window_id=%s AND operation_id=%s AND state='committed'""",
+                            (project, version, generation, ticket.window_id, ticket.operation_id))
+                if cur.fetchone() is None:
+                    raise RuntimeError("PI graph action revoke receipt is unavailable")
+                cur.execute("""DELETE FROM pi_version_graph_actions
+                                 WHERE project=%s AND version_key=%s AND generation=%s
+                                   AND window_id=%s AND operation_id=%s AND phase=%s
+                                   AND action_id=%s AND state='inflight'""",
+                            (project, version, generation, ticket.window_id, ticket.operation_id,
+                             ticket.phase, ticket.action_id))
+                if cur.rowcount != 1:
+                    raise RuntimeError("PI graph action revoke outcome is unknown")
+
     def finish_fenced_pi_graph_action(
         self, project: str, version_key: str, generation: int, window_id: str,
         operation_id: str, *, phase: str, action_id: str,
