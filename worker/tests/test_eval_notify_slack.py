@@ -124,7 +124,7 @@ def test_notifier_main_send_posts_slack_and_prints_safe_status(tmp_path, capsys,
         sent.append((token, payload, timeout_seconds))
         return {"status": "sent", "http_status": 204}
 
-    monkeypatch.setenv("SLACK_BOT_TOKEN", "xoxb-test-token")
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "test-bot-token")
     monkeypatch.setenv("SLACK_CHANNEL_ID", "C0TEST")
     monkeypatch.setattr(eval_notify_slack, "post_slack_message", fake_post)
 
@@ -151,7 +151,7 @@ def test_notifier_main_send_posts_slack_and_prints_safe_status(tmp_path, capsys,
         "review_queue_count": 0,
         "schema_version": "llm_brain_eval_slack_notifier.v1",
     }
-    assert sent and sent[0][0] == "xoxb-test-token"
+    assert sent and sent[0][0] == "test-bot-token"
     assert "🚨 LBrain eval 점검 — 확인 필요" in sent[0][1]["text"]
     assert "검색 품질: 실패" in sent[0][1]["text"]
     assert "평가셋: 12개 중 11개 통과, 1개 실패" in sent[0][1]["text"]
@@ -216,17 +216,17 @@ def test_post_slack_message_contract(monkeypatch):
         return FakeResponse(200, json.dumps({"ok": True, "ts": "1700000000.000100"}))
 
     monkeypatch.setattr(eval_notify_slack.urllib.request, "urlopen", fake_urlopen_ok)
-    result = eval_notify_slack.post_slack_message("xoxb-t", {"channel": "C1", "text": "hi"})
+    result = eval_notify_slack.post_slack_message("test-token", {"channel": "C1", "text": "hi"})
     assert result["status"] == "sent"
     assert result["ts"] == "1700000000.000100"
-    assert calls[0].headers["Authorization"] == "Bearer xoxb-t" or calls[0].get_header("Authorization") == "Bearer xoxb-t"
+    assert calls[0].headers["Authorization"] == "Bearer test-token" or calls[0].get_header("Authorization") == "Bearer test-token"
 
     # ok:false -> error, never raises
     def fake_urlopen_notok(request, timeout=0):
         return FakeResponse(200, json.dumps({"ok": False, "error": "channel_not_found"}))
 
     monkeypatch.setattr(eval_notify_slack.urllib.request, "urlopen", fake_urlopen_notok)
-    result = eval_notify_slack.post_slack_message("xoxb-t", {"channel": "C1", "text": "hi"})
+    result = eval_notify_slack.post_slack_message("test-token", {"channel": "C1", "text": "hi"})
     assert result["status"] == "error"
     assert "xoxb" not in json.dumps(result)
 
@@ -243,6 +243,6 @@ def test_post_slack_message_contract(monkeypatch):
     monkeypatch.setattr(eval_notify_slack, "DEFAULT_TIMEOUT_SECONDS", 5)
     import time
     monkeypatch.setattr(time, "sleep", lambda s: None)
-    result = eval_notify_slack.post_slack_message("xoxb-t", {"channel": "C1", "text": "hi"})
+    result = eval_notify_slack.post_slack_message("test-token", {"channel": "C1", "text": "hi"})
     assert result["status"] == "sent"
     assert len(attempts) == 2
