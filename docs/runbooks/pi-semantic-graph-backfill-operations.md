@@ -87,7 +87,9 @@
 - 이유는 구현 한계가 아니라 leak protection 설계다. digest-normalized ordering은 source-side CouchDB index ordering과 order-incommensurable하므로, raw project/session을 공개 scan position에 쓰지 않으면서 source-side index로 정렬을 밀어넣을 수 없다.
 - pilot scale에서는 이 비용을 감수할 수 있지만, 승인 manifest나 실행 보고서에서 scan-limit을 network/indexing 비용 상한으로 해석하지 않는다.
 - 장기 방향은 application-side normalized-position index를 두는 안 또는 raw-order scanning을 받아들이고 출력 position만 encoded-only로 유지하는 안이다. 둘 다 leak protection, provenance, 운영 비용 tradeoff가 있으므로 selector 패치가 아니라 별도 설계 결정이 필요하다.
-- `scan_barrier=true`이면 일부 세션이 선택돼도 aggregate status는 `partial`이고 선택이 없으면 `failed`다. `no_work`는 barrier가 없는 terminal-only/empty page에만 사용한다. `--dry-run-select`도 같은 status와 exit-code 규칙을 따른다.
+- 실행 보고에서 `scan_barrier=true`이면 healthy하게 완료된 세션 작업이 있을 때만 aggregate status는 `partial`이고, healthy work가 없으면 `failed`다. lease refusal(`already_running`)은 healthy work도 scan barrier도 아니므로 barrier 판정의 진전 근거로 쓰지 않는다. `no_work`는 barrier가 없는 terminal-only/empty page에만 사용한다.
+- `--dry-run-select`는 pipeline을 실행하지 않으므로 barrier가 있을 때 선택 후보가 있으면 `partial`, 없으면 `failed`를 반환한다. dry-run의 `ok`/`partial`/`failed`/`no_work`는 실행 보고와 같은 exit-code 규칙을 따른다.
+- barrier가 없고 선택 세션이 모두 lease-refused이면 aggregate status는 `already_running`이다. healthy 세션과 lease-refused 세션이 섞이면 `partial`이며, lease-refused 세션은 `eligible_snapshots`와 timeline projection 대상에 넣지 않는다. aggregate report의 `pi.session_counts`는 `healthy`/`lease_refused`/`failed`/`incomplete`를 분리해 보여 준다.
 
 ## 5. 실행 순서
 
