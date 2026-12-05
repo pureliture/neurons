@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from agent_knowledge.ledger import Ledger
 from agent_knowledge.session_memory import eval_notify_slack
 from agent_knowledge.session_memory.llm_brain_service import LLMBrainMemoryService
@@ -246,3 +248,45 @@ def test_post_slack_message_contract(monkeypatch):
     result = eval_notify_slack.post_slack_message("test-token", {"channel": "C1", "text": "hi"})
     assert result["status"] == "sent"
     assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("failure_mode", ("http_error", "status_response"))
+def test_post_slack_message_waits_full_retry_after_before_retry(monkeypatch, failure_mode):
+    import urllib.error
+    import io
+    import time
+
+    attempts = []
+    sleeps = []
+
+    class FakeResponse:
+        def __init__(self, status, body, headers=None):
+            self.status = status
+            self._body = body
+            self.headers = headers or {}
+
+        def read(self):
+            return self._body.encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(request, timeout=0):
+        attempts.append(1)
+        if len(attempts) == 1:
+            if failure_mode == "http_error":
+                raise urllib.error.HTTPError("url", 429, "rate", {"Retry-After": "30"}, io.BytesIO(b"limited"))
+            return FakeResponse(429, "limited", {"Retry-After": "30"})
+        return FakeResponse(200, json.dumps({"ok": True, "ts": "1.1"}))
+
+    monkeypatch.setattr(eval_notify_slack.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    result = eval_notify_slack.post_slack_message("test-token", {"channel": "C1", "text": "hi"})
+
+    assert result["status"] == "sent"
+    assert len(attempts) == 2
+    assert sleeps == [30.0]
