@@ -255,4 +255,4 @@ def test_rejected_correction_replay_skips_without_inflight_or_failure(pg_project
 
     finally:
         with driver.session() as session:
-            session.run("MATCH (n {project:$project}) DETACH DELETE n", p=project).consume()
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
