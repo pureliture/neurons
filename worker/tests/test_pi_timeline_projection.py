@@ -11,6 +11,11 @@ import pytest
 from agent_knowledge.public_safe_util import ensure_public_safe
 from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
 from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+    EXCLUSION_CLASSIFICATIONS,
+    EXCLUSION_NO_USER_TURN,
+    EXCLUSION_ROLE_STRUCTURE_MISSING,
+    EXCLUSION_SOURCE_UNRESOLVED,
+    EXCLUSION_STATUS,
     CouchSessionCandidate,
     FeedCursor,
     FeedExclusion,
@@ -381,8 +386,8 @@ def test_backfill_projects_timeline_only_after_healthy_pipeline(monkeypatch) -> 
     candidate = _candidate()
     selection = FeedSelection(
         candidates=(candidate,),
-        exclusions=(FeedExclusion(session_id_hash=_hash("bad"), project=_PROJECT, reason_code="source_unresolved"),),
-        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        exclusions=(FeedExclusion(session_id_hash=_hash("bad"), project=_PROJECT, reason_code=EXCLUSION_STATUS),),
+        next_cursor=FeedCursor.from_scan_position(_PROJECT, _SESSION),
         truncated=False,
         scanned_sessions=2,
     )
@@ -405,7 +410,7 @@ def test_backfill_projects_timeline_only_after_healthy_pipeline(monkeypatch) -> 
     assert report["status"] == "ok"
     assert report["selection"]["eligible_sessions"] == 1
     assert report["selection"]["excluded_sessions"] == 1
-    assert report["selection"]["exclusion_reasons"] == {"source_unresolved": 1}
+    assert report["selection"]["exclusion_reasons"] == {EXCLUSION_STATUS: 1}
     assert report["pi"]["timeline"]["events"] == 2
     assert store.staged == 1
     assert store.promoted == 1
@@ -416,7 +421,7 @@ def test_backfill_allows_timeline_with_partial_event_support(monkeypatch) -> Non
     selection = FeedSelection(
         candidates=(_candidate(),),
         exclusions=(),
-        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        next_cursor=FeedCursor.from_scan_position(_PROJECT, _SESSION),
         truncated=False,
         scanned_sessions=1,
     )
@@ -445,7 +450,7 @@ def test_backfill_blocks_timeline_for_orphan_support(monkeypatch) -> None:
     selection = FeedSelection(
         candidates=(_candidate(),),
         exclusions=(),
-        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        next_cursor=FeedCursor.from_scan_position(_PROJECT, _SESSION),
         truncated=False,
         scanned_sessions=1,
     )
@@ -475,7 +480,7 @@ def test_backfill_blocks_timeline_when_pg_support_missing(monkeypatch) -> None:
     selection = FeedSelection(
         candidates=(_candidate(),),
         exclusions=(),
-        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        next_cursor=FeedCursor.from_scan_position(_PROJECT, _SESSION),
         truncated=False,
         scanned_sessions=1,
     )
@@ -505,7 +510,7 @@ def test_dry_run_select_returns_selection_without_pipeline_or_writes(monkeypatch
     selection = FeedSelection(
         candidates=(_candidate(),),
         exclusions=(),
-        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=_SESSION),
+        next_cursor=FeedCursor.from_scan_position(_PROJECT, _SESSION),
         truncated=False,
         scanned_sessions=1,
     )
@@ -630,7 +635,7 @@ def test_backfill_holds_cursor_before_busy_session(monkeypatch) -> None:
     selection = FeedSelection(
         candidates=(first, busy, third),
         exclusions=(),
-        next_cursor=FeedCursor(project=_PROJECT, session_id_hash=third.session_id_hash),
+        next_cursor=FeedCursor.from_scan_position(_PROJECT, third.session_id_hash),
         truncated=False,
         scanned_sessions=3,
     )
@@ -654,8 +659,8 @@ def test_backfill_holds_cursor_before_busy_session(monkeypatch) -> None:
     )
 
     assert report["scheduler"]["cursor_advance"] == 1
-    assert report["scheduler"]["next_cursor"] == FeedCursor(
-        project=_PROJECT, session_id_hash=first.session_id_hash
+    assert report["scheduler"]["next_cursor"] == FeedCursor.from_scan_position(
+        _PROJECT, first.session_id_hash
     ).token()
 
 
@@ -731,3 +736,274 @@ def test_source_work_sanitizes_before_content_hash() -> None:
         content_hash=expected,
     )
 
+
+
+def test_dry_run_selection_digest_is_stable_and_selection_sensitive(monkeypatch) -> None:
+    def _selection(candidates) -> FeedSelection:
+        return FeedSelection(
+            candidates=candidates,
+            exclusions=(),
+            next_cursor=FeedCursor(),
+            truncated=False,
+            scanned_sessions=1,
+        )
+
+    state = {"candidates": (_candidate(),)}
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: _selection(state["candidates"]),
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("dry-run must not invoke the pipeline")
+        ),
+    )
+
+    first = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None, dry_run_select=True
+    )
+    second = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None, dry_run_select=True
+    )
+
+    digest = first["selection"]["selection_digest"]
+    assert digest.startswith("sha256:")
+    assert digest == second["selection"]["selection_digest"]
+    assert _SESSION not in digest
+    assert first["selection"]["scan_truncated"] is False
+
+    state["candidates"] = ()
+    empty = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None, dry_run_select=True
+    )
+    assert empty["selection"]["selection_digest"] != digest
+
+
+def test_scheduler_cursor_advance_includes_terminal_exclusions(monkeypatch) -> None:
+    cursor = FeedCursor.from_scan_position(_PROJECT, _SESSION)
+    selection = FeedSelection(
+        candidates=(),
+        exclusions=(
+            FeedExclusion(
+                session_id_hash=_SESSION,
+                project=_PROJECT,
+                reason_code=EXCLUSION_STATUS,
+            ),
+        ),
+        next_cursor=cursor,
+        truncated=False,
+        scanned_sessions=1,
+        excluded_sessions_total=1,
+        exclusion_reason_counts=((EXCLUSION_STATUS, 1),),
+        cursor_advance_count=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None
+    )
+
+    assert report["status"] == "no_work"
+    assert report["reason_code"] == "no_eligible_work"
+    assert report["scheduler"]["persistent_cursor_enabled"] is True
+    assert report["scheduler"]["cursor_advance"] == 1
+    assert report["scheduler"]["next_cursor"] == cursor.token()
+    assert report["selection"]["excluded_sessions"] == 1
+    assert report["selection"]["exclusion_entries_reported"] == 1
+    assert report["selection"]["exclusions_truncated"] is False
+    classifications = report["selection"]["exclusion_classifications"]
+    assert set(classifications) == set(EXCLUSION_CLASSIFICATIONS)
+    assert classifications[EXCLUSION_NO_USER_TURN]["classification"] == "transient"
+    assert classifications[EXCLUSION_ROLE_STRUCTURE_MISSING]["classification"] == "repairable"
+    assert classifications[EXCLUSION_ROLE_STRUCTURE_MISSING]["justification"]
+
+
+def test_exclusion_only_transient_barrier_is_not_reported_as_no_work(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(),
+        exclusions=(
+            FeedExclusion(
+                session_id_hash=_SESSION,
+                project=_PROJECT,
+                reason_code="source_unresolved",
+            ),
+        ),
+        next_cursor=FeedCursor(),
+        truncated=True,
+        scanned_sessions=1,
+        excluded_sessions_total=1,
+        exclusion_reason_counts=(("source_unresolved", 1),),
+        cursor_advance_count=0,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None
+    )
+
+    assert report["status"] == "failed"
+    assert report["scheduler"]["cursor_advance"] == 0
+
+
+@pytest.mark.parametrize(
+    ("include_candidate", "terminal_prefix", "expected_status"),
+    [
+        pytest.param(False, True, "failed", id="no-candidates-plus-barrier"),
+        pytest.param(True, False, "partial", id="candidates-plus-barrier"),
+        pytest.param(False, False, "failed", id="barrier-only"),
+    ],
+)
+def test_scan_barrier_is_honest_in_aggregate_status_matrix(
+    monkeypatch,
+    include_candidate: bool,
+    terminal_prefix: bool,
+    expected_status: str,
+) -> None:
+    exclusions: list[FeedExclusion] = []
+    if terminal_prefix:
+        exclusions.append(
+            FeedExclusion(
+                session_id_hash=_hash("terminal-prefix"),
+                project=_PROJECT,
+                reason_code=EXCLUSION_STATUS,
+            )
+        )
+    exclusions.append(
+        FeedExclusion(
+            session_id_hash=_hash("scan-barrier"),
+            project=_PROJECT,
+            reason_code=EXCLUSION_SOURCE_UNRESOLVED,
+        )
+    )
+    reason_counts = tuple(
+        sorted((item.reason_code, 1) for item in exclusions)
+    )
+    selection = FeedSelection(
+        candidates=(_candidate(),) if include_candidate else (),
+        exclusions=tuple(exclusions),
+        next_cursor=FeedCursor(),
+        truncated=True,
+        scanned_sessions=len(exclusions) + int(include_candidate),
+        excluded_sessions_total=len(exclusions),
+        exclusion_reason_counts=reason_counts,
+        cursor_advance_count=int(terminal_prefix or include_candidate),
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {}, "gaps": ()},
+    )
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_SupportPg(),
+        store=_TimelineStore(),
+        client=object(),
+    )
+
+    assert report["status"] == expected_status
+    assert report["selection"]["scan_barrier"] is True
+
+
+def test_candidates_without_scan_barrier_keep_ok_aggregate_status(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+        excluded_sessions_total=0,
+        exclusion_reason_counts=(),
+        cursor_advance_count=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {}, "gaps": ()},
+    )
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_SupportPg(),
+        store=_TimelineStore(),
+        client=object(),
+    )
+
+    assert report["status"] == "ok"
+    assert report["selection"]["scan_barrier"] is False
+
+
+def test_dry_run_with_real_clients_still_performs_no_pipeline(monkeypatch) -> None:
+    """Regression: the pipeline loop must be skipped, not merely fail closed."""
+
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    calls: list[str] = []
+
+    class _RecordingPg:
+        def __getattr__(self, name):
+            def _record(*args, **kwargs):
+                calls.append(name)
+                raise AssertionError(f"dry-run touched pg.{name}")
+
+            return _record
+
+    class _RecordingStore:
+        def __getattr__(self, name):
+            def _record(*args, **kwargs):
+                calls.append(name)
+                raise AssertionError(f"dry-run touched store.{name}")
+
+            return _record
+
+    def _pipeline_must_not_run(**kwargs):
+        calls.append("pipeline")
+        raise AssertionError("dry-run must not invoke the pipeline")
+
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        _pipeline_must_not_run,
+    )
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_RecordingPg(),
+        store=_RecordingStore(),
+        client=object(),
+        dry_run_select=True,
+    )
+
+    assert report["mutation_performed"] is False
+    assert calls == []
