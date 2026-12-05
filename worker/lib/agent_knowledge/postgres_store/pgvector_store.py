@@ -327,10 +327,22 @@ class PgVectorStore(PiCheckpointStore):
 
     @classmethod
     def schema_sql(cls) -> str:
-        """Return the checked-in schema without pretending it was executed."""
+        """Return the checked-in schema without pretending it was executed.
 
-        schema_path = Path(__file__).with_name("pgvector_schema.sql")
-        return schema_path.read_text(encoding="utf-8")
+        The ordinary apply path is the concatenation of ``pgvector_schema.sql``
+        and ``pi_isolation_schema.sql``. Both halves are additive
+        (``CREATE ... IF NOT EXISTS`` only), so applying the combined DDL to an
+        existing database creates the Pi version-isolation tables without
+        touching existing rows. Runtime lanes still fail closed per project
+        until the version registry row exists, and legacy projects require the
+        provenance-verified migration before that row is written.
+        """
+
+        base_path = Path(__file__).with_name("pgvector_schema.sql")
+        isolation_path = Path(__file__).with_name("pi_isolation_schema.sql")
+        base = base_path.read_text(encoding="utf-8")
+        isolation = isolation_path.read_text(encoding="utf-8")
+        return base.rstrip("\n") + "\n\n" + isolation.lstrip("\n")
 
     def _open_connection(self) -> Any:
         if self.connection is not None:

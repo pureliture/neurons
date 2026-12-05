@@ -14,6 +14,7 @@ import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
+from uuid import uuid4
 
 from .._util import public_safe_text
 from .couchdb_feed import (
@@ -33,6 +34,7 @@ from .correction_cli import (
     run_pi_window_pipeline,
 )
 from .report import aggregate_pi_run_report
+from .models import stable_pi_version_key
 from .timeline import SessionTimeline, build_session_timeline
 
 PI_COUCHDB_BACKFILL_SCHEMA_VERSION = "neuron_pi_couchdb_backfill.v1"
@@ -104,13 +106,15 @@ def _pipeline_report(
 
 
 def _timeline_support_gaps(
-    pg: Any, candidate: CouchSessionCandidate, timeline: SessionTimeline
+    pg: Any, candidate: CouchSessionCandidate, timeline: SessionTimeline, *,
+    version_key: str, generation: int,
 ) -> tuple[str, ...]:
-    checker = getattr(pg, "promoted_pi_support_ordinals", None)
+    checker = getattr(pg, "fenced_promoted_pi_support_ordinals", None)
     if not callable(checker):
         return ("pi_timeline_support_gate_unavailable",)
     try:
-        raw = cast(Any, checker(candidate.project, candidate.session_id_hash)) or ()
+        raw = cast(Any, checker(candidate.project, candidate.session_id_hash,
+                                version_key=version_key, generation=generation)) or ()
         supported = {int(value) for value in raw}
     except Exception:
         return ("pi_timeline_support_gate_failed",)
@@ -132,22 +136,51 @@ def _project_timeline(
     snapshot: Mapping[str, Any],
     store: Any,
     pg: Any,
+    owner: str,
+    ttl_seconds: int,
+    extractor_version: str,
+    prompt_version: str,
 ) -> tuple[str, SessionTimeline | None, str]:
     if not hasattr(store, "stage_session_timeline"):
         return "skipped", None, "pi_timeline_store_unavailable"
     try:
+        version = stable_pi_version_key(extractor_version, prompt_version)
+        registry = pg.read_pi_version_snapshot(candidate.project)
+        if registry.active_version_key != version or registry.write_version_key != version:
+            raise RuntimeError("pi timeline version unavailable")
+        generation = registry.generation
+        if not store.reconcile_session_action(pg, candidate.project, version, generation,
+                                              candidate.session_id_hash):
+            return "busy", None, "pi_timeline_action_inflight"
         if store.session_timeline_is_current(
-            candidate.project, candidate.session_id_hash, candidate.source_hash
+            candidate.project, candidate.session_id_hash, candidate.source_hash,
+            version_key=version, generation=generation,
         ):
+            if pg.read_pi_version_snapshot(candidate.project) != registry:
+                raise RuntimeError("pi timeline registry changed")
             return "duplicate", None, ""
+        lease = pg.acquire_fenced_pi_lease(candidate.project, candidate.session_id_hash, owner, ttl_seconds,
+                                           version_key=version, generation=generation)
+        if lease is None:
+            raise RuntimeError("pi timeline lease unavailable")
+        window_id, operation_id = pg.find_fenced_timeline_receipt(lease)
         timeline = build_session_timeline(candidate, snapshot)
-        gaps = _timeline_support_gaps(pg, candidate, timeline)
+        gaps = _timeline_support_gaps(pg, candidate, timeline, version_key=version, generation=generation)
         if gaps:
             return "failed", None, gaps[0]
-        store.stage_session_timeline(timeline)
-        store.promote_session_timeline(
-            candidate.project, candidate.session_id_hash
-        )
+        for phase in ("timeline_stage", "timeline_promote"):
+            action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
+            ticket = pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase=phase, action_id=action_id)
+            if phase == "timeline_stage":
+                store.stage_session_timeline(timeline, version_key=version, generation=generation,
+                                             pg=pg, ticket=ticket)
+            else:
+                store.promote_session_timeline(candidate.project, candidate.session_id_hash,
+                                               version_key=version, generation=generation, pg=pg, ticket=ticket)
+            pg.finish_fenced_pi_graph_action(candidate.project, version, generation, window_id, operation_id,
+                                             phase=phase, action_id=action_id)
+        if pg.read_pi_version_snapshot(candidate.project) != registry:
+            raise RuntimeError("pi timeline registry changed")
         return "ok", timeline, ""
     except Exception:
         return "failed", None, "pi_timeline_projection_failed"
@@ -193,7 +226,8 @@ def run_couchdb_pi_backfill(
     if dry_run_select:
         # Read-only contract: report the selection without touching leases,
         # checkpoints, PG, Neo4j, or the model.  The per-candidate pipeline
-        # below must not run in this mode, even if real runtime clients were
+        # below reconciles graph actions, writes witnesses, and commits PG rows,
+        # so it must not run in this mode even if real runtime clients were
         # passed by mistake.
         return {
             "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
@@ -236,11 +270,22 @@ def run_couchdb_pi_backfill(
     for candidate in selection.candidates:
         if hasattr(store, "session_timeline_is_current"):
             try:
+                version = stable_pi_version_key(extractor_version, prompt_version)
+                registry = pg.read_pi_version_snapshot(candidate.project)
+                if registry.active_version_key != version or registry.write_version_key != version:
+                    raise RuntimeError("pi timeline version unavailable")
+                if not store.reconcile_session_action(
+                    pg, candidate.project, version, registry.generation, candidate.session_id_hash,
+                ):
+                    raise RuntimeError("pi timeline action inflight")
                 if store.session_timeline_is_current(
                     candidate.project,
                     candidate.session_id_hash,
                     candidate.source_hash,
+                    version_key=version, generation=registry.generation,
                 ):
+                    if pg.read_pi_version_snapshot(candidate.project) != registry:
+                        raise RuntimeError("pi timeline registry changed")
                     sessions.append(
                         {
                             "status": "ok",
@@ -270,7 +315,9 @@ def run_couchdb_pi_backfill(
         )
         if str(report.get("status") or "") in _HEALTHY:
             status, timeline, reason = _project_timeline(
-                candidate=candidate, snapshot=snapshot, store=store, pg=pg
+                candidate=candidate, snapshot=snapshot, store=store, pg=pg,
+                owner=owner, ttl_seconds=ttl_seconds, extractor_version=extractor_version,
+                prompt_version=prompt_version,
             )
             report["timeline_status"] = status
             if timeline is not None:
@@ -280,6 +327,9 @@ def run_couchdb_pi_backfill(
                 report["status"] = "partial"
                 report["reason_code"] = reason
                 timeline_gaps.append(reason)
+            elif status == "busy":
+                report["status"] = "busy"
+                report["reason_code"] = reason
         sessions.append(report)
 
     aggregate = aggregate_pi_run_report(sessions)
