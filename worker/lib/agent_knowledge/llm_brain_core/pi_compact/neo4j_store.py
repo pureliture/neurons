@@ -101,6 +101,7 @@ class PiEventCandidate(TimelineEventCandidate):
     version_key: str = ""
     generation: int = 0
     support_triples: tuple[tuple[str, str, str], ...] = ()
+    support_fact_ids: tuple[tuple[str, str], ...] = ()
 
 
 class PiPgAuthority(Protocol):
@@ -330,6 +331,66 @@ _FACT_PROJECTION_FIELDS = (
     "fact_text", "search_text", "slot_cardinality", "state_change", "prior_value_hint", "asserted_at", "timestamp_quality",
 )
 _ENTITY_PROJECTION_FIELDS = ("canonical_key", "name", "entity_type", "summary")
+
+
+def _correction_carryover_permitted(owning_supports: Sequence[Any], correction_id: str) -> bool:
+    """A correction target whose owning supports are only partly deactivated
+    must never transfer ownership through supersession carry-over.
+
+    Deactivation evidence is exact: supports of facts outside the dispute are
+    never stamped with this correction id, and fully disputed targets have no
+    live owning support left.  A mix of both states therefore means the dispute
+    did not cover the whole owning representation, and retiring the remaining
+    live support at promotion would silently drop verified provenance.
+    """
+    touched = any(_field(support, "deactivated_by") == correction_id for support in owning_supports)
+    live = any(
+        _field(support, "active") is True and _field(support, "disputed") is False
+        for support in owning_supports
+    )
+    return not (touched and live)
+
+
+def _cached_event_fact_projection_matches(
+    candidates: Sequence[Mapping[str, Any]],
+    cached_fact_ids: Sequence[str],
+    cached_fact_texts: Sequence[str],
+    cached_search_text: str,
+) -> bool:
+    """Validate cached event facts without requiring pre-existing history.
+
+    Current/conflict facts are mandatory because timeline promotion attaches
+    them. Facts already outside that lane may honestly be absent; if they are
+    cached, their active support chain still has to explain the cache entry.
+    """
+    cached_ids = [str(item) for item in cached_fact_ids]
+    cached_texts = [str(item) for item in cached_fact_texts]
+    if len(set(cached_ids)) != len(cached_ids) or len(set(cached_texts)) != len(cached_texts):
+        return False
+    eligible: dict[str, Mapping[str, Any]] = {}
+    for candidate in candidates:
+        fact_id = str(candidate.get("fact_id") or "")
+        if not fact_id or fact_id in eligible:
+            return False
+        eligible[fact_id] = candidate
+    if any(fact_id not in eligible for fact_id in cached_ids):
+        return False
+    mandatory = {
+        fact_id for fact_id, candidate in eligible.items()
+        if str(candidate.get("currentness") or "") in ("current", "conflict")
+    }
+    if not mandatory.issubset(set(cached_ids)):
+        return False
+    ordered = sorted(
+        eligible.values(),
+        key=lambda candidate: (str(candidate.get("asserted_at") or ""), str(candidate.get("fact_id") or "")),
+    )
+    cached_order = [candidate for candidate in ordered if str(candidate.get("fact_id") or "") in set(cached_ids)]
+    if [str(candidate.get("fact_id") or "") for candidate in cached_order] != cached_ids:
+        return False
+    expected_texts = list(dict.fromkeys(str(candidate.get("fact_text") or "") for candidate in cached_order))
+    expected_search = ("".join(" " + text for text in expected_texts))[:4000]
+    return cached_texts == expected_texts and str(cached_search_text or "") == expected_search
 
 _LOCK_OPERATION_FENCE = """
 MERGE (l:PiOperationFence {project:$project, operation_id:$operation_id})
@@ -763,6 +824,7 @@ def _event_candidate(raw: Mapping[str, Any]) -> PiEventCandidate:
         version_key=str(event.get("version_key") or ""),
         generation=_as_int(event.get("generation"), "generation"),
         support_triples=tuple(tuple(item) for item in event.get("support_triples", ())),
+        support_fact_ids=tuple(tuple(item) for item in event.get("support_fact_ids", ())),
     )
 
 
@@ -1007,11 +1069,21 @@ class PiNeo4jStore:
                 if owner is None or owner["props"].get("session_id_hash") != props.get("session_id_hash"):
                     continue
                 candidates.append(target)
-            candidates.sort(key=lambda n: (str(n["props"].get("asserted_at") or ""), n["id"]))
-            fact_ids = list(dict.fromkeys(n["id"] for n in candidates))
-            fact_texts = list(dict.fromkeys(str(n["props"].get("fact_text") or "") for n in candidates))
-            if (list(props.get("fact_ids") or ()) != fact_ids or list(props.get("fact_texts") or ()) != fact_texts
-                    or str(props.get("search_text") or "") != ("".join(" " + text for text in fact_texts))[:4000]):
+            projection_rows = [
+                {
+                    "fact_id": n["id"],
+                    "fact_text": str(n["props"].get("fact_text") or ""),
+                    "asserted_at": str(n["props"].get("asserted_at") or ""),
+                    "currentness": str(n["props"].get("currentness") or ""),
+                }
+                for n in candidates
+            ]
+            if not _cached_event_fact_projection_matches(
+                projection_rows,
+                list(props.get("fact_ids") or ()),
+                list(props.get("fact_texts") or ()),
+                str(props.get("search_text") or ""),
+            ):
                 raise PiStoreError("pi legacy event fact provenance mismatch")
         node_records = [{"label": n["label"], "id": n["id"], "version_key": n["version"],
                          "property_keys": sorted(n["props"]), "property_hash": hash_payload(n["props"])}
@@ -1402,7 +1474,8 @@ class PiNeo4jStore:
                                  correction_id=payload["correction_id"], support_ids=owning_ids)
                 )
                 carryover = False
-                if not disputed_replacement and correction_identity:
+                if (not disputed_replacement and correction_identity
+                        and _correction_carryover_permitted(owning_supports, payload["correction_id"])):
                     supersession_verifier = getattr(pg, "verify_fenced_fact_supersession", None)
                     live_supports = [
                         s for s in old_supports
@@ -1843,6 +1916,21 @@ class PiNeo4jStore:
 
     @staticmethod
     def _deactivate_tx(tx: Any, payload: dict[str, Any], pg: PiPgAuthority) -> None:
+        # Deactivation is deterministic.  When recovery replays a dispute whose
+        # graph write already committed, the original receipt may since have
+        # been superseded, so PG can no longer prove it as a live committed
+        # receipt.  The exact locally committed end state is already the
+        # intended outcome; treat it as an idempotent no-op instead of leaving
+        # the durable dispute inflight forever.  Any deviation still requires
+        # the normal PG-verified write path below.
+        existing = PiNeo4jStore._validated_supports(tx, payload, payload["support_ids"])
+        if existing and all(
+            _field(support, "active") is False
+            and _field(support, "disputed") is True
+            and _field(support, "deactivated_by") == payload["correction_id"]
+            for support in existing
+        ):
+            return
         PiNeo4jStore._validated_supports(
             tx, payload, payload["support_ids"], pg=pg, allow_disputed=True,
         )
@@ -2095,6 +2183,7 @@ class PiNeo4jStore:
             fact_texts = tuple(_field(event, "fact_texts", ()) or ())
             if not fact_ids and not fact_texts:
                 row["support_triples"] = ()
+                row["support_fact_ids"] = ()
                 row["live_fact_ids"] = ()
                 row["live_fact_texts"] = ()
                 continue
@@ -2109,6 +2198,7 @@ class PiNeo4jStore:
             supports = PiNeo4jStore._validated_supports(tx, scoped, ids)
             by_id = {canonical_support_id(_field(s, "support_id")): s for s in supports}
             triples = set()
+            support_facts = set()
             live_facts: dict[str, Any] = {}
             for item in relations:
                 fact, sid = item["fact"], canonical_support_id(item["support_id"])
@@ -2119,8 +2209,10 @@ class PiNeo4jStore:
                         or _field(support, "operation_id") != _field(fact, "operation_id")
                         or _field(support, "window_id") != _field(fact, "window_id")):
                     raise PiStoreError("pi event support target mismatch")
-                live_facts[str(_field(fact, "fact_id") or "")] = fact
+                fact_id = str(_field(fact, "fact_id") or "")
+                live_facts[fact_id] = fact
                 triples.add((_field(support, "window_id"), _field(support, "operation_id"), sid))
+                support_facts.add((sid, fact_id))
             ordered_facts = sorted(
                 live_facts.values(),
                 key=lambda fact: (str(_field(fact, "asserted_at") or ""), str(_field(fact, "fact_id") or "")),
@@ -2131,6 +2223,7 @@ class PiNeo4jStore:
                 if str(_field(fact, "fact_text") or "")
             ))
             row["support_triples"] = tuple(sorted(triples))
+            row["support_fact_ids"] = tuple(sorted(support_facts))
         return rows
 
     def query_event_candidates(
@@ -2172,5 +2265,6 @@ class PiNeo4jStore:
                 "fact_ids": row.get("live_fact_ids", _field(event, "fact_ids", ())),
                 "fact_texts": row.get("live_fact_texts", _field(event, "fact_texts", ())),
                 "support_triples": row.get("support_triples", ()),
+                "support_fact_ids": row.get("support_fact_ids", ()),
             }))
         return tuple(events)
