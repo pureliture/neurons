@@ -279,7 +279,10 @@ def test_query_event_candidates_parses_structural_rows() -> None:
     assert query_call[1]["session_filter"] == _SESSION
 
 
-def _candidate() -> CouchSessionCandidate:
+def _candidate(session_label: str = "session") -> CouchSessionCandidate:
+    session_hash = _hash(session_label)
+    source_label = "source" if session_label == "session" else "source:" + session_label
+    locator_label = "locator" if session_label == "session" else "locator:" + session_label
     turns = (
         ParsedTurn(
             ordinal=1,
@@ -307,10 +310,10 @@ def _candidate() -> CouchSessionCandidate:
     return CouchSessionCandidate(
         project=_PROJECT,
         provider="codex",
-        session_id_hash=_SESSION,
-        source_hash=_hash("source"),
-        source_locator_hash=_hash("locator"),
-        session_doc_id="transcript_session:" + _SESSION,
+        session_id_hash=session_hash,
+        source_hash=_hash(source_label),
+        source_locator_hash=_hash(locator_label),
+        session_doc_id="transcript_session:" + session_hash,
         observed_at_start="2026-01-01T00:00:00Z",
         observed_at_end="2026-01-01T00:10:00Z",
         turns=turns,
@@ -414,6 +417,94 @@ def test_backfill_projects_timeline_only_after_healthy_pipeline(monkeypatch) -> 
     assert store.staged == 1
     assert store.promoted == 1
     assert report["scheduler"]["next_cursor"]
+
+
+def test_backfill_lease_refused_skips_projection_and_is_not_healthy(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "already_running", "counts": {}, "gaps": ()},
+    )
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_SupportPg(), store=store, client=object()
+    )
+
+    assert report["status"] == "already_running"
+    assert report["canonical_counts"]["eligible_snapshots"] == 0
+    assert report["canonical_counts"]["selected_snapshots"] == 1
+    assert report["pi"]["session_counts"] == {
+        "total": 1,
+        "healthy": 0,
+        "lease_refused": 1,
+        "failed": 0,
+        "incomplete": 0,
+    }
+    assert report["pi"]["timeline"]["events"] == 0
+    assert report["selection"]["scan_barrier"] is False
+    assert store.staged == 0
+    assert store.promoted == 0
+
+
+def test_backfill_mixed_ok_and_lease_refused_is_partial_and_counted(monkeypatch) -> None:
+    ok_candidate = _candidate()
+    locked_candidate = _candidate("locked-session")
+    selection = FeedSelection(
+        candidates=(ok_candidate, locked_candidate),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=2,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    def _pipeline(**kwargs):
+        session_id_hash = kwargs["snapshot"]["attestation"]["session_id_hash"]
+        if session_id_hash == locked_candidate.session_id_hash:
+            return {"status": "already_running", "counts": {}, "gaps": ()}
+        return {
+            "status": "ok",
+            "counts": {"windows_promoted": 1},
+            "gaps": (),
+        }
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _pipeline)
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_SupportPg(), store=store, client=object()
+    )
+
+    assert report["status"] == "partial"
+    assert report["canonical_counts"]["eligible_snapshots"] == 1
+    assert report["canonical_counts"]["selected_snapshots"] == 2
+    assert report["pi"]["session_counts"] == {
+        "total": 2,
+        "healthy": 1,
+        "lease_refused": 1,
+        "failed": 0,
+        "incomplete": 0,
+    }
+    assert report["pi"]["timeline"]["events"] == 2
+    assert store.staged == 1
+    assert store.promoted == 1
 
 
 def test_backfill_allows_timeline_with_partial_event_support(monkeypatch) -> None:
@@ -593,6 +684,9 @@ def test_backfill_skips_current_session_before_any_model_call(monkeypatch) -> No
     )
 
     assert report["status"] == "ok"
+    assert report["canonical_counts"]["eligible_snapshots"] == 1
+    assert report["pi"]["session_counts"]["healthy"] == 1
+    assert report["pi"]["session_counts"]["lease_refused"] == 0
     assert store.staged == 0
     assert store.promoted == 0
 
@@ -816,6 +910,59 @@ def test_exclusion_only_transient_barrier_is_not_reported_as_no_work(monkeypatch
 
     assert report["status"] == "failed"
     assert report["scheduler"]["cursor_advance"] == 0
+
+
+def test_scan_barrier_with_only_lease_refused_sessions_is_failed(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(
+            FeedExclusion(
+                session_id_hash=_hash("scan-barrier"),
+                project=_PROJECT,
+                reason_code=EXCLUSION_SOURCE_UNRESOLVED,
+            ),
+        ),
+        next_cursor=FeedCursor(),
+        truncated=True,
+        scanned_sessions=2,
+        excluded_sessions_total=1,
+        exclusion_reason_counts=((EXCLUSION_SOURCE_UNRESOLVED, 1),),
+        cursor_advance_count=1,
+        scan_barrier=True,
+        scan_barrier_reason_code=EXCLUSION_SOURCE_UNRESOLVED,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "already_running", "counts": {}, "gaps": ()},
+    )
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_SupportPg(),
+        store=store,
+        client=object(),
+    )
+
+    assert report["status"] == "failed"
+    assert report["reason_code"] == EXCLUSION_SOURCE_UNRESOLVED
+    assert report["selection"]["scan_barrier"] is True
+    assert report["pi"]["session_counts"] == {
+        "total": 1,
+        "healthy": 0,
+        "lease_refused": 1,
+        "failed": 0,
+        "incomplete": 0,
+    }
+    assert report["pi"]["timeline"]["events"] == 0
+    assert store.staged == 0
+    assert store.promoted == 0
 
 
 @pytest.mark.parametrize(

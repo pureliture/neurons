@@ -1,4 +1,4 @@
-"""Contract tests: PiRunReport renders the legacy CLI report unchanged."""
+"""Contract tests for PiRunReport aggregation and public rendering."""
 from __future__ import annotations
 
 from typing import Any
@@ -27,14 +27,19 @@ META: dict[str, Any] = {
 }
 
 
-def _legacy_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
-    """The exact aggregation formerly inlined in run_pi_backfill."""
+def _expected_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Expected public rendering for the current aggregation contract."""
     statuses = [str(item.get("status") or "failed") for item in sessions]
-    healthy = [status for status in statuses if status in {"ok", "already_running"}]
-    if not statuses or not healthy:
+    healthy_count = sum(1 for status in statuses if status == "ok")
+    lease_refused_count = sum(1 for status in statuses if status == "already_running")
+    if not statuses:
         status = "failed"
-    elif len(healthy) == len(statuses):
+    elif healthy_count == len(statuses):
         status = "ok"
+    elif lease_refused_count == len(statuses):
+        status = "already_running"
+    elif not healthy_count:
+        status = "failed"
     else:
         status = "partial"
     counts = {
@@ -61,7 +66,7 @@ def _legacy_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
         "run_ref": META["run_ref"],
         "canonical_counts": {
             "source_snapshots": len(sessions),
-            "eligible_snapshots": len(healthy),
+            "eligible_snapshots": healthy_count,
             "selected_snapshots": len(sessions),
         },
         "filters": {
@@ -101,13 +106,22 @@ def _legacy_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
             "engine": "pi_window_pipeline",
             "source_lane": META["source_lane"],
             "counts": counts,
+            "session_counts": {
+                "total": len(sessions),
+                "healthy": healthy_count,
+                "lease_refused": lease_refused_count,
+                "failed": failures,
+                "incomplete": (
+                    len(sessions) - healthy_count - lease_refused_count - failures
+                ),
+            },
             "gaps": sorted(set(gaps)),
         },
         "raw_paths_printed": False,
     }
 
 
-def test_all_ok_matches_legacy_report() -> None:
+def test_all_ok_matches_expected_report() -> None:
     sessions: list[dict[str, Any]] = [
         {
             "status": "ok",
@@ -121,7 +135,7 @@ def test_all_ok_matches_legacy_report() -> None:
             "gaps": [],
         },
         {
-            "status": "already_running",
+            "status": "ok",
             "counts": {"windows_reused": 1, "windows_resumed": 1},
             "gaps": [],
         },
@@ -130,7 +144,7 @@ def test_all_ok_matches_legacy_report() -> None:
     report = aggregated.to_dict(**META)
 
     assert isinstance(aggregated, PiRunReport)
-    assert report == _legacy_report(sessions)
+    assert report == _expected_report(sessions)
     assert report["status"] == "ok"
     assert report["canonical_counts"] == {
         "source_snapshots": 2,
@@ -142,7 +156,74 @@ def test_all_ok_matches_legacy_report() -> None:
     assert report["pi"]["gaps"] == []
 
 
-def test_partial_matches_legacy_report() -> None:
+def test_mixed_ok_and_already_running_is_partial_and_counted_separately() -> None:
+    sessions: list[dict[str, Any]] = [
+        {"status": "ok", "counts": {"windows_promoted": 1}, "gaps": []},
+        {"status": "already_running", "counts": {}, "gaps": []},
+    ]
+
+    aggregated = aggregate_pi_run_report(sessions)
+    report = aggregated.to_dict(**META)
+
+    assert report == _expected_report(sessions)
+    assert aggregated.healthy == 1
+    assert aggregated.lease_refused == 1
+    assert report["status"] == "partial"
+    assert report["canonical_counts"]["eligible_snapshots"] == 1
+    assert report["projection"]["failed"] == 0
+    assert report["pi"]["session_counts"] == {
+        "total": 2,
+        "healthy": 1,
+        "lease_refused": 1,
+        "failed": 0,
+        "incomplete": 0,
+    }
+
+
+def test_all_already_running_is_not_ok_or_failed() -> None:
+    sessions: list[dict[str, Any]] = [
+        {"status": "already_running", "counts": {}, "gaps": []},
+        {"status": "already_running", "counts": {}, "gaps": []},
+    ]
+
+    report = aggregate_pi_run_report(sessions).to_dict(**META)
+
+    assert report == _expected_report(sessions)
+    assert report["status"] == "already_running"
+    assert report["canonical_counts"]["eligible_snapshots"] == 0
+    assert report["selection"] == {"unresolved_snapshots": 0}
+    assert report["projection"]["failed"] == 0
+    assert report["projection"]["failure_rate"] == 0.0
+    assert report["pi"]["session_counts"] == {
+        "total": 2,
+        "healthy": 0,
+        "lease_refused": 2,
+        "failed": 0,
+        "incomplete": 0,
+    }
+
+
+def test_lease_refusal_plus_incomplete_is_failed() -> None:
+    sessions: list[dict[str, Any]] = [
+        {"status": "already_running", "counts": {}, "gaps": []},
+        {"status": "busy", "counts": {}, "gaps": []},
+    ]
+
+    report = aggregate_pi_run_report(sessions).to_dict(**META)
+
+    assert report == _expected_report(sessions)
+    assert report["status"] == "failed"
+    assert report["canonical_counts"]["eligible_snapshots"] == 0
+    assert report["pi"]["session_counts"] == {
+        "total": 2,
+        "healthy": 0,
+        "lease_refused": 1,
+        "failed": 0,
+        "incomplete": 1,
+    }
+
+
+def test_partial_matches_expected_report() -> None:
     sessions: list[dict[str, Any]] = [
         {
             "status": "ok",
@@ -164,7 +245,7 @@ def test_partial_matches_legacy_report() -> None:
     ]
     report = aggregate_pi_run_report(sessions).to_dict(**META)
 
-    assert report == _legacy_report(sessions)
+    assert report == _expected_report(sessions)
     assert report["status"] == "partial"
     assert report["canonical_counts"]["eligible_snapshots"] == 1
     assert report["selection"] == {"unresolved_snapshots": 2}
@@ -173,7 +254,7 @@ def test_partial_matches_legacy_report() -> None:
     assert report["pi"]["gaps"] == ["failed-gap", "pipeline_error", "slice-gap", "wire_gap"]
 
 
-def test_failed_and_gaps_match_legacy_report() -> None:
+def test_failed_and_gaps_match_expected_report() -> None:
     sessions: list[dict[str, Any]] = [
         {
             "status": "gap",
@@ -191,7 +272,7 @@ def test_failed_and_gaps_match_legacy_report() -> None:
     ]
     report = aggregate_pi_run_report(sessions).to_dict(**META)
 
-    assert report == _legacy_report(sessions)
+    assert report == _expected_report(sessions)
     assert report["status"] == "failed"
     assert report["canonical_counts"]["eligible_snapshots"] == 0
     assert report["projection"]["attempted"] == 3
@@ -206,11 +287,11 @@ def test_failed_and_gaps_match_legacy_report() -> None:
     ]
 
 
-def test_empty_run_matches_legacy_report() -> None:
+def test_empty_run_matches_expected_report() -> None:
     sessions: list[dict[str, Any]] = []
     report = aggregate_pi_run_report(sessions).to_dict(**META)
 
-    assert report == _legacy_report(sessions)
+    assert report == _expected_report(sessions)
     assert report["status"] == "failed"
     assert report["projection"]["failure_rate"] == 0.0
     assert report["pi"]["gaps"] == []

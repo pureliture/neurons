@@ -42,7 +42,7 @@ from .models import stable_pi_version_key
 from .timeline import SessionTimeline, build_session_timeline
 
 PI_COUCHDB_BACKFILL_SCHEMA_VERSION = "neuron_pi_couchdb_backfill.v1"
-_HEALTHY = frozenset({"ok", "already_running"})
+_HEALTHY = frozenset({"ok"})
 _EXCLUSION_CLASSIFICATION_REPORT = {
     reason: {
         "classification": classification,
@@ -463,11 +463,8 @@ def run_couchdb_pi_backfill(
         result["status"] = "no_work"
         result["reason_code"] = "no_eligible_work"
     if scan_barrier:
-        if sessions and result.get("status") in ("ok", "already_running"):
-            result["status"] = "partial"
-        elif not sessions:
-            result["status"] = "failed"
-        if result["status"] in ("partial", "failed") and "reason_code" not in result:
+        result["status"] = "partial" if aggregate.healthy else "failed"
+        if "reason_code" not in result:
             result["reason_code"] = scan_barrier_reason or "pi_scan_barrier"
     result["pi"]["timeline"] = {
         "events": timeline_events,
