@@ -7,6 +7,7 @@ from collections import Counter
 from types import SimpleNamespace
 
 from agent_knowledge.couchdb_source.document_model import (
+    SourceDocType,
     build_conversation_chunk_document,
     build_transcript_session_document,
     sha256_hash,
@@ -456,6 +457,130 @@ def test_live_lease_exclusion_does_not_consume_candidate_limit() -> None:
     assert [candidate.session_id_hash for candidate in selection.candidates] == pending
     reasons = Counter(item.reason_code for item in selection.exclusions)
     assert reasons == {EXCLUSION_PI_LEASE_IN_FLIGHT: 1}
+
+
+def test_pending_only_small_scan_cap_adversarial_order_and_cursor_resume() -> None:
+    store = InMemoryCouchDBSourceStore()
+
+    def copy_documents(source) -> str:
+        session_doc_id = ""
+        for doc_id, document in source._docs.items():
+            store._docs[doc_id] = document
+            if document.get("doc_type") == SourceDocType.TRANSCRIPT_SESSION:
+                session_doc_id = str(doc_id)
+        return session_doc_id
+
+    session_hashes: list[str] = []
+    target_doc_ids: dict[str, str] = {}
+    for index in range(6):
+        source, session_hash = _store_with_session(label=f"integration-target-{index}")
+        session_hashes.append(session_hash)
+        target_doc_ids[session_hash] = copy_documents(source)
+    out_of_scope_doc_ids: list[str] = []
+    for index in range(2):
+        source, _ = _store_with_session(
+            project="other-project",
+            label=f"integration-out-{index}",
+        )
+        out_of_scope_doc_ids.append(copy_documents(source))
+
+    expected = sorted(session_hashes)
+    adversarial_order = out_of_scope_doc_ids + [
+        target_doc_ids[session_hash] for session_hash in reversed(expected)
+    ]
+
+    class AdversarialScanStore:
+        def __init__(self, inner, ordered_doc_ids: list[str]) -> None:
+            self._inner = inner
+            self._rank = {
+                doc_id: index for index, doc_id in enumerate(ordered_doc_ids)
+            }
+
+        def iter_by_type(self, doc_type, **kwargs):
+            documents = list(self._inner.iter_by_type(doc_type, **kwargs))
+            documents.sort(
+                key=lambda document: (
+                    self._rank.get(str(document.get("_id") or ""), len(self._rank)),
+                    str(document.get("_id") or ""),
+                )
+            )
+            yield from documents
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    scan_store = AdversarialScanStore(store, adversarial_order)
+    terminal = _terminal_prefixes(store)
+    complete = expected[:2]
+    pending = expected[2:]
+    snapshots = {
+        (PROJECT, session_hash): _checkpoint_snapshot(
+            terminal_prefix=terminal[session_hash]
+        )
+        for session_hash in complete
+    }
+    snapshots.update(
+        {(PROJECT, session_hash): _never_started_snapshot() for session_hash in pending}
+    )
+
+    pages = []
+    loader_calls: list[list[tuple[str, tuple[str, ...]]]] = []
+    seen: list[str] = []
+    token = ""
+    for _ in range(4):
+        loader = _SnapshotLoader(snapshots)
+        admission = PiCheckpointAdmission(
+            loader,
+            extractor_version=EXTRACTOR,
+            prompt_version=PROMPT,
+        )
+        page = iter_eligible_session_candidates(
+            scan_store,
+            project=PROJECT,
+            limit=1,
+            scan_limit=4,
+            cursor=token,
+            checkpoint_admission=admission,
+        )
+        assert len(page.candidates) == 1
+        pages.append(page)
+        loader_calls.append(loader.calls)
+        seen.append(page.candidates[0].session_id_hash)
+        token = page.next_cursor.token()
+
+    assert seen == pending
+    assert [page.scanned_sessions for page in pages] == [4, 3, 2, 1]
+    assert [page.scan_truncated for page in pages] == [True, False, False, False]
+    assert loader_calls == [
+        [(PROJECT, tuple(expected[:4]))],
+        [(PROJECT, tuple(expected[3:]))],
+        [(PROJECT, tuple(expected[4:]))],
+        [(PROJECT, (expected[5],))],
+    ]
+    assert [
+        candidate.session_id_hash for candidate in pages[0].timeline_candidates
+    ] == complete
+    reasons = Counter(item.reason_code for item in pages[0].exclusions)
+    assert reasons == {EXCLUSION_PI_CHECKPOINT_COMPLETED: 2}
+    assert all(not page.exclusions for page in pages[1:])
+
+    final_loader = _SnapshotLoader(snapshots)
+    final_admission = PiCheckpointAdmission(
+        final_loader,
+        extractor_version=EXTRACTOR,
+        prompt_version=PROMPT,
+    )
+    final = iter_eligible_session_candidates(
+        scan_store,
+        project=PROJECT,
+        limit=1,
+        scan_limit=4,
+        cursor=token,
+        checkpoint_admission=final_admission,
+    )
+    assert final.candidates == ()
+    assert final.scanned_sessions == 0
+    assert final.scan_truncated is False
 
 
 class _TimelineStore:

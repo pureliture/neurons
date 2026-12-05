@@ -163,8 +163,9 @@ def main(argv: list[str] | None = None) -> int:
         "--pi-scan-limit",
         type=int,
         default=10000,
-        help="Upper bound on session documents inspected during selection. "
-        "When the bound is hit the selection is marked scan_truncated.",
+        help="Upper bound on potentially selectable in-scope post-cursor "
+        "session documents admitted per selection. When more such documents "
+        "exist the selection is marked scan_truncated.",
     )
     parser.add_argument("--pi-cursor", default="")
     parser.add_argument("--pi-excluded-hashes", default="")
