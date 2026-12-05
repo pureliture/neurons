@@ -38,6 +38,8 @@ from ..model_connectors import (
 
 from .pi_checkpoint_store import (
     PiCheckpointStore,
+    PiExtractionVersionPair,
+    PiSessionCheckpointSnapshot,
     _PI_REASON_CODE_RE,
     _json_text,
     _json_value,
