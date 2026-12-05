@@ -2183,6 +2183,37 @@ def test_projection_cli_and_status_deduplicate_immutable_snapshot_session_copies
 
 
 
+def test_pi_couchdb_dry_run_scan_barrier_exits_one(tmp_path, monkeypatch, capsys):
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _seed_session(store, raw_id="pi-scan-barrier")
+    session_doc = next(
+        doc
+        for doc in store._docs.values()
+        if doc.get("doc_type") == dm.SourceDocType.TRANSCRIPT_SESSION
+        and doc.get("session_id_hash") == session_hash
+    )
+    session_doc["provider"] = ""
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: store,
+    )
+
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--dry-run-select",
+    ]
+    assert couchdb_projection_cli.main(argv) == 1
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert report["status"] == "failed"
+    assert report["selection"]["scan_barrier"] is True
+    assert report["selection"]["scan_barrier_reason_code"] == "provider_missing"
+
+
 def test_pi_couchdb_no_work_exits_zero(tmp_path, monkeypatch, capsys):
     from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
 
@@ -2264,6 +2295,7 @@ _wrong_version_cursor = _b64_json_payload(
         _wrong_version_cursor,
         "!" + _b64_json_payload(["project", "session"]),
         _b64_json_payload(["project", 1]),
+        _b64_json_payload(["project", "not-a-hash"]),
         _b64_json_payload({"project": "project", "session_id_hash": "session"}),
         _b64_json_payload(
             [

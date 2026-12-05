@@ -20,6 +20,7 @@ from .._util import public_safe_text
 from .couchdb_feed import (
     COUCHDB_FEED_SCHEMA_VERSION,
     EXCLUSION_CLASSIFICATIONS,
+    EXCLUSION_LIMIT,
     PI_CURSOR_LEGACY_SCAN_RESTART,
     PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE,
     CouchSessionCandidate,
@@ -61,6 +62,39 @@ def _cursor_migration_payload(selection: FeedSelection) -> dict[str, Any]:
         "scan_restarted": True,
         "positional_resume": False,
     }
+
+
+def _selection_scan_barrier(
+    selection: FeedSelection, exclusion_reasons: Counter
+) -> bool:
+    """Return the explicit barrier bit, with a compatibility inference fallback.
+
+    In this state machine every non-terminal validation exclusion is raised as
+    the first scan barrier, so older in-memory FeedSelection fixtures that lack
+    the explicit bit still carry equivalent information in their reason counts.
+    """
+
+    if selection.scan_barrier:
+        return True
+    return any(
+        reason != EXCLUSION_LIMIT
+        and EXCLUSION_CLASSIFICATIONS.get(reason, ("terminal", ""))[0] != "terminal"
+        for reason in exclusion_reasons
+    )
+
+
+def _scan_barrier_reason(
+    selection: FeedSelection, exclusion_reasons: Counter
+) -> str:
+    if selection.scan_barrier_reason_code:
+        return selection.scan_barrier_reason_code
+    for reason in sorted(exclusion_reasons):
+        if (
+            reason != EXCLUSION_LIMIT
+            and EXCLUSION_CLASSIFICATIONS.get(reason, ("terminal", ""))[0] != "terminal"
+        ):
+            return reason
+    return ""
 
 
 def _safe_session_ref(session_id_hash: str) -> str:
@@ -253,6 +287,8 @@ def run_couchdb_pi_backfill(
         excluded_sessions_total = len(selection.exclusions)
     exclusion_entries_reported = len(selection.exclusions)
     exclusions_truncated = excluded_sessions_total > exclusion_entries_reported
+    scan_barrier = _selection_scan_barrier(selection, exclusions)
+    scan_barrier_reason = _scan_barrier_reason(selection, exclusions)
     cursor_migration = _cursor_migration_payload(selection)
     if dry_run_select:
         # Read-only contract: report the selection without touching leases,
@@ -260,9 +296,15 @@ def run_couchdb_pi_backfill(
         # below reconciles graph actions, writes witnesses, and commits PG rows,
         # so it must not run in this mode even if real runtime clients were
         # passed by mistake.
+        if scan_barrier:
+            selection_status = "partial" if selection.candidates else "failed"
+        elif selection.candidates:
+            selection_status = "ok"
+        else:
+            selection_status = "no_work"
         report = {
             "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
-            "status": "ok",
+            "status": selection_status,
             "dry_run": True,
             "mutation_performed": False,
             "run_ref": safe_run_id,
@@ -288,6 +330,8 @@ def run_couchdb_pi_backfill(
                 "exclusion_classifications": dict(_EXCLUSION_CLASSIFICATION_REPORT),
                 "truncated": selection.truncated,
                 "scan_truncated": selection.scan_truncated,
+                "scan_barrier": scan_barrier,
+                "scan_barrier_reason_code": scan_barrier_reason,
                 "next_cursor": selection.next_cursor.token(),
                 "selection_digest": _selection_digest(selection.candidates),
             },
@@ -298,6 +342,10 @@ def run_couchdb_pi_backfill(
                 "tool_evidence_document": "tool_evidence_bundle",
             },
         }
+        if selection_status == "no_work":
+            report["reason_code"] = "no_eligible_work"
+        elif scan_barrier and scan_barrier_reason:
+            report["reason_code"] = scan_barrier_reason
         if cursor_migration:
             report["cursor_migration"] = cursor_migration
         return report
@@ -395,6 +443,8 @@ def run_couchdb_pi_backfill(
         "unresolved_snapshots": aggregate.failures,
         "truncated": selection.truncated,
         "scan_truncated": selection.scan_truncated,
+        "scan_barrier": scan_barrier,
+        "scan_barrier_reason_code": scan_barrier_reason,
         "selection_digest": _selection_digest(selection.candidates),
     }
     cursor_advance = selection.cursor_advance_count
@@ -408,14 +458,17 @@ def run_couchdb_pi_backfill(
         "next_cursor": selection.next_cursor.token(),
         "run_id": safe_run_id,
     }
-    nonterminal_exclusions = any(
-        EXCLUSION_CLASSIFICATIONS.get(reason, ("terminal", ""))[0] != "terminal"
-        for reason in exclusions
-    )
     made_scan_progress = cursor_advance > 0 or not selection.truncated
-    if not sessions and not nonterminal_exclusions and made_scan_progress:
+    if not sessions and not scan_barrier and made_scan_progress:
         result["status"] = "no_work"
         result["reason_code"] = "no_eligible_work"
+    if scan_barrier:
+        if sessions and result.get("status") in ("ok", "already_running"):
+            result["status"] = "partial"
+        elif not sessions:
+            result["status"] = "failed"
+        if result["status"] in ("partial", "failed") and "reason_code" not in result:
+            result["reason_code"] = scan_barrier_reason or "pi_scan_barrier"
     result["pi"]["timeline"] = {
         "events": timeline_events,
         "gaps": sorted(set(timeline_gaps)),

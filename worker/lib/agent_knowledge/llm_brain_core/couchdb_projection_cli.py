@@ -240,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 _emit_pi_cursor_migration_warning(pi_report)
                 print(json.dumps(pi_report, sort_keys=True))
-                return 0
+                return 0 if pi_report.get("status") in ("ok", "already_running", "no_work") else 1
             pg, pi_store, client = build_pi_runtime(
                 pg_dsn=str(args.pg_dsn),
                 neo4j_uri=str(args.neo4j_uri),
