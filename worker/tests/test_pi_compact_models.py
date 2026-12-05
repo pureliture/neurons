@@ -19,6 +19,7 @@ from agent_knowledge.llm_brain_core.pi_compact.models import (
     SourceStreamAttestation,
     WindowLease,
     stable_operation_id,
+    stable_pi_version_key,
     stable_window_id,
 )
 
@@ -322,3 +323,28 @@ def test_operation_id_is_retry_stable_and_correction_scoped() -> None:
     assert baseline != stable_operation_id(H1, "v1", "p2", "extract")
     assert baseline != stable_operation_id(H1, "v1", "p1", "extract", "correction-1")
     assert stable_operation_id(H1, "v1", "p1", "extract", None) == baseline
+
+
+def test_synthetic_pi_prompt_versions_have_stable_distinct_operation_ids() -> None:
+    window = "sha256:" + "a" * 64
+    v1 = stable_operation_id(window, "pi-window.v1", "pi-graph.v1", "window")
+    v2 = stable_operation_id(window, "pi-window.v1", "pi-graph.v2", "window")
+    assert v1 == "sha256:8dd712294dc2021fce95d3f8882f7af24202ba5867b35b7937e62844dd00871f"
+    assert v2 == "sha256:cb62f8e126353cf8dc0e20f17e5a18864f403d965272dac9d9ead293e52bf132"
+    assert v1 != v2
+
+
+def test_pi_version_namespace_is_stable_and_unambiguous() -> None:
+    v1 = stable_pi_version_key("pi-window.v1", "pi-graph.v1")
+    assert v1 == "sha256:df924a70a62c4a51c77ce0091233bc555acbb056cfbabec84a83df75ce2948d5"
+    assert v1 == stable_pi_version_key("pi-window.v1", "pi-graph.v1")
+    assert v1 != stable_pi_version_key("pi-window.v1", "pi-graph.v2")
+    assert v1 != stable_pi_version_key("pi-window.v2", "pi-graph.v1")
+    assert stable_pi_version_key("a:b", "c") != stable_pi_version_key("a", "b:c")
+    assert stable_pi_version_key("extractor", "prompt") != stable_pi_version_key("prompt", "extractor")
+    with pytest.raises(ValueError):
+        stable_pi_version_key("", "pi-graph.v1")
+    with pytest.raises(ValueError):
+        stable_pi_version_key("pi-window.v1", "")
+    with pytest.raises(ValueError):
+        stable_pi_version_key("  ", "pi-graph.v1")
