@@ -184,6 +184,98 @@ def _pi_timestamp_text(value: Any, field: str = "lease_until") -> str:
     return _pi_require_text(value, field)
 
 
+@dataclass(frozen=True)
+class PiExtractionVersionPair:
+    """Version pair projected from durable extraction output, not operation receipt."""
+
+    extractor_version: str | None
+    prompt_version: str | None
+
+    def __post_init__(self) -> None:
+        if self.extractor_version is not None:
+            _pi_require_text(self.extractor_version, "extractor_version")
+        if self.prompt_version is not None:
+            _pi_require_text(self.prompt_version, "prompt_version")
+
+
+@dataclass(frozen=True)
+class PiSessionCheckpointSnapshot:
+    """Read-only per-session checkpoint facts used by pending-only selection.
+
+    ``lease_present`` means a durable lease row exists.  ``lease_live`` is the
+    database-clock comparison at read time; it is an input fact for a later
+    classifier, not a completion or scheduling decision by this API.
+    """
+
+    project: str
+    session_id_hash: str
+    lease_present: bool
+    lease: WindowLease | None
+    lease_live: bool
+    committed_operation_count: int
+    committed_unpromoted_operation_count: int
+    superseded_operation_count: int
+    committed_version_pairs: tuple[PiExtractionVersionPair, ...]
+
+    def __post_init__(self) -> None:
+        _pi_require_text(self.project, "project")
+        require_sha256(self.session_id_hash, "session_id_hash")
+        if not isinstance(self.lease_present, bool):
+            raise ValueError("PI lease_present must be a bool")
+        if not isinstance(self.lease_live, bool):
+            raise ValueError("PI lease_live must be a bool")
+        if self.lease_present != (self.lease is not None):
+            raise ValueError("PI lease presence does not match lease row")
+        if self.lease is not None:
+            if not isinstance(self.lease, WindowLease):
+                raise ValueError("PI lease must be a WindowLease")
+            if (
+                self.lease.project != self.project
+                or self.lease.session_id_hash != self.session_id_hash
+            ):
+                raise ValueError("PI lease identity does not match snapshot")
+        elif self.lease_live:
+            raise ValueError("PI lease cannot be live when no lease row exists")
+        for label in (
+            "committed_operation_count",
+            "committed_unpromoted_operation_count",
+            "superseded_operation_count",
+        ):
+            object.__setattr__(
+                self,
+                label,
+                _pi_nonnegative_int(getattr(self, label), label),
+            )
+        if self.committed_unpromoted_operation_count > self.committed_operation_count:
+            raise ValueError("PI committed-unpromoted count exceeds committed count")
+        pairs = _pi_sequence(self.committed_version_pairs, "committed_version_pairs")
+        if any(not isinstance(item, PiExtractionVersionPair) for item in pairs):
+            raise ValueError("PI committed_version_pairs must contain version pairs")
+        object.__setattr__(self, "committed_version_pairs", pairs)
+
+
+def _pi_version_pair_from_value(value: Any) -> PiExtractionVersionPair:
+    """Project one SQL JSON pair without inventing missing version values."""
+
+    data = _json_value(value) if isinstance(value, str) else value
+    if not isinstance(data, Mapping):
+        raise RuntimeError("PI checkpoint version pair is malformed")
+    extractor_version = data.get("extractor_version")
+    prompt_version = data.get("prompt_version")
+    return PiExtractionVersionPair(
+        extractor_version=(
+            _pi_require_text(extractor_version, "extractor_version")
+            if extractor_version is not None
+            else None
+        ),
+        prompt_version=(
+            _pi_require_text(prompt_version, "prompt_version")
+            if prompt_version is not None
+            else None
+        ),
+    )
+
+
 def _pi_row_prefix(row: Any) -> str:
     column = _row_value(row, "prefix_digest", 6)
     if column not in (None, ""):
@@ -2115,6 +2207,167 @@ class PiCheckpointStore:
         if row is None:
             return None
         return _pi_lease_from_row(row)
+
+    def load_pi_session_checkpoint_snapshot(
+        self,
+        project: str,
+        session_id_hashes: Sequence[str],
+    ) -> dict[tuple[str, str], PiSessionCheckpointSnapshot]:
+        """Load lease and operation rollup facts in one read-only query.
+
+        ``pi_window_operations`` has neither ``session_id_hash`` nor version
+        columns.  The rollup therefore uses the same ``pi_extraction_outputs``
+        join as the unpromoted recovery path and projects only scalar version
+        keys from ``output_json``; receipt/output payloads never leave this API.
+        """
+
+        project = _pi_require_text(project, "project")
+        sessions = tuple(
+            dict.fromkeys(
+                require_sha256(item, "session_id_hash")
+                for item in _pi_sequence(session_id_hashes, "session_id_hashes")
+            )
+        )
+        if not sessions:
+            return {}
+        requested = set(sessions)
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    WITH requested AS (
+                        SELECT input.session_id_hash, input.input_ordinal
+                          FROM unnest(%s::text[]) WITH ORDINALITY
+                            AS input(session_id_hash, input_ordinal)
+                    ),
+                    operation_rows AS (
+                        SELECT x.session_id_hash,
+                               o.state,
+                               o.promoted_at,
+                               x.output_json->>'extractor_version' AS extractor_version,
+                               x.output_json->>'prompt_version' AS prompt_version
+                          FROM pi_window_operations o
+                          JOIN pi_extraction_outputs x
+                            ON x.project = o.project
+                           AND x.window_id = o.window_id
+                           AND x.operation_id = o.operation_id
+                          JOIN requested r
+                            ON r.session_id_hash = x.session_id_hash
+                         WHERE o.project = %s
+                    ),
+                    operation_rollup AS (
+                        SELECT session_id_hash,
+                               COUNT(*) FILTER (WHERE state = 'committed')
+                                   AS committed_operation_count,
+                               COUNT(*) FILTER (
+                                   WHERE state = 'committed' AND promoted_at IS NULL
+                               ) AS committed_unpromoted_operation_count,
+                               COUNT(*) FILTER (WHERE state = 'superseded')
+                                   AS superseded_operation_count
+                          FROM operation_rows
+                         GROUP BY session_id_hash
+                    ),
+                    version_pairs AS (
+                        SELECT session_id_hash,
+                               jsonb_agg(
+                                   jsonb_build_object(
+                                       'extractor_version', committed_pairs.extractor_version,
+                                       'prompt_version', committed_pairs.prompt_version
+                                   )
+                                   ORDER BY committed_pairs.extractor_version,
+                                            committed_pairs.prompt_version
+                               ) AS pairs
+                          FROM (
+                              SELECT DISTINCT session_id_hash,
+                                     extractor_version,
+                                     prompt_version
+                                FROM operation_rows
+                               WHERE state = 'committed'
+                          ) committed_pairs
+                         GROUP BY session_id_hash
+                    )
+                    SELECT r.session_id_hash,
+                           (l.session_id_hash IS NOT NULL) AS lease_present,
+                           l.owner,
+                           l.lease_epoch,
+                           l.lease_until,
+                           COALESCE((l.lease_until > clock_timestamp()), FALSE) AS lease_live,
+                           l.committed_cursor,
+                           l.prefix_digest,
+                           COALESCE(ro.committed_operation_count, 0)
+                               AS committed_operation_count,
+                           COALESCE(ro.committed_unpromoted_operation_count, 0)
+                               AS committed_unpromoted_operation_count,
+                           COALESCE(ro.superseded_operation_count, 0)
+                               AS superseded_operation_count,
+                           COALESCE(vp.pairs, '[]'::jsonb) AS committed_version_pairs
+                      FROM requested r
+                      LEFT JOIN pi_session_leases l
+                        ON l.project = %s
+                       AND l.session_id_hash = r.session_id_hash
+                      LEFT JOIN operation_rollup ro
+                        ON ro.session_id_hash = r.session_id_hash
+                      LEFT JOIN version_pairs vp
+                        ON vp.session_id_hash = r.session_id_hash
+                     ORDER BY r.input_ordinal
+                    """,
+                    (list(sessions), project, project),
+                )
+                rows = cur.fetchall()
+
+        if len(rows) != len(sessions):
+            raise RuntimeError("PI checkpoint snapshot row cardinality changed")
+        seen: set[str] = set()
+        snapshots: dict[tuple[str, str], PiSessionCheckpointSnapshot] = {}
+        for row in rows:
+            session = str(_row_value(row, "session_id_hash", 0) or "")
+            if session not in requested or session in seen:
+                raise RuntimeError("PI checkpoint snapshot row cardinality changed")
+            seen.add(session)
+            lease_present = bool(_row_value(row, "lease_present", 1, False))
+            lease = None
+            if lease_present:
+                lease = _pi_lease_from_row(
+                    {
+                        "project": project,
+                        "session_id_hash": session,
+                        "owner": _row_value(row, "owner", 2),
+                        "lease_epoch": _row_value(row, "lease_epoch", 3),
+                        "lease_until": _row_value(row, "lease_until", 4),
+                        "committed_cursor": _row_value(row, "committed_cursor", 6),
+                        "prefix_digest": _row_value(row, "prefix_digest", 7),
+                    }
+                )
+            raw_pairs = _json_value(_row_value(row, "committed_version_pairs", 11, ()))
+            if raw_pairs in (None, ""):
+                raw_pairs = ()
+            if not isinstance(raw_pairs, (list, tuple)):
+                raise RuntimeError("PI checkpoint version pairs are malformed")
+            version_pairs = tuple(
+                dict.fromkeys(_pi_version_pair_from_value(item) for item in raw_pairs)
+            )
+            snapshot = PiSessionCheckpointSnapshot(
+                project=project,
+                session_id_hash=session,
+                lease_present=lease_present,
+                lease=lease,
+                lease_live=bool(_row_value(row, "lease_live", 5, False)),
+                committed_operation_count=_row_value(
+                    row, "committed_operation_count", 8, 0
+                ),
+                committed_unpromoted_operation_count=_row_value(
+                    row, "committed_unpromoted_operation_count", 9, 0
+                ),
+                superseded_operation_count=_row_value(
+                    row, "superseded_operation_count", 10, 0
+                ),
+                committed_version_pairs=version_pairs,
+            )
+            ensure_public_safe(asdict(snapshot), "pi_session_checkpoint_snapshot")
+            snapshots[(project, session)] = snapshot
+        if seen != requested:
+            raise RuntimeError("PI checkpoint snapshot row cardinality changed")
+        return snapshots
 
     def save_durable_pi_extraction(
         self,
