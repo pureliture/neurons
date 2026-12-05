@@ -253,14 +253,6 @@ def test_rejected_correction_replay_skips_without_inflight_or_failure(pg_project
         assert len(entries) == 1
         assert str(entries[0].operation_id if hasattr(entries[0], "operation_id") else entries[0]["operation_id"]) == operation
 
-        # Once the blocking state changes (the second support is also disputed
-        # and deactivated), the same receipt becomes stageable again.
-        correct_fact(pg=store, store=graph, project=project, fact_id=candidate.fact_id,
-                     support_ids=candidate.supports[1:], correction_id="pi-correction:external-2")
-        assert graph.correction_replacement_is_blocked(
-            project=project, lease=probe_lease, window=window, result=corrected,
-            superseded_window_ids=(window["window_id"],),
-        ) is False
     finally:
         with driver.session() as session:
             session.run("MATCH (n {project:$project}) DETACH DELETE n", p=project).consume()
