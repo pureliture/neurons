@@ -317,7 +317,8 @@ class PiNeo4jGraphMemoryAdapter:
     def _verified_events(
         self, project: str, candidates: Any, *, version_key: str, generation: int,
     ) -> tuple[OntologyEpisode, ...]:
-        episodes: list[OntologyEpisode] = []
+        entries: list[tuple[Any, tuple[tuple[str, str, str], ...]]] = []
+        grouped: dict[str, set[tuple[str, str, str]]] = {}
         for candidate in candidates:
             triples = tuple(tuple(item) for item in getattr(candidate, "support_triples", ()))
             if any(len(item) != 3 for item in triples):
@@ -326,19 +327,34 @@ class PiNeo4jGraphMemoryAdapter:
                 candidate.role not in ("prompt", "response") or not triples
             ):
                 raise PiVerificationError("pi timeline fact provenance unavailable")
+            entries.append((candidate, triples))
             if triples:
-                verified = set(self._pg.verify_fenced_pi_supports(
-                    project, triples, version_key=version_key, generation=generation,
-                    session_id_hash=candidate.session_id_hash,
-                ) or ())
+                grouped.setdefault(candidate.session_id_hash, set()).update(triples)
+
+        verified_by_session: dict[str, set[str]] = {}
+        for session_id_hash, session_triples in grouped.items():
+            triples = tuple(sorted(session_triples))
+            expected = {support_id for _, _, support_id in triples}
+            verified = set(self._pg.verify_fenced_pi_supports(
+                project, triples, version_key=version_key, generation=generation,
+                session_id_hash=session_id_hash,
+            ) or ())
+            if verified - expected:
+                raise PiVerificationError("pi timeline support verification failed")
+            verified_by_session[session_id_hash] = verified
+
+        disputed: set[str] | None = None
+        episodes: list[OntologyEpisode] = []
+        for candidate, triples in entries:
+            if triples:
                 expected = {support_id for _, _, support_id in triples}
+                verified = verified_by_session.get(candidate.session_id_hash, set()) & expected
                 missing = expected - verified
-                if verified - expected:
-                    raise PiVerificationError("pi timeline support verification failed")
                 if missing:
-                    disputed = self._pending_disputed_support_ids(
-                        project, version_key=version_key, generation=generation,
-                    )
+                    if disputed is None:
+                        disputed = self._pending_disputed_support_ids(
+                            project, version_key=version_key, generation=generation,
+                        )
                     if missing - disputed:
                         raise PiVerificationError("pi timeline support verification failed")
                     candidate = self._drop_disputed_event_facts(candidate, verified, disputed)
@@ -474,7 +490,7 @@ class PiNeo4jGraphMemoryAdapter:
                         if requested and _EVENT_ENTITY_TYPE not in requested:
                             continue
                         event_id = logical_id.removeprefix("pi_event:")
-                        events = self._store.query_event_candidates(project, event_id, **scope)
+                        events = self._store.query_event_candidates(project, event_id, exact=True, **scope)
                         self._validate_candidates(project, version, generation, events, "event_id")
                         for episode in self._verified_events(
                             project, events, version_key=version, generation=generation,

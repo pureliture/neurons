@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import psycopg
@@ -236,6 +237,47 @@ def test_recall_still_fails_closed_when_missing_support_is_not_disputed() -> Non
     assert result.status == "error"
     assert result.episodes == ()
     assert result.details == ("pi_unavailable",)
+
+
+def test_get_episode_by_id_requests_exact_event_match() -> None:
+    calls = []
+
+    class Store(_RecallStore):
+        def query_event_candidates(self, project, query, **kwargs):
+            calls.append((query, kwargs))
+            return []
+
+    adapter = PiNeo4jGraphMemoryAdapter(
+        Store([]),
+        _RecallPg(accepted=set(), disputed=()),
+    )
+
+    assert adapter.get_episodes_by_ids(["pi_event:" + _hash("event")], brain_id=_PROJECT) == ()
+    assert calls
+    assert calls[0][1]["exact"] is True
+
+
+def test_event_verification_batches_support_checks_per_session() -> None:
+    support_a, support_b = _hash("support-a"), _hash("support-b")
+    first = _recall_event(support_a, support_b)
+    second = replace(first, event_id=_hash("event-two"), ordinal=2)
+    calls = []
+
+    class Pg(_RecallPg):
+        def verify_fenced_pi_supports(self, project, triples, **kwargs):
+            calls.append(tuple(triples))
+            return {item[2] for item in triples}
+
+    adapter = PiNeo4jGraphMemoryAdapter(_RecallStore([]), Pg(accepted=set(), disputed=()))
+    episodes = adapter._verified_events(
+        _PROJECT,
+        [first, second],
+        version_key=_VERSION,
+        generation=7,
+    )
+
+    assert len(episodes) == 2
+    assert len(calls) == 1
 
 
 class _Rows:

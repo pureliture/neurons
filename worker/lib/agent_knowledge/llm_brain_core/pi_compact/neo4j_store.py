@@ -750,13 +750,14 @@ WITH e, s
 WHERE e.status='PROMOTED'
   AND ($session_filter = '' OR e.session_id_hash = $session_filter)
   AND ($roles = [] OR e.role IN $roles)
-  AND ($q = ''
+  AND (($exact AND e.event_id = $q)
+       OR (NOT $exact AND ($q = ''
        OR e.event_id = $q
        OR toLower(coalesce(e.search_text,'')) CONTAINS $q
        OR toLower(coalesce(e.summary,'')) CONTAINS $q
        OR toLower(coalesce(e.command_summary,'')) CONTAINS $q
        OR toLower(coalesce(e.tool_name,'')) CONTAINS $q
-       OR toLower(coalesce(e.work_kind,'')) CONTAINS $q)
+       OR toLower(coalesce(e.work_kind,'')) CONTAINS $q)))
 RETURN e AS event, s AS session
 ORDER BY coalesce(e.observed_at,'') DESC, e.ordinal ASC
 LIMIT $limit
@@ -2244,12 +2245,14 @@ class PiNeo4jStore:
         session_id_hash: str = "",
         version_key: str = "",
         generation: int = 0,
+        exact: bool = False,
     ) -> tuple[PiEventCandidate, ...]:
         bounded = max(1, min(int(limit), 100))
         payload = {
             "project": require_non_empty(str(project or ""), "project"),
             **_version_scope(version_key, generation),
             "q": str(query or "").strip().lower(),
+            "exact": bool(exact),
             "roles": [role for role in roles if role in ("prompt", "work", "response")],
             "limit": bounded,
             "session_filter": str(session_id_hash or ""),
