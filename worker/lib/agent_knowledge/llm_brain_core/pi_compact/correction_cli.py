@@ -599,6 +599,7 @@ def run_pi_window_pipeline(
         "windows_extracted": 0,
         "windows_reused": 0,
         "windows_resumed": 0,
+        "windows_blocked": 0,
         "windows_promoted": 0,
         "model_calls": 0,
         "cursor_advances": 0,
@@ -686,11 +687,23 @@ def run_pi_window_pipeline(
                 version_key=version_key, generation=generation,
                 expected_payload_hash=store.receipt_payload_hash(receipt_lease, _field(entry, "window"), _field(entry, "result")),
             )
+            superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
             if graph_status is None:
+                blocker_probe = getattr(store, "correction_replacement_is_blocked", None)
+                if callable(blocker_probe) and blocker_probe(
+                    project=project, lease=receipt_lease,
+                    window=_field(entry, "window"), result=_field(entry, "result"),
+                    superseded_window_ids=superseded,
+                ):
+                    # Certainly rejected correction replacement: skip it this
+                    # pass instead of opening a per-session inflight stage
+                    # action that would block every other window.  The receipt
+                    # is re-probed on each run and nothing is deleted.
+                    counts["windows_blocked"] += 1
+                    continue
                 graph_action("stage", window_id, operation_id, lambda ticket: store.stage_operation(
                     receipt_lease, _field(entry, "window"), _field(entry, "result"), pg=pg, ticket=ticket,
                 ))
-            superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
             graph_action("promote", window_id, operation_id, lambda ticket: store.promote_operation(
                 project, window_id, operation_id, int(_field(entry, "lease_epoch")),
                 superseded,

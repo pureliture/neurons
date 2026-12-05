@@ -1969,11 +1969,97 @@ class PiNeo4jStore:
         with self._session() as session:
             session.execute_write(self._deactivate_tx, payload, pg)
 
+    @staticmethod
+    def _correction_blocked_tx(tx: Any, payload: dict[str, Any], coverage: frozenset[str]) -> bool:
+        """True only when the stage ownership guard would certainly reject this
+        correction replacement given the current graph state and the receipt's
+        own supersession coverage.
+
+        The verdict is conservative: any doubt returns False so the authoritative
+        write-path guard decides.  A True verdict is re-evaluated on every replay
+        pass, so a later dispute or supersession that changes the graph state
+        makes the same receipt stageable again; nothing is discarded.
+        """
+        if payload.get("operation_kind") != "correction" or not payload.get("correction_id"):
+            return False
+        correction = payload["correction_id"]
+        for fact_id in sorted(row["fact_id"] for row in payload.get("facts", ())):
+            owners = list(tx.run(_FACT_IDENTITY_OWNER, {**payload, "fact_id": fact_id}))
+            if (len(owners) != 1
+                    or _field(owners[0], "owning_operation") == payload["operation_id"]):
+                continue
+            old_operation = _field(owners[0], "owning_operation")
+            old_ids = [row["support_id"] for row in tx.run(
+                _FACT_EXISTING_SUPPORT_IDS, {**payload, "fact_id": fact_id})]
+            try:
+                old_supports = PiNeo4jStore._validated_supports(tx, payload, old_ids)
+            except PiStoreError:
+                return False
+            owning = [item for item in old_supports if _field(item, "operation_id") == old_operation]
+            historic = [item for item in old_supports if _field(item, "operation_id") != old_operation]
+            historic_clean = all(
+                _field(item, "active") is False
+                and (_field(item, "disputed") is True or _field(item, "superseded") is True)
+                for item in historic
+            )
+            all_owning_deactivated = bool(owning) and all(
+                _field(item, "active") is False and _field(item, "disputed") is True
+                and _field(item, "deactivated_by") == correction
+                for item in owning
+            )
+            replacement_possible = historic_clean and all_owning_deactivated
+            live = [
+                item for item in old_supports
+                if _field(item, "active") is True and _field(item, "disputed") is False
+            ]
+            states_clean = all(
+                (_field(item, "active") is True and _field(item, "disputed") is False)
+                or (_field(item, "active") is False
+                    and (_field(item, "disputed") is True or _field(item, "superseded") is True))
+                for item in old_supports
+            )
+            live_covered = all(
+                str(_field(item, "window_id") or "") in coverage for item in live
+            )
+            carryover_possible = (
+                _correction_carryover_permitted(owning, correction)
+                and states_clean and bool(live) and live_covered
+            )
+            if not replacement_possible and not carryover_possible:
+                return True
+        return False
+
+    def correction_replacement_is_blocked(
+        self, *, project: str, lease: Mapping[str, Any], window: Any, result: Any,
+        superseded_window_ids: Sequence[str] = (),
+    ) -> bool:
+        """Read-only certain-rejection probe for replayed correction receipts.
+
+        Never writes to either store; the authoritative guard inside the stage
+        transaction stays the only writer-side decision, so a state change
+        between this probe and the write attempt cannot weaken safety.
+        """
+        payload = self._prepare(lease, window, result)
+        if require_non_empty(str(project or ""), "project") != payload["project"]:
+            raise PiOperationStateError("pi correction probe project mismatch")
+        coverage = frozenset(
+            require_sha256(str(item), "superseded_window_id")
+            for item in (superseded_window_ids or ()) if str(item)
+        )
+        with self._session() as session:
+            return bool(session.execute_read(self._correction_blocked_tx, payload, coverage))
+
     def resume_unpromoted(
         self, *, pg: PiPgAuthority, project: str, session_id_hash: str,
         version_key: str, generation: int, lease: Mapping[str, Any],
     ) -> int:
-        """Replay committed receipts from durable output; never call a model."""
+        """Replay committed receipts from durable output; never call a model.
+
+        Correction receipts whose replacement the ownership guard would
+        certainly reject are skipped for this pass instead of opening a
+        per-session inflight stage action; they stay committed, are re-probed
+        on every pass, and the skip is not counted as resumed.
+        """
         project = require_non_empty(str(project or ""), "project")
         session_id_hash = require_sha256(session_id_hash, "session_id_hash")
         _version_scope(version_key, generation)
@@ -1996,6 +2082,19 @@ class PiNeo4jStore:
                 expected_payload_hash=self.receipt_payload_hash(receipt_lease, window, result),
             )
             if status is None:
+                superseded_probe = tuple(_field(entry, "superseded_window_ids", ()) or ())
+                if self.correction_replacement_is_blocked(
+                    project=project, lease=receipt_lease, window=window, result=result,
+                    superseded_window_ids=superseded_probe,
+                ):
+                    # A certainly rejected correction replacement must not block
+                    # the rest of the replay pass: beginning its stage action
+                    # would leave a per-session inflight row that rejects every
+                    # other graph action.  The receipt stays committed and is
+                    # re-probed on every pass, so a later dispute or supersession
+                    # that fixes the owning-support state unblocks it without
+                    # any deletion.
+                    continue
                 action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
                 ticket = pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase="stage", action_id=action_id)
                 self.stage_operation(receipt_lease, window, result, pg=pg, ticket=ticket)
