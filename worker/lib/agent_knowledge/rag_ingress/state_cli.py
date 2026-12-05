@@ -25,6 +25,7 @@ from .backfill_apply import apply_backfill_to_state_db, read_queue_payloads
 from .delivery_drain import drain_pending_deliveries
 from .ingress_journal import IngressJournal
 from .replay_delivery import replay_deliver_dispositions
+from .retry_quarantine import retry_quarantined_deliveries
 from .state_db import RAGIngressStateDB
 
 DEFAULT_TRANSCRIPT_TARGET_PROFILE = "index-transcript-memory"
@@ -100,7 +101,49 @@ def _build_parser() -> argparse.ArgumentParser:
     reconcile.add_argument("--dataset-id")
     reconcile.add_argument("--max-runtime-seconds", type=float, default=300.0)
 
+    retry = subparsers.add_parser("retry-quarantine")
+    retry.add_argument("--state-db", required=True)
+    retry.add_argument("--reason", required=True)
+    retry.add_argument("--operator", required=True)
+    retry.add_argument("--document-kind", default="")
+    retry.add_argument("--target-profile", default="")
+    retry.add_argument("--job-id", action="append", default=[])
+    retry.add_argument("--limit", type=int, default=50)
+    retry.add_argument("--redact-paths", action="store_true")
+    retry.add_argument("--dry-run", action="store_true")
+    retry.add_argument("--approval")
+    retry.add_argument("--candidate-set-digest", default="")
+    retry.add_argument("--max-runtime-seconds", type=float, default=300.0)
+
     return parser
+
+
+
+def _run_retry_quarantine(args: argparse.Namespace) -> int:
+    if not _require_redaction("retry-quarantine", bool(args.redact_paths)):
+        return 2
+    if not args.dry_run and not args.approval:
+        print("retry-quarantine live execution requires --approval", file=sys.stderr)
+        return 2
+    try:
+        state_db = RAGIngressStateDB(args.state_db)
+        result = retry_quarantined_deliveries(
+            state_db,
+            reason=args.reason,
+            operator=args.operator,
+            document_kind=args.document_kind,
+            target_profile=args.target_profile,
+            job_ids=tuple(args.job_id),
+            limit=args.limit,
+            dry_run=bool(args.dry_run),
+            expected_candidate_set_digest=args.candidate_set_digest,
+            max_runtime_seconds=args.max_runtime_seconds,
+        )
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0 if not result.get("error_count") else 1
 
 
 def _print_live_blocked(command: str) -> int:
@@ -340,6 +383,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_drain_deliveries(args)
     if args.command == "reconcile-deliveries":
         return _run_reconcile_deliveries(args)
+    if args.command == "retry-quarantine":
+        return _run_retry_quarantine(args)
     parser.error("unknown command")
 
 

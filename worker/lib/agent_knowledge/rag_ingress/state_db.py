@@ -1018,6 +1018,78 @@ class RAGIngressStateDB:
             raise StateDBError("source_correction_original_drift")
         return corrected
 
+    def retry_quarantined_delivery_job(
+        self, job_id: str, *, expected_updated_at: str, reason: str,
+        operator: str, now: datetime | None = None,
+    ) -> str:
+        """One audited retry of a terminally quarantined delivery job.
+
+        Human-approved re-arm after the quarantine cause is remediated out of
+        band. Resets the job to ``pending`` with a zeroed attempt count so the
+        next drain/executor pass re-runs delivery from the retained payload.
+        The audit record preserves the prior error class and the retry reason;
+        the CAS preimage (``expected_updated_at``) rejects racing mutations.
+        """
+        stamp_dt = now or _utc_now()
+        stamp = _iso(stamp_dt)
+        if not str(reason or "").strip():
+            raise ValueError("retry reason is required")
+        if not str(operator or "").strip():
+            raise ValueError("retry operator is required")
+        with self.connect() as connection:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM delivery_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(job_id)
+            job = _row_to_dict(row)
+            if job["status"] != "quarantined":
+                raise StateDBError("retry_quarantine_requires_quarantined_status")
+            if job["updated_at"] != expected_updated_at or _lease_is_live(job, stamp_dt):
+                raise StaleOwnerRejected("retry_quarantine_preimage_or_lease")
+            retained = connection.execute(
+                "SELECT 1 FROM delivery_payloads WHERE idempotency_key = ?",
+                (job["idempotency_key"],),
+            ).fetchone()
+            if retained is None:
+                raise StateDBError("retry_quarantine_payload_missing")
+            prior_attempts = connection.execute(
+                "SELECT COUNT(*) FROM domain_records WHERE resource_id_hash = ? AND domain_kind = 'delivery_retry'",
+                (job_id,),
+            ).fetchone()[0]
+            version = int(prior_attempts) + 1
+            audit_id = f"retry-quarantine:{job_id}:{version}"
+            projection = {
+                "schema_version": "delivery_retry_quarantine.v1",
+                "job_id": job_id,
+                "idempotency_key": job["idempotency_key"],
+                "document_kind": job["document_kind"],
+                "target_profile": job["target_profile"],
+                "historical_error": job["last_error_class"],
+                "historical_attempt_count": job["attempt_count"],
+                "reason": str(reason).strip(),
+                "operator": str(operator).strip(),
+            }
+            connection.execute(
+                """INSERT INTO domain_records (domain_record_id, command_id, resource_id_hash,
+                   domain_kind, lifecycle_status, version, payload_hash, projection_json, created_at, updated_at)
+                   VALUES (?, ?, ?, 'delivery_retry', 'preserved', ?, ?, ?, ?, ?)""",
+                (audit_id, job["command_id"], job_id, version, job["payload_hash"], _json_dumps(projection), stamp, stamp),
+            )
+            connection.execute(
+                """INSERT INTO command_results (result_id, command_id, decision, domain_versions_written, created_at)
+                   VALUES (?, ?, 'delivery_retry_recorded', ?, ?)""",
+                (audit_id, job["command_id"], _json_dumps({audit_id: version}), stamp),
+            )
+            connection.execute(
+                """UPDATE delivery_jobs
+                   SET status = 'pending', attempt_count = 0, next_retry_at = '',
+                       lease_owner = '', lease_until = '', updated_at = ?
+                   WHERE job_id = ? AND updated_at = ? AND status = 'quarantined'""",
+                (stamp, job_id, expected_updated_at),
+            )
+            return audit_id
+
     def correct_procedural_source_hash(
         self, job_id: str, *, expected_updated_at: str,
         expected_payload_identity: str, lease_owner: str, now: datetime | None = None,
