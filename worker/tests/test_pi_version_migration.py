@@ -828,3 +828,29 @@ def test_migration_end_to_end_with_superseded_window(migration_project, isolated
     finally:
         with driver.session() as session:
             session.run("MATCH (n {project:$p}) DETACH DELETE n", p=project).consume()
+
+
+def test_migration_with_cross_session_superseded_event_fact(migration_project, isolated_graph):
+    """A fact attached to a timeline event can be superseded later by another
+    session's newer fact: _SET_PRIOR_HISTORY flips only the fact's currentness
+    to history and never rewrites the event's cached projection. That state is
+    honest provenance, not corruption, so migration must complete."""
+
+    dsn, project = migration_project
+    driver, _ = isolated_graph
+    store, result, _ = _seed_legacy(dsn, driver, project)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        # exactly what cross-session supersession leaves behind: the support
+        # evidence stays active/undisputed, only currentness becomes history
+        with driver.session() as session:
+            session.run("MATCH (f:PiFact {project:$p}) SET f.currentness='history'", p=project).consume()
+
+        report = migrate_pi_project(store, graph, project)
+        assert report["status"] == "migrated"
+
+        recalled = _recall(store, graph, project)
+        assert recalled.status == "available"
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$p}) DETACH DELETE n", p=project).consume()

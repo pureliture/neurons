@@ -991,12 +991,17 @@ class PiNeo4jStore:
             for support_id, support in support_nodes.items():
                 support_props = support["props"]
                 target = support_targets.get(support_id)
+                # Event fact attachments are historical provenance written when
+                # the fact was current. A later cross-session supersession only
+                # flips the fact's currentness to history; the support evidence
+                # chain stays active and honest, so it must still explain the
+                # cached projection. Filtering by currentness here would treat
+                # a normal state transition as corruption and block migration.
                 if (target is None or target["label"] != "PiFact" or support_props.get("active") is not True
                         or support_props.get("disputed") is not False
                         or support_props.get("session_id_hash") != props.get("session_id_hash")
                         or support_props.get("source_ordinal") != props.get("ordinal")
-                        or target["props"].get("status") != "PROMOTED"
-                        or target["props"].get("currentness") not in ("current", "conflict")):
+                        or target["props"].get("status") != "PROMOTED"):
                     continue
                 owner = graph_ops.get(str(target["props"].get("operation_id") or ""))
                 if owner is None or owner["props"].get("session_id_hash") != props.get("session_id_hash"):

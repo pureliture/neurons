@@ -567,9 +567,20 @@ def _verify_runtime_reads(conn: Any, graph: Any, project: str, version: str) -> 
         raise PiMigrationError("pi versioned recall is unavailable after migration")
     fact_episodes = [episode for episode in result.episodes if episode.entity_type == "PiFact"]
     event_episodes = [episode for episode in result.episodes if episode.entity_type == "PiTimelineEvent"]
-    if undisputed_facts and not fact_episodes:
-        raise PiMigrationError("pi versioned recall returns no facts")
     with graph._session() as session:
+        if undisputed_facts and not fact_episodes:
+            # Recall correctly returns nothing when every migrated fact is
+            # history (all superseded); that is not a broken read path. Only
+            # fail when the graph still holds current facts recall should
+            # have served.
+            current_facts = session.run(
+                """MATCH (f:PiFact {project:$project})
+                   WHERE f.status='PROMOTED' AND f.currentness IN ['current','conflict']
+                   RETURN count(f) AS n""",
+                project=project,
+            ).single()
+            if current_facts is not None and int(current_facts.get("n") or 0):
+                raise PiMigrationError("pi versioned recall returns no facts")
         event_count = session.run(
             "MATCH (e:PiEvent {project:$project}) WHERE e.status='PROMOTED' RETURN count(e) AS n",
             project=project,
