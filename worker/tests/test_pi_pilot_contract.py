@@ -174,6 +174,72 @@ def test_pi_rpc_error_uses_allowlisted_reason():
     assert correction_cli._safe_reason(exc) == SafeReasonCode.PI_RPC_TIMEOUT.value
 
 
+def test_failed_model_attempt_is_counted_without_advancing_cursor():
+    pg, store, _ = pilot_runner._runtime()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="r1")
+
+    class FailedClient:
+        def prompt(self, message):
+            raise correction_cli.PiRpcError("pi rpc prompt timed out")
+
+    report = pilot_runner._run(snapshot, pg, store, FailedClient())
+    assert report["status"] == "failed"
+    assert report["reason_code"] == SafeReasonCode.PI_RPC_TIMEOUT.value
+    assert report["counts"]["model_calls"] == 1
+    assert report["counts"]["cursor_advances"] == 0
+    assert not pg.outputs
+    assert not pg.operations
+
+
+def test_pre_prompt_failure_does_not_count_as_model_call(monkeypatch):
+    pg, store, client = pilot_runner._runtime()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="r1")
+
+    def fail_before_prompt(*args, **kwargs):
+        raise correction_cli.PiRpcError("extraction window has no target records or spans")
+
+    monkeypatch.setattr(correction_cli, "extract_window", fail_before_prompt)
+    report = pilot_runner._run(snapshot, pg, store, client)
+    assert report["status"] == "failed"
+    assert report["counts"]["model_calls"] == 0
+    assert not client.calls
+
+
+def test_public_safety_report_contains_only_allowlisted_rule():
+    pg, store, _ = pilot_runner._runtime()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="r1")
+
+    class FailedClient:
+        def prompt(self, message):
+            raise correction_cli.PiRpcError(
+                "pi rpc output failed public safety gate",
+                reason_code=SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value,
+                safe_rule="private_path",
+                safe_field="facts[].fact_text",
+            )
+
+    report = pilot_runner._run(snapshot, pg, store, FailedClient())
+    assert report["reason_code"] == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value
+    assert report["public_safe_rule"] == "private_path"
+    assert report["public_safe_field"] == "facts[].fact_text"
+    assert report["counts"]["model_calls"] == 1
+    assert report["counts"]["cursor_advances"] == 0
+
+
+def test_v2_same_session_replay_preserves_cursor_and_does_not_duplicate():
+    pg, store, client = pilot_runner._runtime()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="r1")
+    first = pilot_runner._run(snapshot, pg, store, client)
+    first_ops = dict(pg.operations)
+    first_supports = dict(pg.supports)
+    second = pilot_runner._run(snapshot, pg, store, client)
+    assert first["status"] == second["status"] == "ok"
+    assert first["counts"]["model_calls"] == 1
+    assert second["counts"]["model_calls"] == 0
+    assert pg.operations == first_ops
+    assert pg.supports == first_supports
+
+
 def test_backfill_defaults_defer_to_canonical_constants() -> None:
     params = inspect.signature(couchdb_projection_cli.run_pi_backfill).parameters
     assert params["budget_bytes"].default is None

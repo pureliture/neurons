@@ -6,11 +6,14 @@ import hashlib
 import io
 import inspect
 import json
+import queue
+from dataclasses import asdict
 from unittest.mock import patch
 from types import SimpleNamespace
 
 import pytest
 from agent_knowledge.public_safe_util import OPAQUE_ID_RE, SafeReasonCode
+from agent_knowledge.postgres_store.pi_checkpoint_store import _pi_safe_output
 
 from agent_knowledge.llm_brain_core.pi_compact.contract import (
     candidate_tokens,
@@ -312,6 +315,24 @@ def test_extract_window_rejects_context_or_other_window_evidence() -> None:
     with pytest.raises(PiRpcError, match="outside the window"):
         _run(_payload(quote="Outside", ordinal=99))
 
+
+def test_invalid_output_diagnostics_do_not_retain_model_text() -> None:
+    class Client:
+        last_finish_reason = "length"
+
+        def prompt(self, message: str) -> str:
+            return "private synthetic output"
+
+    with pytest.raises(PiRpcError) as caught:
+        extract_window(_window(_record(4, "alpha beta")), client=Client(),
+                       extractor_version="v1", prompt_version="v1", operation_kind="initial")
+    diagnostics = caught.value.output_diagnostics
+    assert diagnostics["output_bytes"] == len(b"private synthetic output")
+    assert diagnostics["output_sha256"] == hashlib.sha256(b"private synthetic output").hexdigest()
+    assert diagnostics["finish_reason"] == "length"
+    assert diagnostics["elapsed_ms"] >= 0
+    assert "private synthetic output" not in repr(diagnostics)
+
 def test_extract_window_falls_back_on_ambiguous_quote() -> None:
     window = _window(_record(4, "alpha alpha beta"))
     result, _ = _run(window=window)
@@ -344,7 +365,65 @@ def test_extract_window_fails_public_safe_gate_without_leaking_text() -> None:
     with pytest.raises(PiRpcError) as exc:
         _run(_payload(summary="token API_KEY: s3cr3t"))
     assert str(exc.value) == "pi rpc output failed public safety gate"
+    assert exc.value.reason_code == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value
+    assert exc.value.safe_rule == "secret_assignment"
+    assert exc.value.safe_field == "entities[].summary"
     assert "s3cr3t" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("unsafe", "rule"),
+    [
+        ("raw transcript", "raw_transcript_phrase"),
+        ("Bearer example", "bearer_prefix"),
+        (r"C:\\example", "windows_drive_path"),
+        (r"\\\\server\\example", "unc_path"),
+        ("/Users/example", "private_path"),
+        ("API_KEY=example", "secret_assignment"),
+    ],
+)
+def test_public_safe_rejection_reports_only_allowlisted_rule(unsafe: str, rule: str) -> None:
+    with pytest.raises(PiRpcError) as exc:
+        _run(_payload(summary=unsafe))
+    assert exc.value.safe_rule == rule
+    assert unsafe not in str(exc.value)
+
+
+def test_prompt_describes_public_safe_output_and_keeps_exact_quote_verbatim() -> None:
+    source = "The raw transcript is unavailable"
+    window = _window(_record(4, source))
+    payload = _payload(quote=source, summary="Source conversation is unavailable")
+    result, client = _run(payload, window)
+    prompt = client.messages[0]
+    assert "Except for exact_quote, all output strings are public" in prompt
+    assert "Keep exact_quote verbatim" in prompt
+    assert result.entities[0].evidence[0].quote_sha256 == "sha256:" + hashlib.sha256(
+        source.encode()
+    ).hexdigest()
+    assert len(client.messages) == 1
+
+
+def test_unsafe_generated_fact_still_fails_closed() -> None:
+    payload = _payload()
+    payload["facts"][0]["fact_text"] = "The raw transcript is unavailable"
+    with pytest.raises(PiRpcError, match="pi rpc output failed public safety gate") as exc:
+        _run(payload)
+    assert exc.value.safe_field == "facts[].fact_text"
+
+
+def test_exact_quote_is_only_used_to_derive_durable_evidence() -> None:
+    quote = "SYNTHETIC_EVIDENCE_ONLY_8675309 raw transcript"
+    window = _window(_record(4, quote))
+    result, _ = _run(_payload(quote=quote), window)
+    serialized_result = json.dumps(asdict(result))
+    durable = json.dumps(_pi_safe_output(window, result))
+    for serialized in (serialized_result, durable):
+        assert quote not in serialized
+        assert "SYNTHETIC_EVIDENCE_ONLY_8675309" not in serialized
+        assert "exact_quote" not in serialized
+    assert result.facts[0].evidence[0].quote_sha256 == (
+        "sha256:" + hashlib.sha256(quote.encode()).hexdigest()
+    )
 
 
 def test_operation_id_is_stable_and_has_no_retry_counter() -> None:
@@ -386,6 +465,17 @@ def test_rpc_client_sends_one_correlated_prompt_with_no_tools() -> None:
     }
 
 
+@pytest.mark.parametrize("reason, expected", [("length", "length"), ("private output", None)])
+def test_rpc_client_only_retains_known_finish_reasons(reason: str, expected: str | None) -> None:
+    records = _records()
+    records[2]["message"]["stopReason"] = reason
+    fake = _FakeProc(records)
+    client = PiRpcClient()
+    with patch("agent_knowledge.llm_brain_core.pi_compact.extractor.subprocess.Popen", return_value=fake):
+        client.prompt("synthetic prompt")
+    assert client.last_finish_reason == expected
+
+
 def test_rpc_client_fails_closed_on_failed_response() -> None:
     fake = _FakeProc(_records(success=False))
     with pytest.raises(PiRpcError, match="prompt command failed"):
@@ -401,11 +491,12 @@ def test_rpc_client_fails_closed_on_aborted_settle() -> None:
 
 def test_rpc_client_fails_closed_without_final_message_end() -> None:
     records = [item for item in _records() if item["type"] != "message_end"]
-    with pytest.raises(PiRpcError, match="no final assistant result"):
+    with pytest.raises(PiRpcError, match="no final assistant result") as exc:
         _prompt_with(_FakeProc(records))
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_NO_FINAL_RESPONSE.value
 
 
-def test_rpc_client_extracts_text_from_mixed_message_update_blocks() -> None:
+def test_rpc_client_rejects_message_update_as_final_output() -> None:
     records = _records()
     records[2]["message"]["content"] = [
         {"type": "thinking", "thinking": "ignored-block"},
@@ -423,9 +514,54 @@ def test_rpc_client_extracts_text_from_mixed_message_update_blocks() -> None:
             },
         },
     )
-    text, _ = _prompt_with(_FakeProc(records))
-    assert text == '{"sessions":[]}'
-    assert "ignored-block" not in text
+    with pytest.raises(PiRpcError, match="no final assistant result") as exc:
+        _prompt_with(_FakeProc(records))
+    assert set(exc.value.output_diagnostics) == {"elapsed_ms"}
+
+
+def test_rpc_client_preserves_only_final_metadata_when_settle_aborts() -> None:
+    records = _records(aborted=True)
+    records[2]["message"]["stopReason"] = "length"
+    with pytest.raises(PiRpcError) as exc:
+        _prompt_with(_FakeProc(records))
+    info = exc.value.output_diagnostics
+    assert info["output_bytes"] == len(b'{"sessions":[]}')
+    assert info["output_sha256"] == hashlib.sha256(b'{"sessions":[]}').hexdigest()
+    assert info["finish_reason"] == "length"
+    assert "sessions" not in repr(info)
+
+
+def test_rpc_client_timeout_reports_elapsed_without_partial_text() -> None:
+    class EmptyQueue:
+        def put(self, value: object) -> None:
+            pass
+
+        def get(self, timeout: float) -> object:
+            raise queue.Empty
+
+    with patch("agent_knowledge.llm_brain_core.pi_compact.extractor.queue.SimpleQueue", return_value=EmptyQueue()):
+        with pytest.raises(PiRpcError, match="timed out") as exc:
+            _prompt_with(_FakeProc(_records()))
+    assert set(exc.value.output_diagnostics) == {"elapsed_ms"}
+
+
+def test_rpc_client_measures_utf8_final_and_discards_prior_final() -> None:
+    records = _records()
+    records[2]["message"]["content"] = [{"type": "text", "text": "한글"}]
+    records[2]["message"]["stopReason"] = "stop"
+    client = PiRpcClient()
+    with patch("agent_knowledge.llm_brain_core.pi_compact.extractor.subprocess.Popen", return_value=_FakeProc(records)):
+        assert client.prompt("synthetic") == "한글"
+    assert client.last_output_diagnostics["output_bytes"] == len("한글".encode("utf-8"))
+    assert client.last_output_diagnostics["output_sha256"] == hashlib.sha256("한글".encode("utf-8")).hexdigest()
+    assert client.last_output_diagnostics["finish_reason"] == "stop"
+
+    records.insert(-1, {"type": "message_end", "message": {"role": "assistant", "content": []}})
+    client = PiRpcClient()
+    with patch("agent_knowledge.llm_brain_core.pi_compact.extractor.subprocess.Popen", return_value=_FakeProc(records)):
+        with pytest.raises(PiRpcError, match="no final assistant result") as exc:
+            client.prompt("synthetic")
+    assert set(exc.value.output_diagnostics) == {"elapsed_ms"}
 
 
 def test_rpc_client_ignores_non_text_blocks_in_message_end() -> None:
@@ -502,4 +638,8 @@ def test_pi_rpc_error_reason_codes_are_stage_specific() -> None:
     )
     assert _safe_reason(PiRpcError("pi rpc evidence ordinal is invalid")) == (
         SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value
+    )
+    assert PiRpcError("pi rpc produced a tool call").reason_code == SafeReasonCode.PI_RPC_PROTOCOL.value
+    assert PiRpcError("pi rpc environment name is not allowed").reason_code == (
+        SafeReasonCode.PI_RPC_PRECONDITION_FAILED.value
     )

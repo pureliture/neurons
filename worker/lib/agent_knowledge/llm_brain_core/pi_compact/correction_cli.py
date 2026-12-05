@@ -19,11 +19,12 @@ from types import SimpleNamespace
 from typing import Any
 
 from ...postgres_store.pgvector_store import PgVectorStore
-from ...public_safe_util import SafeReasonCode
+from ...public_safe_util import PI_PUBLIC_SAFE_RULES, SafeReasonCode
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
 from . import contract, slicer
-from .extractor import PiRpcClient, PiRpcError, extract_window
+from .extractor import PiRpcClient, PiRpcError, _PUBLIC_SAFE_FIELD_PATHS, extract_window
+from .report import safe_output_diagnostics
 from .models import (
     ExtractionWindow,
     GraphFactCandidate,
@@ -41,7 +42,7 @@ from .neo4j_store import PiNeo4jStore, support_id_for
 PI_PIPELINE_SCHEMA_VERSION = "neuron_pi_pipeline.v1"
 PI_CORRECTION_SCHEMA_VERSION = "neuron_pi_graph_fact_correction.v1"
 DEFAULT_EXTRACTOR_VERSION = "pi-window.v1"
-DEFAULT_PROMPT_VERSION = "pi-graph.v1"
+DEFAULT_PROMPT_VERSION = "pi-graph.v2"
 DEFAULT_BUDGET_BYTES = 1_048_576
 DEFAULT_TTL_SECONDS = 900
 DEFAULT_OWNER = "neurons-pi-worker"
@@ -209,6 +210,18 @@ _NEO4J_URI_ENV_NAMES = ("LLM_BRAIN_NEO4J_URI", "NEO4J_URI")
 
 class PiPipelineError(RuntimeError):
     """Fail-closed Pi CLI error; messages never contain source or secret data."""
+
+
+class _AttemptCountingClient:
+    """Count actual prompt attempts, including calls that fail or time out."""
+
+    def __init__(self, client: Any, counts: dict[str, int]) -> None:
+        self._client = client
+        self._counts = counts
+
+    def prompt(self, message: str) -> str:
+        self._counts["model_calls"] += 1
+        return self._client.prompt(message)
 
 
 def _safe_reason(exc: BaseException) -> str:
@@ -709,13 +722,12 @@ def run_pi_window_pipeline(
                     lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
                 result = extract_window(
                     window,
-                    client=client,
+                    client=_AttemptCountingClient(client, counts),
                     extractor_version=extractor_version,
                     prompt_version=prompt_version,
                     operation_kind=operation_kind,
                     correction_id=correction_id,
                 )
-                counts["model_calls"] += 1
                 lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
             if _needs_fact_retry(window, result):
                 raise PiPipelineError(
@@ -758,6 +770,18 @@ def run_pi_window_pipeline(
     except Exception as exc:
         report["status"] = "failed"
         report["reason_code"] = _safe_reason(exc)
+        if isinstance(exc, PiRpcError):
+            diagnostics = safe_output_diagnostics(getattr(exc, "output_diagnostics", None))
+            if diagnostics is not None:
+                report["output_diagnostics"] = diagnostics
+        if (
+            isinstance(exc, PiRpcError)
+            and exc.reason_code == SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value
+            and exc.safe_rule in PI_PUBLIC_SAFE_RULES
+        ):
+            report["public_safe_rule"] = exc.safe_rule
+            if exc.safe_field in _PUBLIC_SAFE_FIELD_PATHS.values():
+                report["public_safe_field"] = exc.safe_field
     return report
 
 

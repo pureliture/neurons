@@ -10,6 +10,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ...public_safe_util import PI_PUBLIC_SAFE_RULES
+
 PI_RUN_COUNT_KEYS: tuple[str, ...] = (
     "windows_sliced",
     "windows_extracted",
@@ -22,6 +24,24 @@ PI_RUN_COUNT_KEYS: tuple[str, ...] = (
 
 _HEALTHY_STATUSES = frozenset({"ok", "already_running"})
 _FAILED_STATUSES = frozenset({"gap", "failed"})
+
+
+def safe_output_diagnostics(value: Any) -> dict[str, Any] | None:
+    """Accept only fixed-shape, content-free model output measurements."""
+    if not isinstance(value, dict):
+        return None
+    size, digest, elapsed = (value.get(k) for k in ("output_bytes", "output_sha256", "elapsed_ms"))
+    if type(elapsed) is not int or elapsed < 0:
+        return None
+    result = {"elapsed_ms": elapsed}
+    if size is not None or digest is not None:
+        if not (type(size) is int and size >= 0 and isinstance(digest, str)
+                and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)):
+            return None
+        result.update(output_bytes=size, output_sha256=digest)
+    if value.get("finish_reason") in ("stop", "length", "toolUse", "error", "aborted"):
+        result["finish_reason"] = value["finish_reason"]
+    return result
 
 
 @dataclass(frozen=True)
@@ -59,6 +79,13 @@ class PiRunReport:
     ) -> dict[str, Any]:
         """Render the same public report shape as the projection CLI."""
         total = len(self.sessions)
+        rules = {
+            rule: sum(1 for item in self.sessions if item.get("public_safe_rule") == rule)
+            for rule in sorted(PI_PUBLIC_SAFE_RULES)
+            if any(item.get("public_safe_rule") == rule for item in self.sessions)
+        }
+        diagnostics = [safe for item in self.sessions
+                       if (safe := safe_output_diagnostics(item.get("output_diagnostics"))) is not None]
         return {
             "schema_version": schema_version,
             "projection_schema_version": projection_schema_version,
@@ -112,6 +139,8 @@ class PiRunReport:
                 "source_lane": source_lane,
                 "counts": dict(self.counts),
                 "gaps": sorted(set(self.gaps)),
+                **({"public_safe_rules": rules} if rules else {}),
+                **({"output_diagnostics": diagnostics} if diagnostics else {}),
             },
             "raw_paths_printed": False,
         }

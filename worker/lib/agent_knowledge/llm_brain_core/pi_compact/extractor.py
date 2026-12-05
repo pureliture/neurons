@@ -23,7 +23,13 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from ...public_safe_util import OPAQUE_ID_RE, SafeReasonCode, ensure_public_safe
+from ...public_safe_util import (
+    OPAQUE_ID_RE,
+    PRIVATE_OUTPUT_RE,
+    SECRET_ASSIGNMENT_RE,
+    SafeReasonCode,
+    ensure_public_safe,
+)
 from . import contract
 from .models import (
     EvidenceRef,
@@ -144,10 +150,13 @@ _PI_RPC_REASON_RULES: tuple[tuple[str, str], ...] = (
     ("command failed", SafeReasonCode.PI_RPC_DECLINED.value),
     ("not acknowledged", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
     ("did not settle", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
-    ("no final assistant result", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
+    ("no final assistant result", SafeReasonCode.PI_RPC_NO_FINAL_RESPONSE.value),
     ("aborted", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
     ("could not start", SafeReasonCode.PI_RPC_PROCESS.value),
     ("no stdin/stdout", SafeReasonCode.PI_RPC_PROCESS.value),
+    ("tool call", SafeReasonCode.PI_RPC_PROTOCOL.value),
+    ("text delta", SafeReasonCode.PI_RPC_PROTOCOL.value),
+    ("environment name", SafeReasonCode.PI_RPC_PRECONDITION_FAILED.value),
     ("evidence", SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value),
     ("window", SafeReasonCode.PI_RPC_PRECONDITION_FAILED.value),
     ("json", SafeReasonCode.PI_RPC_INVALID_JSON.value),
@@ -159,13 +168,20 @@ def _pi_rpc_reason(message: str) -> str:
     for needle, reason in _PI_RPC_REASON_RULES:
         if needle in lowered:
             return reason
-    return SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+    if lowered.startswith("pi rpc output $"):
+        return SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+    return SafeReasonCode.FAILED.value
 
 
 class PiRpcError(RuntimeError):
-    def __init__(self, message: str, reason_code: str | None = None) -> None:
+    def __init__(
+        self, message: str, reason_code: str | None = None, *, safe_rule: str | None = None,
+        safe_field: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.reason_code = reason_code or _pi_rpc_reason(message)
+        self.safe_rule = safe_rule
+        self.safe_field = safe_field
 
 
 @runtime_checkable
@@ -283,6 +299,8 @@ class PiRpcClient:
         self._timeout_seconds = max(1, int(timeout_seconds))
         self._passthrough_env_names = tuple(passthrough_env_names)
         self._next_request_id = 1
+        self.last_finish_reason: str | None = None
+        self.last_output_diagnostics: dict[str, Any] = {}
 
     @property
     def command(self) -> list[str]:
@@ -306,6 +324,19 @@ class PiRpcClient:
 
     def prompt(self, message: str) -> str:
         """Run exactly one prompt command; never retry inside this client."""
+        self.last_finish_reason = None
+        self.last_output_diagnostics = {}
+        started = time.monotonic()
+        try:
+            result = self._prompt(message)
+        except PiRpcError as exc:
+            self.last_output_diagnostics["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+            exc.output_diagnostics = dict(self.last_output_diagnostics)
+            raise
+        self.last_output_diagnostics["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+        return result
+
+    def _prompt(self, message: str) -> str:
         env = _child_env(self._passthrough_env_names)
         request_id = f"pi-extract-{self._next_request_id}"
         self._next_request_id += 1
@@ -372,9 +403,6 @@ class PiRpcClient:
                             event.get("delta"), str
                         ):
                             raise PiRpcError("pi rpc text delta was not text")
-                        event_text = _text_from_content_blocks(event.get("content"))
-                        if event_text is not None:
-                            final_text = event_text
                 elif kind == "response":
                     if record.get("id") != request_id or record.get("command") != "prompt":
                         continue
@@ -385,9 +413,23 @@ class PiRpcClient:
                         raise PiRpcError("pi rpc prompt was handled without a run")
                     response_ok = True
                 elif kind == "message_end":
+                    msg = record.get("message")
+                    if not isinstance(msg, Mapping) or msg.get("role") != "assistant":
+                        continue
+                    final_text = None
+                    self.last_finish_reason = None
+                    self.last_output_diagnostics.clear()
+                    reason = next((msg.get(k) for k in ("stopReason", "stop_reason", "finishReason", "finish_reason") if msg.get(k) is not None), None)
+                    if reason in ("stop", "length", "toolUse", "error", "aborted"):
+                        self.last_finish_reason = reason
+                        self.last_output_diagnostics["finish_reason"] = reason
                     text = _message_end_text(record)
                     if text is not None:
                         final_text = text
+                        encoded = text.encode("utf-8")
+                        self.last_output_diagnostics.update(
+                            output_bytes=len(encoded), output_sha256=hashlib.sha256(encoded).hexdigest()
+                        )
                 elif kind == "agent_settled":
                     if record.get("aborted") is not False:
                         raise PiRpcError("pi rpc agent settled aborted")
@@ -504,11 +546,25 @@ def _build_prompt(
         "Return one minified JSON object that matches the schema exactly. "
         "For every target_ordinal, decide whether it asserts a fact. If it does, emit a fact for it. "
         "Do not skip an assertion because the sentence is short, templated, or repetitive. "
-        "Use the explicit entity token in the turn as canonical_key/name/object_value when present. "
+        "Use the explicit entity token in the turn as canonical_key/name/object_value when present and public-safe. "
         "Cite an exact_quote substring from that ordinal's redacted_text. "
+        "Except for exact_quote, all output strings are public and must not contain private "
+        "filesystem paths, bearer credentials, secret assignments, or the phrase 'raw transcript'. "
+        "Use a meaningful public-safe description instead; do not invent or change facts. "
+        "If a fact cannot be represented safely without changing its meaning, preserve it rather than omit it. "
+        "Keep exact_quote verbatim even when it contains such text; it is used only for evidence. "
         "Context is reference only and is never evidence. Do not emit observed_at or timestamp_quality.\n"
         + json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     )
+
+
+_PUBLIC_SAFE_FIELD_PATHS = {
+    **{name: "entities[]." + name for name in ("canonical_key", "name", "entity_type", "summary")},
+    **{name: "facts[]." + name for name in (
+        "fact_id", "slot_key", "subject_key", "predicate", "object_value",
+        "object_entity_key", "fact_text", "slot_cardinality", "state_change", "prior_value_hint",
+    )},
+}
 
 
 def _safe_text(value: Any, field: str) -> str:
@@ -516,7 +572,28 @@ def _safe_text(value: Any, field: str) -> str:
     try:
         ensure_public_safe(text, field)
     except ValueError:
-        raise PiRpcError("pi rpc output failed public safety gate") from None
+        rule = "unknown"
+        match = PRIVATE_OUTPUT_RE.search(text)
+        if match:
+            token = match.group().lower()
+            if token.startswith("raw"):
+                rule = "raw_transcript_phrase"
+            elif token.startswith("bearer"):
+                rule = "bearer_prefix"
+            elif token.startswith("\\\\"):
+                rule = "unc_path"
+            elif len(token) == 3 and token[1:] == ":\\":
+                rule = "windows_drive_path"
+            else:
+                rule = "private_path"
+        elif SECRET_ASSIGNMENT_RE.search(text):
+            rule = "secret_assignment"
+        raise PiRpcError(
+            "pi rpc output failed public safety gate",
+            reason_code=SafeReasonCode.PI_PUBLIC_SAFE_REJECTED.value,
+            safe_rule=rule,
+            safe_field=_PUBLIC_SAFE_FIELD_PATHS.get(field),
+        ) from None
     return text
 
 
@@ -627,7 +704,7 @@ def _source_time(refs: Sequence[EvidenceRef]) -> tuple[str | None, str]:
     return first.observed_at, str(first.timestamp_quality)
 
 
-def extract_window(
+def _extract_window_impl(
     window: ExtractionWindow,
     *,
     client: PiPromptClient,
@@ -730,3 +807,36 @@ def extract_window(
         entities=tuple(entities),
         facts=tuple(facts),
     )
+
+
+def extract_window(
+    window: ExtractionWindow, *, client: PiPromptClient, extractor_version: str,
+    prompt_version: str, operation_kind: str, correction_id: str | None = None,
+) -> ExtractionResult:
+    """Attach bounded, content-free diagnostics to failed model responses."""
+    started = time.monotonic()
+    diagnostics: dict[str, Any] = {}
+
+    class _MeasuredClient:
+        def prompt(self, message: str) -> str:
+            text = client.prompt(message)
+            encoded = text.encode("utf-8")
+            diagnostics.update(output_bytes=len(encoded), output_sha256=hashlib.sha256(encoded).hexdigest())
+            reason = getattr(client, "last_finish_reason", None)
+            if reason in ("stop", "length", "toolUse", "error", "aborted"):
+                diagnostics["finish_reason"] = reason
+            return text
+
+    try:
+        return _extract_window_impl(
+            window, client=_MeasuredClient(), extractor_version=extractor_version,
+            prompt_version=prompt_version, operation_kind=operation_kind,
+            correction_id=correction_id,
+        )
+    except PiRpcError as exc:
+        existing = getattr(exc, "output_diagnostics", {})
+        if isinstance(existing, dict):
+            diagnostics.update(existing)
+        diagnostics["elapsed_ms"] = max(0, int((time.monotonic() - started) * 1000))
+        exc.output_diagnostics = diagnostics
+        raise

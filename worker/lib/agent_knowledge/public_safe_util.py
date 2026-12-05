@@ -35,6 +35,10 @@ SECRET_ASSIGNMENT_RE = re.compile(
     r"\b[A-Z0-9_]*(TOKEN|SECRET|API_KEY|PASSWORD|PASSWD)\b\s*[:=]",
     re.IGNORECASE,
 )
+PI_PUBLIC_SAFE_RULES = frozenset({
+    "raw_transcript_phrase", "bearer_prefix", "unc_path", "windows_drive_path",
+    "private_path", "secret_assignment", "unknown",
+})
 
 
 def stable_json(value: Any) -> str:
@@ -287,12 +291,15 @@ class SafeReasonCode(StrEnum):
     UNAVAILABLE = "unavailable"
     FAILED = "failed"
     PI_RPC_PROCESS = "pi_rpc_process"
+    PI_RPC_PROTOCOL = "pi_rpc_protocol"
     PI_RPC_TIMEOUT = "pi_rpc_timeout"
     PI_RPC_STREAM_CLOSED = "pi_rpc_stream_closed"
     PI_RPC_DECLINED = "pi_rpc_declined"
     PI_RPC_NOT_SETTLED = "pi_rpc_not_settled"
+    PI_RPC_NO_FINAL_RESPONSE = "pi_rpc_no_final_response"
     PI_RPC_INVALID_JSON = "pi_rpc_invalid_json"
     PI_RPC_INVALID_OUTPUT = "pi_rpc_invalid_output"
+    PI_PUBLIC_SAFE_REJECTED = "pi_public_safe_rejected"
     PI_RPC_EVIDENCE_INVALID = "pi_rpc_evidence_invalid"
     PI_RPC_PRECONDITION_FAILED = "pi_rpc_precondition_failed"
     ERROR = "error"
