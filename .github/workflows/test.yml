@@ -164,6 +164,108 @@ jobs:
         working-directory: worker
         run: uv run --group dev --extra mcp-http pytest -q -rs tests/test_pg_authority_e2e.py
 
+  worker-pi-version-isolation-edges:
+    name: worker Pi version isolation edges (disposable PG + Neo4j)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce GitHub-hosted local Docker boundary
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
+          test -z "${DOCKER_HOST:-}"
+          docker_host="$(docker context inspect --format '{{json .Endpoints.docker.Host}}' "$(docker context show)")"
+          test "$docker_host" = '"unix:///var/run/docker.sock"'
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Run lane2 integration edges in verified disposable containers
+        working-directory: worker
+        run: |
+          set -euo pipefail
+
+          pg_container_id=""
+          neo4j_container_id=""
+          cleanup() {
+            if [ -n "$neo4j_container_id" ]; then
+              docker rm -f "$neo4j_container_id" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$pg_container_id" ]; then
+              docker rm -f "$pg_container_id" >/dev/null 2>&1 || true
+            fi
+          }
+          trap cleanup EXIT
+
+          pg_nonce="$(openssl rand -hex 16)"
+          neo4j_nonce="$(openssl rand -hex 16)"
+          printf '%s' "$pg_nonce" | grep -Eq '^[0-9a-f]{32}$'
+          printf '%s' "$neo4j_nonce" | grep -Eq '^[0-9a-f]{32}$'
+
+          pg_container_id="$(docker run --detach --rm \
+            --label ai.codex.pi-disposable=true \
+            --label "ai.codex.pi-nonce=$pg_nonce" \
+            --env POSTGRES_HOST_AUTH_METHOD=trust \
+            --env POSTGRES_DB=pi_isolation_test \
+            --publish 127.0.0.1::5432 \
+            pgvector/pgvector:pg17)"
+          neo4j_container_id="$(docker run --detach --rm \
+            --label ai.codex.pi-disposable=true \
+            --label "ai.codex.pi-nonce=$neo4j_nonce" \
+            --env NEO4J_AUTH=none \
+            --env NEO4J_server_http_enabled=false \
+            --env NEO4J_server_https_enabled=false \
+            --publish 127.0.0.1::7687 \
+            neo4j:5.26-community)"
+          printf '%s' "$pg_container_id" | grep -Eq '^[0-9a-f]{64}$'
+          printf '%s' "$neo4j_container_id" | grep -Eq '^[0-9a-f]{64}$'
+
+          pg_ready=0
+          for _ in $(seq 1 60); do
+            if docker exec "$pg_container_id" pg_isready -U postgres -d pi_isolation_test >/dev/null 2>&1; then
+              pg_ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$pg_ready" = 1
+
+          neo4j_ready=0
+          for _ in $(seq 1 90); do
+            if docker exec "$neo4j_container_id" cypher-shell -a bolt://localhost:7687 'RETURN 1' >/dev/null 2>&1; then
+              neo4j_ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$neo4j_ready" = 1
+
+          pg_port="$(docker port "$pg_container_id" 5432/tcp | sed -n 's/^127\.0\.0\.1://p')"
+          neo4j_port="$(docker port "$neo4j_container_id" 7687/tcp | sed -n 's/^127\.0\.0\.1://p')"
+          case "$pg_port" in ''|*[!0-9]*) echo "invalid PostgreSQL loopback port" >&2; exit 1;; esac
+          case "$neo4j_port" in ''|*[!0-9]*) echo "invalid Neo4j loopback port" >&2; exit 1;; esac
+
+          export PI_TEST_PG_ISOLATED=yes
+          export PI_TEST_PG_CONTAINER_ID="$pg_container_id"
+          export PI_TEST_PG_NONCE="$pg_nonce"
+          export PI_TEST_PG_DSN="postgresql://postgres@127.0.0.1:${pg_port}/pi_isolation_test"
+          export PI_TEST_NEO4J_ISOLATED=yes
+          export PI_TEST_NEO4J_CONTAINER_ID="$neo4j_container_id"
+          export PI_TEST_NEO4J_NONCE="$neo4j_nonce"
+          export PI_TEST_NEO4J_URI="bolt://127.0.0.1:${neo4j_port}"
+
+          uv run --group dev --extra mcp-http pytest -q -rs \
+            tests/test_pi_review_lane2_graph_timeline.py::test_migration_allows_history_fact_absent_from_initial_timeline_cache \
+            tests/test_pi_review_lane2_graph_timeline.py::test_recovery_finishes_committed_deactivation_after_receipt_supersession \
+            tests/test_pi_review_lane2_graph_timeline.py::test_correction_carryover_rejects_partially_disputed_owning_supports \
+            tests/test_pi_review_lane2_graph_timeline.py::test_event_recall_excludes_history_facts_after_cross_session_supersession
+
   worker-postgres-parity:
     name: worker PostgreSQL parity (uv)
     runs-on: ubuntu-latest
