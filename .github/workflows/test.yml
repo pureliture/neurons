@@ -266,7 +266,9 @@ jobs:
             tests/test_pi_review_lane2_graph_timeline.py::test_correction_carryover_rejects_partially_disputed_owning_supports \
             tests/test_pi_review_lane2_graph_timeline.py::test_event_recall_excludes_history_facts_after_cross_session_supersession \
             tests/test_pi_review529_correction_replay.py::test_rejected_correction_replay_skips_without_inflight_or_failure \
-            tests/test_pi_cross_store_isolation_integration.py::test_rejected_correction_replay_is_revoked_without_blocking_or_deleting
+            tests/test_pi_cross_store_isolation_integration.py::test_rejected_correction_replay_is_revoked_without_blocking_or_deleting \
+            tests/test_pi_version_migration.py::test_commit_does_not_block_other_projects_versioned_writes \
+            tests/test_pi_version_migration.py::test_rollback_allows_other_projects_versioned_and_legacy_writes
 
   worker-postgres-parity:
     name: worker PostgreSQL parity (uv)
