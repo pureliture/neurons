@@ -20,6 +20,7 @@ from ..llm_brain_core.pi_compact.models import (
     EvidenceRef,
     ExtractionResult,
     ExtractionWindow,
+    PiGraphAction,
     SourceCursor,
     WindowLease,
     stable_operation_id,
@@ -635,6 +636,12 @@ class PiCheckpointStore:
                         or _row_value(registry, "generation", 1) != generation
                         or _row_value(registry, "transition_state", 2) != "stable"):
                     raise RuntimeError("PI write version or generation is unavailable")
+                cur.execute("""SELECT 1 FROM pi_version_graph_actions
+                                 WHERE project=%s AND version_key=%s AND generation=%s
+                                   AND session_id_hash=%s AND state='inflight' LIMIT 1""",
+                            (project, version, generation, session))
+                if cur.fetchone() is not None:
+                    return None
                 cur.execute(
                     """INSERT INTO pi_version_session_leases
                         (project, version_key, session_id_hash, generation, owner, lease_epoch,
@@ -991,6 +998,202 @@ class PiCheckpointStore:
                              _json_text(_pi_cursor_dict(lease.get("committed_cursor")))))
                 if cur.fetchone() is None:
                     raise RuntimeError("PI graph action is already inflight")
+                return PiGraphAction(
+                    project=project, version_key=version, generation=generation,
+                    session_id_hash=session, window_id=window_id, operation_id=operation_id,
+                    phase=phase, action_id=action_id, owner=owner, lease_epoch=epoch,
+                )
+
+    def verify_pi_action_ticket(self, ticket: PiGraphAction) -> bool:
+        """Read-only check that an admitted action, lease and registry all match."""
+        if not isinstance(ticket, PiGraphAction):
+            return False
+        if type(ticket.generation) is not int or ticket.generation < 1 or type(ticket.lease_epoch) is not int or ticket.lease_epoch < 1:
+            return False
+        timeline = ticket.phase.startswith("timeline_")
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute("""SELECT 1 FROM pi_project_version_registry r
+                                 JOIN pi_version_graph_actions a ON a.project=r.project
+                                 JOIN pi_version_session_leases l ON l.project=a.project AND l.version_key=a.version_key
+                                   AND l.session_id_hash=a.session_id_hash AND l.generation=a.generation
+                                   AND l.owner=a.owner AND l.lease_epoch=a.lease_epoch
+                                   AND l.committed_cursor=a.cursor_json AND l.lease_until > clock_timestamp()
+                                WHERE r.project=%s AND r.write_version_key=%s AND r.generation=%s
+                                  AND r.transition_state IN ('stable','draining')
+                                  AND (%s OR r.active_version_key=r.write_version_key)
+                                  AND a.version_key=%s AND a.generation=%s AND a.session_id_hash=%s
+                                  AND a.window_id=%s AND a.operation_id=%s AND a.phase=%s
+                                  AND a.action_id=%s AND a.owner=%s AND a.lease_epoch=%s
+                                  AND a.state='inflight'""",
+                            (ticket.project, ticket.version_key, ticket.generation, not timeline,
+                             ticket.version_key, ticket.generation, ticket.session_id_hash,
+                             ticket.window_id, ticket.operation_id, ticket.phase,
+                             ticket.action_id, ticket.owner, ticket.lease_epoch))
+                return cur.fetchone() is not None
+
+    @staticmethod
+    def _complete_graph_action(cur: Any, project: str, version: str, generation: int, session: str,
+                               window_id: str, operation_id: str, phase: str, action_id: str) -> None:
+        cur.execute("""UPDATE pi_version_graph_actions SET state='completed', updated_at=NOW()
+                        WHERE project=%s AND version_key=%s AND generation=%s
+                          AND window_id=%s AND operation_id=%s AND phase=%s
+                          AND action_id=%s AND state='inflight'""",
+                    (project, version, generation, window_id, operation_id, phase, action_id))
+        if cur.rowcount != 1:
+            raise RuntimeError("PI graph action is not owned or inflight")
+        if phase == "promote":
+            cur.execute("""SELECT superseded_window_ids FROM pi_version_window_operations
+                             WHERE project=%s AND version_key=%s AND generation=%s
+                               AND window_id=%s AND operation_id=%s AND state='committed' FOR UPDATE""",
+                        (project, version, generation, window_id, operation_id))
+            receipt = cur.fetchone()
+            if receipt is None:
+                raise RuntimeError("PI graph promotion receipt is unavailable")
+            superseded = _json_value(_row_value(receipt, "superseded_window_ids", 0))
+            if not isinstance(superseded, list):
+                raise RuntimeError("PI graph supersession receipt is malformed")
+            if superseded:
+                cur.execute("""SELECT DISTINCT window_id FROM pi_version_window_operations
+                                 WHERE project=%s AND version_key=%s AND session_id_hash=%s
+                                   AND generation=%s AND window_id=ANY(%s::text[])
+                                   AND operation_id<>%s AND state IN ('committed','superseded')""",
+                            (project, version, session, generation, superseded, operation_id))
+                if {str(_row_value(row, "window_id", 0)) for row in cur.fetchall()} != set(superseded):
+                    raise RuntimeError("PI graph superseded receipt scope unavailable")
+                cur.execute("""UPDATE pi_version_window_operations SET state='superseded'
+                                 WHERE project=%s AND version_key=%s AND session_id_hash=%s
+                                   AND generation=%s AND window_id=ANY(%s::text[])
+                                   AND operation_id<>%s AND state='committed'""",
+                            (project, version, session, generation, superseded, operation_id))
+            cur.execute("""UPDATE pi_version_window_operations
+                              SET promoted_at=COALESCE(promoted_at, NOW())
+                            WHERE project=%s AND version_key=%s AND generation=%s
+                              AND window_id=%s AND operation_id=%s AND state='committed'""",
+                        (project, version, generation, window_id, operation_id))
+            if cur.rowcount != 1:
+                raise RuntimeError("PI graph promotion receipt is unavailable")
+
+    def pending_pi_graph_action(
+        self, project: str, version_key: str, generation: int, session_id_hash: str,
+    ) -> tuple[PiGraphAction, bool] | None:
+        """Report the single inflight action for a scope; ambiguity is an error."""
+        project = _pi_require_text(project, "project")
+        version = require_sha256(version_key, "version_key")
+        session = require_sha256(session_id_hash, "session_id_hash")
+        if type(generation) is not int or generation < 1:
+            raise ValueError("PI generation must be a positive integer")
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute("""SELECT write_version_key, generation, transition_state FROM pi_project_version_registry
+                                 WHERE project=%s""", (project,))
+                registry = cur.fetchone()
+                if (registry is None or _row_value(registry, "write_version_key", 0) != version
+                        or _row_value(registry, "generation", 1) != generation
+                        or _row_value(registry, "transition_state", 2) not in ("stable", "draining")):
+                    raise RuntimeError("PI graph action registry scope unavailable")
+                cur.execute("""SELECT window_id, operation_id, phase, action_id, owner, lease_epoch, cursor_json
+                                 FROM pi_version_graph_actions
+                                WHERE project=%s AND version_key=%s AND generation=%s
+                                  AND session_id_hash=%s AND state='inflight'""",
+                            (project, version, generation, session))
+                rows = cur.fetchall()
+                if not rows:
+                    return None
+                if len(rows) != 1:
+                    raise RuntimeError("PI graph action ownership is ambiguous")
+                row = rows[0]
+                cur.execute("""SELECT owner, lease_epoch, committed_cursor,
+                                      lease_until <= clock_timestamp() AS expired
+                                 FROM pi_version_session_leases
+                                WHERE project=%s AND version_key=%s AND session_id_hash=%s AND generation=%s""",
+                            (project, version, session, generation))
+                lease = cur.fetchone()
+                if (lease is None or _row_value(lease, "owner", 0) != _row_value(row, "owner", 4)
+                        or _row_value(lease, "lease_epoch", 1) != _row_value(row, "lease_epoch", 5)
+                        or _pi_cursor_dict(_row_value(lease, "committed_cursor", 2)) != _pi_cursor_dict(_row_value(row, "cursor_json", 6))):
+                    raise RuntimeError("PI graph action lease ownership is ambiguous")
+                ticket = PiGraphAction(
+                    project=project, version_key=version, generation=generation,
+                    session_id_hash=session,
+                    window_id=require_sha256(_row_value(row, "window_id", 0), "window_id"),
+                    operation_id=require_sha256(_row_value(row, "operation_id", 1), "operation_id"),
+                    phase=str(_row_value(row, "phase", 2) or ""),
+                    action_id=require_sha256(_row_value(row, "action_id", 3), "action_id"),
+                    owner=_pi_require_text(_row_value(row, "owner", 4), "owner"),
+                    lease_epoch=int(_row_value(row, "lease_epoch", 5)),
+                )
+                return ticket, bool(_row_value(lease, "expired", 3))
+
+    def reconcile_expired_pi_graph_action(self, ticket: PiGraphAction, outcome: str) -> None:
+        """Settle an expired action exactly as the sealed Neo4j witness requires."""
+        if not isinstance(ticket, PiGraphAction) or outcome not in ("applied", "revoked"):
+            raise ValueError("PI graph action reconcile identity is invalid")
+        project = ticket.project
+        version = ticket.version_key
+        generation = ticket.generation
+        session = ticket.session_id_hash
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                cur.execute("""SELECT write_version_key, generation, transition_state FROM pi_project_version_registry
+                                 WHERE project=%s FOR UPDATE""", (project,))
+                registry = cur.fetchone()
+                if (registry is None or _row_value(registry, "write_version_key", 0) != version
+                        or _row_value(registry, "generation", 1) != generation
+                        or _row_value(registry, "transition_state", 2) not in ("stable", "draining")):
+                    raise RuntimeError("PI graph action reconcile registry is unavailable")
+                cur.execute("""SELECT state, cursor_json, session_id_hash, owner, lease_epoch FROM pi_version_graph_actions
+                                 WHERE project=%s AND version_key=%s AND generation=%s
+                                   AND window_id=%s AND operation_id=%s AND phase=%s AND action_id=%s
+                                 FOR UPDATE""",
+                            (project, version, generation, ticket.window_id, ticket.operation_id,
+                             ticket.phase, ticket.action_id))
+                action = cur.fetchone()
+                if action is None:
+                    if outcome == "revoked":
+                        return
+                    raise RuntimeError("PI graph action reconcile outcome is unknown")
+                if (_row_value(action, "session_id_hash", 2) != session
+                        or _row_value(action, "owner", 3) != ticket.owner
+                        or _row_value(action, "lease_epoch", 4) != ticket.lease_epoch):
+                    raise RuntimeError("PI graph action reconcile ownership mismatch")
+                state = _row_value(action, "state", 0)
+                if state == "completed":
+                    if outcome != "applied":
+                        raise RuntimeError("PI graph action reconcile outcome conflict")
+                    return
+                if state != "inflight":
+                    raise RuntimeError("PI graph action reconcile outcome is unknown")
+                cur.execute("""SELECT lease_epoch, committed_cursor,
+                                      lease_until <= clock_timestamp() AS expired
+                                 FROM pi_version_session_leases
+                                 WHERE project=%s AND version_key=%s AND session_id_hash=%s
+                                   AND generation=%s AND owner=%s AND lease_epoch=%s
+                                 FOR UPDATE""",
+                            (project, version, session, generation, ticket.owner, ticket.lease_epoch))
+                lease = cur.fetchone()
+                if (lease is None or not bool(_row_value(lease, "expired", 2))
+                        or _pi_cursor_dict(_row_value(lease, "committed_cursor", 1))
+                        != _pi_cursor_dict(_row_value(action, "cursor_json", 1))):
+                    raise RuntimeError("PI graph action reconcile lease is not expired")
+                cur.execute("""SELECT 1 FROM pi_version_window_operations
+                                 WHERE project=%s AND version_key=%s AND generation=%s
+                                   AND window_id=%s AND operation_id=%s AND state='committed'""",
+                            (project, version, generation, ticket.window_id, ticket.operation_id))
+                if cur.fetchone() is None:
+                    raise RuntimeError("PI graph action reconcile receipt is unavailable")
+                if outcome == "revoked":
+                    cur.execute("""DELETE FROM pi_version_graph_actions
+                                     WHERE project=%s AND version_key=%s AND generation=%s
+                                       AND window_id=%s AND operation_id=%s AND phase=%s
+                                       AND action_id=%s AND state='inflight'""",
+                                (project, version, generation, ticket.window_id, ticket.operation_id,
+                                 ticket.phase, ticket.action_id))
+                    if cur.rowcount != 1:
+                        raise RuntimeError("PI graph action reconcile outcome is unknown")
+                    return
+                self._complete_graph_action(cur, project, version, generation, session,
+                                            ticket.window_id, ticket.operation_id, ticket.phase, ticket.action_id)
 
     def finish_fenced_pi_graph_action(
         self, project: str, version_key: str, generation: int, window_id: str,
@@ -1032,44 +1235,7 @@ class PiCheckpointStore:
                 if (locked_lease is None or _pi_cursor_dict(_row_value(locked_lease, "committed_cursor", 1))
                         != _pi_cursor_dict(_row_value(action, "cursor_json", 3))):
                     raise RuntimeError("PI graph action lease is stale or expired")
-                cur.execute("""UPDATE pi_version_graph_actions SET state='completed', updated_at=NOW()
-                                WHERE project=%s AND version_key=%s AND generation=%s
-                                  AND window_id=%s AND operation_id=%s AND phase=%s
-                                  AND action_id=%s AND state='inflight'""",
-                            (project, version, generation, window_id, operation_id, phase, action_id))
-                if cur.rowcount != 1:
-                    raise RuntimeError("PI graph action is not owned or inflight")
-                if phase == "promote":
-                    cur.execute("""SELECT superseded_window_ids FROM pi_version_window_operations
-                                     WHERE project=%s AND version_key=%s AND generation=%s
-                                       AND window_id=%s AND operation_id=%s AND state='committed' FOR UPDATE""",
-                                (project, version, generation, window_id, operation_id))
-                    receipt = cur.fetchone()
-                    if receipt is None:
-                        raise RuntimeError("PI graph promotion receipt is unavailable")
-                    superseded = _json_value(_row_value(receipt, "superseded_window_ids", 0))
-                    if not isinstance(superseded, list):
-                        raise RuntimeError("PI graph supersession receipt is malformed")
-                    if superseded:
-                        cur.execute("""SELECT DISTINCT window_id FROM pi_version_window_operations
-                                         WHERE project=%s AND version_key=%s AND session_id_hash=%s
-                                           AND generation=%s AND window_id=ANY(%s::text[])
-                                           AND operation_id<>%s AND state IN ('committed','superseded')""",
-                                    (project, version, session, generation, superseded, operation_id))
-                        if {str(_row_value(row, "window_id", 0)) for row in cur.fetchall()} != set(superseded):
-                            raise RuntimeError("PI graph superseded receipt scope unavailable")
-                        cur.execute("""UPDATE pi_version_window_operations SET state='superseded'
-                                         WHERE project=%s AND version_key=%s AND session_id_hash=%s
-                                           AND generation=%s AND window_id=ANY(%s::text[])
-                                           AND operation_id<>%s AND state='committed'""",
-                                    (project, version, session, generation, superseded, operation_id))
-                    cur.execute("""UPDATE pi_version_window_operations
-                                      SET promoted_at=COALESCE(promoted_at, NOW())
-                                    WHERE project=%s AND version_key=%s AND generation=%s
-                                      AND window_id=%s AND operation_id=%s AND state='committed'""",
-                                (project, version, generation, window_id, operation_id))
-                    if cur.rowcount != 1:
-                        raise RuntimeError("PI graph promotion receipt is unavailable")
+                self._complete_graph_action(cur, project, version, generation, session, window_id, operation_id, phase, action_id)
 
     def begin_pi_version_drain(self, project: str, generation: int) -> int:
         """Close admissions; no generation switch or legacy-writer claim is implied."""

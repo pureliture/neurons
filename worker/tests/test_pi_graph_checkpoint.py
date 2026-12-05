@@ -201,13 +201,19 @@ def test_project_version_snapshot_rejects_missing_and_draining_registry() -> Non
 def test_version_lease_locks_registry_before_lease_and_rejects_stale_generation() -> None:
     version = stable_pi_version_key("extractor", "prompt")
     registry = {"write_version_key": version, "generation": 7, "transition_state": "stable"}
-    connection = _TraceConnection([([registry], None), ([], 0)])
+    connection = _TraceConnection([([registry], None), ([], None), ([], 0)])
     assert _store(connection).acquire_fenced_pi_lease(
         PROJECT, SESSION, "owner", 60, version_key=version, generation=7
     ) is None
     assert "pi_project_version_registry" in connection.calls[0][0]
     assert "FOR UPDATE" in connection.calls[0][0]
-    assert "INSERT INTO pi_version_session_leases" in connection.calls[1][0]
+    assert "pi_version_graph_actions" in connection.calls[1][0]
+    assert "INSERT INTO pi_version_session_leases" in connection.calls[2][0]
+    blocked = _TraceConnection([([registry], None), ([{"?column?": 1}], None)])
+    assert _store(blocked).acquire_fenced_pi_lease(
+        PROJECT, SESSION, "owner", 60, version_key=version, generation=7
+    ) is None
+    assert len(blocked.calls) == 2
     stale = _TraceConnection([([registry], None)])
     with pytest.raises(RuntimeError, match="generation"):
         _store(stale).acquire_fenced_pi_lease(

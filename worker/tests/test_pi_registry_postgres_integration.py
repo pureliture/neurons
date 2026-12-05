@@ -486,9 +486,16 @@ def test_timeline_can_use_promoted_receipt_after_lease_epoch_changes(pg_project)
     with psycopg.connect(dsn) as conn:
         conn.execute("UPDATE pi_version_session_leases SET lease_until=clock_timestamp()-interval '1 second' WHERE project=%s", (project,))
     newest = store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "third-owner", 30, version_key=version, generation=1)
-    with pytest.raises(RuntimeError, match="already inflight"):
-        store.begin_fenced_pi_graph_action(newest, window["window_id"], result["operation_id"], phase="timeline_promote", action_id=action)
+    assert newest is None
     assert store.count_inflight_pi_graph_actions(project, 1) == 1
+    pending = store.pending_pi_graph_action(project, version, 1, lease["session_id_hash"])
+    assert pending is not None
+    ticket, expired = pending
+    assert expired is True and ticket.phase == "timeline_stage" and ticket.owner == "new-owner"
+    store.reconcile_expired_pi_graph_action(ticket, "revoked")
+    assert store.count_inflight_pi_graph_actions(project, 1) == 0
+    reclaimed = store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "third-owner", 30, version_key=version, generation=1)
+    assert reclaimed is not None and reclaimed["lease_epoch"] == fresh["lease_epoch"] + 1
 
 
 def _expire_leases(dsn, project):

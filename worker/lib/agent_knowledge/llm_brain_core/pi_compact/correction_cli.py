@@ -630,6 +630,9 @@ def run_pi_window_pipeline(
         generation = _field(registry, "generation")
         if _field(registry, "write_version_key") != version_key:
             raise PiPipelineError("pi write version unavailable")
+        if not store.reconcile_session_action(pg, project, version_key, generation, session_id_hash):
+            report["status"] = "busy"
+            return report
         pg_lease = pg.acquire_fenced_pi_lease(
             project, session_id_hash, owner, ttl_seconds,
             version_key=version_key, generation=generation,
@@ -643,11 +646,11 @@ def run_pi_window_pipeline(
         def graph_action(phase: str, window_id: str, operation_id: str, action: Any,
                          superseded: Sequence[str] = ()) -> None:
             action_id = "sha256:" + __import__("hashlib").sha256(uuid4().bytes).hexdigest()
-            pg.begin_fenced_pi_graph_action(
+            ticket = pg.begin_fenced_pi_graph_action(
                 lease, window_id, operation_id, phase=phase, action_id=action_id,
                 superseded_window_ids=superseded,
             )
-            action()
+            action(ticket)
             pg.finish_fenced_pi_graph_action(
                 project, version_key, generation, window_id, operation_id,
                 phase=phase, action_id=action_id,
@@ -666,14 +669,14 @@ def run_pi_window_pipeline(
                     expected_payload_hash=store.receipt_payload_hash(receipt_lease, _field(entry, "window"), _field(entry, "result")),
                 )
                 if graph_status is None:
-                    graph_action("stage", window_id, operation_id, lambda: store.stage_operation(
-                        receipt_lease, _field(entry, "window"), _field(entry, "result"), pg=pg,
+                    graph_action("stage", window_id, operation_id, lambda ticket: store.stage_operation(
+                        receipt_lease, _field(entry, "window"), _field(entry, "result"), pg=pg, ticket=ticket,
                     ))
                 superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
-                graph_action("promote", window_id, operation_id, lambda: store.promote_operation(
+                graph_action("promote", window_id, operation_id, lambda ticket: store.promote_operation(
                     project, window_id, operation_id, int(_field(entry, "lease_epoch")),
                     superseded,
-                    version_key=version_key, generation=generation, pg=pg,
+                    version_key=version_key, generation=generation, pg=pg, ticket=ticket,
                 ), superseded)
                 counts["windows_resumed"] += 1
 
@@ -760,13 +763,13 @@ def run_pi_window_pipeline(
             lease["committed_cursor"] = new_cursor
             lease["prefix_digest"] = new_cursor.prefix_digest
             graph_action("stage", window.window_id, operation_id,
-                         lambda: store.stage_operation(lease, window, result, pg=pg))
+                         lambda ticket: store.stage_operation(lease, window, result, pg=pg, ticket=ticket))
             if cursor_policy == "advance":
                 counts["cursor_advances"] += 1
-            graph_action("promote", window.window_id, operation_id, lambda: store.promote_operation(
+            graph_action("promote", window.window_id, operation_id, lambda ticket: store.promote_operation(
                 project, window.window_id, operation_id, lease["lease_epoch"],
                 tuple(superseded_window_ids),
-                version_key=version_key, generation=generation, pg=pg,
+                version_key=version_key, generation=generation, pg=pg, ticket=ticket,
             ), tuple(superseded_window_ids))
             counts["windows_promoted"] += 1
             counts["windows_extracted"] += 1

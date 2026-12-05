@@ -16,6 +16,7 @@ from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
     FeedSelection,
     ParsedTurn,
 )
+from agent_knowledge.llm_brain_core.pi_compact.models import PiGraphAction
 from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
 from agent_knowledge.llm_brain_core.pi_compact.timeline import (
     SessionTimeline,
@@ -53,7 +54,7 @@ class _Tx:
 
     def run(self, cypher: str, params: dict | None = None) -> _Result:
         self._driver.calls.append((cypher, dict(params or {})))
-        return _Result(self._driver.response(cypher))
+        return _Result(self._driver.response(cypher, dict(params or {})))
 
 
 class _Session:
@@ -77,17 +78,37 @@ class _FakeDriver:
     def __init__(self, *, current: int = 0, events: tuple[dict, ...] = ()) -> None:
         self.current = current
         self.events = list(events)
+        self.witnesses: dict[tuple[str, str], dict] = {}
         self.calls: list[tuple[str, dict]] = []
 
     def session(self, **kwargs):
         return _Session(self)
 
-    def response(self, cypher: str) -> list[dict]:
+    def response(self, cypher: str, params: dict | None = None) -> list[dict]:
+        params = params or {}
         scope = {"project": _PROJECT, "version_key": _VERSION, "generation": _GENERATION, "session_id_hash": _SESSION}
         if "SHOW CONSTRAINTS" in cypher:
-            return [{"session_count": 1, "event_count": 1, "timeline_fence_count": 1, "event_fence_count": 1}]
+            return [{"session_count": 1, "event_count": 1, "timeline_fence_count": 1, "event_fence_count": 1,
+                     "operation_count": 1, "fence_count": 1, "fact_count": 1, "entity_count": 1}]
         if "SHOW INDEXES" in cypher:
-            return [{"session_count": 1, "event_count": 1, "timeline_fence_count": 1, "event_fence_count": 1}]
+            return [{"session_count": 1, "event_count": 1, "timeline_fence_count": 1, "event_fence_count": 1,
+                     "operation_count": 1, "operation_fence_count": 1, "fact_count": 1, "entity_count": 1,
+                     "support_count": 1, "support_fence_count": 1}]
+        if "ON CREATE SET l.binding=$binding" in cypher:
+            key = (str(params.get("project") or ""), str(params.get("key") or ""))
+            witness = self.witnesses.get(key)
+            if witness is None:
+                witness = {"binding": str(params.get("binding") or ""), "outcome": "open"}
+                self.witnesses[key] = witness
+            return [{"binding": witness["binding"], "outcome": witness["outcome"]}]
+        if "SET l.outcome=$outcome" in cypher:
+            key = (str(params.get("project") or ""), str(params.get("key") or ""))
+            witness = self.witnesses.get(key)
+            if (witness is not None and witness["binding"] == str(params.get("binding") or "")
+                    and witness["outcome"] == "open"):
+                witness["outcome"] = str(params.get("outcome") or "")
+                return [{"updated": 1}]
+            return [{"updated": 0}]
         if "RETURN l.serial AS serial" in cypher:
             return [{"serial": 1}]
         if "AS invalid" in cypher:
@@ -171,11 +192,25 @@ def _timeline() -> SessionTimeline:
     )
 
 
+def _ticket(phase: str) -> PiGraphAction:
+    return PiGraphAction(
+        project=_PROJECT, version_key=_VERSION, generation=_GENERATION,
+        session_id_hash=_SESSION, window_id=_hash("window"), operation_id=_hash("operation"),
+        phase=phase, action_id="sha256:" + "9" * 64, owner="worker-1", lease_epoch=1,
+    )
+
+
+class _TicketPg:
+    def verify_pi_action_ticket(self, ticket) -> bool:
+        return True
+
+
 def test_stage_timeline_writes_structural_nodes_and_next_pairs() -> None:
     driver = _FakeDriver()
     store = PiNeo4jStore(driver=driver)
 
-    store.stage_session_timeline(_timeline(), version_key=_VERSION, generation=_GENERATION)
+    store.stage_session_timeline(_timeline(), version_key=_VERSION, generation=_GENERATION,
+                                 pg=_TicketPg(), ticket=_ticket("timeline_stage"))
 
     labels = " ".join(cypher for cypher, _ in driver.calls)
     assert "PiSession" in labels
@@ -192,7 +227,8 @@ def test_promote_timeline_runs_fact_attachment() -> None:
     driver = _FakeDriver()
     store = PiNeo4jStore(driver=driver)
 
-    store.promote_session_timeline(_PROJECT, _SESSION, version_key=_VERSION, generation=_GENERATION, pg=SimpleNamespace())
+    store.promote_session_timeline(_PROJECT, _SESSION, version_key=_VERSION, generation=_GENERATION,
+                                   pg=_TicketPg(), ticket=_ticket("timeline_promote"))
 
     cyphers = [cypher for cypher, _ in driver.calls]
     assert any("SET s.status='PROMOTED'" in cypher for cypher in cyphers)
@@ -286,6 +322,9 @@ class _TimelineStore:
     def session_timeline_is_current(self, *args, **kwargs) -> bool:
         return self.current
 
+    def reconcile_session_action(self, *args, **kwargs) -> bool:
+        return True
+
     def stage_session_timeline(self, timeline, **kwargs) -> None:
         if self.fail:
             raise RuntimeError("boom")
@@ -313,8 +352,20 @@ class _SupportPg:
     def find_fenced_timeline_receipt(self, lease):
         return _hash("window"), _hash("operation")
 
-    def begin_fenced_pi_graph_action(self, *args, **kwargs):
-        self.actions.append(("begin", kwargs["phase"]))
+    def begin_fenced_pi_graph_action(self, lease, window_id, operation_id, *, phase, action_id, **kwargs):
+        self.actions.append(("begin", phase))
+        version = couchdb_backfill.stable_pi_version_key(
+            couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+            couchdb_backfill.DEFAULT_PROMPT_VERSION,
+        )
+        return PiGraphAction(
+            project=_PROJECT, version_key=version, generation=1, session_id_hash=_SESSION,
+            window_id=window_id, operation_id=operation_id, phase=phase,
+            action_id=action_id, owner="worker-1", lease_epoch=1,
+        )
+
+    def pending_pi_graph_action(self, *args, **kwargs):
+        return None
 
     def finish_fenced_pi_graph_action(self, *args, **kwargs):
         self.actions.append(("finish", kwargs["phase"]))

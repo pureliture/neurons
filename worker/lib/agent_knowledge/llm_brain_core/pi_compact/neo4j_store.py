@@ -16,7 +16,7 @@ Safety invariants implemented here:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import re
@@ -39,6 +39,7 @@ from .._util import (
 from .models import (
     EvidenceRef,
     GraphFactCandidate as CanonicalGraphFactCandidate,
+    PiGraphAction,
     stable_operation_id,
     stable_pi_version_key,
 )
@@ -265,6 +266,20 @@ RETURN count(CASE WHEN labelsOrTypes=['PiOperation'] AND properties=['project','
        count(CASE WHEN labelsOrTypes=['PiEvent'] AND properties=['project','version_key','event_id'] THEN 1 END) AS event_count,
        count(CASE WHEN labelsOrTypes=['PiTimelineFence'] AND properties=['project','version_key','session_id_hash'] THEN 1 END) AS timeline_fence_count,
        count(CASE WHEN labelsOrTypes=['PiEventFence'] AND properties=['project','version_key','event_id'] THEN 1 END) AS event_fence_count
+"""
+
+_LOCK_ACTION_WITNESS = """
+MERGE (l:PiOperationFence {project:$project, operation_id:$key})
+ON CREATE SET l.binding=$binding, l.outcome='open', l.serial=0
+SET l.serial=l.serial+1
+RETURN l.binding AS binding, l.outcome AS outcome
+"""
+
+_SET_ACTION_OUTCOME = """
+MATCH (l:PiOperationFence {project:$project, operation_id:$key})
+WHERE l.binding=$binding AND l.outcome='open'
+SET l.outcome=$outcome
+RETURN count(l) AS updated
 """
 
 _SCHEMA_CONSTRAINT_INVENTORY = """
@@ -1185,6 +1200,90 @@ class PiNeo4jStore:
         }
 
     @staticmethod
+    def _validate_ticket(ticket: Any, *, project: str, version_key: str, generation: int,
+                         phase: str, session_id_hash: str = "", window_id: str = "",
+                         operation_id: str = "") -> PiGraphAction:
+        if not isinstance(ticket, PiGraphAction):
+            raise PiStoreError("pi graph action ticket unavailable")
+        if (ticket.project != project or ticket.version_key != version_key
+                or ticket.generation != generation or ticket.phase != phase
+                or (session_id_hash and ticket.session_id_hash != session_id_hash)
+                or (window_id and ticket.window_id != window_id)
+                or (operation_id and ticket.operation_id != operation_id)):
+            raise PiStoreError("pi graph action ticket scope mismatch")
+        return ticket
+
+    @staticmethod
+    def _lock_action_witness(tx: Any, ticket: PiGraphAction) -> str:
+        op_constraint = tx.run(_OP_CONSTRAINT).single()
+        if op_constraint is None or int(op_constraint.get("fence_count") or 0) < 1:
+            raise PiStoreError("pi operation fence constraint unavailable")
+        indexes = tx.run(_ONLINE_IDENTITY_INDEXES).single()
+        if indexes is None or int(indexes.get("operation_fence_count") or 0) < 1:
+            raise PiStoreError("pi operation fence backing index is not online")
+        params = {
+            "project": ticket.project,
+            "key": f"pi-action:{ticket.action_id}",
+            "binding": hash_payload(asdict(ticket)),
+        }
+        rows = list(tx.run(_LOCK_ACTION_WITNESS, params))
+        if len(rows) != 1:
+            raise PiStoreError("pi graph action witness identity ambiguous")
+        row = rows[0]
+        if _field(row, "binding") != params["binding"]:
+            raise PiStoreError("pi graph action witness binding mismatch")
+        outcome = _field(row, "outcome")
+        if outcome not in ("open", "applied", "revoked"):
+            raise PiStoreError("pi graph action witness outcome unavailable")
+        return str(outcome)
+
+    @staticmethod
+    def _set_action_outcome(tx: Any, ticket: PiGraphAction, outcome: str) -> None:
+        if outcome not in ("applied", "revoked"):
+            raise PiStoreError("pi graph action witness outcome invalid")
+        params = {
+            "project": ticket.project,
+            "key": f"pi-action:{ticket.action_id}",
+            "binding": hash_payload(asdict(ticket)),
+            "outcome": outcome,
+        }
+        rows = list(tx.run(_SET_ACTION_OUTCOME, params))
+        if len(rows) != 1 or int(_field(rows[0], "updated") or 0) != 1:
+            raise PiStoreError("pi graph action witness outcome update failed")
+
+    @staticmethod
+    def _ticketed_tx(tx: Any, ticket: PiGraphAction, pg: Any, write: Any, *args: Any) -> None:
+        state = PiNeo4jStore._lock_action_witness(tx, ticket)
+        verifier = getattr(pg, "verify_pi_action_ticket", None)
+        if not callable(verifier) or not verifier(ticket) or state == "revoked":
+            raise PiStoreError("pi graph action fence unavailable")
+        if state == "applied":
+            return
+        write(tx, *args)
+        PiNeo4jStore._set_action_outcome(tx, ticket, "applied")
+
+    def reconcile_session_action(
+        self, pg: Any, project: str, version_key: str, generation: int, session_id_hash: str,
+    ) -> bool:
+        """Settle any expired inflight action; report whether the scope is writable."""
+        pending = pg.pending_pi_graph_action(project, version_key, generation, session_id_hash)
+        if pending is None:
+            return True
+        ticket, expired = pending
+        if not expired:
+            return False
+        def seal(tx: Any) -> str:
+            state = PiNeo4jStore._lock_action_witness(tx, ticket)
+            if state == "open":
+                PiNeo4jStore._set_action_outcome(tx, ticket, "revoked")
+                return "revoked"
+            return state
+        with self._session() as session:
+            outcome = session.execute_write(seal)
+        pg.reconcile_expired_pi_graph_action(ticket, outcome)
+        return True
+
+    @staticmethod
     def _stage_tx(tx: Any, payload: dict[str, Any], pg: Any = None) -> None:
         payload = {"correction_id": "", **payload}
         payload = {**payload, "payload_hash": hash_payload(payload)}
@@ -1301,13 +1400,20 @@ class PiNeo4jStore:
         if payload["entity_supports"]:
             tx.run(_STAGE_ENTITY_SUPPORTS, payload)
 
-    def stage_operation(self, lease: Any, window: Any, result: Any, *, pg: Any = None) -> None:
+    def stage_operation(self, lease: Any, window: Any, result: Any, *, pg: Any = None,
+                        ticket: Any = None) -> None:
         """Gate first; a rejected output opens no session and writes nothing."""
         payload = self._prepare(lease, window, result)
         if pg is None:
             raise PiStoreError("pi graph stage receipt authority unavailable")
+        ticket = self._validate_ticket(
+            ticket, project=payload["project"], version_key=payload["version_key"],
+            generation=payload["generation"], phase="stage",
+            session_id_hash=payload["session_id_hash"], window_id=payload["window_id"],
+            operation_id=payload["operation_id"],
+        )
         with self._session() as session:
-            session.execute_write(self._stage_tx, payload, pg)
+            session.execute_write(self._ticketed_tx, ticket, pg, self._stage_tx, payload, pg)
 
     def fenced_operation_status(
         self, project: str, window_id: str, operation_id: str, lease_epoch: int, *,
@@ -1487,6 +1593,7 @@ class PiNeo4jStore:
         version_key: str,
         generation: int,
         pg: PiPgAuthority,
+        ticket: Any = None,
     ) -> None:
         payload = {
             "project": require_non_empty(str(project or ""), "project"),
@@ -1496,8 +1603,13 @@ class PiNeo4jStore:
             "superseded_window_ids": tuple(str(item) for item in superseded_window_ids),
             **_version_scope(version_key, generation),
         }
+        ticket = self._validate_ticket(
+            ticket, project=payload["project"], version_key=payload["version_key"],
+            generation=payload["generation"], phase="promote",
+            window_id=payload["window_id"], operation_id=payload["operation_id"],
+        )
         with self._session() as session:
-            session.execute_write(self._promote_tx, payload, pg)
+            session.execute_write(self._ticketed_tx, ticket, pg, self._promote_tx, payload, pg)
 
     @staticmethod
     def _candidate_from_row(row: Any) -> PiFactCandidate:
@@ -1717,21 +1829,21 @@ class PiNeo4jStore:
             )
             if status is None:
                 action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
-                pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase="stage", action_id=action_id)
-                self.stage_operation(receipt_lease, window, result, pg=pg)
+                ticket = pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase="stage", action_id=action_id)
+                self.stage_operation(receipt_lease, window, result, pg=pg, ticket=ticket)
                 pg.finish_fenced_pi_graph_action(project, version_key, generation, window_id, operation_id,
                                                  phase="stage", action_id=action_id)
             action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
             superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
-            pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase="promote", action_id=action_id,
-                                            superseded_window_ids=superseded)
+            ticket = pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase="promote", action_id=action_id,
+                                                     superseded_window_ids=superseded)
             self.promote_operation(
                 project,
                 window_id,
                 operation_id,
                 _as_int(_field(entry, "lease_epoch"), "lease_epoch"),
                 superseded,
-                version_key=version_key, generation=generation, pg=pg,
+                version_key=version_key, generation=generation, pg=pg, ticket=ticket,
             )
             pg.finish_fenced_pi_graph_action(project, version_key, generation, window_id, operation_id,
                                              phase="promote", action_id=action_id)
@@ -1786,6 +1898,7 @@ class PiNeo4jStore:
 
     def stage_session_timeline(
         self, timeline: SessionTimeline, *, version_key: str, generation: int,
+        pg: Any = None, ticket: Any = None,
     ) -> None:
         """Stage one session timeline; promoted state is unchanged until promote."""
         if not isinstance(timeline, SessionTimeline):
@@ -1793,6 +1906,8 @@ class PiNeo4jStore:
         scope = _version_scope(version_key, generation)
         if not timeline.events:
             return
+        if pg is None:
+            raise PiStoreError("pi graph stage receipt authority unavailable")
         project = require_non_empty(str(timeline.project or ""), "project")
         session_id_hash = require_sha256(
             str(timeline.session_id_hash or ""), "session_id_hash"
@@ -1831,8 +1946,13 @@ class PiNeo4jStore:
                 and events[index + 1].role in ("prompt", "response")
             ],
         }
+        ticket = self._validate_ticket(
+            ticket, project=payload["project"], version_key=payload["version_key"],
+            generation=payload["generation"], phase="timeline_stage",
+            session_id_hash=payload["session_id_hash"],
+        )
         with self._session() as session:
-            session.execute_write(self._stage_timeline_tx, payload)
+            session.execute_write(self._ticketed_tx, ticket, pg, self._stage_timeline_tx, payload)
 
     @staticmethod
     def _promote_timeline_tx(tx: Any, payload: dict[str, Any], pg: PiPgAuthority) -> None:
@@ -1852,7 +1972,7 @@ class PiNeo4jStore:
 
     def promote_session_timeline(
         self, project: str, session_id_hash: str, *,
-        version_key: str, generation: int, pg: PiPgAuthority,
+        version_key: str, generation: int, pg: PiPgAuthority, ticket: Any = None,
     ) -> None:
         payload = {
             "project": require_non_empty(str(project or ""), "project"),
@@ -1862,8 +1982,13 @@ class PiNeo4jStore:
             ),
             "now": datetime.now(timezone.utc).isoformat(),
         }
+        ticket = self._validate_ticket(
+            ticket, project=payload["project"], version_key=payload["version_key"],
+            generation=payload["generation"], phase="timeline_promote",
+            session_id_hash=payload["session_id_hash"],
+        )
         with self._session() as session:
-            session.execute_write(self._promote_timeline_tx, payload, pg)
+            session.execute_write(self._ticketed_tx, ticket, pg, self._promote_timeline_tx, payload, pg)
 
     def session_timeline_is_current(
         self,

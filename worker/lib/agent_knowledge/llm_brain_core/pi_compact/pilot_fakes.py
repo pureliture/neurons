@@ -15,7 +15,7 @@ from typing import Any
 
 from . import slicer
 from .correction_cli import _support_triples, DEFAULT_EXTRACTOR_VERSION, DEFAULT_PROMPT_VERSION
-from .models import SourceCursor, stable_pi_version_key
+from .models import PiGraphAction, SourceCursor, stable_pi_version_key
 
 
 class _FakePg:
@@ -67,11 +67,30 @@ class _FakePg:
         key = (lease["project"], window_id, operation_id)
         if key not in self.operations:
             raise RuntimeError("receipt missing")
+        if (window_id, operation_id, phase) in self.graph_actions:
+            raise RuntimeError("PI graph action is already inflight")
         self.graph_actions[(window_id, operation_id, phase)] = action_id
+        return PiGraphAction(
+            project=lease["project"], version_key=lease["version_key"],
+            generation=lease["generation"], session_id_hash=lease["session_id_hash"],
+            window_id=window_id, operation_id=operation_id, phase=phase,
+            action_id=action_id, owner=lease["owner"], lease_epoch=lease["lease_epoch"],
+        )
+
+    def verify_pi_action_ticket(self, ticket):
+        return (self.graph_actions.get((ticket.window_id, ticket.operation_id, ticket.phase)) == ticket.action_id
+                and (ticket.project, ticket.window_id, ticket.operation_id) in self.operations)
+
+    def pending_pi_graph_action(self, project, version_key, generation, session_id_hash):
+        return None
+
+    def reconcile_expired_pi_graph_action(self, ticket, outcome):
+        raise RuntimeError("pi pilot fake has no expired actions")
 
     def finish_fenced_pi_graph_action(self, project, version, generation, window_id, operation_id, *, phase, action_id):
         if self.graph_actions.get((window_id, operation_id, phase)) != action_id:
             raise RuntimeError("graph action unavailable")
+        del self.graph_actions[(window_id, operation_id, phase)]
         if phase == "promote":
             self.mark_pi_operation_promoted(project, window_id, operation_id)
 
@@ -298,6 +317,7 @@ class _FakeDriver:
         self.facts: dict[tuple[str, str], dict[str, Any]] = {}
         self.entities: dict[tuple[str, str], dict[str, Any]] = {}
         self.supports: dict[str, dict[str, Any]] = {}
+        self.witnesses: dict[tuple[str, str], dict[str, Any]] = {}
         self.writes = 0
         self.reads = 0
 
@@ -314,6 +334,21 @@ class _FakeDriver:
         if "SHOW INDEXES" in cypher:
             return [{key: 1 for key in ("operation_count", "operation_fence_count", "fact_count",
                                         "entity_count", "support_count", "support_fence_count")}]
+        if "ON CREATE SET l.binding=$binding" in cypher:
+            key = (project, str(params.get("key") or ""))
+            witness = self.witnesses.get(key)
+            if witness is None:
+                witness = {"binding": str(params.get("binding") or ""), "outcome": "open"}
+                self.witnesses[key] = witness
+            return [{"binding": witness["binding"], "outcome": witness["outcome"]}]
+        if "SET l.outcome=$outcome" in cypher:
+            key = (project, str(params.get("key") or ""))
+            witness = self.witnesses.get(key)
+            if (witness is not None and witness["binding"] == str(params.get("binding") or "")
+                    and witness["outcome"] == "open"):
+                witness["outcome"] = str(params.get("outcome") or "")
+                return [{"updated": 1}]
+            return [{"updated": 0}]
         if "RETURN l.serial AS serial" in cypher:
             return [{"serial": 1}]
         if "RETURN s AS support" in cypher:

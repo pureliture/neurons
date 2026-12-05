@@ -26,7 +26,7 @@ from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
     operation_id_for,
     support_id_for,
 )
-from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+from agent_knowledge.llm_brain_core.pi_compact.models import PiGraphAction, stable_pi_version_key
 from agent_knowledge.postgres_store.pgvector_store import pi_support_id
 
 _PROJECT = "neurons"
@@ -68,6 +68,23 @@ class _Tx:
             return _Result([{key: int(key != getattr(self._driver, "offline_index", ""))
                              for key in ("operation_count", "operation_fence_count", "fact_count",
                                          "entity_count", "support_count", "support_fence_count")}])
+        if "ON CREATE SET l.binding=$binding" in cypher:
+            p = params or {}
+            key = (str(p.get("project") or ""), str(p.get("key") or ""))
+            witness = self._driver.witnesses.get(key)
+            if witness is None:
+                witness = {"binding": str(p.get("binding") or ""), "outcome": "open"}
+                self._driver.witnesses[key] = witness
+            return _Result([{"binding": witness["binding"], "outcome": witness["outcome"]}])
+        if "SET l.outcome=$outcome" in cypher:
+            p = params or {}
+            key = (str(p.get("project") or ""), str(p.get("key") or ""))
+            witness = self._driver.witnesses.get(key)
+            if (witness is not None and witness["binding"] == str(p.get("binding") or "")
+                    and witness["outcome"] == "open"):
+                witness["outcome"] = str(p.get("outcome") or "")
+                return _Result([{"updated": 1}])
+            return _Result([{"updated": 0}])
         if "RETURN l.serial AS serial" in cypher:
             return _Result([{"serial": 1}])
         if "RETURN s AS support" in cypher:
@@ -139,6 +156,7 @@ class _FakeDriver:
         self.identity = identity
         self.calls: list[tuple[str, dict]] = []
         self.sessions: list[dict] = []
+        self.witnesses: dict[tuple[str, str], dict] = {}
         self.writes = 0
         self.reads = 0
 
@@ -245,6 +263,28 @@ def _lease() -> SimpleNamespace:
     )
 
 
+def _ticket(phase: str = "stage", **overrides) -> PiGraphAction:
+    values = {
+        "project": _PROJECT,
+        "version_key": _VERSION_KEY,
+        "generation": _GENERATION,
+        "session_id_hash": _SESSION,
+        "window_id": _WINDOW,
+        "operation_id": _OP_ID,
+        "phase": phase,
+        "action_id": "sha256:" + "9" * 64,
+        "owner": "worker-1",
+        "lease_epoch": _LEASE_EPOCH,
+    }
+    values.update(overrides)
+    return PiGraphAction(**values)
+
+
+class _ActionTicketPg:
+    def verify_pi_action_ticket(self, ticket) -> bool:
+        return True
+
+
 def _keys(value: object) -> set[str]:
     if isinstance(value, Mapping):
         found = set(value.keys())
@@ -259,7 +299,7 @@ def _keys(value: object) -> set[str]:
     return set()
 
 
-class _StagePg:
+class _StagePg(_ActionTicketPg):
     def verify_fenced_pi_graph_stage(self, payload):
         return True
 
@@ -296,7 +336,7 @@ def test_correction_identity_rejects_arbitrary_text_before_write() -> None:
     result.operation_kind = "correction"
     result.correction_id = "API_KEY: discarded"
     with pytest.raises(PiPublicSafeError, match="correction identity"):
-        PiNeo4jStore(driver=driver).stage_operation(_lease(), _window(), result, pg=_StagePg())
+        PiNeo4jStore(driver=driver).stage_operation(_lease(), _window(), result, pg=_StagePg(), ticket=_ticket())
     assert driver.sessions == []
 
 
@@ -305,14 +345,14 @@ def test_stage_rejects_unavailable_backing_index_before_mutation(index: str) -> 
     driver = _FakeDriver()
     driver.offline_index = index
     with pytest.raises(PiStoreError, match="backing index is not online"):
-        PiNeo4jStore(driver=driver).stage_operation(_lease(), _window(), _result(_fact(evidence=(_evidence(),))), pg=_StagePg())
-    assert not any("MERGE (" in cypher for cypher, _ in driver.calls)
+        PiNeo4jStore(driver=driver).stage_operation(_lease(), _window(), _result(_fact(evidence=(_evidence(),))), pg=_StagePg(), ticket=_ticket())
+    assert not any("MERGE (" in cypher and "l.binding" not in cypher for cypher, _ in driver.calls)
 
 
 def test_stage_writes_only_derived_properties_via_execute_write() -> None:
     driver = _FakeDriver()
     store = PiNeo4jStore(driver=driver)
-    store.stage_operation(_lease(), _window(), _result(_fact(evidence=(_evidence(),))), pg=_StagePg())
+    store.stage_operation(_lease(), _window(), _result(_fact(evidence=(_evidence(),))), pg=_StagePg(), ticket=_ticket())
 
     assert driver.writes == 1
     assert driver.reads == 0
@@ -333,7 +373,7 @@ def test_stage_writes_only_derived_properties_via_execute_write() -> None:
 def test_stage_uses_version_scoped_fact_entity_and_support_identity() -> None:
     driver = _FakeDriver()
     store = PiNeo4jStore(driver=driver)
-    store.stage_operation(_lease(), _window(), _result(_fact(evidence=(_evidence(),))), pg=_StagePg())
+    store.stage_operation(_lease(), _window(), _result(_fact(evidence=(_evidence(),))), pg=_StagePg(), ticket=_ticket())
 
     fact_queries = [c for c, _ in driver.calls if "MERGE (f:PiFact" in c]
     entity_queries = [c for c, _ in driver.calls if "MERGE (e:PiEntity" in c]
@@ -461,7 +501,7 @@ def test_query_and_adapter_can_scope_to_version_key() -> None:
     )
 
 
-class _VerifyPg:
+class _VerifyPg(_ActionTicketPg):
     def __init__(self, verified: set[str]) -> None:
         self.verified = verified
         self.calls: list[tuple[str, list[tuple[str, str, str]]]] = []
@@ -488,7 +528,7 @@ class _VerifyPg:
 def _promote(store: PiNeo4jStore) -> None:
     store.promote_operation(_PROJECT, _WINDOW, _OP_ID, _LEASE_EPOCH,
                             version_key=_VERSION_KEY, generation=_GENERATION,
-                            pg=_VerifyPg({_SUPPORT}))
+                            pg=_VerifyPg({_SUPPORT}), ticket=_ticket("promote"))
 
 
 def _candidate(fact_id: str, support_id: str) -> dict:
@@ -652,8 +692,13 @@ class _ResumePg(_VerifyPg):
             superseded_window_ids=(),
         ),)
 
-    def begin_fenced_pi_graph_action(self, *args, **kwargs):
-        pass
+    def begin_fenced_pi_graph_action(self, lease, window_id, operation_id, *, phase, action_id, **kwargs):
+        scope = lease if isinstance(lease, dict) else vars(lease)
+        return _ticket(
+            phase,
+            generation=int(scope.get("generation", _GENERATION)),
+            lease_epoch=int(scope.get("lease_epoch", _LEASE_EPOCH)),
+        )
 
     def finish_fenced_pi_graph_action(self, project, version, generation, window_id, operation_id, **kwargs):
         self.marked.append((project, window_id, operation_id))
@@ -709,7 +754,7 @@ def test_support_id_matches_pg_canonical_helper() -> None:
     driver = _FakeDriver()
     store = PiNeo4jStore(driver=driver)
     evidence = _evidence()
-    store.stage_operation(_lease(), _window(), _result(_fact(evidence=(evidence,))), pg=_StagePg())
+    store.stage_operation(_lease(), _window(), _result(_fact(evidence=(evidence,))), pg=_StagePg(), ticket=_ticket())
 
     support_writes = [
         params

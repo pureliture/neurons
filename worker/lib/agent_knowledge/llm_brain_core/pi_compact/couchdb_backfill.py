@@ -128,6 +128,9 @@ def _project_timeline(
         if registry.active_version_key != version or registry.write_version_key != version:
             raise RuntimeError("pi timeline version unavailable")
         generation = registry.generation
+        if not store.reconcile_session_action(pg, candidate.project, version, generation,
+                                              candidate.session_id_hash):
+            return "busy", None, "pi_timeline_action_inflight"
         if store.session_timeline_is_current(
             candidate.project, candidate.session_id_hash, candidate.source_hash,
             version_key=version, generation=generation,
@@ -146,12 +149,13 @@ def _project_timeline(
             return "failed", None, gaps[0]
         for phase in ("timeline_stage", "timeline_promote"):
             action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
-            pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase=phase, action_id=action_id)
+            ticket = pg.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase=phase, action_id=action_id)
             if phase == "timeline_stage":
-                store.stage_session_timeline(timeline, version_key=version, generation=generation)
+                store.stage_session_timeline(timeline, version_key=version, generation=generation,
+                                             pg=pg, ticket=ticket)
             else:
                 store.promote_session_timeline(candidate.project, candidate.session_id_hash,
-                                               version_key=version, generation=generation, pg=pg)
+                                               version_key=version, generation=generation, pg=pg, ticket=ticket)
             pg.finish_fenced_pi_graph_action(candidate.project, version, generation, window_id, operation_id,
                                              phase=phase, action_id=action_id)
         if pg.read_pi_version_snapshot(candidate.project) != registry:
@@ -205,6 +209,10 @@ def run_couchdb_pi_backfill(
                 registry = pg.read_pi_version_snapshot(candidate.project)
                 if registry.active_version_key != version or registry.write_version_key != version:
                     raise RuntimeError("pi timeline version unavailable")
+                if not store.reconcile_session_action(
+                    pg, candidate.project, version, registry.generation, candidate.session_id_hash,
+                ):
+                    raise RuntimeError("pi timeline action inflight")
                 if store.session_timeline_is_current(
                     candidate.project,
                     candidate.session_id_hash,
@@ -254,6 +262,9 @@ def run_couchdb_pi_backfill(
                 report["status"] = "partial"
                 report["reason_code"] = reason
                 timeline_gaps.append(reason)
+            elif status == "busy":
+                report["status"] = "busy"
+                report["reason_code"] = reason
         sessions.append(report)
 
     aggregate = aggregate_pi_run_report(sessions)

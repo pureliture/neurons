@@ -545,9 +545,26 @@ def stable_operation_id(
     )
 
 
+@dataclass(frozen=True)
+class PiGraphAction:
+    """Admitted graph action ticket binding PG admission to the Neo4j witness."""
+
+    project: str
+    version_key: str
+    generation: int
+    session_id_hash: str
+    window_id: str
+    operation_id: str
+    phase: str
+    action_id: str
+    owner: str
+    lease_epoch: int
+
+
 __all__ = [
     "EvidenceRef",
     "ExtractionResult",
+    "PiGraphAction",
     "ExtractionWindow",
     "ExtractedEntity",
     "ExtractedFact",

@@ -12,6 +12,7 @@ from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemory
 from agent_knowledge.llm_brain_core.pi_compact.models import SourceCursor, stable_operation_id, stable_pi_version_key
 from agent_knowledge.llm_brain_core.pi_compact.timeline import SessionTimeline, TimelineEvent, stable_event_id
 from test_pi_registry_postgres_integration import _commit_case, disposable_postgres, legacy_pg_project, pg_project
+from agent_knowledge.postgres_store.pgvector_store import PgVectorStore
 from test_pi_support_neo4j_integration import disposable_identity, isolated_graph
 
 
@@ -19,15 +20,25 @@ def _project_operation(store, graph, project, window, cursor, lease, version, ge
     store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
     lease["committed_cursor"] = cursor
     for phase, digit in zip(("stage", "promote"), digits):
-        action = "sha256:" + digit * 64
-        store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
+        action = "sha256:" + (digit + str(generation) + digit * 64)[:64]
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
         if phase == "stage":
-            graph.stage_operation(lease, window, result, pg=store)
+            graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
         else:
             graph.promote_operation(project, window["window_id"], result["operation_id"], lease["lease_epoch"],
-                                    version_key=version, generation=generation, pg=store)
+                                    version_key=version, generation=generation, pg=store, ticket=ticket)
         store.finish_fenced_pi_graph_action(project, version, generation, window["window_id"], result["operation_id"],
                                             phase=phase, action_id=action)
+
+
+def _forged_ticket(project, version, lease, window, result, phase):
+    from agent_knowledge.llm_brain_core.pi_compact.models import PiGraphAction
+    return PiGraphAction(
+        project=project, version_key=version, generation=1,
+        session_id_hash=lease["session_id_hash"], window_id=window["window_id"],
+        operation_id=result["operation_id"], phase=phase,
+        action_id="sha256:" + "0" * 64, owner=lease["owner"], lease_epoch=lease["lease_epoch"],
+    )
 
 
 def _read(graph, store, project):
@@ -172,19 +183,22 @@ def test_pg_receipt_admits_only_matching_graph_stage_and_promotion(pg_project, i
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
-        with pytest.raises(PiStoreError, match="receipt or payload mismatch"):
+        with pytest.raises(PiStoreError, match="ticket unavailable"):
             graph.stage_operation(lease, window, result, pg=store)
+        forged = ticketless = None
+        with pytest.raises(PiStoreError, match="fence unavailable"):
+            graph.stage_operation(lease, window, result, pg=store, ticket=_forged_ticket(project, version, lease, window, result, "stage"))
         for phase, digit in (("stage", "7"), ("promote", "8")):
             action = "sha256:" + digit * 64
-            store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
+            ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
             if phase == "stage":
                 changed = {**result, "facts": [{**result["facts"][0], "fact_text": "different synthetic fact"}]}
                 with pytest.raises(PiStoreError, match="receipt or payload mismatch"):
-                    graph.stage_operation(lease, window, changed, pg=store)
-                graph.stage_operation(lease, window, result, pg=store)
+                    graph.stage_operation(lease, window, changed, pg=store, ticket=ticket)
+                graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
             else:
                 graph.promote_operation(project, window["window_id"], result["operation_id"], lease["lease_epoch"],
-                                        version_key=version, generation=1, pg=store)
+                                        version_key=version, generation=1, pg=store, ticket=ticket)
             store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"], phase=phase, action_id=action)
         candidates = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)
         assert len(candidates) == 1 and len(candidates[0].supports) == 1
@@ -215,8 +229,8 @@ def test_unpromoted_receipt_resumes_after_lease_expiry(pg_project, isolated_grap
         lease["committed_cursor"] = cursor
         if already_staged:
             action = "sha256:" + "a" * 64
-            store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
-            graph.stage_operation(lease, window, result, pg=store)
+            ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+            graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
             store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"], phase="stage", action_id=action)
         with psycopg.connect(dsn) as conn:
             conn.execute("UPDATE pi_version_session_leases SET lease_until=clock_timestamp()-interval '1 second' WHERE project=%s", (project,))
@@ -241,8 +255,8 @@ def test_resume_rejects_graph_payload_hash_mismatch(pg_project, isolated_graph):
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
         action = "sha256:" + "a" * 64
-        store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
-        graph.stage_operation(lease, window, result, pg=store)
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+        graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
         store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"], phase="stage", action_id=action)
         with driver.session() as session:
             session.run("MATCH (o:PiOperation {project:$p}) SET o.payload_hash=$h", p=project, h="sha256:" + "f" * 64).consume()
@@ -265,12 +279,12 @@ def test_drain_keeps_admitted_cross_store_action_visible(pg_project, isolated_gr
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
-        store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
         store.begin_pi_version_drain(project, 1)
         assert store.count_inflight_pi_graph_actions(project, 1) == 1
-        graph.stage_operation(lease, window, result, pg=store)
+        graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
         with pytest.raises(RuntimeError, match="admission is closed"):
-            store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="promote", action_id=action)
+            ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="promote", action_id=action)
         store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"], phase="stage", action_id=action)
         assert store.count_inflight_pi_graph_actions(project, 1) == 0
     finally:
@@ -290,7 +304,7 @@ def test_waiting_stage_rechecks_expired_lease_after_graph_fence(pg_project, isol
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
-        store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
         holder.run("""MERGE (l:PiOperationFence {project:$p,operation_id:$op})
                       ON CREATE SET l.serial=0 SET l.serial=l.serial+1""", p=project, op=result["operation_id"]).consume()
         payload = graph._prepare(lease, window, result)
@@ -311,15 +325,17 @@ def test_waiting_stage_rechecks_expired_lease_after_graph_fence(pg_project, isol
                 with psycopg.connect(dsn) as conn:
                     conn.execute("UPDATE pi_version_session_leases SET lease_until=clock_timestamp()-interval '1 second' WHERE project=%s", (project,))
                 fresh = store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 90, version_key=version, generation=1)
-                with pytest.raises(RuntimeError, match="already inflight"):
-                    store.begin_fenced_pi_graph_action(fresh, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+                assert fresh is None
             finally:
                 holder.commit()
             with pytest.raises(PiStoreError, match="receipt or payload mismatch"):
                 future.result(timeout=30)
+        assert graph.reconcile_session_action(store, project, version, 1, lease["session_id_hash"]) is True
+        fresh = store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 90, version_key=version, generation=1)
+        assert fresh is not None and fresh["lease_epoch"] == lease["lease_epoch"] + 1
         store.begin_pi_version_drain(project, 1)
         blockers = store.pi_version_drain_blockers(project, 1)
-        assert blockers["graph_actions"] == 1 and blockers["unpromoted_receipts"] == 1
+        assert blockers["graph_actions"] == 0 and blockers["unpromoted_receipts"] == 1
         with driver.session() as session:
             assert session.run("MATCH (n {project:$p}) WHERE n:PiOperation OR n:PiFact OR n:PiSupport RETURN count(n) AS n", p=project).single(strict=True)["n"] == 0
     finally:
@@ -338,12 +354,12 @@ def test_dispute_deactivates_only_pg_verified_version_support(pg_project, isolat
         lease["committed_cursor"] = cursor
         for phase, digit in (("stage", "a"), ("promote", "b")):
             action = "sha256:" + digit * 64
-            store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
+            ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
             if phase == "stage":
-                graph.stage_operation(lease, window, result, pg=store)
+                graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
             else:
                 graph.promote_operation(project, window["window_id"], result["operation_id"], lease["lease_epoch"],
-                                        version_key=version, generation=1, pg=store)
+                                        version_key=version, generation=1, pg=store, ticket=ticket)
             store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"], phase=phase, action_id=action)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
         support_id = candidate.supports[0]
@@ -379,12 +395,12 @@ def test_same_window_correction_replaces_only_fully_disputed_fact(pg_project, is
         lease["committed_cursor"] = cursor
         for phase, digit in (("stage", "a"), ("promote", "b")):
             action = "sha256:" + digit * 64
-            store.begin_fenced_pi_graph_action(lease, window["window_id"], original["operation_id"], phase=phase, action_id=action)
+            ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], original["operation_id"], phase=phase, action_id=action)
             if phase == "stage":
-                graph.stage_operation(lease, window, original, pg=store)
+                graph.stage_operation(lease, window, original, pg=store, ticket=ticket)
             else:
                 graph.promote_operation(project, window["window_id"], original["operation_id"], lease["lease_epoch"],
-                                        version_key=version, generation=1, pg=store)
+                                        version_key=version, generation=1, pg=store, ticket=ticket)
             store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], original["operation_id"], phase=phase, action_id=action)
         previous = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
         dispute = store.dispute_fenced_supports(project, previous.fact_id, previous.supports, "pi_fact_correction", version_key=version, generation=1)
@@ -398,18 +414,18 @@ def test_same_window_correction_replaces_only_fully_disputed_fact(pg_project, is
         store.save_fenced_pi_extraction(lease, window, corrected, cursor)
         store.commit_fenced_pi_window(lease, window["window_id"], operation, cursor, (window["window_id"],))
         stage_action = "sha256:" + "d" * 64
-        store.begin_fenced_pi_graph_action(lease, window["window_id"], operation, phase="stage", action_id=stage_action)
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], operation, phase="stage", action_id=stage_action)
         with pytest.raises(PiStoreError, match="receipt or payload mismatch"):
-            graph.stage_operation(lease, window, {**corrected, "correction_id": "pi-correction:" + "f" * 64}, pg=store)
+            graph.stage_operation(lease, window, {**corrected, "correction_id": "pi-correction:" + "f" * 64}, pg=store, ticket=ticket)
         with driver.session() as session:
             assert session.run("MATCH (f:PiFact {project:$p,fact_id:'fact'}) RETURN f.fact_text AS t", p=project).single(strict=True)["t"] == "synthetic fact"
-        graph.stage_operation(lease, window, corrected, pg=store)
+        graph.stage_operation(lease, window, corrected, pg=store, ticket=ticket)
         store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], operation, phase="stage", action_id=stage_action)
         promote_action = "sha256:" + "e" * 64
-        store.begin_fenced_pi_graph_action(lease, window["window_id"], operation, phase="promote", action_id=promote_action,
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], operation, phase="promote", action_id=promote_action,
                                            superseded_window_ids=(window["window_id"],))
         graph.promote_operation(project, window["window_id"], operation, lease["lease_epoch"], (window["window_id"],),
-                                version_key=version, generation=1, pg=store)
+                                version_key=version, generation=1, pg=store, ticket=ticket)
         store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], operation, phase="promote", action_id=promote_action)
         rows = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)
         assert len(rows) == 1 and rows[0].fact_text == "synthetic corrected fact"
@@ -430,13 +446,13 @@ def test_same_window_correction_replaces_only_fully_disputed_fact(pg_project, is
         for phase, digit in (("stage", "2"), ("promote", "3")):
             action = "sha256:" + digit * 64
             superseded = (window["window_id"],) if phase == "promote" else ()
-            store.begin_fenced_pi_graph_action(lease, window["window_id"], second_op, phase=phase, action_id=action,
+            ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], second_op, phase=phase, action_id=action,
                                                superseded_window_ids=superseded)
             if phase == "stage":
-                graph.stage_operation(lease, window, second, pg=store)
+                graph.stage_operation(lease, window, second, pg=store, ticket=ticket)
             else:
                 graph.promote_operation(project, window["window_id"], second_op, lease["lease_epoch"], superseded,
-                                        version_key=version, generation=1, pg=store)
+                                        version_key=version, generation=1, pg=store, ticket=ticket)
             store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], second_op, phase=phase, action_id=action)
         rows = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)
         assert len(rows) == 1 and rows[0].fact_text == "synthetic twice corrected fact"
@@ -457,12 +473,12 @@ def test_timeline_event_fact_requires_scoped_pg_provenance(pg_project, isolated_
         lease["committed_cursor"] = cursor
         for phase, digit in (("stage", "a"), ("promote", "b")):
             action = "sha256:" + digit * 64
-            store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
+            ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
             if phase == "stage":
-                graph.stage_operation(lease, window, result, pg=store)
+                graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
             else:
                 graph.promote_operation(project, window["window_id"], result["operation_id"], lease["lease_epoch"],
-                                        version_key=version, generation=1, pg=store)
+                                        version_key=version, generation=1, pg=store, ticket=ticket)
             store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"], phase=phase, action_id=action)
         content = "sha256:" + "d" * 64
         event_id = stable_event_id(project=project, session_id_hash=lease["session_id_hash"],
@@ -476,11 +492,11 @@ def test_timeline_event_fact_requires_scoped_pg_provenance(pg_project, isolated_
         assert store.fenced_promoted_pi_support_ordinals(project, lease["session_id_hash"], version_key=version, generation=1) == {1}
         for phase, digit in (("timeline_stage", "c"), ("timeline_promote", "d")):
             action = "sha256:" + digit * 64
-            store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
+            ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
             if phase == "timeline_stage":
-                graph.stage_session_timeline(timeline, version_key=version, generation=1)
+                graph.stage_session_timeline(timeline, version_key=version, generation=1, pg=store, ticket=ticket)
             else:
-                graph.promote_session_timeline(project, lease["session_id_hash"], version_key=version, generation=1, pg=store)
+                graph.promote_session_timeline(project, lease["session_id_hash"], version_key=version, generation=1, pg=store, ticket=ticket)
             store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"], phase=phase, action_id=action)
         adapter = PiNeo4jGraphMemoryAdapter(graph, store)
         found = adapter.search_context(brain_id=project, query="synthetic", entity_types=["PiTimelineEvent"])
@@ -523,6 +539,314 @@ def test_staged_fill_activation_and_rollback_use_transition_api(pg_project, isol
             count = session.run("MATCH (f:PiFact {project:$p, version_key:$v, fact_id:'fact'}) RETURN count(f) AS n",
                                 p=project, v=v2).single(strict=True)["n"]
             assert count == 1
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def _expire_pg_leases(dsn, project):
+    with psycopg.connect(dsn) as conn:
+        conn.execute("UPDATE pi_version_session_leases SET lease_until=clock_timestamp()-interval '1 second' WHERE project=%s", (project,))
+
+
+def test_crash_before_graph_write_blocks_takeover_until_revoked(pg_project, isolated_graph):
+    """(a) begin in PG, crash before any graph write: takeover waits for reconcile."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
+        lease["committed_cursor"] = cursor
+        action = "sha256:" + "a" * 64
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+        _expire_pg_leases(dsn, project)
+        assert store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                             version_key=version, generation=1) is None
+        assert graph.reconcile_session_action(store, project, version, 1, lease["session_id_hash"]) is True
+        with driver.session() as session:
+            row = session.run("""MATCH (l:PiOperationFence {project:$p, operation_id:$key})
+                                 RETURN l.outcome AS outcome""",
+                              p=project, key="pi-action:" + action).single(strict=True)
+            assert row["outcome"] == "revoked"
+        assert store.count_inflight_pi_graph_actions(project, 1) == 0
+        with psycopg.connect(dsn) as conn:
+            state = conn.execute("SELECT count(*) FROM pi_version_graph_actions WHERE project=%s AND state='inflight'", (project,)).fetchone()[0]
+            assert state == 0
+            receipt = conn.execute("SELECT state FROM pi_version_window_operations WHERE project=%s", (project,)).fetchone()[0]
+            assert receipt == "committed"
+        fresh = store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                              version_key=version, generation=1)
+        assert fresh is not None and fresh["lease_epoch"] == lease["lease_epoch"] + 1
+        with pytest.raises(PiStoreError, match="fence unavailable"):
+            graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
+        with driver.session() as session:
+            count = session.run("MATCH (o:PiOperation {project:$p}) RETURN count(o) AS n", p=project).single(strict=True)["n"]
+            assert count == 0
+        replay_action = "sha256:" + "b" * 64
+        receipt_lease = {**fresh, "lease_epoch": lease["lease_epoch"]}
+        replay = store.begin_fenced_pi_graph_action(fresh, window["window_id"], result["operation_id"], phase="stage", action_id=replay_action)
+        graph.stage_operation(receipt_lease, window, result, pg=store, ticket=replay)
+        store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"],
+                                            phase="stage", action_id=replay_action)
+        with driver.session() as session:
+            count = session.run("MATCH (o:PiOperation {project:$p}) RETURN count(o) AS n", p=project).single(strict=True)["n"]
+            assert count == 1
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_crash_after_graph_commit_before_pg_finish_recovers_applied(pg_project, isolated_graph):
+    """(b) graph committed + witness applied, crash before PG finish: reconcile completes."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
+        lease["committed_cursor"] = cursor
+        stage_action = "sha256:" + "a" * 64
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=stage_action)
+        graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
+        store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"],
+                                            phase="stage", action_id=stage_action)
+        promote_action = "sha256:" + "b" * 64
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="promote", action_id=promote_action)
+        graph.promote_operation(project, window["window_id"], result["operation_id"], lease["lease_epoch"],
+                                version_key=version, generation=1, pg=store, ticket=ticket)
+        # crash: no finish_fenced_pi_graph_action for the promote
+        _expire_pg_leases(dsn, project)
+        assert store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                             version_key=version, generation=1) is None
+        assert graph.reconcile_session_action(store, project, version, 1, lease["session_id_hash"]) is True
+        assert store.count_inflight_pi_graph_actions(project, 1) == 0
+        with psycopg.connect(dsn) as conn:
+            row = conn.execute("SELECT state, promoted_at FROM pi_version_window_operations WHERE project=%s", (project,)).fetchone()
+            assert row[0] == "committed" and row[1] is not None
+            action_state = conn.execute("SELECT state FROM pi_version_graph_actions WHERE project=%s AND action_id=%s",
+                                        (project, promote_action)).fetchone()[0]
+            assert action_state == "completed"
+        read = _read(graph, store, project)
+        assert read["status"] == "available" and read["facts"] == ["synthetic fact"]
+        # reconcile is idempotent when repeated
+        assert graph.reconcile_session_action(store, project, version, 1, lease["session_id_hash"]) is True
+        fresh = store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                              version_key=version, generation=1)
+        assert fresh is not None and store.load_fenced_unpromoted_pi_operations(fresh) == ()
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_reconcile_waits_for_inflight_graph_lock_and_sees_applied(pg_project, isolated_graph):
+    """(c) paused writer inside the graph tx: takeover blocked, reconcile waits, then applied."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    entered = Event()
+    release = Event()
+    try:
+        store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
+        lease["committed_cursor"] = cursor
+        action = "sha256:" + "a" * 64
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+        payload = graph._prepare(lease, window, result)
+
+        def paused_write(tx, *args):
+            PiNeo4jStore._stage_tx(tx, *args)
+            entered.set()
+            assert release.wait(timeout=60)
+
+        def stage():
+            with driver.session() as session:
+                return session.execute_write(PiNeo4jStore._ticketed_tx, ticket, store, paused_write, payload, store)
+
+        outcomes = {}
+        def reconcile():
+            outcomes["ready"] = graph.reconcile_session_action(store, project, version, 1, lease["session_id_hash"])
+            outcomes["reconciled"] = True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            stage_future = pool.submit(stage)
+            try:
+                assert entered.wait(timeout=30)
+                _expire_pg_leases(dsn, project)
+                # writer holds the witness lock mid-transaction: takeover is blocked
+                assert store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                                     version_key=version, generation=1) is None
+                reconcile_future = pool.submit(reconcile)
+                # reconcile blocks on the held Neo4j witness lock; no takeover meanwhile
+                assert not reconcile_future.done()
+                import time as _time
+                _time.sleep(2)
+                assert not reconcile_future.done()
+                assert store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                                     version_key=version, generation=1) is None
+                release.set()
+                stage_future.result(timeout=30)
+                assert reconcile_future.result(timeout=30) is None or True
+            finally:
+                release.set()
+        assert outcomes.get("ready") is True
+        with driver.session() as session:
+            row = session.run("""MATCH (l:PiOperationFence {project:$p, operation_id:$key})
+                                 RETURN l.outcome AS outcome""",
+                              p=project, key="pi-action:" + action).single(strict=True)
+            assert row["outcome"] == "applied"
+            count = session.run("MATCH (o:PiOperation {project:$p}) RETURN count(o) AS n", p=project).single(strict=True)["n"]
+            assert count == 1
+        # only after the applied outcome is visible may a new lease be taken
+        fresh = store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                              version_key=version, generation=1)
+        assert fresh is not None and fresh["lease_epoch"] == lease["lease_epoch"] + 1
+    finally:
+        release.set()
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_timeline_action_recovery_blocks_duplicate_and_validates_read(pg_project, isolated_graph):
+    """(d) timeline crash mid-flight: duplicate path stays busy, recovery yields correct read."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
+        lease["committed_cursor"] = cursor
+        for phase, digit in (("stage", "a"), ("promote", "b")):
+            action = "sha256:" + digit * 64
+            ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase=phase, action_id=action)
+            if phase == "stage":
+                graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
+            else:
+                graph.promote_operation(project, window["window_id"], result["operation_id"], lease["lease_epoch"],
+                                        version_key=version, generation=1, pg=store, ticket=ticket)
+            store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"],
+                                                phase=phase, action_id=action)
+        content = "sha256:" + "d" * 64
+        event = TimelineEvent(event_id=stable_event_id(project=project, session_id_hash=lease["session_id_hash"],
+                                                       role="prompt", ordinal=1, content_hash=content),
+                              project=project, provider="synthetic",
+                              session_id_hash=lease["session_id_hash"], role="prompt", ordinal=1,
+                              observed_at=None, timestamp_quality="missing", content_hash=content)
+        timeline = SessionTimeline(project=project, provider="synthetic", session_id_hash=lease["session_id_hash"],
+                                   source_hash="sha256:" + "e" * 64, source_locator_hash="sha256:" + "f" * 64,
+                                   observed_at_start="", observed_at_end="", events=(event,))
+        # crash after timeline_stage graph commit but before PG finish
+        stage_action = "sha256:" + "c" * 64
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"],
+                                                    phase="timeline_stage", action_id=stage_action)
+        graph.stage_session_timeline(timeline, version_key=version, generation=1, pg=store, ticket=ticket)
+        # live inflight action: recovery reports busy, duplicate must not be claimed
+        assert graph.reconcile_session_action(store, project, version, 1, lease["session_id_hash"]) is False
+        assert not graph.session_timeline_is_current(project, lease["session_id_hash"], timeline.source_hash,
+                                                     version_key=version, generation=1)
+        _expire_pg_leases(dsn, project)
+        assert store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                             version_key=version, generation=1) is None
+        assert graph.reconcile_session_action(store, project, version, 1, lease["session_id_hash"]) is True
+        fresh = store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                              version_key=version, generation=1)
+        assert fresh is not None
+        # resume: stage is already applied in graph, replay then promote
+        replay_action = "sha256:" + "5" * 64
+        ticket = store.begin_fenced_pi_graph_action(fresh, window["window_id"], result["operation_id"],
+                                                    phase="timeline_stage", action_id=replay_action)
+        graph.stage_session_timeline(timeline, version_key=version, generation=1, pg=store, ticket=ticket)
+        store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"],
+                                            phase="timeline_stage", action_id=replay_action)
+        promote_action = "sha256:" + "6" * 64
+        ticket = store.begin_fenced_pi_graph_action(fresh, window["window_id"], result["operation_id"],
+                                                    phase="timeline_promote", action_id=promote_action)
+        graph.promote_session_timeline(project, lease["session_id_hash"], version_key=version, generation=1,
+                                       pg=store, ticket=ticket)
+        store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"],
+                                            phase="timeline_promote", action_id=promote_action)
+        assert graph.session_timeline_is_current(project, lease["session_id_hash"], timeline.source_hash,
+                                                 version_key=version, generation=1) is True
+        epoch = store.begin_pi_version_drain(project, 1)
+        assert store.pi_version_drain_blockers(project, 1)["graph_actions"] == 0
+        store.abort_pi_version_drain(project, registry_epoch=epoch)
+        adapter = PiNeo4jGraphMemoryAdapter(graph, store)
+        found = adapter.search_context(brain_id=project, query="synthetic", entity_types=["PiTimelineEvent"])
+        assert found.status == "available" and len(found.episodes) == 1
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_witness_mismatch_blocks_write_and_preserves_admission(pg_project, isolated_graph):
+    """(e) forged/conflicting witness state blocks the write; PG admission untouched."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
+        lease["committed_cursor"] = cursor
+        action = "sha256:" + "a" * 64
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"], phase="stage", action_id=action)
+        with driver.session() as session:
+            session.run("""MERGE (l:PiOperationFence {project:$p, operation_id:$key})
+                           SET l.binding=$binding, l.outcome='open', l.serial=1""",
+                        p=project, key="pi-action:" + action, binding="sha256:" + "0" * 64).consume()
+        with pytest.raises(PiStoreError, match="binding mismatch"):
+            graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
+        with driver.session() as session:
+            count = session.run("MATCH (o:PiOperation {project:$p}) RETURN count(o) AS n", p=project).single(strict=True)["n"]
+            assert count == 0
+        # admission row is untouched: takeover stays blocked until recovery
+        assert store.count_inflight_pi_graph_actions(project, 1) == 1
+        _expire_pg_leases(dsn, project)
+        assert store.acquire_fenced_pi_lease(project, lease["session_id_hash"], "replacement", 30,
+                                             version_key=version, generation=1) is None
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_revision_reuse_stages_original_source_hash(pg_project, isolated_graph):
+    """(f) output saved at revision A, re-observed at B: graph keeps source_hash of A."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store = PgVectorStore(dsn=dsn)
+    graph = PiNeo4jStore(driver=driver)
+    session_id, window_id = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+    lease = store.acquire_fenced_pi_lease(project, session_id, "owner", 30, version_key=version, generation=1)
+    window = {"project": project, "session_id_hash": session_id, "window_id": window_id,
+              "observed_source_revision": "rev-a"}
+    evidence = {"source_ordinal": 1, "redacted_utf8_start": 0, "redacted_utf8_end": 2,
+                "quote_sha256": "sha256:" + "3" * 64, "observed_at": None, "timestamp_quality": "missing"}
+    fact = {"fact_id": "fact", "slot_key": "slot", "subject_key": "subject", "predicate": "is",
+            "object_value": "value", "object_entity_key": None, "fact_text": "synthetic fact",
+            "slot_cardinality": "one", "state_change": "asserted", "prior_value_hint": None,
+            "asserted_at": None, "timestamp_quality": "missing", "evidence": [evidence]}
+    operation = stable_operation_id(window_id, "synthetic-extractor", "synthetic-prompt", "window")
+    result = {"window_id": window_id, "operation_id": operation, "extractor_version": "synthetic-extractor",
+              "prompt_version": "synthetic-prompt", "operation_kind": "window", "entities": [], "facts": [fact]}
+    cursor = SourceCursor(source_ordinal=1, redacted_utf8_offset=2, prefix_digest="sha256:" + "5" * 64)
+    try:
+        store.save_fenced_pi_extraction(lease, window, result, cursor)
+        store.commit_fenced_pi_window(lease, window_id, operation, cursor)
+        lease["committed_cursor"] = cursor
+        observed_b = {**window, "observed_source_revision": "rev-b"}
+        loaded = store.load_fenced_pi_extraction(lease, observed_b, operation, cursor)
+        assert loaded is not None
+        rebuilt, revision = loaded
+        assert revision == "rev-a"
+        stage_window = {**window, "observed_source_revision": revision}
+        action = "sha256:" + "a" * 64
+        ticket = store.begin_fenced_pi_graph_action(lease, window_id, operation, phase="stage", action_id=action)
+        graph.stage_operation(lease, stage_window, rebuilt, pg=store, ticket=ticket)
+        store.finish_fenced_pi_graph_action(project, version, 1, window_id, operation,
+                                            phase="stage", action_id=action)
+        with driver.session() as session:
+            row = session.run("MATCH (o:PiOperation {project:$p}) RETURN o.source_hash AS source_hash",
+                              p=project).single(strict=True)
+            assert row["source_hash"] == "rev-a"
     finally:
         with driver.session() as session:
             session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
