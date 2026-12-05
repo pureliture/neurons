@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 
 import pytest
 
@@ -619,6 +621,18 @@ def _copy_store_documents(destination, source) -> str:
     return session_doc_id
 
 
+def _scan_order(project: str, session_hash: str) -> tuple[str, str]:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        _scan_position_values,
+    )
+
+    return _scan_position_values(project, session_hash)
+
+
+def _hash_ordered_labels(labels: list[str]) -> list[str]:
+    return sorted(labels, key=lambda label: _hash(f"codex:{label}"))
+
+
 def test_scan_limit_bounds_scanning_and_marks_scan_truncated() -> None:
     store, _ = _store_with_session(label="scan-a")
     for label in ("scan-b", "scan-c"):
@@ -830,141 +844,129 @@ def test_scan_resume_walks_all_in_scope_sessions_once_with_small_scan_cap() -> N
     assert final.scan_truncated is False
 
 
-def test_validation_excluded_window_advances_cursor_to_valid_session() -> None:
+def test_transient_validation_exclusion_is_fail_closed_barrier() -> None:
+    project = "same-project"
+    excluded_label, valid_label = _hash_ordered_labels(
+        ["validation-excluded", "validation-valid"]
+    )
     store = InMemoryCouchDBSourceStore()
-    excluded_store, excluded_hash = _store_with_session(
-        project="aa-excluded",
-        label="validation-excluded",
+    excluded_store, _ = _store_with_session(
+        project=project,
+        label=excluded_label,
         turns=[("assistant", "assistant only")],
     )
-    valid_store, valid_hash = _store_with_session(
-        project="zz-valid",
-        label="validation-valid",
+    valid_store, _ = _store_with_session(
+        project=project,
+        label=valid_label,
     )
     _copy_store_documents(store, excluded_store)
     _copy_store_documents(store, valid_store)
 
-    first = iter_eligible_session_candidates(store, limit=10, scan_limit=1)
+    first = iter_eligible_session_candidates(store, limit=10, scan_limit=2)
 
     assert first.candidates == ()
     assert [item.reason_code for item in first.exclusions] == [EXCLUSION_NO_USER_TURN]
-    assert first.scan_truncated is True
-    assert first.next_cursor.project == "aa-excluded"
-    assert first.next_cursor.session_id_hash == excluded_hash
+    assert first.scanned_sessions == 2
+    assert first.truncated is True
+    assert first.next_cursor.token() == ""
 
     second = iter_eligible_session_candidates(
         store,
         limit=10,
-        scan_limit=1,
+        scan_limit=2,
         cursor=first.next_cursor.token(),
     )
-    assert [item.session_id_hash for item in second.candidates] == [valid_hash]
-    assert second.next_cursor.session_id_hash == valid_hash
+    assert second.candidates == ()
+    assert [item.reason_code for item in second.exclusions] == [EXCLUSION_NO_USER_TURN]
 
-    final = iter_eligible_session_candidates(
-        store,
-        limit=10,
-        scan_limit=1,
-        cursor=second.next_cursor.token(),
+def test_terminal_metadata_after_candidate_does_not_extend_truncated_window() -> None:
+    project = "same-project"
+    terminal_a_label, valid_label, terminal_c_label, beyond_label = _hash_ordered_labels(
+        ["mixed-a", "mixed-valid", "mixed-c", "mixed-beyond"]
     )
-    assert final.candidates == ()
-    assert final.exclusions == ()
-
-
-def test_mixed_window_advances_past_terminal_exclusions_after_candidate() -> None:
     store = InMemoryCouchDBSourceStore()
     first_excluded_store, first_excluded_hash = _store_with_session(
-        project="aa-excluded",
-        label="mixed-excluded-a",
-        turns=[("assistant", "assistant only")],
+        project=project,
+        label=terminal_a_label,
+        source_status="abandoned",
     )
     valid_store, valid_hash = _store_with_session(
-        project="bb-valid",
-        label="mixed-valid",
+        project=project,
+        label=valid_label,
     )
     second_excluded_store, second_excluded_hash = _store_with_session(
-        project="cc-excluded",
-        label="mixed-excluded-c",
-        turns=[("assistant", "assistant only")],
+        project=project,
+        label=terminal_c_label,
+        source_status="abandoned",
     )
     beyond_store, beyond_hash = _store_with_session(
-        project="dd-valid",
-        label="mixed-beyond",
+        project=project,
+        label=beyond_label,
     )
     for source in (first_excluded_store, valid_store, second_excluded_store, beyond_store):
         _copy_store_documents(store, source)
 
-    first = iter_eligible_session_candidates(store, limit=10, scan_limit=3)
+    first = iter_eligible_session_candidates(store, limit=10, scan_limit=1)
 
     assert [item.session_id_hash for item in first.candidates] == [valid_hash]
     assert first.scan_truncated is True
-    assert first.next_cursor.project == "cc-excluded"
-    assert first.next_cursor.session_id_hash == second_excluded_hash
+    assert first.next_cursor.session_id_hash == valid_hash
     reasons = {item.session_id_hash: item.reason_code for item in first.exclusions}
-    assert reasons[first_excluded_hash] == EXCLUSION_NO_USER_TURN
-    assert reasons[second_excluded_hash] == EXCLUSION_NO_USER_TURN
+    assert reasons[first_excluded_hash] == EXCLUSION_STATUS
+    assert second_excluded_hash not in reasons
 
     second = iter_eligible_session_candidates(
         store,
         limit=10,
-        scan_limit=3,
+        scan_limit=1,
         cursor=first.next_cursor.token(),
     )
     assert [item.session_id_hash for item in second.candidates] == [beyond_hash]
     assert second.scan_truncated is False
 
-
 def test_full_scan_window_cursor_stops_at_window_end_when_scan_truncated() -> None:
     store = InMemoryCouchDBSourceStore()
     hashes: list[str] = []
-    for project, label in (
-        ("aa-valid", "full-window-a"),
-        ("bb-valid", "full-window-b"),
-        ("cc-valid", "full-window-c"),
-    ):
-        other, session_hash = _store_with_session(project=project, label=label)
+    for label in ("full-window-a", "full-window-b", "full-window-c"):
+        other, session_hash = _store_with_session(project="same-valid", label=label)
         hashes.append(session_hash)
         _copy_store_documents(store, other)
 
     first = iter_eligible_session_candidates(store, limit=10, scan_limit=2)
 
-    assert [item.session_id_hash for item in first.candidates] == hashes[:2]
+    expected = sorted(hashes)
+    assert [item.session_id_hash for item in first.candidates] == expected[:2]
     assert first.scan_truncated is True
-    assert first.next_cursor.project == "bb-valid"
-    assert first.next_cursor.session_id_hash == hashes[1]
-
+    assert first.next_cursor.session_id_hash == expected[1]
 
 def test_candidate_limit_break_keeps_cursor_at_last_examined_candidate() -> None:
+    project = "same-valid"
+    first_label, second_label = _hash_ordered_labels(["limit-first", "limit-second"])
     store = InMemoryCouchDBSourceStore()
-    valid_store, valid_hash = _store_with_session(
-        project="aa-valid",
-        label="limit-valid",
-    )
-    excluded_store, _ = _store_with_session(
-        project="bb-excluded",
-        label="limit-excluded",
-        turns=[("assistant", "assistant only")],
-    )
-    _copy_store_documents(store, valid_store)
-    _copy_store_documents(store, excluded_store)
+    first_store, first_hash = _store_with_session(project=project, label=first_label)
+    second_store, _ = _store_with_session(project=project, label=second_label)
+    _copy_store_documents(store, first_store)
+    _copy_store_documents(store, second_store)
 
     selection = iter_eligible_session_candidates(store, limit=1, scan_limit=2)
 
-    assert [item.session_id_hash for item in selection.candidates] == [valid_hash]
-    assert selection.next_cursor.project == "aa-valid"
-    assert selection.next_cursor.session_id_hash == valid_hash
+    assert [item.session_id_hash for item in selection.candidates] == [first_hash]
+    assert selection.next_cursor.session_id_hash == first_hash
+    assert selection.next_cursor.project.startswith("sha256:")
+    assert len(selection.next_cursor.token()) <= 512
 
-
-def test_allowlist_validation_exclusion_advances_cursor_to_valid_session() -> None:
+def test_allowlist_transient_validation_exclusion_is_fail_closed_barrier() -> None:
+    project = "same-project"
+    excluded_label, valid_label = _hash_ordered_labels(["allow-excluded", "allow-valid"])
     store = InMemoryCouchDBSourceStore()
     excluded_store, excluded_hash = _store_with_session(
-        project="aa-excluded",
-        label="allow-excluded",
+        project=project,
+        label=excluded_label,
         turns=[("assistant", "assistant only")],
     )
     valid_store, valid_hash = _store_with_session(
-        project="zz-valid",
-        label="allow-valid",
+        project=project,
+        label=valid_label,
     )
     _copy_store_documents(store, excluded_store)
     _copy_store_documents(store, valid_store)
@@ -973,21 +975,22 @@ def test_allowlist_validation_exclusion_advances_cursor_to_valid_session() -> No
     first = iter_eligible_session_candidates(
         store,
         limit=10,
-        scan_limit=1,
+        scan_limit=2,
         allowlist_session_hashes=allowlist,
     )
     assert first.candidates == ()
-    assert first.next_cursor.session_id_hash == excluded_hash
+    assert [item.reason_code for item in first.exclusions] == [EXCLUSION_NO_USER_TURN]
+    assert first.next_cursor.token() == ""
 
     second = iter_eligible_session_candidates(
         store,
         limit=10,
-        scan_limit=1,
+        scan_limit=2,
         cursor=first.next_cursor.token(),
         allowlist_session_hashes=allowlist,
     )
-    assert [item.session_id_hash for item in second.candidates] == [valid_hash]
-
+    assert second.candidates == ()
+    assert [item.reason_code for item in second.exclusions] == [EXCLUSION_NO_USER_TURN]
 
 def test_exclusion_report_cap_preserves_total_counts_and_cursor_progress() -> None:
     store = InMemoryCouchDBSourceStore()
@@ -996,7 +999,7 @@ def test_exclusion_report_cap_preserves_total_counts_and_cursor_progress() -> No
         other, session_hash = _store_with_session(
             project=f"aa-{index:04d}",
             label=f"exclusion-cap-{index}",
-            turns=[("assistant", "assistant only")],
+            source_status="abandoned",
             include_tool_evidence=False,
         )
         hashes.append(session_hash)
@@ -1007,11 +1010,12 @@ def test_exclusion_report_cap_preserves_total_counts_and_cursor_progress() -> No
     assert len(selection.exclusions) == 1000
     assert selection.excluded_sessions_total == 1001
     assert dict(selection.exclusion_reason_counts or ()) == {
-        EXCLUSION_NO_USER_TURN: 1001
+        EXCLUSION_STATUS: 1001
     }
     assert selection.cursor_advance_count == 1001
-    assert selection.next_cursor.project == "aa-1000"
-    assert selection.next_cursor.session_id_hash == hashes[-1]
+    assert selection.next_cursor.session_id_hash in hashes
+    assert selection.next_cursor.project.startswith("sha256:")
+    assert selection.next_cursor.token()
 
     from agent_knowledge.llm_brain_core.pi_compact.couchdb_backfill import (
         run_couchdb_pi_backfill,
@@ -1029,7 +1033,7 @@ def test_exclusion_report_cap_preserves_total_counts_and_cursor_progress() -> No
     assert report["selection"]["exclusion_entries_reported"] == 1000
     assert report["selection"]["exclusions_truncated"] is True
     assert report["selection"]["exclusion_reasons"] == {
-        EXCLUSION_NO_USER_TURN: 1001
+        EXCLUSION_STATUS: 1001
     }
 
     resumed = iter_eligible_session_candidates(
@@ -1040,24 +1044,27 @@ def test_exclusion_report_cap_preserves_total_counts_and_cursor_progress() -> No
     assert resumed.exclusions == ()
     assert resumed.excluded_sessions_total == 0
 
-
 def test_transient_source_unresolved_blocks_cursor_at_last_terminal_prefix() -> None:
+    project = "same-project"
+    terminal_label, unresolved_label, valid_label = _hash_ordered_labels(
+        ["transient-terminal", "transient-unresolved", "transient-valid"]
+    )
     store = InMemoryCouchDBSourceStore()
     terminal_store, terminal_hash = _store_with_session(
-        project="aa-terminal",
-        label="transient-terminal",
-        turns=[("assistant", "assistant only")],
+        project=project,
+        label=terminal_label,
+        source_status="abandoned",
     )
     unresolved_store, _ = _store_with_session(
-        project="bb-unresolved",
-        label="transient-unresolved",
+        project=project,
+        label=unresolved_label,
     )
     for document in unresolved_store._docs.values():
         if document.get("doc_type") == SourceDocType.CONVERSATION_CHUNK:
             document["content_hash"] = _hash("corrupted-chunk-content")
     valid_store, _ = _store_with_session(
-        project="cc-valid",
-        label="transient-valid",
+        project=project,
+        label=valid_label,
     )
     for source in (terminal_store, unresolved_store, valid_store):
         _copy_store_documents(store, source)
@@ -1066,13 +1073,11 @@ def test_transient_source_unresolved_blocks_cursor_at_last_terminal_prefix() -> 
 
     assert selection.candidates == ()
     assert [item.reason_code for item in selection.exclusions] == [
-        EXCLUSION_NO_USER_TURN,
+        EXCLUSION_STATUS,
         EXCLUSION_SOURCE_UNRESOLVED,
     ]
-    assert selection.next_cursor.project == "aa-terminal"
     assert selection.next_cursor.session_id_hash == terminal_hash
     assert selection.truncated is True
-
 
 def test_invalid_hash_terminal_exclusion_advances_representable_cursor() -> None:
     source_store, _ = _store_with_session(project="aa-invalid", label="invalid-cursor")
@@ -1088,14 +1093,160 @@ def test_invalid_hash_terminal_exclusion_advances_representable_cursor() -> None
 
     assert first.candidates == ()
     assert [item.reason_code for item in first.exclusions] == [EXCLUSION_HASH_INVALID]
-    assert first.next_cursor.project == "aa-invalid"
-    assert first.next_cursor.session_id_hash == invalid_hash
+    assert (first.next_cursor.project, first.next_cursor.session_id_hash) == _scan_order(
+        "aa-invalid", invalid_hash
+    )
     token = first.next_cursor.token()
     assert FeedCursor.from_token(token) == first.next_cursor
 
     second = iter_eligible_session_candidates(store, limit=10, scan_limit=1, cursor=token)
     assert second.candidates == ()
     assert second.exclusions == ()
+
+def test_malformed_cursor_token_is_fixed_length_non_reversible_and_resumes_once() -> None:
+    store = InMemoryCouchDBSourceStore()
+    raw_project = "project-" + ("x" * 700)
+    raw_sessions = [
+        "raw-session-alpha-0123456789",
+        "raw-session-beta-0123456789",
+    ]
+    for index, raw_session in enumerate(raw_sessions):
+        source, _ = _store_with_session(project=raw_project, label=f"malformed-{index}")
+        source_doc = next(
+            doc
+            for doc in source._docs.values()
+            if doc.get("doc_type") == SourceDocType.TRANSCRIPT_SESSION
+        )
+        invalid_doc = dict(source_doc)
+        invalid_doc["_id"] = f"transcript_session:malformed-{index}"
+        invalid_doc["session_id_hash"] = raw_session
+        store._docs[str(invalid_doc["_id"])] = invalid_doc
+
+    first = iter_eligible_session_candidates(store, limit=10, scan_limit=1)
+
+    assert first.candidates == ()
+    assert [item.reason_code for item in first.exclusions] == [
+        EXCLUSION_HASH_INVALID,
+        EXCLUSION_HASH_INVALID,
+    ]
+    reported_keys = [item.session_id_hash for item in first.exclusions]
+    assert reported_keys == sorted(reported_keys)
+    token = first.next_cursor.token()
+    assert token
+    assert len(token) <= 512
+    decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+    payload = json.loads(decoded)
+    assert isinstance(payload, list)
+    serialized = decoded + token + repr(first.exclusions)
+    assert raw_project not in serialized
+    for raw_session in raw_sessions:
+        assert raw_session not in serialized
+
+    second = iter_eligible_session_candidates(
+        store,
+        limit=10,
+        scan_limit=1,
+        cursor=token,
+    )
+    assert second.candidates == ()
+    assert second.exclusions == ()
+    assert second.excluded_sessions_total == 0
+
+
+def test_malformed_positions_resume_once_in_normalized_scan_order() -> None:
+    project = "same-project"
+    first_label, second_label = _hash_ordered_labels(["ordered-valid-a", "ordered-valid-b"])
+    store = InMemoryCouchDBSourceStore()
+    valid_hashes: list[str] = []
+    for label in (first_label, second_label):
+        source, session_hash = _store_with_session(project=project, label=label)
+        valid_hashes.append(session_hash)
+        _copy_store_documents(store, source)
+    first_key = _scan_order(project, valid_hashes[0])[1]
+    second_key = _scan_order(project, valid_hashes[1])[1]
+
+    def find_malformed(prefix: str, low: str, high: str = "") -> str:
+        for index in range(1000):
+            raw = f"{prefix}-{index}"
+            key = _scan_order(project, raw)[1]
+            if key < low and (not high or key > high):
+                return raw
+        raise AssertionError("test fixture could not find a malformed key")
+
+    raw_before = find_malformed("raw-before", first_key)
+    raw_between = find_malformed("raw-between", second_key, first_key)
+
+    def add_malformed(raw: str, index: int) -> None:
+        source, _ = _store_with_session(project=project, label=f"malformed-base-{index}")
+        source_doc = next(
+            doc
+            for doc in source._docs.values()
+            if doc.get("doc_type") == SourceDocType.TRANSCRIPT_SESSION
+        )
+        invalid_doc = dict(source_doc)
+        invalid_doc["_id"] = f"transcript_session:ordered-malformed-{index}"
+        invalid_doc["session_id_hash"] = raw
+        store._docs[str(invalid_doc["_id"])] = invalid_doc
+
+    add_malformed(raw_before, 0)
+    add_malformed(raw_between, 1)
+
+    first = iter_eligible_session_candidates(store, limit=10, scan_limit=1)
+    assert [item.session_id_hash for item in first.candidates] == [valid_hashes[0]]
+    assert [item.reason_code for item in first.exclusions] == [EXCLUSION_HASH_INVALID]
+    assert first.excluded_sessions_total == 1
+
+    second = iter_eligible_session_candidates(
+        store,
+        limit=10,
+        scan_limit=1,
+        cursor=first.next_cursor.token(),
+    )
+    assert [item.session_id_hash for item in second.candidates] == [valid_hashes[1]]
+    assert [item.reason_code for item in second.exclusions] == [EXCLUSION_HASH_INVALID]
+    assert second.excluded_sessions_total == 1
+    assert second.exclusions[0].session_id_hash != first.exclusions[0].session_id_hash
+
+    final = iter_eligible_session_candidates(
+        store,
+        limit=10,
+        scan_limit=1,
+        cursor=second.next_cursor.token(),
+    )
+    assert final.candidates == ()
+    assert final.exclusions == ()
+    assert final.excluded_sessions_total == 0
+
+
+def test_role_structure_missing_is_repairable_and_rescanned_in_place() -> None:
+    store = _store_with_raw_body("user text without canonical role structure", label="repairable")
+    session_hash = _hash("codex:repairable")
+
+    first = iter_eligible_session_candidates(store, limit=10)
+
+    assert first.candidates == ()
+    assert [item.reason_code for item in first.exclusions] == [
+        EXCLUSION_ROLE_STRUCTURE_MISSING
+    ]
+    assert first.next_cursor.token() == ""
+
+    chunk_doc = next(
+        doc
+        for doc in store._docs.values()
+        if doc.get("doc_type") == SourceDocType.CONVERSATION_CHUNK
+    )
+    repaired_body = _chunk_body(session_hash, 1, [("user", "hello"), ("assistant", "hi")])
+    chunk_doc["body"] = repaired_body
+    chunk_doc["content_hash"] = sha256_hash(repaired_body)
+
+    second = iter_eligible_session_candidates(
+        store,
+        limit=10,
+        cursor=first.next_cursor.token(),
+    )
+
+    assert second.exclusions == ()
+    assert [item.session_id_hash for item in second.candidates] == [session_hash]
 
 
 def test_hash_invalid_session_is_reported_without_consuming_scan_budget() -> None:
@@ -1118,7 +1269,7 @@ def test_hash_invalid_session_is_reported_without_consuming_scan_budget() -> Non
     assert selection.scanned_sessions == 1
     assert selection.scan_truncated is False
     reasons = {item.session_id_hash: item.reason_code for item in selection.exclusions}
-    assert reasons["not-a-valid-session-hash"] == EXCLUSION_HASH_INVALID
+    assert reasons[_scan_order("neurons", "not-a-valid-session-hash")[1]] == EXCLUSION_HASH_INVALID
 
 
 def test_terminal_source_status_does_not_consume_scan_budget() -> None:
@@ -1144,17 +1295,17 @@ def test_terminal_source_status_does_not_consume_scan_budget() -> None:
     assert reasons[terminal_hash] == EXCLUSION_STATUS
 
 
-def test_allowlist_cursor_resume_uses_document_project_in_sort_order() -> None:
+def test_allowlist_cursor_resume_uses_normalized_project_key_order() -> None:
+    first_project, second_project = sorted(
+        ("aa-project", "zz-project"),
+        key=lambda project: _scan_order(project, "")[0],
+    )
     cursor_store, cursor_hash = _store_with_session(
-        project="aa-project", label="allow-cursor"
+        project=first_project, label="allow-cursor"
     )
     target_store, target_hash = _store_with_session(
-        project="zz-project", label="allow-target-3"
+        project=second_project, label="allow-target-3"
     )
-    # The target hash is lower than the cursor hash even though its project
-    # sorts later.  Resume must compare the document's real ``(project, hash)``
-    # tuple rather than filtering the allowlist by hash alone.
-    assert target_hash < cursor_hash
     store = InMemoryCouchDBSourceStore()
     _copy_store_documents(store, cursor_store)
     _copy_store_documents(store, target_store)

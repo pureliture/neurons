@@ -19,6 +19,7 @@ from uuid import uuid4
 from .._util import public_safe_text
 from .couchdb_feed import (
     COUCHDB_FEED_SCHEMA_VERSION,
+    EXCLUSION_CLASSIFICATIONS,
     CouchSessionCandidate,
     FeedSelection,
     build_source_snapshot,
@@ -39,6 +40,13 @@ from .timeline import SessionTimeline, build_session_timeline
 
 PI_COUCHDB_BACKFILL_SCHEMA_VERSION = "neuron_pi_couchdb_backfill.v1"
 _HEALTHY = frozenset({"ok", "already_running"})
+_EXCLUSION_CLASSIFICATION_REPORT = {
+    reason: {
+        "classification": classification,
+        "justification": justification,
+    }
+    for reason, (classification, justification) in EXCLUSION_CLASSIFICATIONS.items()
+}
 
 
 def _safe_session_ref(session_id_hash: str) -> str:
@@ -262,6 +270,7 @@ def run_couchdb_pi_backfill(
                 "exclusion_entries_reported": exclusion_entries_reported,
                 "exclusions_truncated": exclusions_truncated,
                 "exclusion_reasons": dict(sorted(exclusions.items())),
+                "exclusion_classifications": dict(_EXCLUSION_CLASSIFICATION_REPORT),
                 "truncated": selection.truncated,
                 "scan_truncated": selection.scan_truncated,
                 "next_cursor": selection.next_cursor.token(),
@@ -362,6 +371,7 @@ def run_couchdb_pi_backfill(
         "exclusion_entries_reported": exclusion_entries_reported,
         "exclusions_truncated": exclusions_truncated,
         "exclusion_reasons": dict(sorted(exclusions.items())),
+        "exclusion_classifications": dict(_EXCLUSION_CLASSIFICATION_REPORT),
         "unresolved_snapshots": aggregate.failures,
         "truncated": selection.truncated,
         "scan_truncated": selection.scan_truncated,
@@ -378,6 +388,14 @@ def run_couchdb_pi_backfill(
         "next_cursor": selection.next_cursor.token(),
         "run_id": safe_run_id,
     }
+    nonterminal_exclusions = any(
+        EXCLUSION_CLASSIFICATIONS.get(reason, ("terminal", ""))[0] != "terminal"
+        for reason in exclusions
+    )
+    made_scan_progress = cursor_advance > 0 or not selection.truncated
+    if not sessions and not nonterminal_exclusions and made_scan_progress:
+        result["status"] = "no_work"
+        result["reason_code"] = "no_eligible_work"
     result["pi"]["timeline"] = {
         "events": timeline_events,
         "gaps": sorted(set(timeline_gaps)),

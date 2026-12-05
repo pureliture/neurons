@@ -65,12 +65,91 @@ EXCLUSION_STATUS = "source_status_excluded"
 EXCLUSION_LIMIT = "selection_limit_reached"
 
 _EXCLUSION_REPORT_LIMIT = 1000
-_TERMINAL_SCAN_REASON_FIELD = "_pi_terminal_scan_reason"
 _EXCLUDED_SOURCE_STATUSES = frozenset(
     {"abandoned", "failed", "quarantined", "rejected", "retired", "revoked"}
 )
+
+# reason -> (classification, public-safe one-line justification).
+EXCLUSION_CLASSIFICATIONS = {
+    EXCLUSION_HASH_INVALID: (
+        "terminal",
+        "A malformed identity cannot be corrected without changing the scan key.",
+    ),
+    EXCLUSION_PROJECT_MISSING: (
+        "terminal",
+        "Adding the missing project changes the scan key, so this position cannot repair in place.",
+    ),
+    EXCLUSION_PROVIDER_MISSING: (
+        "repairable",
+        "A corrective revision can restore provider metadata without changing the scan key.",
+    ),
+    EXCLUSION_SOURCE_UNRESOLVED: (
+        "transient",
+        "Revision resolution may succeed after replication or activation catches up.",
+    ),
+    EXCLUSION_SOURCE_REVISION_MISSING: (
+        "transient",
+        "Revision material may arrive or be activated after the current scan.",
+    ),
+    EXCLUSION_SOURCE_LOCATOR_MISSING: (
+        "repairable",
+        "A corrective revision can restore locator metadata without changing the scan key.",
+    ),
+    EXCLUSION_NO_CHUNKS: (
+        "transient",
+        "Missing conversation members may be a replication or transport gap.",
+    ),
+    EXCLUSION_NO_DIALOGUE_TURNS: (
+        "repairable",
+        "Malformed chunk content can be replaced with canonical dialogue structure.",
+    ),
+    EXCLUSION_NO_USER_TURN: (
+        "transient",
+        "User-turn coverage may be incomplete until the source revision converges.",
+    ),
+    EXCLUSION_ROLE_STRUCTURE_MISSING: (
+        "repairable",
+        "A corrective revision can restore canonical role structure at the same scan key.",
+    ),
+    EXCLUSION_TOOL_EVIDENCE_BODY_MISSING: (
+        "repairable",
+        "A corrective evidence bundle can supply the missing body at the same scan key.",
+    ),
+    EXCLUSION_TOOL_EVIDENCE_MISSING: (
+        "transient",
+        "Missing tool-evidence members may be a replication or transport gap.",
+    ),
+    EXCLUSION_EXPLICIT: (
+        "terminal",
+        "The operator supplied an explicit exclusion for this scan scope.",
+    ),
+    EXCLUSION_NOT_ALLOWLISTED: (
+        "terminal",
+        "The positive allowlist excludes this session for this scan scope.",
+    ),
+    EXCLUSION_STATUS: (
+        "terminal",
+        "The source lifecycle status is a terminal exclusion state.",
+    ),
+    EXCLUSION_LIMIT: (
+        "transient",
+        "The scan bound is an invocation artifact rather than source content truth.",
+    ),
+}
+_TERMINAL_EXCLUSION_REASONS = frozenset(
+    reason
+    for reason, (classification, _justification) in EXCLUSION_CLASSIFICATIONS.items()
+    if classification == "terminal"
+)
 _TRANSIENT_EXCLUSION_REASONS = frozenset(
-    {EXCLUSION_SOURCE_UNRESOLVED, EXCLUSION_LIMIT}
+    reason
+    for reason, (classification, _justification) in EXCLUSION_CLASSIFICATIONS.items()
+    if classification == "transient"
+)
+_REPAIRABLE_EXCLUSION_REASONS = frozenset(
+    reason
+    for reason, (classification, _justification) in EXCLUSION_CLASSIFICATIONS.items()
+    if classification == "repairable"
 )
 
 _HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -168,28 +247,77 @@ class FeedExclusion:
     reason_code: str
 
 
+_CURSOR_TOKEN_VERSION = "pi-couchdb-feed-cursor.v2"
+_CURSOR_KEY_DOMAIN = "pi-couchdb-feed-cursor-key.v1"
+
+
+def _cursor_key_digest(component: str, value: str) -> str:
+    material = json.dumps(
+        [_CURSOR_KEY_DOMAIN, component, value],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(material).hexdigest()
+
+
+def _normalized_project_key(project: str) -> str:
+    return _cursor_key_digest("project", str(project or ""))
+
+
+def _normalized_session_key(session_id_hash: str) -> str:
+    value = str(session_id_hash or "")
+    if _is_hash(value):
+        return value
+    return _cursor_key_digest("session", value)
+
+
+def _scan_position_values(project: str, session_id_hash: str) -> tuple[str, str]:
+    return (
+        _normalized_project_key(project),
+        _normalized_session_key(session_id_hash),
+    )
+
+
+def _scan_position_key(document: Mapping[str, Any]) -> tuple[str, str]:
+    return _scan_position_values(
+        str(document.get("project") or ""),
+        str(document.get("session_id_hash") or ""),
+    )
+
+
 @dataclass(frozen=True)
 class FeedCursor:
-    """Stable resume position in ``(project, session_id_hash)`` order.
+    """Stable resume position in the normalized scan-key order.
 
-    Values are normally valid session hashes.  A malformed source value may
-    still be represented so a terminal malformed document is not scanned
-    repeatedly; cursor tokens remain opaque and length-bounded.
+    ``project`` and ``session_id_hash`` carry the same fixed-length public key
+    space used for scan ordering.  Valid session hashes are already opaque and
+    are retained; malformed session values and every project value are reduced
+    to domain-separated SHA-256 digests before they can enter a cursor token or
+    diagnostic exclusion.  The wire format is therefore fixed-length and never
+    reversible to a malformed raw source identifier.
     """
 
     project: str = ""
     session_id_hash: str = ""
 
+    def __post_init__(self) -> None:
+        if not self.project and not self.session_id_hash:
+            return
+        if not _is_hash(self.project):
+            object.__setattr__(self, "project", _normalized_project_key(self.project))
+        object.__setattr__(
+            self,
+            "session_id_hash",
+            _normalized_session_key(self.session_id_hash),
+        )
+
     def token(self) -> str:
         if not self.project and not self.session_id_hash:
             return ""
-        value = [self.project, self.session_id_hash]
-        if (self.session_id_hash and not _is_hash(self.session_id_hash)) or (
-            self.project and not self.session_id_hash
-        ):
-            value.append("raw-session-key")
+        if not (_is_hash(self.project) and _is_hash(self.session_id_hash)):
+            raise CouchFeedError("pi_cursor_invalid")
         raw = json.dumps(
-            value,
+            [_CURSOR_TOKEN_VERSION, self.project, self.session_id_hash],
             ensure_ascii=True,
             separators=(",", ":"),
         ).encode("utf-8")
@@ -209,19 +337,18 @@ class FeedCursor:
             raise CouchFeedError("pi_cursor_invalid") from exc
         if (
             not isinstance(value, list)
-            or len(value) not in (2, 3)
+            or len(value) != 3
             or not all(isinstance(item, str) for item in value)
+            or value[0] != _CURSOR_TOKEN_VERSION
+            or not _is_hash(value[1])
+            or not _is_hash(value[2])
         ):
             raise CouchFeedError("pi_cursor_invalid")
-        if len(value) == 2:
-            project, session_id_hash = value
-            if session_id_hash and not _is_hash(session_id_hash):
-                raise CouchFeedError("pi_cursor_invalid")
-        else:
-            project, session_id_hash, marker = value
-            if marker != "raw-session-key":
-                raise CouchFeedError("pi_cursor_invalid")
-        return cls(project=project, session_id_hash=session_id_hash)
+        return cls(project=value[1], session_id_hash=value[2])
+
+
+class _ScanBarrier(Exception):
+    """Internal control flow for the first non-terminal scan position."""
 
 
 @dataclass(frozen=True)
@@ -625,7 +752,7 @@ def iter_eligible_session_candidates(
     require_tool_evidence: bool = False,
     scan_limit: int = 0,
 ) -> FeedSelection:
-    """Select CouchDB sessions in deterministic ``(project, hash)`` order.
+    """Select CouchDB sessions in deterministic normalized-key order.
 
     ``scan_limit`` bounds how many potentially selectable in-scope post-cursor
     session documents may enter the selection window; ``0`` disables the bound.
@@ -635,11 +762,12 @@ def iter_eligible_session_candidates(
     documents transported while establishing deterministic order.
 
     The resume cursor advances only through the examined prefix of candidates
-    and terminal exclusions.  A transient exclusion is a fail-closed barrier:
-    later documents in the window are not consumed behind its back.  When the
-    bounded window is truncated, advancement is capped at the greatest sort key
-    admitted to that window; when the candidate limit stops processing early,
-    the cursor remains at the last examined candidate.
+    and terminal exclusions.  A transient or repairable exclusion is a
+    fail-closed barrier: later documents in the window are not consumed behind
+    its back.  When the bounded window is truncated, advancement is capped at
+    the greatest normalized sort key admitted to that window; when the
+    candidate limit stops processing early, the cursor remains at the last
+    examined candidate.
     """
 
     scope_project = str(project or "")
@@ -657,46 +785,66 @@ def iter_eligible_session_candidates(
         if _is_hash(str(value))
     }
     candidates: list[CouchSessionCandidate] = []
-    exclusions: list[FeedExclusion] = []
+    validation_exclusions: list[FeedExclusion] = []
     scanned = 0
     truncated = False
     scan_truncated = False
     scan_cap = max(0, int(scan_limit or 0))
     last = position
-    if allowlist:
-        def _documents():
-            for wanted_hash in sorted(allowlist):
-                try:
-                    found = store.find_by_session(
-                        session_id_hash=wanted_hash,
-                        doc_type=SourceDocType.TRANSCRIPT_SESSION,
-                    )
-                except (AttributeError, TypeError, ValueError):
-                    found = ()
-                for document in found or ():
-                    yield document
-                    break
+    position_key = (position.project, position.session_id_hash)
 
-        documents = _documents()
-    else:
-        documents = store.iter_by_type(SourceDocType.TRANSCRIPT_SESSION)
+    def make_documents() -> Iterable[Mapping[str, Any]]:
+        if allowlist:
+            def _documents():
+                for wanted_hash in sorted(allowlist):
+                    try:
+                        found = store.find_by_session(
+                            session_id_hash=wanted_hash,
+                            doc_type=SourceDocType.TRANSCRIPT_SESSION,
+                        )
+                    except (AttributeError, TypeError, ValueError):
+                        found = ()
+                    for document in found or ():
+                        yield document
+                        break
+
+            return _documents()
+        return store.iter_by_type(SourceDocType.TRANSCRIPT_SESSION)
+
+    documents = make_documents()
     # Bounded scan phase: choose the first ``scan_cap`` potentially selectable
-    # in-scope post-cursor documents in sorted ``(project, session_id_hash)``
-    # order, then process that bounded window.  Store iteration order is a
-    # CouchDB implementation detail, so scope and cursor filtering must happen
-    # before budget accounting; otherwise the first store-ordered page can starve
-    # every later page.  There is intentionally no store-level startkey
-    # continuation: the public cursor is in sorted selection order, not store
-    # key order.  Establishing the correct window therefore costs O(store)
-    # iteration transport per invocation.  That transport was never bounded by
-    # ``scan_cap`` (page size is independent); the bound protects memory and
-    # per-invocation processing, not CouchDB transfer.
+    # in-scope post-cursor documents in normalized key order, then process that
+    # bounded window.  Store iteration order is a CouchDB implementation detail,
+    # so scope and cursor filtering must happen before budget accounting.  The
+    # same normalized key space is used for window selection, cursor filtering,
+    # and cursor serialization; malformed raw values never enter any of them.
     def scan_sort_key(document: Mapping[str, Any]) -> tuple[str, str, str]:
         return (
-            str(document.get("project") or ""),
-            str(document.get("session_id_hash") or ""),
+            *_scan_position_key(document),
             str(document.get("_id") or ""),
         )
+
+    def _metadata_exclusion_reason(
+        document: Mapping[str, Any],
+        *,
+        session_hash: str,
+        session_project: str,
+        session_provider: str,
+        valid_hash: bool,
+    ) -> str:
+        if not valid_hash:
+            return EXCLUSION_HASH_INVALID
+        if not session_project:
+            return EXCLUSION_PROJECT_MISSING
+        if not session_provider:
+            return EXCLUSION_PROVIDER_MISSING
+        if session_hash in excluded:
+            return EXCLUSION_EXPLICIT
+        if allowlist and session_hash not in allowlist:
+            return EXCLUSION_NOT_ALLOWLISTED
+        if str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES:
+            return EXCLUSION_STATUS
+        return ""
 
     terminal_scan_documents: list[dict[str, str]] = []
     terminal_scan_counts: dict[str, int] = {}
@@ -705,9 +853,10 @@ def iter_eligible_session_candidates(
     validation_exclusions_total = 0
     cursor_positions_advanced = 0
     budgeted_scan_total = 0
+    terminal_scan_max_key: tuple[str, str] | None = None
 
     def scan_budgeted_documents() -> Iterable[Mapping[str, Any]]:
-        nonlocal budgeted_scan_total, terminal_scan_exclusions
+        nonlocal budgeted_scan_total, terminal_scan_exclusions, terminal_scan_max_key
         for document in documents:
             if not isinstance(document, Mapping):
                 continue
@@ -721,42 +870,35 @@ def iter_eligible_session_candidates(
             if scope_provider and session_provider != scope_provider:
                 continue
             valid_hash = _is_hash(session_hash)
-            if (position.project or position.session_id_hash) and (session_project, session_hash) <= (
-                position.project,
-                position.session_id_hash,
-            ):
+            key = _scan_position_values(session_project, session_hash)
+            if (position.project or position.session_id_hash) and key <= position_key:
                 continue
-            terminal_reason = ""
-            if not valid_hash:
-                terminal_reason = EXCLUSION_HASH_INVALID
-            elif not session_project:
-                terminal_reason = EXCLUSION_PROJECT_MISSING
-            elif not session_provider:
-                terminal_reason = EXCLUSION_PROVIDER_MISSING
-            elif session_hash in excluded:
-                terminal_reason = EXCLUSION_EXPLICIT
-            elif allowlist and session_hash not in allowlist:
-                terminal_reason = EXCLUSION_NOT_ALLOWLISTED
-            elif str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES:
-                terminal_reason = EXCLUSION_STATUS
-            if terminal_reason:
+            metadata_reason = _metadata_exclusion_reason(
+                document,
+                session_hash=session_hash,
+                session_project=session_project,
+                session_provider=session_provider,
+                valid_hash=valid_hash,
+            )
+            if metadata_reason and metadata_reason in _TERMINAL_EXCLUSION_REASONS:
                 # Terminal metadata exclusions cannot become candidates, so they
-                # do not consume the selection-window budget.  Keep only enough
-                # metadata to preserve their public reason codes, capped by the
-                # existing diagnostic report bound.
+                # do not consume the selection-window budget.  The unbounded
+                # watermark is fixed-length and independent of the capped
+                # diagnostic entries retained for reporting.
                 terminal_scan_exclusions += 1
-                terminal_scan_counts[terminal_reason] = (
-                    terminal_scan_counts.get(terminal_reason, 0) + 1
+                terminal_scan_counts[metadata_reason] = (
+                    terminal_scan_counts.get(metadata_reason, 0) + 1
                 )
+                if terminal_scan_max_key is None or key > terminal_scan_max_key:
+                    terminal_scan_max_key = key
                 if len(terminal_scan_documents) < _EXCLUSION_REPORT_LIMIT:
                     terminal_scan_documents.append(
                         {
-                            "_id": str(document.get("_id") or ""),
-                            "project": session_project,
+                            "project": key[0],
                             "provider": session_provider,
-                            "session_id_hash": session_hash,
+                            "session_id_hash": key[1],
                             "source_status": str(document.get("source_status") or ""),
-                            _TERMINAL_SCAN_REASON_FIELD: terminal_reason,
+                            "reason_code": metadata_reason,
                         }
                     )
                 continue
@@ -776,229 +918,327 @@ def iter_eligible_session_candidates(
     scanned = len(selected_scan_documents)
     truncated = scan_truncated
     scan_window_end = max(
-        (
-            (
-                str(document.get("project") or ""),
-                str(document.get("session_id_hash") or ""),
-            )
-            for document in selected_scan_documents
-        ),
+        (_scan_position_key(document) for document in selected_scan_documents),
         default=("", ""),
     )
-    collected: list[Mapping[str, Any]] = [
-        *selected_scan_documents,
-        *terminal_scan_documents,
-    ]
+    collected: list[Mapping[str, Any]] = list(selected_scan_documents)
     collected.sort(key=scan_sort_key)
-    for document in collected:
-        session_hash = str(document.get("session_id_hash") or "")
-        session_project = str(document.get("project") or "")
-        session_provider = str(document.get("provider") or "")
-        if scope_project and session_project != scope_project:
-            continue
-        if scope_provider and session_provider != scope_provider:
-            continue
-        if (last.project or last.session_id_hash) and (session_project, session_hash) <= (
-            last.project,
-            last.session_id_hash,
-        ):
-            continue
+    scan_barrier_key: tuple[str, str] | None = None
+    candidate_limit_key: tuple[str, str] | None = None
+    try:
+        for document in collected:
+            session_hash = str(document.get("session_id_hash") or "")
+            session_project = str(document.get("project") or "")
+            session_provider = str(document.get("provider") or "")
+            if scope_project and session_project != scope_project:
+                continue
+            if scope_provider and session_provider != scope_provider:
+                continue
+            current_key = _scan_position_values(session_project, session_hash)
+            last_key = (last.project, last.session_id_hash)
+            if (last.project or last.session_id_hash) and current_key <= last_key:
+                continue
 
-        def can_advance_to_current() -> bool:
-            if scan_truncated and (session_project, session_hash) > scan_window_end:
-                return False
-            position = FeedCursor(project=session_project, session_id_hash=session_hash)
-            return len(position.token()) <= 512
+            def can_advance_to_current() -> bool:
+                return not (
+                    scan_truncated
+                    and scan_window_end != ("", "")
+                    and current_key > scan_window_end
+                )
 
-        def exclude(reason: str, *, count_validation: bool = True) -> None:
-            nonlocal last, validation_exclusions_total, cursor_positions_advanced
-            if count_validation:
+            def exclude(reason: str) -> None:
+                nonlocal last, validation_exclusions_total, cursor_positions_advanced, scan_barrier_key
                 validation_exclusions_total += 1
                 validation_exclusion_counts[reason] = (
                     validation_exclusion_counts.get(reason, 0) + 1
                 )
-            if len(exclusions) < _EXCLUSION_REPORT_LIMIT:
-                exclusions.append(
-                    FeedExclusion(
-                        session_id_hash=session_hash,
-                        project=session_project,
-                        reason_code=reason,
-                    )
-                )
-            if reason not in _TRANSIENT_EXCLUSION_REASONS and can_advance_to_current():
-                next_position = FeedCursor(project=session_project, session_id_hash=session_hash)
-                if (next_position.project, next_position.session_id_hash) != (
-                    last.project,
-                    last.session_id_hash,
-                ):
-                    cursor_positions_advanced += 1
-                    last = next_position
-
-        terminal_scan_reason = str(document.get(_TERMINAL_SCAN_REASON_FIELD) or "")
-        if terminal_scan_reason:
-            exclude(terminal_scan_reason, count_validation=False)
-            continue
-        if not _is_hash(session_hash):
-            exclude(EXCLUSION_HASH_INVALID)
-            continue
-        if not session_project:
-            exclude(EXCLUSION_PROJECT_MISSING)
-            continue
-        if not session_provider:
-            exclude(EXCLUSION_PROVIDER_MISSING)
-            continue
-        if session_hash in excluded:
-            exclude(EXCLUSION_EXPLICIT)
-            continue
-        if allowlist and session_hash not in allowlist:
-            exclude(EXCLUSION_NOT_ALLOWLISTED)
-            continue
-        if str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES:
-            exclude(EXCLUSION_STATUS)
-            continue
-
-        try:
-            resolved = resolve_active_source_revision(
-                session_id_hash=session_hash, store=store
-            )
-        except (SourceRevisionResolutionError, ValueError, KeyError, TypeError):
-            exclude(EXCLUSION_SOURCE_UNRESOLVED)
-            truncated = True
-            break
-
-        source_hash = str(getattr(resolved, "source_hash", "") or "")
-        source_locator_hash = str(document.get("source_locator_hash") or "")
-        if not source_hash:
-            source_hash = str(document.get("content_hash") or "")
-        if not source_hash:
-            exclude(EXCLUSION_SOURCE_REVISION_MISSING)
-            continue
-        if not _is_hash(source_locator_hash):
-            source_locator_hash = sha256_hash(f"couchdb-session:{session_hash}")
-
-        parsed: list[ParsedTurn] = []
-        source_work: list[ParsedWork] = []
-        parse_failed_reason = ""
-        v2_mode = False
-        next_v2_ordinal = 1
-        chunks = sorted(
-            getattr(resolved, "conversation_chunks", ()),
-            key=lambda chunk: (
-                int(chunk.get("turn_start_index") or 0),
-                int(chunk.get("part_index") or 1),
-                str(chunk.get("_id") or ""),
-            ),
-        )
-        for chunk in chunks:
-            try:
-                chunk_body = chunk.get("body")
-                if isinstance(chunk_body, str) and _is_v2_body(chunk_body):
-                    v2_mode = True
-                    for turn in _parse_chunk(chunk):
-                        parsed.append(
-                            replace(
-                                turn,
-                                ordinal=next_v2_ordinal,
-                                part_index=1,
-                                part_count=1,
-                            )
+                if len(validation_exclusions) < _EXCLUSION_REPORT_LIMIT:
+                    validation_exclusions.append(
+                        FeedExclusion(
+                            session_id_hash=current_key[1],
+                            project=current_key[0],
+                            reason_code=reason,
                         )
-                        next_v2_ordinal += 1
-                    source_work.extend(
-                        _parse_v2_work(chunk, chunk_body, _v2_front_matter(chunk_body))
                     )
-                else:
-                    parsed.extend(_parse_chunk(chunk))
-            except CouchFeedError as exc:
-                parse_failed_reason = exc.reason_code
-                break
-        if parse_failed_reason:
-            exclude(parse_failed_reason)
-            continue
-        if not parsed:
-            exclude(EXCLUSION_NO_CHUNKS)
-            continue
-        if v2_mode:
-            turns, incomplete_ordinals = tuple(parsed), ()
-        else:
-            turns, incomplete_ordinals = _merge_split_turns(parsed)
-        if not turns:
-            exclude(EXCLUSION_ROLE_STRUCTURE_MISSING)
-            continue
-        if not any(turn.role == "user" for turn in turns):
-            exclude(EXCLUSION_NO_USER_TURN)
-            continue
-        bundles = _parse_tool_evidence_bundles(
-            getattr(resolved, "tool_evidence_bundles", ())
-        )
-        if source_work:
-            tool_evidence_state = "available"
-        elif not bundles:
-            tool_evidence_state = "missing"
-        elif not _has_usable_tool_evidence(bundles):
-            tool_evidence_state = "body_missing"
-        else:
-            tool_evidence_state = "available"
-        if require_tool_evidence and tool_evidence_state != "available":
-            exclude(
-                EXCLUSION_TOOL_EVIDENCE_MISSING
-                if tool_evidence_state == "missing"
-                else EXCLUSION_TOOL_EVIDENCE_BODY_MISSING
+                if reason in _TERMINAL_EXCLUSION_REASONS and can_advance_to_current():
+                    next_position = FeedCursor(
+                        project=current_key[0],
+                        session_id_hash=current_key[1],
+                    )
+                    if (next_position.project, next_position.session_id_hash) != (
+                        last.project,
+                        last.session_id_hash,
+                    ):
+                        cursor_positions_advanced += 1
+                        last = next_position
+                    return
+                scan_barrier_key = current_key
+                raise _ScanBarrier()
+
+            if not _is_hash(session_hash):
+                exclude(EXCLUSION_HASH_INVALID)
+                continue
+            if not session_project:
+                exclude(EXCLUSION_PROJECT_MISSING)
+                continue
+            if not session_provider:
+                exclude(EXCLUSION_PROVIDER_MISSING)
+                continue
+            if session_hash in excluded:
+                exclude(EXCLUSION_EXPLICIT)
+                continue
+            if allowlist and session_hash not in allowlist:
+                exclude(EXCLUSION_NOT_ALLOWLISTED)
+                continue
+            if str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES:
+                exclude(EXCLUSION_STATUS)
+                continue
+
+            try:
+                resolved = resolve_active_source_revision(
+                    session_id_hash=session_hash, store=store
+                )
+            except (SourceRevisionResolutionError, ValueError, KeyError, TypeError):
+                exclude(EXCLUSION_SOURCE_UNRESOLVED)
+                continue
+
+            source_hash = str(getattr(resolved, "source_hash", "") or "")
+            source_locator_hash = str(document.get("source_locator_hash") or "")
+            if not source_hash:
+                source_hash = str(document.get("content_hash") or "")
+            if not source_hash:
+                exclude(EXCLUSION_SOURCE_REVISION_MISSING)
+                continue
+            if not _is_hash(source_locator_hash):
+                source_locator_hash = sha256_hash(f"couchdb-session:{session_hash}")
+
+            parsed: list[ParsedTurn] = []
+            source_work: list[ParsedWork] = []
+            parse_failed_reason = ""
+            v2_mode = False
+            next_v2_ordinal = 1
+            chunks = sorted(
+                getattr(resolved, "conversation_chunks", ()),
+                key=lambda chunk: (
+                    int(chunk.get("turn_start_index") or 0),
+                    int(chunk.get("part_index") or 1),
+                    str(chunk.get("_id") or ""),
+                ),
             )
-            continue
+            for chunk in chunks:
+                try:
+                    chunk_body = chunk.get("body")
+                    if isinstance(chunk_body, str) and _is_v2_body(chunk_body):
+                        v2_mode = True
+                        for turn in _parse_chunk(chunk):
+                            parsed.append(
+                                replace(
+                                    turn,
+                                    ordinal=next_v2_ordinal,
+                                    part_index=1,
+                                    part_count=1,
+                                )
+                            )
+                            next_v2_ordinal += 1
+                        source_work.extend(
+                            _parse_v2_work(chunk, chunk_body, _v2_front_matter(chunk_body))
+                        )
+                    else:
+                        parsed.extend(_parse_chunk(chunk))
+                except CouchFeedError as exc:
+                    parse_failed_reason = exc.reason_code
+                    break
+            if parse_failed_reason:
+                exclude(parse_failed_reason)
+                continue
+            if not parsed:
+                exclude(EXCLUSION_NO_CHUNKS)
+                continue
+            if v2_mode:
+                turns, incomplete_ordinals = tuple(parsed), ()
+            else:
+                turns, incomplete_ordinals = _merge_split_turns(parsed)
+            if not turns:
+                exclude(EXCLUSION_ROLE_STRUCTURE_MISSING)
+                continue
+            if not any(turn.role == "user" for turn in turns):
+                exclude(EXCLUSION_NO_USER_TURN)
+                continue
+            bundles = _parse_tool_evidence_bundles(
+                getattr(resolved, "tool_evidence_bundles", ())
+            )
+            if source_work:
+                tool_evidence_state = "available"
+            elif not bundles:
+                tool_evidence_state = "missing"
+            elif not _has_usable_tool_evidence(bundles):
+                tool_evidence_state = "body_missing"
+            else:
+                tool_evidence_state = "available"
+            if require_tool_evidence and tool_evidence_state != "available":
+                exclude(
+                    EXCLUSION_TOOL_EVIDENCE_MISSING
+                    if tool_evidence_state == "missing"
+                    else EXCLUSION_TOOL_EVIDENCE_BODY_MISSING
+                )
+                continue
 
-        session_doc_id = str(document.get("_id") or "")
-        session_meta = (
-            resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
-        )
-        observed_start = str(
-            session_meta.get("observed_at_start")
-            or document.get("observed_at_start")
-            or ""
-        )
-        observed_end = str(
-            session_meta.get("observed_at_end")
-            or document.get("observed_at_end")
-            or ""
-        )
-        candidate = CouchSessionCandidate(
-            project=session_project,
-            provider=session_provider,
-            session_id_hash=session_hash,
-            source_hash=source_hash,
-            source_locator_hash=source_locator_hash,
-            session_doc_id=session_doc_id,
-            observed_at_start=observed_start,
-            observed_at_end=observed_end,
-            turns=turns,
-            tool_evidence_bundles=bundles,
-            tool_evidence_state=tool_evidence_state,
-            turn_gaps=tuple("split_turn_incomplete" for _ in incomplete_ordinals),
-            source_work_events=tuple(source_work),
-        )
-        candidates.append(candidate)
-        if (session_project, session_hash) != (last.project, last.session_id_hash):
-            cursor_positions_advanced += 1
-        last = FeedCursor(project=session_project, session_id_hash=session_hash)
-        if remaining and len(candidates) >= remaining:
-            truncated = True
-            break
+            session_doc_id = str(document.get("_id") or "")
+            session_meta = (
+                resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
+            )
+            observed_start = str(
+                session_meta.get("observed_at_start")
+                or document.get("observed_at_start")
+                or ""
+            )
+            observed_end = str(
+                session_meta.get("observed_at_end")
+                or document.get("observed_at_end")
+                or ""
+            )
+            candidate = CouchSessionCandidate(
+                project=session_project,
+                provider=session_provider,
+                session_id_hash=session_hash,
+                source_hash=source_hash,
+                source_locator_hash=source_locator_hash,
+                session_doc_id=session_doc_id,
+                observed_at_start=observed_start,
+                observed_at_end=observed_end,
+                turns=turns,
+                tool_evidence_bundles=bundles,
+                tool_evidence_state=tool_evidence_state,
+                turn_gaps=tuple("split_turn_incomplete" for _ in incomplete_ordinals),
+                source_work_events=tuple(source_work),
+            )
+            candidates.append(candidate)
+            if current_key != (last.project, last.session_id_hash):
+                cursor_positions_advanced += 1
+            last = FeedCursor(project=current_key[0], session_id_hash=current_key[1])
+            if remaining and len(candidates) >= remaining:
+                candidate_limit_key = current_key
+                truncated = True
+                break
+    except _ScanBarrier:
+        truncated = True
 
-    exclusion_counts = dict(terminal_scan_counts)
+    def terminal_watermark_before(
+        bound_key: tuple[str, str], *, strict: bool
+    ) -> tuple[tuple[str, str] | None, int, dict[str, int]]:
+        greatest: tuple[str, str] | None = None
+        count = 0
+        reason_counts: dict[str, int] = {}
+        if terminal_scan_exclusions <= _EXCLUSION_REPORT_LIMIT:
+            for item in terminal_scan_documents:
+                key = (str(item["project"]), str(item["session_id_hash"]))
+                if key < bound_key or (not strict and key <= bound_key):
+                    count += 1
+                    reason = str(item["reason_code"])
+                    reason_counts[reason] = reason_counts.get(reason, 0) + 1
+                    if greatest is None or key > greatest:
+                        greatest = key
+            return greatest, count, reason_counts
+        for document in make_documents():
+            if not isinstance(document, Mapping) or _is_revision_copy(document):
+                continue
+            session_hash = str(document.get("session_id_hash") or "")
+            session_project = str(document.get("project") or "")
+            session_provider = str(document.get("provider") or "")
+            if scope_project and session_project != scope_project:
+                continue
+            if scope_provider and session_provider != scope_provider:
+                continue
+            key = _scan_position_values(session_project, session_hash)
+            if (position.project or position.session_id_hash) and key <= position_key:
+                continue
+            metadata_reason = _metadata_exclusion_reason(
+                document,
+                session_hash=session_hash,
+                session_project=session_project,
+                session_provider=session_provider,
+                valid_hash=_is_hash(session_hash),
+            )
+            if not metadata_reason or metadata_reason not in _TERMINAL_EXCLUSION_REASONS:
+                continue
+            if key < bound_key or (not strict and key <= bound_key):
+                count += 1
+                reason_counts[metadata_reason] = reason_counts.get(metadata_reason, 0) + 1
+                if greatest is None or key > greatest:
+                    greatest = key
+        return greatest, count, reason_counts
+
+    terminal_watermark_key = terminal_scan_max_key
+    terminal_watermark_count = terminal_scan_exclusions
+    processed_terminal_counts = dict(terminal_scan_counts)
+    bound_key: tuple[str, str] | None = None
+    bound_strict = False
+    if scan_truncated and scan_window_end != ("", ""):
+        bound_key = scan_window_end
+    if candidate_limit_key is not None and (
+        bound_key is None or candidate_limit_key < bound_key
+    ):
+        bound_key = candidate_limit_key
+        bound_strict = False
+    if scan_barrier_key is not None and (
+        bound_key is None or scan_barrier_key <= bound_key
+    ):
+        bound_key = scan_barrier_key
+        bound_strict = True
+    if bound_key is not None:
+        (
+            terminal_watermark_key,
+            terminal_watermark_count,
+            processed_terminal_counts,
+        ) = terminal_watermark_before(
+            bound_key,
+            strict=bound_strict,
+        )
+    if terminal_watermark_key is not None:
+        last_key = (last.project, last.session_id_hash)
+        if (
+            not (last.project or last.session_id_hash)
+            or terminal_watermark_key > last_key
+        ):
+            cursor_positions_advanced += terminal_watermark_count
+            last = FeedCursor(
+                project=terminal_watermark_key[0],
+                session_id_hash=terminal_watermark_key[1],
+            )
+
+    def terminal_entry_within_bound(item: Mapping[str, str]) -> bool:
+        if bound_key is None:
+            return True
+        key = (str(item["project"]), str(item["session_id_hash"]))
+        return key < bound_key or (not bound_strict and key <= bound_key)
+
+    terminal_report_exclusions = [
+        FeedExclusion(
+            session_id_hash=str(item["session_id_hash"]),
+            project=str(item["project"]),
+            reason_code=str(item["reason_code"]),
+        )
+        for item in terminal_scan_documents
+        if terminal_entry_within_bound(item)
+    ]
+    reported_exclusions = sorted(
+        [*terminal_report_exclusions, *validation_exclusions],
+        key=lambda item: (item.project, item.session_id_hash, item.reason_code),
+    )[:_EXCLUSION_REPORT_LIMIT]
+    exclusion_counts = dict(processed_terminal_counts)
     for reason, count in validation_exclusion_counts.items():
         exclusion_counts[reason] = exclusion_counts.get(reason, 0) + count
     return FeedSelection(
         candidates=tuple(candidates),
-        exclusions=tuple(exclusions),
+        exclusions=tuple(reported_exclusions),
         next_cursor=last,
         truncated=truncated,
         scanned_sessions=scanned,
         scan_truncated=scan_truncated,
-        excluded_sessions_total=terminal_scan_exclusions + validation_exclusions_total,
+        excluded_sessions_total=terminal_watermark_count + validation_exclusions_total,
         exclusion_reason_counts=tuple(sorted(exclusion_counts.items())),
         cursor_advance_count=cursor_positions_advanced,
     )
-
 
 def build_source_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]:
     """Render the canonical Pi snapshot mapping for one candidate."""
@@ -1116,6 +1356,7 @@ def load_candidate_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, An
 __all__ = [
     "COUCHDB_FEED_SCHEMA_VERSION",
     "CouchFeedError",
+    "EXCLUSION_CLASSIFICATIONS",
     "CouchSessionCandidate",
     "FeedCursor",
     "FeedExclusion",

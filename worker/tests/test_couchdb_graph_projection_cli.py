@@ -2180,3 +2180,27 @@ def test_projection_cli_and_status_deduplicate_immutable_snapshot_session_copies
     assert status["source"]["unresolved_sessions"] == 1
     assert status["source"]["unresolved_reasons"] == {"SourceRevisionResolutionError": 1}
 
+
+
+def test_pi_couchdb_no_work_exits_zero(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_couchdb_pi_backfill",
+        lambda **_kwargs: {"status": "no_work"},
+    )
+
+    argv = ["--ledger", str(tmp_path / "ledger.sqlite3"), "--pi-couchdb"]
+    assert couchdb_projection_cli.main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "no_work"

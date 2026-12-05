@@ -276,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
             if callable(close):
                 close()
         print(json.dumps(pi_report, sort_keys=True))
-        return 0 if pi_report.get("status") in ("ok", "already_running") else 1
+        return 0 if pi_report.get("status") in ("ok", "already_running", "no_work") else 1
 
     if args.pi_source_jsonl or args.pi_state_db:
         try:
