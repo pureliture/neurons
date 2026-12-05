@@ -1,6 +1,6 @@
 # Pi semantic graph 버전 격리와 전환 계약
 
-상태: **제안 및 구현 대기**. 이 문서는 운영 데이터의 변경이나 v2 실행을 승인하지 않는다. 기존 v1 데이터가 있는 project에 v2 writer를 실행해서는 안 된다.
+상태: **구현 및 격리 환경 검증 완료, 운영 적용 미승인**. 이 문서는 운영 데이터의 변경이나 v2 실행을 승인하지 않는다. 기존 v1 데이터가 있는 project에 v2 writer를 실행해서는 안 된다. migration executor는 구현되어 disposable PostgreSQL·Neo4j 환경에서 검증됐지만, 운영 실행은 별도 승인 대상이다.
 
 ## 현재 충돌
 
@@ -50,6 +50,26 @@ version registry의 generation 변경은 project registry row에 배타 lock을 
 
 Neo4j stage/promote는 PG 트랜잭션에 포함되지 않는다. committed PG receipt의 version/generation을 기준으로 재개하며, version 전환은 admission을 막고 in-flight graph stage/promote를 drain한 뒤 수행한다. 전환 중이거나 검증 불가능한 receipt는 재개·promotion하지 않는다. 사전 PG read 한 번만으로 cross-store 원자성을 보장한다고 간주하지 않는다. 구버전 writer가 registry fencing을 강제하지 못하면 모두 중지·차단된 사실이 확인될 때까지 migration과 전환을 금지한다.
 
+### Cross-store action witness와 crash 복구
+
+PG와 Neo4j 사이에 분산 원자 commit은 없으므로, 두 저장소의 경계는 `PiGraphAction` ticket과 Neo4j witness node로 봉인한다.
+
+- PG `begin_fenced_pi_graph_action`은 admission 시점의 project·version·generation·session·window·operation·phase·action_id·owner·lease_epoch를 묶은 ticket을 반환한다. action_id는 매 시도 새 nonce이며 재사용하지 않는다.
+- Neo4j의 4개 graph 쓰기(stage, promote, timeline_stage, timeline_promote)는 모두 이 ticket을 요구한다. 각 쓰기는 **하나의 Neo4j 트랜잭션 안에서** witness node(`PiOperationFence`, key `pi-action:{action_id}`, binding은 ticket의 해시)를 lock하고, PG read-only 검증(`verify_pi_action_ticket`: registry·inflight action·live lease의 owner/epoch/cursor/만료 exact 일치, timeline phase는 active=write)을 통과한 뒤에만 쓰고, 같은 트랜잭션에서 witness outcome을 `applied`로 seal한다. witness가 이미 `applied`면 쓰기 없이 성공으로 재생하고(driver retry 안전), `revoked`면 거부한다. binding이 다르면 어떤 쓰기도 하지 않는다.
+- lease takeover는 session에 inflight graph action이 있는 동안 차단된다(`acquire_fenced_pi_lease`는 None을 반환). 따라서 stale writer의 lease가 supersede되는 일은 inflight action이 정리되기 전에는 불가능하고, PG commit-time 검증이 통과한 뒤 graph write가 완료돼도 상충하는 신규 writer는 존재할 수 없다.
+- 만료된 inflight action의 복구는 witness를 먼저 seal하는 순서를 따른다. Neo4j witness가 `open`이면 `revoked`로 seal하고 PG에서는 해당 inflight row만 삭제한다(receipt는 절대 promote하지 않음). witness가 `applied`면 graph 쓰기가 commit된 것이 확정이므로 PG finish와 동등한 receipt 정리(supersession과 promoted 포함)를 수행한다. witness seal과 PG 정리 사이에서 다시 crash해도 seal된 결과를 다시 읽어 같은 결론에 수렴하므로 복구는 멱등이다. graph outcome을 확인하지 않고 lease 만료만으로 blocker를 해제하지 않으며, 살아 있는 action(lease 미만료)은 건드리지 않고 busy로 보고한다.
+- 정상 finish와 만료 복구는 같은 PG helper를 공유하며, receipt의 커밋 상태와 superseded 범위를 다시 검증하지 않은 채 완료하지 않는다.
+
+### Correction과 dispute 복구
+
+- dispute row의 correction identity는 deterministic이다(`pi-correction:` + project·version·generation·fact·support ids·reason의 해시). 같은 입력의 재시도는 같은 correction_id를 derive하므로, inflight row를 만나면 새 action을 시작하지 않고 저장된 action_id를 그대로 이어받아 완료한다. 다른 correction이 이 row를 claim할 수 없다. finish는 같은 action_id에 대해 멱등이다.
+- graph deactivation은 정확한 support id들에 대한 deterministic idempotent write이므로, graph write 전 실패와 graph commit 후 finish 전 실패 모두 재적용으로 복구된다. `resume_corrections`는 inflight dispute를 찾아 deactivation을 재적용하고 저장된 action_id로 완료한다.
+- correction은 window 전체를 재추출해 해당 window를 supersede한다. 정정되지 않은 정상 fact는 correction operation이 다시 소유해야 하며, 이 carry-over는 (i) old operation의 promoted window가 receipt의 `superseded_window_ids`에 PG 검증으로 포함되고 (ii) 그 fact의 active·undisputed support가 모두 supersession coverage 안에 있을 때만 허용한다. coverage 밖의 살아 있는 표현이 하나라도 있으면 거부한다. 정정된 fact는 기존처럼 dispute로 비활성화된 support 경로만 통과한다.
+
+### Recall의 live 파생
+
+timeline event의 cached `fact_ids`·`fact_texts`는 structural cache이며 authoritative 값이 아니다. recall은 event를 선택한 뒤 fact 연결을 live active·undisputed support와 PG 검증에서 다시 파생한다. correction으로 support를 잃은 fact는 조용히 제외하고, event 자체는 event-level provenance가 유효하면 보존한다(모든 fact가 죽어도 빈 연결로 반환). support target 불일치처럼 데이터 손상 신호는 여전히 fail-closed 오류다.
+
 ### Generation과 registry epoch
 
 - `generation`은 project registry를 등록할 때 정해지는 writer fence 값이며 **버전 전환으로 바뀌지 않는다.** 저장된 receipt·support·graph node는 기록 당시의 generation을 보존하고, 읽기·검증은 registry의 generation과 일치하는 데이터만 다룬다. generation을 바꾸면 그 project의 기존 Pi 데이터가 모두 조회 불가가 되고 버전별 cursor는 그대로 이어져 해당 구간이 공백으로 남는다. 따라서 전환·rollback 절차는 generation을 변경하지 않으며, generation 변경은 이 계약의 전환 절차에 포함되지 않는 별도 승인 대상이다.
@@ -68,7 +88,9 @@ Neo4j stage/promote는 PG 트랜잭션에 포함되지 않는다. committed PG r
 5. 아래 constraint 전환을 적용하고 버전별 identity constraint와 관계 일관성, PG receipt 결합, timeline/reader scope를 검증한다. 같은 migration을 재실행해도 결과가 바뀌지 않아야 한다. v1-only read 결과와 수·fingerprint가 기준과 다르면 active version을 바꾸지 않는다.
 6. version-aware writer와 reader 및 fencing을 배포하고 v1 단독 검증을 마친 후에만 별도 승인된 방식으로 active/write version을 전환한다. v2 재처리와 품질 평가에는 별도 gate가 필요하다.
 
-전환 전에 실패하면 writer를 계속 차단하고 v1 데이터 및 receipt를 보존한다. 전환 후 rollback은 먼저 writer를 fence하고 in-flight 작업을 종료한 뒤, 검증된 이전 generation의 reader와 cursor로 되돌리는 절차로 수행한다. v2 데이터 삭제나 shared node 삭제를 자동 rollback으로 취급하지 않는다. 구버전 writer 재시작은 v2 node가 존재하는 동안 금지한다. 실제 migration과 rollback 명령은 구현·격리 환경 검증 및 승인 전까지 제공하지 않는다.
+전환 전에 실패하면 writer를 계속 차단하고 v1 데이터 및 receipt를 보존한다. 전환 후 rollback은 먼저 writer를 fence하고 in-flight 작업을 종료한 뒤, 검증된 이전 generation의 reader와 cursor로 되돌리는 절차로 수행한다. v2 데이터 삭제나 shared node 삭제를 자동 rollback으로 취급하지 않는다. 구버전 writer 재시작은 v2 node가 존재하는 동안 금지한다.
+
+migration executor(`pi-version-migrate`)는 이 계약의 비파괴 전환 절차를 구현한다. legacy writer fence(4개 legacy 테이블 SHARE ROW EXCLUSIVE) 아래 단일 PG 트랜잭션으로 versioned 복사를 수행하고, Neo4j에는 version_key·generation 속성만 멱등하게 추가하며, fingerprint 재검증과 실제 읽기 경로 검증이 통과하는 같은 트랜잭션에서만 registry row를 기록한다. registry 기록 전 crash는 runtime을 계속 fail-closed로 두고 모든 단계는 멱등 재실행 가능하다. rollback은 versioned 복사분이 execute 시점 fingerprint와 byte 단위로 일치하고 registry가 없을 때만 복사분과 backfill 속성을 제거하며, legacy 테이블과 graph 구조는 어떤 경우에도 변경하지 않는다. executor는 구현·격리 환경 검증이 완료됐지만 운영 실행과 backup 일치 확인은 별도 승인 대상이며, CLI는 loopback 대상으로 제한된다.
 
 ### Constraint와 index 전환
 
