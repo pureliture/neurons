@@ -1699,13 +1699,6 @@ def _project_one_with_diagnostics(
     )
 
 
-def _project_one(worker: GraphProjectionWorker, episode: Any) -> tuple[str, str, int, int, int, int]:
-    status, reason, _diag_meta, projected, duplicates, skipped_disabled, failed = (
-        _project_one_with_diagnostics(worker, episode)
-    )
-    return status, reason, projected, duplicates, skipped_disabled, failed
-
-
 def _write_dead_letter(
     path: Path | None,
     *,
