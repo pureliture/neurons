@@ -120,6 +120,7 @@ PI_COMPACT_SUBPACKAGE_MODULES = frozenset({
     "extractor",
     "models",
     "neo4j_store",
+    "pi_pending",
     "pilot_fakes",
     "pilot_runner",
     "report",

@@ -23,6 +23,7 @@ from .couchdb_feed import (
     build_source_snapshot,
     iter_eligible_session_candidates,
 )
+from .pi_pending import PI_CHECKPOINT_EXCLUSION_REASONS, PiCheckpointAdmission
 from .correction_cli import (
     DEFAULT_BUDGET_BYTES,
     DEFAULT_EXTRACTOR_VERSION,
@@ -61,6 +62,22 @@ def _selection_digest(candidates: Sequence[CouchSessionCandidate]) -> str:
     )
     canonical = json.dumps(entries, ensure_ascii=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _checkpoint_selection_report(selection: FeedSelection) -> dict[str, Any]:
+    checkpoint_exclusions = Counter(
+        item.reason_code
+        for item in selection.exclusions
+        if item.reason_code in PI_CHECKPOINT_EXCLUSION_REASONS
+    )
+    checkpoint_excluded = sum(checkpoint_exclusions.values())
+    return {
+        "pending_only": True,
+        "materialized_candidates": len(selection.candidates) + checkpoint_excluded,
+        "checkpoint_excluded_sessions": checkpoint_excluded,
+        "checkpoint_exclusion_reasons": dict(sorted(checkpoint_exclusions.items())),
+        "pending_selected_sessions": len(selection.candidates),
+    }
 
 
 def _pipeline_report(
@@ -169,6 +186,7 @@ def run_couchdb_pi_backfill(
     scan_limit: int = 0,
     run_id: str = "",
     dry_run_select: bool = False,
+    pending_only: bool = False,
     owner: str = DEFAULT_OWNER,
     budget_bytes: int = DEFAULT_BUDGET_BYTES,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
@@ -177,52 +195,70 @@ def run_couchdb_pi_backfill(
 ) -> dict[str, Any]:
     """Run Pi extraction plus timeline projection for eligible CouchDB sessions."""
 
+    checkpoint_admission = None
+    if pending_only:
+        snapshot_loader = getattr(pg, "load_pi_session_checkpoint_snapshot", None)
+        if not callable(snapshot_loader):
+            raise ValueError("PI pending-only requires a checkpoint snapshot reader")
+        checkpoint_admission = PiCheckpointAdmission(
+            snapshot_loader,
+            extractor_version=extractor_version,
+            prompt_version=prompt_version,
+        )
+    selection_kwargs: dict[str, Any] = {
+        "project": project,
+        "provider": provider,
+        "limit": limit,
+        "cursor": cursor,
+        "excluded_session_hashes": excluded_session_hashes,
+        "allowlist_session_hashes": allowlist_session_hashes,
+        "require_tool_evidence": require_tool_evidence,
+        "scan_limit": scan_limit,
+    }
+    if checkpoint_admission is not None:
+        selection_kwargs["checkpoint_admission"] = checkpoint_admission
     selection: FeedSelection = iter_eligible_session_candidates(
         source_store,
-        project=project,
-        provider=provider,
-        limit=limit,
-        cursor=cursor,
-        excluded_session_hashes=excluded_session_hashes,
-        allowlist_session_hashes=allowlist_session_hashes,
-        require_tool_evidence=require_tool_evidence,
-        scan_limit=scan_limit,
+        **selection_kwargs,
     )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
     exclusions = Counter(item.reason_code for item in selection.exclusions)
     if dry_run_select:
-        # Read-only contract: report the selection without touching leases,
-        # checkpoints, PG, Neo4j, or the model.  The per-candidate pipeline
-        # below must not run in this mode, even if real runtime clients were
-        # passed by mistake.
+        # Read-only contract: report the selection without mutating leases,
+        # checkpoints, PG, Neo4j, or the model.  A pending-only checkpoint
+        # snapshot is a read-only input; the per-candidate pipeline below must
+        # not run in this mode, even if real runtime clients were passed by mistake.
+        selection_report: dict[str, Any] = {
+            "scanned_sessions": selection.scanned_sessions,
+            "eligible_sessions": len(selection.candidates),
+            "sessions": [
+                {
+                    "session_ref": _safe_session_ref(candidate.session_id_hash),
+                    "project": candidate.project,
+                    "provider": candidate.provider,
+                    "user_turns": sum(1 for turn in candidate.turns if turn.role == "user"),
+                    "assistant_turns": sum(1 for turn in candidate.turns if turn.role == "assistant"),
+                    "tool_evidence_bundles": len(candidate.tool_evidence_bundles),
+                    "tool_evidence_state": candidate.tool_evidence_state,
+                }
+                for candidate in selection.candidates
+            ],
+            "excluded_sessions": len(selection.exclusions),
+            "exclusion_reasons": dict(sorted(exclusions.items())),
+            "truncated": selection.truncated,
+            "scan_truncated": selection.scan_truncated,
+            "next_cursor": selection.next_cursor.token(),
+            "selection_digest": _selection_digest(selection.candidates),
+        }
+        if pending_only:
+            selection_report.update(_checkpoint_selection_report(selection))
         return {
             "schema_version": PI_COUCHDB_BACKFILL_SCHEMA_VERSION,
             "status": "ok",
             "dry_run": True,
             "mutation_performed": False,
             "run_ref": safe_run_id,
-            "selection": {
-                "scanned_sessions": selection.scanned_sessions,
-                "eligible_sessions": len(selection.candidates),
-                "sessions": [
-                    {
-                        "session_ref": _safe_session_ref(candidate.session_id_hash),
-                        "project": candidate.project,
-                        "provider": candidate.provider,
-                        "user_turns": sum(1 for turn in candidate.turns if turn.role == "user"),
-                        "assistant_turns": sum(1 for turn in candidate.turns if turn.role == "assistant"),
-                        "tool_evidence_bundles": len(candidate.tool_evidence_bundles),
-                        "tool_evidence_state": candidate.tool_evidence_state,
-                    }
-                    for candidate in selection.candidates
-                ],
-                "excluded_sessions": len(selection.exclusions),
-                "exclusion_reasons": dict(sorted(exclusions.items())),
-                "truncated": selection.truncated,
-                "scan_truncated": selection.scan_truncated,
-                "next_cursor": selection.next_cursor.token(),
-                "selection_digest": _selection_digest(selection.candidates),
-            },
+            "selection": selection_report,
             "source": {
                 "lane": "couchdb",
                 "session_document": "transcript_session",
@@ -305,6 +341,8 @@ def run_couchdb_pi_backfill(
         "scan_truncated": selection.scan_truncated,
         "selection_digest": _selection_digest(selection.candidates),
     }
+    if pending_only:
+        result["selection"].update(_checkpoint_selection_report(selection))
     result["scheduler"] = {
         "persistent_cursor_enabled": bool(selection.next_cursor.session_id_hash),
         "scope_ref": "",

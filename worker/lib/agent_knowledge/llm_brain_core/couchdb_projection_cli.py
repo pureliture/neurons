@@ -176,6 +176,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--run-id", default="")
     parser.add_argument("--dry-run-select", action="store_true")
+    parser.add_argument(
+        "--pending-only",
+        action="store_true",
+        help="Select only incomplete/retryable Pi sessions according to Pi PG checkpoints.",
+    )
     parser.add_argument("--require-tool-evidence", action="store_true")
     parser.add_argument("--pi-owner", default="")
     parser.add_argument("--pg-dsn", default="")
@@ -196,9 +201,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pi-extractor-version", default=DEFAULT_EXTRACTOR_VERSION)
     parser.add_argument("--pi-prompt-version", default=DEFAULT_PROMPT_VERSION)
     args = parser.parse_args(argv)
+    if args.pending_only and not args.pi_couchdb:
+        parser.error("--pending-only requires --pi-couchdb")
     if args.pi_couchdb:
         from .pi_compact.couchdb_backfill import run_couchdb_pi_backfill
-        from .pi_compact.correction_cli import build_pi_runtime
+        from .pi_compact.correction_cli import build_pi_pg_authority, build_pi_runtime
 
         try:
             source_store = _build_source_store(
@@ -212,9 +219,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             allowlist = _normalize_sha256_hashes(args.pi_session_hash)
             if args.dry_run_select:
+                pg_reader = (
+                    build_pi_pg_authority(pg_dsn=str(args.pg_dsn))
+                    if args.pending_only
+                    else None
+                )
                 pi_report = run_couchdb_pi_backfill(
                     source_store=source_store,
-                    pg=None,
+                    pg=pg_reader,
                     store=None,
                     client=None,
                     project=str(args.project or ""),
@@ -227,6 +239,9 @@ def main(argv: list[str] | None = None) -> int:
                     scan_limit=int(args.pi_scan_limit),
                     run_id=str(args.run_id or ""),
                     dry_run_select=True,
+                    pending_only=bool(args.pending_only),
+                    extractor_version=str(args.pi_extractor_version),
+                    prompt_version=str(args.pi_prompt_version),
                 )
                 print(json.dumps(pi_report, sort_keys=True))
                 return 0
@@ -252,6 +267,7 @@ def main(argv: list[str] | None = None) -> int:
                 require_tool_evidence=bool(args.require_tool_evidence),
                 scan_limit=int(args.pi_scan_limit),
                 run_id=str(args.run_id or ""),
+                pending_only=bool(args.pending_only),
                 owner=str(args.pi_owner or ""),
                 budget_bytes=int(args.pi_budget_bytes),
                 ttl_seconds=int(args.pi_ttl_seconds),
