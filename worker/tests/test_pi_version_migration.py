@@ -10,6 +10,7 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import psycopg
@@ -59,6 +60,11 @@ _COPY_TABLES = (
     "pi_version_extraction_outputs", "pi_version_session_leases",
 )
 _LEGACY_TABLES = ("pi_fact_supports", "pi_window_operations", "pi_extraction_outputs", "pi_session_leases")
+
+
+def _replace_dsn_database(dsn, database):
+    parsed = urlsplit(dsn)
+    return urlunsplit((parsed.scheme, parsed.netloc, "/" + database, parsed.query, parsed.fragment))
 
 
 @pytest.fixture(scope="session")
@@ -209,6 +215,13 @@ def _recall(store, graph, project, query="synthetic"):
     return PiNeo4jGraphMemoryAdapter(graph, store).search_context(brain_id=project, query=query, limit=100)
 
 
+def test_replace_dsn_database_preserves_ipv6_authority():
+    dsn = "postgresql://postgres@[::1]:55432/pi_isolation_test?sslmode=disable"
+    assert _replace_dsn_database(dsn, "pi_empty_test") == (
+        "postgresql://postgres@[::1]:55432/pi_empty_test?sslmode=disable"
+    )
+
+
 def test_schema_admission_applies_base_and_isolation_ddl(migration_schema):
     sql = PgVectorStore.schema_sql()
     for name in ("memory_cards", "pi_project_version_registry", "pi_version_fact_supports",
@@ -226,7 +239,6 @@ def test_schema_admission_applies_base_and_isolation_ddl(migration_schema):
 
 def test_probe_distinguishes_schema_missing_from_row_missing(migration_schema, disposable_postgres):
     import os
-    from urllib.parse import urlparse
 
     project = "pi-test-" + uuid4().hex
     store = PgVectorStore(dsn=disposable_postgres)
@@ -234,11 +246,10 @@ def test_probe_distinguishes_schema_missing_from_row_missing(migration_schema, d
     # a database where the isolation DDL was never applied: schema missing
     container = os.environ.get("PI_TEST_PG_CONTAINER_ID", "")
     empty_db = "pi_empty_" + uuid4().hex[:12]
-    parsed = urlparse(disposable_postgres)
     subprocess.run(["docker", "exec", container, "psql", "-U", "postgres", "-d", "pi_isolation_test",
                     "-c", f"CREATE DATABASE {empty_db}"], check=True, capture_output=True, timeout=30)
     try:
-        missing_dsn = f"postgresql://postgres@{parsed.hostname}:{parsed.port}/{empty_db}"
+        missing_dsn = _replace_dsn_database(disposable_postgres, empty_db)
         assert probe_pi_version_state(PgVectorStore(dsn=missing_dsn), project) == PI_VERSION_SCHEMA_MISSING
     finally:
         subprocess.run(["docker", "exec", container, "psql", "-U", "postgres", "-d", "pi_isolation_test",
@@ -649,7 +660,6 @@ def test_pg_dump_restore_roundtrip_preserves_fingerprints(migration_project, iso
     and the graph backfill fingerprint is stable across idempotent re-runs."""
 
     import os
-    from urllib.parse import urlparse
 
     dsn, project = migration_project
     driver, _ = isolated_graph
@@ -665,8 +675,6 @@ def test_pg_dump_restore_roundtrip_preserves_fingerprints(migration_project, iso
         assert second["pg_versioned_fingerprint"] == execution["pg_versioned_fingerprint"]
 
         restore_db = "pi_restore_" + uuid4().hex[:12]
-        parsed = urlparse(dsn)
-        host, port = parsed.hostname, parsed.port
         subprocess.run(["docker", "exec", container, "psql", "-U", "postgres", "-d", "pi_isolation_test",
                         "-c", f"CREATE DATABASE {restore_db}"], check=True, capture_output=True, timeout=30)
         try:
@@ -690,7 +698,7 @@ def test_pg_dump_restore_roundtrip_preserves_fingerprints(migration_project, iso
                 # that are not server SQL and must not be replayed
                 return "\n".join(line for line in text.splitlines() if not line.startswith("\\"))
 
-            restore_dsn = f"postgresql://postgres@{host}:{port}/{restore_db}"
+            restore_dsn = _replace_dsn_database(dsn, restore_db)
             with psycopg.connect(restore_dsn, autocommit=True) as conn:
                 conn.execute(replayable(schema.stdout))
                 conn.execute(replayable(dump.stdout))
@@ -854,3 +862,193 @@ def test_migration_with_cross_session_superseded_event_fact(migration_project, i
     finally:
         with driver.session() as session:
             session.run("MATCH (n {project:$p}) DETACH DELETE n", p=project).consume()
+
+
+def _seed_legacy_current_fact_disputed(dsn, driver, project):
+    store = PgVectorStore(dsn=dsn)
+    facts = [
+        _fact("fact-history", "slot", "synthetic history fact", _evidence()),
+        _fact("fact-current", "slot-current", "synthetic disputed current fact", _evidence(digit="4")),
+    ]
+    result = _result(WINDOW, facts=facts)
+    window = {"project": project, "session_id_hash": SESSION, "window_id": WINDOW}
+    _write_legacy_pg(store, project, WINDOW, result)
+    correction = "pi-correction:" + "a" * 64
+    with psycopg.connect(dsn) as conn:
+        conn.execute(
+            """UPDATE pi_fact_supports
+                 SET disputed_at=clock_timestamp(), dispute_correction_id=%s, dispute_reason_code='incorrect'
+                 WHERE project=%s AND fact_id='fact-current'""",
+            (correction, project),
+        )
+
+    version = stable_pi_version_key(EXTRACTOR, PROMPT)
+    prepared = PiNeo4jStore._prepare(
+        {"project": project, "session_id_hash": SESSION, "version_key": version,
+         "generation": 1, "lease_epoch": 1}, window, result)
+    fact_props = []
+    for item, currentness in zip(prepared["facts"], ("history", "current")):
+        fact_props.append({**item, "project": project, "operation_id": result["operation_id"],
+                           "window_id": WINDOW, "status": "PROMOTED", "currentness": currentness})
+    support_props = []
+    for item, active, disputed in zip(prepared["fact_supports"], (True, False), (False, True)):
+        support_props.append({**item, "project": project, "operation_id": result["operation_id"],
+                              "session_id_hash": SESSION, "lease_epoch": 1,
+                              "active": active, "disputed": disputed})
+    with driver.session() as graph_session:
+        graph_session.run(
+            """CREATE (o:PiOperation {project:$p, operation_id:$op, window_id:$w, session_id_hash:$session,
+                    lease_epoch:1, status:'PROMOTED', extractor_version:$extractor,
+                    prompt_version:$prompt, source_hash:$source, source_locator_hash:$locator,
+                    provider:'synthetic-provider'})
+               CREATE (t:PiSession {project:$p, session_id_hash:$session, source_hash:$source,
+                source_locator_hash:$locator, status:'PROMOTED'})
+               WITH 1 AS _
+               UNWIND $fact_props AS props
+               CREATE (f:PiFact) SET f += props
+               WITH 1 AS _
+               UNWIND $support_props AS props
+               CREATE (s:PiSupport) SET s += props
+               WITH s, props
+               MATCH (f:PiFact {project:$p, fact_id:props.fact_id})
+               CREATE (s)-[:SUPPORTS]->(f)""",
+            p=project, op=result["operation_id"], w=WINDOW, session=SESSION,
+            extractor=EXTRACTOR, prompt=PROMPT, source=SOURCE, locator=LOCATOR,
+            fact_props=fact_props, support_props=support_props).consume()
+    return store, result
+
+
+def test_migration_allows_current_fact_with_only_disputed_support(migration_project, isolated_graph):
+    """A history fact can retain undisputed support while the only current fact
+    has no recall-eligible support; the empty fact recall is valid."""
+
+    dsn, project = migration_project
+    driver, _ = isolated_graph
+    store, _ = _seed_legacy_current_fact_disputed(dsn, driver, project)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        report = migrate_pi_project(store, graph, project)
+        assert report["status"] == "migrated"
+        recalled = _recall(store, graph, project)
+        assert recalled.status == "available"
+        assert not [episode for episode in recalled.episodes if episode.entity_type == "PiFact"]
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_commit_rechecks_versioned_fingerprint_before_registry(migration_project, isolated_graph):
+    """Changing a copied lease cursor after verification refuses publication;
+    restoring the byte-identical copy allows the retry."""
+
+    dsn, project = migration_project
+    driver, _ = isolated_graph
+    store, _, _ = _seed_legacy(dsn, driver, project)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        execution = execute_pi_migration(store, graph, project)
+        verify_pi_migration(store, graph, project, execution)
+        with psycopg.connect(dsn) as conn:
+            conn.execute(
+                """UPDATE pi_version_session_leases
+                     SET committed_cursor=jsonb_set(committed_cursor, '{source_ordinal}', '2'::jsonb)
+                     WHERE project=%s""",
+                (project,),
+            )
+        with pytest.raises(PiMigrationError, match="fingerprint mismatch"):
+            commit_pi_migration(store, graph, project, execution)
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT count(*) FROM pi_project_version_registry WHERE project=%s",
+                                (project,)).fetchone()[0] == 0
+            conn.execute(
+                """UPDATE pi_version_session_leases
+                     SET committed_cursor=jsonb_set(committed_cursor, '{source_ordinal}', '1'::jsonb)
+                     WHERE project=%s""",
+                (project,),
+            )
+        committed = commit_pi_migration(store, graph, project, execution)
+        assert committed["registry"] == "registered"
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_commit_and_rollback_race_preserves_published_copy(migration_project, isolated_graph, monkeypatch):
+    """Rollback cannot delete the copy while a verified commit is publishing it."""
+
+    import agent_knowledge.postgres_store.pi_version_migration as migration_module
+
+    dsn, project = migration_project
+    driver, _ = isolated_graph
+    store, _, _ = _seed_legacy(dsn, driver, project)
+    graph = PiNeo4jStore(driver=driver)
+    verified = Event()
+    release = Event()
+    rollback_locking = Event()
+    lock_calls = 0
+    original_verify = migration_module._verify_runtime_reads
+    original_lock = migration_module._lock_pi_migration
+
+    def paused_verify(conn, graph_arg, project_arg, version):
+        result = original_verify(conn, graph_arg, project_arg, version)
+        verified.set()
+        if not release.wait(15):
+            raise RuntimeError("timed out holding migration commit open")
+        return result
+
+    def observed_lock(cur, project_arg):
+        nonlocal lock_calls
+        lock_calls += 1
+        if lock_calls == 2:
+            rollback_locking.set()
+        return original_lock(cur, project_arg)
+
+    monkeypatch.setattr(migration_module, "_verify_runtime_reads", paused_verify)
+    monkeypatch.setattr(migration_module, "_lock_pi_migration", observed_lock)
+    try:
+        execution = execute_pi_migration(store, graph, project)
+        verify_pi_migration(store, graph, project, execution)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            commit_future = pool.submit(commit_pi_migration, store, graph, project, execution)
+            assert verified.wait(10)
+            rollback_future = pool.submit(rollback_pi_migration, store, graph, project, execution)
+            assert rollback_locking.wait(10)
+            assert not rollback_future.done()
+            release.set()
+            assert commit_future.result(timeout=10)["registry"] == "registered"
+            with pytest.raises(PiMigrationError, match="registry already exists"):
+                rollback_future.result(timeout=10)
+        counts = _versioned_counts(dsn, project)
+        assert counts["pi_version_extraction_outputs"] == 1
+        assert counts["pi_version_fact_supports"] == 1
+        assert _recall(store, graph, project).status == "available"
+    finally:
+        release.set()
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_rollback_preserves_preexisting_generation_on_fact(migration_project, isolated_graph):
+    """Rollback removes generation only from labels where the backfill writes it."""
+
+    dsn, project = migration_project
+    driver, _ = isolated_graph
+    store, _, _ = _seed_legacy(dsn, driver, project)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        with driver.session() as session:
+            session.run("MATCH (f:PiFact {project:$p}) SET f.generation=1", p=project).consume()
+        execution = execute_pi_migration(store, graph, project)
+        verify_pi_migration(store, graph, project, execution)
+        report = rollback_pi_migration(store, graph, project, execution)
+        assert report["status"] == "rolled_back"
+        with driver.session() as session:
+            row = session.run(
+                "MATCH (f:PiFact {project:$p}) RETURN f.version_key AS version_key, f.generation AS generation",
+                p=project,
+            ).single()
+        assert row["version_key"] is None
+        assert row["generation"] == 1
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()

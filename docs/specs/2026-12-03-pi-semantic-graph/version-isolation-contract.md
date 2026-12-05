@@ -90,7 +90,7 @@ timeline event의 cached `fact_ids`·`fact_texts`는 structural cache이며 auth
 
 전환 전에 실패하면 writer를 계속 차단하고 v1 데이터 및 receipt를 보존한다. 전환 후 rollback은 먼저 writer를 fence하고 in-flight 작업을 종료한 뒤, 검증된 이전 generation의 reader와 cursor로 되돌리는 절차로 수행한다. v2 데이터 삭제나 shared node 삭제를 자동 rollback으로 취급하지 않는다. 구버전 writer 재시작은 v2 node가 존재하는 동안 금지한다.
 
-migration executor(`pi-version-migrate`)는 이 계약의 비파괴 전환 절차를 구현한다. legacy writer fence(4개 legacy 테이블 SHARE ROW EXCLUSIVE) 아래 단일 PG 트랜잭션으로 versioned 복사를 수행하고, Neo4j에는 version_key·generation 속성만 멱등하게 추가하며, fingerprint 재검증과 실제 읽기 경로 검증이 통과하는 같은 트랜잭션에서만 registry row를 기록한다. registry 기록 전 crash는 runtime을 계속 fail-closed로 두고 모든 단계는 멱등 재실행 가능하다. rollback은 versioned 복사분이 execute 시점 fingerprint와 byte 단위로 일치하고 registry가 없을 때만 복사분과 backfill 속성을 제거하며, legacy 테이블과 graph 구조는 어떤 경우에도 변경하지 않는다. executor는 구현·격리 환경 검증이 완료됐지만 운영 실행과 backup 일치 확인은 별도 승인 대상이며, CLI는 loopback 대상으로 제한된다.
+migration executor(`pi-version-migrate`)는 이 계약의 비파괴 전환 절차를 구현한다. legacy writer fence(4개 legacy 테이블 SHARE ROW EXCLUSIVE) 아래 단일 PG 트랜잭션으로 versioned 복사를 수행하고, Neo4j에는 version_key·generation 속성만 멱등하게 추가하며, fingerprint 재검증과 실제 읽기 경로 검증이 통과하는 같은 트랜잭션에서만 registry row를 기록한다. registry 기록 전 crash는 runtime을 계속 fail-closed로 두고 모든 단계는 멱등 재실행 가능하다. rollback library에 execute 시점 execution record를 제공하면 versioned 복사분의 PG fingerprint와 backfill 이후 graph fingerprint를 그 record와 비교한다. 그러나 현재 `pi-version-migrate --rollback` CLI는 execution record를 보존·전달하지 않으므로, execute 시점 fingerprint 대신 현재 legacy row에서 기대 복사분을 다시 계산해 versioned 복사분과 비교하고 execute 시점 graph fingerprint는 비교하지 않는다. 두 경로 모두 registry가 없을 때만 복사분과 backfill 속성을 제거하며, legacy 테이블과 graph 구조는 어떤 경우에도 변경하지 않는다. executor는 구현·격리 환경 검증이 완료됐지만 운영 실행과 backup 일치 확인은 별도 승인 대상이며, CLI는 loopback 대상으로 제한된다.
 
 ### Constraint와 index 전환
 
