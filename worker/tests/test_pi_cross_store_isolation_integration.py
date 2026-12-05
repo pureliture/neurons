@@ -577,6 +577,11 @@ def test_correction_retry_after_graph_commit_before_finish_is_idempotent(pg_proj
                          support_ids=candidate.supports, correction_id="pi-correction:external")
         correction_id, state, durable_action = _dispute_row(dsn, project)
         assert state == "inflight"
+        with driver.session() as session:
+            before_retry = session.run("""MATCH (s:PiSupport {project:$p,support_id:$sid})
+                                          RETURN s.active AS active, s.disputed AS disputed, s.deactivated_by AS by""",
+                                       p=project, sid=candidate.supports[0]).single(strict=True)
+            assert dict(before_retry) == {"active": False, "disputed": True, "by": correction_id}
         monkeypatch.setattr(graph, "deactivate_supports", original_deactivate)
 
         correct_fact(pg=store, store=graph, project=project, fact_id=candidate.fact_id,
