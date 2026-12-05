@@ -1524,17 +1524,19 @@ class PiCheckpointStore:
 
     def begin_fenced_pi_dispute_action(
         self, project: str, correction_id: str, *, version_key: str, generation: int, action_id: str,
-    ) -> None:
-        self._change_fenced_pi_dispute_action(project, correction_id, version_key, generation, action_id, begin=True)
+    ) -> str:
+        """Begin a dispute action, returning the durable action id a retry must finish."""
+        return self._change_fenced_pi_dispute_action(project, correction_id, version_key, generation, action_id, begin=True)
 
     def finish_fenced_pi_dispute_action(
         self, project: str, correction_id: str, *, version_key: str, generation: int, action_id: str,
     ) -> None:
+        """Finish a dispute action idempotently for the same durable action id."""
         self._change_fenced_pi_dispute_action(project, correction_id, version_key, generation, action_id, begin=False)
 
     def _change_fenced_pi_dispute_action(
         self, project: str, correction_id: str, version_key: str, generation: int, action_id: str, *, begin: bool,
-    ) -> None:
+    ) -> str:
         project = _pi_require_text(project, "project")
         correction_id = _pi_require_text(correction_id, "correction_id")
         version = require_sha256(version_key, "version_key")
@@ -1549,19 +1551,72 @@ class PiCheckpointStore:
                 if (registry is None or _row_value(registry, "generation", 0) != generation
                         or _row_value(registry, "transition_state", 1) not in ("stable", "draining")):
                     raise RuntimeError("PI dispute action generation unavailable")
+                cur.execute("""SELECT state, action_id FROM pi_version_disputes
+                                 WHERE project=%s AND version_key=%s AND generation=%s AND correction_id=%s
+                                 FOR UPDATE""",
+                            (project, version, generation, correction_id))
+                row = cur.fetchone()
+                if row is None:
+                    raise RuntimeError("PI dispute action is unavailable or unowned")
+                state = str(_row_value(row, "state", 0) or "")
+                saved_action = _row_value(row, "action_id", 1)
                 if begin:
+                    if state == "inflight":
+                        return require_sha256(saved_action, "action_id")
+                    if state != "pending" and not (state == "completed" and _row_value(registry, "transition_state", 1) == "stable"):
+                        raise RuntimeError("PI dispute action is unavailable or unowned")
                     cur.execute("""UPDATE pi_version_disputes SET state='inflight', action_id=%s, updated_at=NOW()
                                     WHERE project=%s AND version_key=%s AND generation=%s AND correction_id=%s
-                                      AND (state='pending' OR (state='completed' AND %s))""",
-                                (action_id, project, version, generation, correction_id,
-                                 _row_value(registry, "transition_state", 1) == "stable"))
-                else:
-                    cur.execute("""UPDATE pi_version_disputes SET state='completed', updated_at=NOW()
-                                    WHERE project=%s AND version_key=%s AND generation=%s AND correction_id=%s
-                                      AND action_id=%s AND state='inflight'""",
-                                (project, version, generation, correction_id, action_id))
+                                      AND state=%s""",
+                                (action_id, project, version, generation, correction_id, state))
+                    if cur.rowcount != 1:
+                        raise RuntimeError("PI dispute action is unavailable or unowned")
+                    return action_id
+                if state == "completed" and saved_action == action_id:
+                    return action_id
+                if state != "inflight" or saved_action != action_id:
+                    raise RuntimeError("PI dispute action is unavailable or unowned")
+                cur.execute("""UPDATE pi_version_disputes SET state='completed', updated_at=NOW()
+                                WHERE project=%s AND version_key=%s AND generation=%s AND correction_id=%s
+                                  AND action_id=%s AND state='inflight'""",
+                            (project, version, generation, correction_id, action_id))
                 if cur.rowcount != 1:
                     raise RuntimeError("PI dispute action is unavailable or unowned")
+                return action_id
+
+    def pending_pi_dispute_actions(
+        self, project: str, version_key: str, generation: int,
+    ) -> tuple[tuple[str, str, tuple[str, ...], str], ...]:
+        """Return inflight dispute actions as deterministic recovery work items."""
+        project = _pi_require_text(project, "project")
+        version = require_sha256(version_key, "version_key")
+        if type(generation) is not int or generation < 1:
+            raise ValueError("PI generation must be a positive integer")
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute("""SELECT generation, transition_state FROM pi_project_version_registry
+                                 WHERE project=%s""", (project,))
+                registry = cur.fetchone()
+                if (registry is None or _row_value(registry, "generation", 0) != generation
+                        or _row_value(registry, "transition_state", 1) not in ("stable", "draining")):
+                    raise RuntimeError("PI dispute action generation unavailable")
+                cur.execute("""SELECT correction_id, fact_id, support_ids, action_id FROM pi_version_disputes
+                                 WHERE project=%s AND version_key=%s AND generation=%s AND state='inflight'
+                                 ORDER BY correction_id""",
+                            (project, version, generation))
+                rows = cur.fetchall()
+        recovered: list[tuple[str, str, tuple[str, ...], str]] = []
+        for row in rows:
+            support_ids = _json_value(_row_value(row, "support_ids", 2))
+            if not isinstance(support_ids, list):
+                raise RuntimeError("PI dispute action support identity is malformed")
+            recovered.append((
+                _pi_require_text(_row_value(row, "correction_id", 0), "correction_id"),
+                _pi_require_text(_row_value(row, "fact_id", 1), "fact_id"),
+                tuple(require_sha256(item, "support_id") for item in support_ids),
+                require_sha256(_row_value(row, "action_id", 3), "action_id"),
+            ))
+        return tuple(recovered)
 
     def verify_fenced_pi_graph_stage(self, payload: Mapping[str, Any]) -> bool:
         """Verify the complete graph payload against an admitted durable receipt."""
@@ -1756,6 +1811,112 @@ class PiCheckpointStore:
                                          AND e->'evidence'=s.evidence_json)""",
                             (project, version, generation, session, window, old_operation, fact, correction))
                 return {str(_row_value(item, "support_id", 0)) for item in cur.fetchall()} == ids
+
+    def verify_fenced_fact_supersession(
+        self, project: str, *, version_key: str, generation: int, session_id_hash: str,
+        window_id: str, operation_id: str, old_operation_id: str, fact_id: str,
+        correction_id: str, support_ids: Sequence[str],
+    ) -> bool:
+        """Admit correction carry-over only inside the receipt's supersession coverage."""
+        project = _pi_require_text(project, "project")
+        version = require_sha256(version_key, "version_key")
+        session = require_sha256(session_id_hash, "session_id_hash")
+        window = require_sha256(window_id, "window_id")
+        operation = require_sha256(operation_id, "operation_id")
+        old_operation = require_sha256(old_operation_id, "old_operation_id")
+        fact = _pi_require_text(fact_id, "fact_id")
+        correction = _pi_require_text(correction_id, "correction_id")
+        ids = set(require_sha256(sid, "support_id") for sid in support_ids)
+        if type(generation) is not int or generation < 1 or not ids or operation == old_operation:
+            return False
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute("""SELECT r.generation, r.transition_state, x.output_json, x.output_hash,
+                                      x.window_metadata, x.target_cursor, o.superseded_window_ids
+                                 FROM pi_project_version_registry r
+                                 JOIN pi_version_window_operations o ON o.project=r.project
+                                 JOIN pi_version_extraction_outputs x ON x.project=o.project
+                                  AND x.version_key=o.version_key AND x.session_id_hash=o.session_id_hash
+                                  AND x.generation=o.generation AND x.lease_epoch=o.lease_epoch
+                                  AND x.window_id=o.window_id AND x.operation_id=o.operation_id
+                                  AND x.output_hash=o.output_hash
+                                 JOIN pi_version_graph_actions a ON a.project=o.project
+                                  AND a.version_key=o.version_key AND a.generation=o.generation
+                                  AND a.window_id=o.window_id AND a.operation_id=o.operation_id
+                                  AND a.phase='stage' AND a.state='inflight'
+                                 JOIN pi_version_session_leases l ON l.project=a.project
+                                  AND l.version_key=a.version_key AND l.session_id_hash=a.session_id_hash
+                                  AND l.generation=a.generation AND l.owner=a.owner AND l.lease_epoch=a.lease_epoch
+                                  AND l.lease_until > clock_timestamp()
+                                WHERE r.project=%s AND r.write_version_key=%s AND r.generation=%s
+                                  AND r.transition_state IN ('stable','draining')
+                                  AND o.version_key=%s AND o.session_id_hash=%s AND o.generation=%s
+                                  AND o.window_id=%s AND o.operation_id=%s AND o.state='committed'
+                                  AND o.promoted_at IS NULL AND o.superseded_window_ids @> jsonb_build_array(%s::text)""",
+                            (project, version, generation, version, session, generation, window, operation, window))
+                row = cur.fetchone()
+                if row is None:
+                    return False
+                output = _json_value(_row_value(row, "output_json", 2))
+                metadata = _json_value(_row_value(row, "window_metadata", 4))
+                target = _pi_cursor_dict(_row_value(row, "target_cursor", 5))
+                superseded = _json_value(_row_value(row, "superseded_window_ids", 6))
+                if not isinstance(output, Mapping) or not isinstance(metadata, Mapping) or not isinstance(superseded, list):
+                    return False
+                rebuilt = _pi_version_safe_output(metadata, output)
+                expected_metadata = _pi_window_metadata(metadata, project, session, window)
+                try:
+                    superseded_windows = {require_sha256(item, "superseded_window_id") for item in superseded}
+                except ValueError:
+                    return False
+                if (rebuilt != output or metadata != expected_metadata
+                        or _pi_version_output_hash(rebuilt, expected_metadata, target) != _row_value(row, "output_hash", 3)
+                        or rebuilt["operation_kind"] != "correction" or rebuilt["correction_id"] != correction
+                        or stable_operation_id(window, rebuilt["extractor_version"], rebuilt["prompt_version"],
+                                               "correction", correction) != operation
+                        or window not in superseded_windows
+                        or not any(item.get("fact_id") == fact for item in rebuilt["facts"])):
+                    return False
+                cur.execute("""SELECT 1 FROM pi_version_disputes
+                                 WHERE project=%s AND version_key=%s AND generation=%s
+                                   AND correction_id=%s AND state='completed'""",
+                            (project, version, generation, correction))
+                if cur.fetchone() is None:
+                    return False
+                cur.execute("""SELECT DISTINCT o.window_id
+                                 FROM pi_version_window_operations o
+                                 JOIN pi_version_extraction_outputs x ON x.project=o.project
+                                  AND x.version_key=o.version_key AND x.session_id_hash=o.session_id_hash
+                                  AND x.generation=o.generation AND x.lease_epoch=o.lease_epoch
+                                  AND x.window_id=o.window_id AND x.operation_id=o.operation_id
+                                  AND x.output_hash=o.output_hash
+                                WHERE o.project=%s AND o.version_key=%s AND o.session_id_hash=%s
+                                  AND o.generation=%s AND o.operation_id=%s
+                                  AND o.state='committed' AND o.promoted_at IS NOT NULL""",
+                            (project, version, session, generation, old_operation))
+                old_windows = {str(_row_value(item, "window_id", 0)) for item in cur.fetchall()}
+                if len(old_windows) != 1 or not old_windows <= superseded_windows:
+                    return False
+                cur.execute("""SELECT s.support_id, o.window_id FROM pi_version_fact_supports s
+                                 JOIN pi_version_window_operations o ON o.project=s.project
+                                  AND o.version_key=s.version_key AND o.generation=s.generation
+                                  AND o.session_id_hash=s.session_id_hash AND o.window_id=s.window_id
+                                  AND o.operation_id=s.operation_id AND o.state='committed' AND o.promoted_at IS NOT NULL
+                                 JOIN pi_version_extraction_outputs x ON x.project=o.project AND x.version_key=o.version_key
+                                  AND x.session_id_hash=o.session_id_hash AND x.generation=o.generation
+                                  AND x.lease_epoch=o.lease_epoch AND x.window_id=o.window_id
+                                  AND x.operation_id=o.operation_id AND x.output_hash=o.output_hash
+                                WHERE s.project=%s AND s.version_key=%s AND s.generation=%s AND s.session_id_hash=%s
+                                  AND s.fact_id=%s AND s.entity_key='' AND s.support_id=ANY(%s::text[])
+                                  AND s.disputed_at IS NULL
+                                  AND EXISTS (SELECT 1 FROM jsonb_array_elements(x.output_json->'supports') AS e
+                                       WHERE e->>'support_id'=s.support_id AND e->>'fact_id'=s.fact_id
+                                         AND e->'evidence'=s.evidence_json)""",
+                            (project, version, generation, session, fact, list(ids)))
+                rows = cur.fetchall()
+                if {str(_row_value(item, "support_id", 0)) for item in rows} != ids:
+                    return False
+                return all(str(_row_value(item, "window_id", 1)) in superseded_windows for item in rows)
 
     def verify_fenced_pi_supports(
         self, project: str, supports: Sequence[tuple[str, str, str]], *,

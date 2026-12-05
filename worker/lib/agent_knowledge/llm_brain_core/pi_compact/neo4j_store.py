@@ -140,6 +140,24 @@ class PiPgAuthority(Protocol):
         allow_unpromoted: bool = False,
     ) -> set[str]: ...
 
+    def begin_fenced_pi_dispute_action(
+        self, project: str, correction_id: str, *, version_key: str, generation: int, action_id: str,
+    ) -> str: ...
+
+    def finish_fenced_pi_dispute_action(
+        self, project: str, correction_id: str, *, version_key: str, generation: int, action_id: str,
+    ) -> None: ...
+
+    def pending_pi_dispute_actions(
+        self, project: str, version_key: str, generation: int,
+    ) -> tuple[tuple[str, str, tuple[str, ...], str], ...]: ...
+
+    def verify_fenced_fact_supersession(
+        self, project: str, *, version_key: str, generation: int, session_id_hash: str,
+        window_id: str, operation_id: str, old_operation_id: str, fact_id: str,
+        correction_id: str, support_ids: Sequence[str],
+    ) -> bool: ...
+
 
 def _field(value: Any, name: str, default: Any = None) -> Any:
     """Read a field from a Mapping, Neo4j record, or plain object."""
@@ -465,6 +483,14 @@ MATCH (o:PiOperation {project:$project, version_key:$version_key, window_id:wid}
 WHERE o.operation_id <> $operation_id
 MATCH (s:PiSupport {project:$project, operation_id:o.operation_id, window_id:wid})
 WHERE s.active=true AND s.disputed=false
+RETURN s.support_id AS support_id
+"""
+
+_SUPERSEDED_WINDOW_SUPPORT_IDS = """
+UNWIND $window_ids AS wid
+MATCH (o:PiOperation {project:$project, version_key:$version_key, window_id:wid})
+WHERE o.operation_id <> $operation_id
+MATCH (s:PiSupport {project:$project, operation_id:o.operation_id, window_id:wid})
 RETURN s.support_id AS support_id
 """
 
@@ -1353,18 +1379,48 @@ class PiNeo4jStore:
                 historic_supports = [s for s in old_supports if _field(s, "operation_id") != old_operation]
                 owning_ids = [canonical_support_id(_field(s, "support_id")) for s in owning_supports]
                 verifier = getattr(pg, "verify_fenced_fact_replacement", None)
-                if (payload["operation_kind"] != "correction" or not payload["correction_id"] or not owning_ids
-                        or len(old_ids) != len(set(old_ids)) or not callable(verifier)
-                        or any(_field(s, "active") is not False or _field(s, "disputed") is not True
-                               or _field(s, "deactivated_by") != payload["correction_id"] for s in owning_supports)
-                        or any(_field(s, "active") is not False
-                               or not (_field(s, "disputed") is True or _field(s, "superseded") is True)
-                               for s in historic_supports)
-                        or not verifier(payload["project"], version_key=payload["version_key"],
-                                        generation=payload["generation"], session_id_hash=payload["session_id_hash"],
-                                        window_id=payload["window_id"], operation_id=payload["operation_id"],
-                                        old_operation_id=old_operation, fact_id=fact_id,
-                                        correction_id=payload["correction_id"], support_ids=owning_ids)):
+                correction_identity = (payload["operation_kind"] == "correction" and bool(payload["correction_id"])
+                                       and bool(owning_ids) and len(old_ids) == len(set(old_ids)))
+                historic_clean = all(
+                    _field(s, "active") is False
+                    and (_field(s, "disputed") is True or _field(s, "superseded") is True)
+                    for s in historic_supports
+                )
+                disputed_replacement = (
+                    correction_identity and historic_clean and callable(verifier)
+                    and all(_field(s, "active") is False and _field(s, "disputed") is True
+                            and _field(s, "deactivated_by") == payload["correction_id"] for s in owning_supports)
+                    and verifier(payload["project"], version_key=payload["version_key"],
+                                 generation=payload["generation"], session_id_hash=payload["session_id_hash"],
+                                 window_id=payload["window_id"], operation_id=payload["operation_id"],
+                                 old_operation_id=old_operation, fact_id=fact_id,
+                                 correction_id=payload["correction_id"], support_ids=owning_ids)
+                )
+                carryover = False
+                if not disputed_replacement and correction_identity:
+                    supersession_verifier = getattr(pg, "verify_fenced_fact_supersession", None)
+                    live_supports = [
+                        s for s in old_supports
+                        if _field(s, "active") is True and _field(s, "disputed") is False
+                    ]
+                    states_clean = all(
+                        (_field(s, "active") is True and _field(s, "disputed") is False)
+                        or (_field(s, "active") is False
+                            and (_field(s, "disputed") is True or _field(s, "superseded") is True))
+                        for s in old_supports
+                    )
+                    live_ids = [canonical_support_id(_field(s, "support_id")) for s in live_supports]
+                    carryover = (
+                        states_clean and bool(live_ids) and callable(supersession_verifier)
+                        and supersession_verifier(
+                            payload["project"], version_key=payload["version_key"],
+                            generation=payload["generation"], session_id_hash=payload["session_id_hash"],
+                            window_id=payload["window_id"], operation_id=payload["operation_id"],
+                            old_operation_id=old_operation, fact_id=fact_id,
+                            correction_id=payload["correction_id"], support_ids=live_ids,
+                        )
+                    )
+                if not disputed_replacement and not carryover:
                     raise PiStoreError("pi fact already belongs to another operation")
         for row in supports:
             locked = tx.run(_LOCK_SUPPORT, {**payload, "row": row}).single()
@@ -1510,11 +1566,15 @@ class PiNeo4jStore:
         if status == "PROMOTED":
             return
         superseded_ids = []
+        retired_ids = []
         if payload["superseded_window_ids"]:
             superseded_ids = [row["support_id"] for row in tx.run(
                 _SUPERSEDED_SUPPORT_IDS, {**scoped, "window_ids": payload["superseded_window_ids"]}
             )]
             PiNeo4jStore._validated_supports(tx, scoped, superseded_ids, pg=pg)
+            retired_ids = [row["support_id"] for row in tx.run(
+                _SUPERSEDED_WINDOW_SUPPORT_IDS, {**scoped, "window_ids": payload["superseded_window_ids"]}
+            )]
 
         staged = [row for row in tx.run(_STAGED_FACTS, scoped)]
         for row in staged:
@@ -1571,13 +1631,13 @@ class PiNeo4jStore:
                         "fact_id": supersedes,
                     },
                 )
-        if superseded_ids:
+        if retired_ids:
             tx.run(
                 _DEACTIVATE_SUPERSEDED,
                 {
                     "project": payload["project"],
                     "version_key": version_key,
-                    "support_ids": superseded_ids,
+                    "support_ids": retired_ids,
                 },
             )
         tx.run(_SET_OP_PROMOTED, scoped)
@@ -2030,6 +2090,8 @@ class PiNeo4jStore:
             fact_texts = tuple(_field(event, "fact_texts", ()) or ())
             if not fact_ids and not fact_texts:
                 row["support_triples"] = ()
+                row["live_fact_ids"] = ()
+                row["live_fact_texts"] = ()
                 continue
             if (_field(event, "role") not in ("prompt", "response")
                     or not fact_ids or not fact_texts or len(set(fact_ids)) != len(fact_ids)
@@ -2041,7 +2103,8 @@ class PiNeo4jStore:
             ids = [item["support_id"] for item in relations]
             supports = PiNeo4jStore._validated_supports(tx, scoped, ids)
             by_id = {canonical_support_id(_field(s, "support_id")): s for s in supports}
-            found_ids, found_texts, triples = set(), set(), set()
+            triples = set()
+            live_facts: dict[str, Any] = {}
             for item in relations:
                 fact, sid = item["fact"], canonical_support_id(item["support_id"])
                 _require_scope(fact, scoped)
@@ -2051,11 +2114,17 @@ class PiNeo4jStore:
                         or _field(support, "operation_id") != _field(fact, "operation_id")
                         or _field(support, "window_id") != _field(fact, "window_id")):
                     raise PiStoreError("pi event support target mismatch")
-                found_ids.add(_field(fact, "fact_id"))
-                found_texts.add(_field(fact, "fact_text"))
+                live_facts[str(_field(fact, "fact_id") or "")] = fact
                 triples.add((_field(support, "window_id"), _field(support, "operation_id"), sid))
-            if found_ids != set(fact_ids) or found_texts != set(fact_texts) or not triples:
-                raise PiStoreError("pi event fact provenance unavailable")
+            ordered_facts = sorted(
+                live_facts.values(),
+                key=lambda fact: (str(_field(fact, "asserted_at") or ""), str(_field(fact, "fact_id") or "")),
+            )
+            row["live_fact_ids"] = tuple(str(_field(fact, "fact_id") or "") for fact in ordered_facts)
+            row["live_fact_texts"] = tuple(dict.fromkeys(
+                str(_field(fact, "fact_text") or "") for fact in ordered_facts
+                if str(_field(fact, "fact_text") or "")
+            ))
             row["support_triples"] = tuple(sorted(triples))
         return rows
 
@@ -2092,6 +2161,11 @@ class PiNeo4jStore:
             if (_field(event, "generation") != generation
                     or _field(_field(row, "session"), "generation") != generation):
                 raise PiStoreError("pi event generation mismatch")
-            events.append(_event_candidate({**dict(event), "generation": generation,
-                                             "support_triples": row.get("support_triples", ())}))
+            events.append(_event_candidate({
+                **dict(event),
+                "generation": generation,
+                "fact_ids": row.get("live_fact_ids", _field(event, "fact_ids", ())),
+                "fact_texts": row.get("live_fact_texts", _field(event, "fact_texts", ())),
+                "support_triples": row.get("support_triples", ()),
+            }))
         return tuple(events)

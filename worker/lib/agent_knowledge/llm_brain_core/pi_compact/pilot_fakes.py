@@ -97,11 +97,14 @@ class _FakePg:
     def dispute_fenced_supports(self, project, fact_id, support_ids, reason_code, **kwargs):
         return self.dispute_pi_supports(project, fact_id, support_ids, reason_code)
 
-    def begin_fenced_pi_dispute_action(self, *args, **kwargs):
+    def begin_fenced_pi_dispute_action(self, project, correction_id, *, version_key, generation, action_id):
+        return action_id
+
+    def finish_fenced_pi_dispute_action(self, project, correction_id, *, version_key, generation, action_id):
         pass
 
-    def finish_fenced_pi_dispute_action(self, *args, **kwargs):
-        pass
+    def pending_pi_dispute_actions(self, project, version_key, generation):
+        return ()
 
     def verify_fenced_pi_graph_stage(self, payload):
         return ((payload["window_id"], payload["operation_id"], "stage") in self.graph_actions
@@ -124,6 +127,24 @@ class _FakePg:
         return len(rows) == len(set(support_ids)) and all(
             row.get("disputed") and row.get("dispute_correction_id") == correction_id for row in rows
         )
+
+    def verify_fenced_fact_supersession(self, project, *, version_key, generation, session_id_hash,
+                                        window_id, operation_id, old_operation_id, fact_id,
+                                        correction_id, support_ids):
+        if version_key != self.version or generation != self.generation or not support_ids:
+            return False
+        if (window_id, operation_id, "stage") not in self.graph_actions:
+            return False
+        receipt = self.operations.get((project, window_id, operation_id))
+        if receipt is None:
+            return False
+        covered = set(receipt.get("superseded") or ())
+        old_windows = {window for (op_project, window, op), row in self.operations.items()
+                       if op_project == project and op == old_operation_id and row.get("promoted")}
+        rows = [row for (sid, _window, _op), row in self.supports.items() if sid in support_ids]
+        return (len(old_windows) == 1 and old_windows <= covered
+                and len(rows) == len(set(support_ids))
+                and all(not row.get("disputed") and row.get("window_id") in covered for row in rows))
 
     def verify_fenced_pi_supports(self, project, supports, *, version_key, generation,
                                   session_id_hash=None, allow_disputed=False, correction_id=None,

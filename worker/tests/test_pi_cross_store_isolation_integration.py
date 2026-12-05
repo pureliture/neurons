@@ -9,6 +9,7 @@ import pytest
 
 from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore, PiStoreError
 from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
+from agent_knowledge.llm_brain_core.pi_compact.correction import PiCorrectionError, correct_fact, resume_corrections
 from agent_knowledge.llm_brain_core.pi_compact.models import SourceCursor, stable_operation_id, stable_pi_version_key
 from agent_knowledge.llm_brain_core.pi_compact.timeline import SessionTimeline, TimelineEvent, stable_event_id
 from test_pi_registry_postgres_integration import _commit_case, disposable_postgres, legacy_pg_project, pg_project
@@ -46,6 +47,56 @@ def _read(graph, store, project):
         brain_id=project, query="synthetic", entity_types=["PiFact"])
     return {"status": result.status, "facts": [e.payload.get("fact_text") for e in result.episodes],
             "details": list(result.details)}
+
+
+def _commit_two_fact_case(dsn, project, version):
+    store = PgVectorStore(dsn=dsn)
+    session, window_id = "sha256:" + "1" * 64, "sha256:" + "2" * 64
+    lease = store.acquire_fenced_pi_lease(project, session, "owner", 90, version_key=version, generation=1)
+    window = {"project": project, "session_id_hash": session, "window_id": window_id}
+    evidence_a = {"source_ordinal": 1, "redacted_utf8_start": 0, "redacted_utf8_end": 2,
+                  "quote_sha256": "sha256:" + "3" * 64, "observed_at": None, "timestamp_quality": "missing"}
+    evidence_b = {"source_ordinal": 1, "redacted_utf8_start": 2, "redacted_utf8_end": 4,
+                  "quote_sha256": "sha256:" + "4" * 64, "observed_at": None, "timestamp_quality": "missing"}
+    def fact(fact_id, slot, text, evidence):
+        return {"fact_id": fact_id, "slot_key": slot, "subject_key": "subject", "predicate": "is",
+                "object_value": "value", "object_entity_key": None, "fact_text": text,
+                "slot_cardinality": "one", "state_change": "asserted", "prior_value_hint": None,
+                "asserted_at": None, "timestamp_quality": "missing", "evidence": [evidence]}
+    operation = stable_operation_id(window_id, "synthetic-extractor", "synthetic-prompt", "window")
+    result = {"window_id": window_id, "operation_id": operation, "extractor_version": "synthetic-extractor",
+              "prompt_version": "synthetic-prompt", "operation_kind": "window", "entities": [],
+              "facts": [fact("fact-a", "slot-a", "synthetic alpha fact", evidence_a),
+                        fact("fact-b", "slot-b", "synthetic beta fact", evidence_b)]}
+    cursor = SourceCursor(source_ordinal=1, redacted_utf8_offset=4, prefix_digest="sha256:" + "5" * 64)
+    store.save_fenced_pi_extraction(lease, window, result, cursor)
+    return store, lease, window, result, cursor
+
+
+def _finish_graph_phase(store, graph, project, version, lease, window, result, phase, action, superseded=()):
+    ticket = store.begin_fenced_pi_graph_action(
+        lease, window["window_id"], result["operation_id"], phase=phase, action_id=action,
+        superseded_window_ids=superseded,
+    )
+    if phase == "stage":
+        graph.stage_operation(lease, window, result, pg=store, ticket=ticket)
+    else:
+        graph.promote_operation(project, window["window_id"], result["operation_id"], lease["lease_epoch"], superseded,
+                                version_key=version, generation=1, pg=store, ticket=ticket)
+    store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"],
+                                        phase=phase, action_id=action)
+
+
+def _project_committed(store, graph, project, version, lease, window, result, cursor, digits="ab"):
+    _project_operation(store, graph, project, window, cursor, lease, version, 1, result, digits)
+
+
+def _dispute_row(dsn, project):
+    with psycopg.connect(dsn) as conn:
+        return conn.execute(
+            "SELECT correction_id, state, action_id FROM pi_version_disputes WHERE project=%s",
+            (project,),
+        ).fetchone()
 
 
 def _transition(store, dsn, project, active, write):
@@ -375,6 +426,12 @@ def test_dispute_deactivates_only_pg_verified_version_support(pg_project, isolat
             assert session.run("MATCH (s:PiSupport {project:$p,support_id:$sid}) RETURN s.active AS active", p=project, sid=support_id).single(strict=True)["active"] is True
         graph.deactivate_supports(project, [support_id], dispute, version_key=version, generation=1, pg=store)
         store.finish_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=action)
+        store.finish_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=action)
+        restarted_action = "sha256:" + "4" * 64
+        assert store.begin_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1,
+                                                    action_id=restarted_action) == restarted_action
+        store.finish_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1,
+                                              action_id=restarted_action)
         assert store.count_inflight_pi_graph_actions(project, 1) == 0
         with driver.session() as session:
             row = session.run("MATCH (s:PiSupport {project:$p,support_id:$sid}) RETURN s.active AS active, s.disputed AS disputed", p=project, sid=support_id).single(strict=True)
@@ -463,6 +520,382 @@ def test_same_window_correction_replaces_only_fully_disputed_fact(pg_project, is
             session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
 
 
+def test_correction_retry_before_graph_deactivation_reuses_durable_action(pg_project, isolated_graph, monkeypatch):
+    """(a) failure before graph deactivation leaves inflight state that the same correction can finish."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, result, cursor)
+        candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
+        original_deactivate = graph.deactivate_supports
+        def fail_before_write(*args, **kwargs):
+            raise PiStoreError("injected deactivation failure")
+        monkeypatch.setattr(graph, "deactivate_supports", fail_before_write)
+        with pytest.raises(PiCorrectionError, match="deactivation failed"):
+            correct_fact(pg=store, store=graph, project=project, fact_id=candidate.fact_id,
+                         support_ids=candidate.supports, correction_id="pi-correction:external")
+        correction_id, state, durable_action = _dispute_row(dsn, project)
+        assert state == "inflight" and durable_action.startswith("sha256:")
+        monkeypatch.setattr(graph, "deactivate_supports", original_deactivate)
+
+        receipt = correct_fact(pg=store, store=graph, project=project, fact_id=candidate.fact_id,
+                               support_ids=candidate.supports, correction_id="pi-correction:external")
+
+        assert receipt.dispute_id == correction_id
+        assert _dispute_row(dsn, project) == (correction_id, "completed", durable_action)
+        assert store.pending_pi_dispute_actions(project, version, 1) == ()
+        with driver.session() as session:
+            row = session.run("""MATCH (s:PiSupport {project:$p,support_id:$sid})
+                                 RETURN s.active AS active, s.disputed AS disputed, s.deactivated_by AS by""",
+                              p=project, sid=candidate.supports[0]).single(strict=True)
+            assert dict(row) == {"active": False, "disputed": True, "by": correction_id}
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_correction_retry_after_graph_commit_before_finish_is_idempotent(pg_project, isolated_graph, monkeypatch):
+    """(b) replay after a post-commit failure applies the deterministic write only once."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, result, cursor)
+        candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
+        original_deactivate = graph.deactivate_supports
+        def fail_after_write(*args, **kwargs):
+            original_deactivate(*args, **kwargs)
+            raise PiStoreError("injected post-commit failure")
+        monkeypatch.setattr(graph, "deactivate_supports", fail_after_write)
+        with pytest.raises(PiCorrectionError, match="deactivation failed"):
+            correct_fact(pg=store, store=graph, project=project, fact_id=candidate.fact_id,
+                         support_ids=candidate.supports, correction_id="pi-correction:external")
+        correction_id, state, durable_action = _dispute_row(dsn, project)
+        assert state == "inflight"
+        monkeypatch.setattr(graph, "deactivate_supports", original_deactivate)
+
+        correct_fact(pg=store, store=graph, project=project, fact_id=candidate.fact_id,
+                     support_ids=candidate.supports, correction_id="pi-correction:external")
+        # Repeating finish with the same durable action id is an idempotent no-op.
+        store.finish_fenced_pi_dispute_action(project, correction_id, version_key=version, generation=1,
+                                              action_id=durable_action)
+
+        assert _dispute_row(dsn, project) == (correction_id, "completed", durable_action)
+        with driver.session() as session:
+            row = session.run("""MATCH (s:PiSupport {project:$p})
+                                 RETURN count(s) AS n, collect(s.active) AS active, collect(s.deactivated_by) AS by""",
+                              p=project).single(strict=True)
+            assert row["n"] == 1 and row["active"] == [False] and row["by"] == [correction_id]
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_resume_corrections_replays_inflight_dispute(pg_project, isolated_graph):
+    """(c) recovery re-applies the exact deterministic deactivation and finishes the durable action."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, result, cursor)
+        candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
+        dispute = store.dispute_fenced_supports(project, candidate.fact_id, candidate.supports,
+                                                "pi_fact_correction", version_key=version, generation=1)
+        action = "sha256:" + "c" * 64
+        assert store.begin_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1,
+                                                    action_id=action) == action
+        assert store.pending_pi_dispute_actions(project, version, 1) == (
+            (dispute, candidate.fact_id, tuple(sorted(candidate.supports)), action),
+        )
+
+        assert resume_corrections(pg=store, store=graph, project=project,
+                                  session_id_hash=lease["session_id_hash"], lease=lease) == 1
+
+        assert _dispute_row(dsn, project) == (dispute, "completed", action)
+        assert store.pending_pi_dispute_actions(project, version, 1) == ()
+        with driver.session() as session:
+            row = session.run("""MATCH (s:PiSupport {project:$p,support_id:$sid})
+                                 RETURN s.active AS active, s.disputed AS disputed""",
+                              p=project, sid=candidate.supports[0]).single(strict=True)
+            assert dict(row) == {"active": False, "disputed": True}
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_inflight_dispute_action_cannot_be_claimed_by_other_correction(pg_project, isolated_graph):
+    """(d) a different deterministic correction identity cannot take over the inflight row."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, result, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, result, cursor)
+        candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
+        dispute = store.dispute_fenced_supports(project, candidate.fact_id, candidate.supports,
+                                                "pi_fact_correction", version_key=version, generation=1)
+        action = "sha256:" + "c" * 64
+        store.begin_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=action)
+        other_correction = "pi-correction:" + "0" * 64
+        with pytest.raises(RuntimeError, match="unavailable or unowned"):
+            store.begin_fenced_pi_dispute_action(project, other_correction, version_key=version, generation=1,
+                                                 action_id="sha256:" + "1" * 64)
+        assert _dispute_row(dsn, project) == (dispute, "inflight", action)
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_correction_carryover_reextracts_unchanged_fact_in_superseded_window(pg_project, isolated_graph):
+    """(e) a correction owns the whole replacement truth while supersession covers unchanged facts."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, original, cursor = _commit_two_fact_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, original, cursor)
+        before = {row.fact_id: row for row in graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)}
+        receipt = correct_fact(pg=store, store=graph, project=project, fact_id="fact-a",
+                               support_ids=before["fact-a"].supports, correction_id="pi-correction:external")
+        correction = receipt.dispute_id
+        operation = stable_operation_id(window["window_id"], original["extractor_version"], original["prompt_version"],
+                                        "correction", correction)
+        corrected_facts = [
+            {**original["facts"][0], "fact_text": "synthetic alpha corrected"},
+            dict(original["facts"][1]),
+        ]
+        corrected = {**original, "operation_id": operation, "operation_kind": "correction",
+                     "correction_id": correction, "facts": corrected_facts}
+        store.save_fenced_pi_extraction(lease, window, corrected, cursor)
+        store.commit_fenced_pi_window(lease, window["window_id"], operation, cursor, (window["window_id"],))
+        _finish_graph_phase(store, graph, project, version, lease, window, corrected, "stage", "sha256:" + "d" * 64)
+        _finish_graph_phase(store, graph, project, version, lease, window, corrected, "promote", "sha256:" + "e" * 64,
+                            superseded=(window["window_id"],))
+
+        rows = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)
+        assert {row.fact_id: row.fact_text for row in rows} == {
+            "fact-a": "synthetic alpha corrected",
+            "fact-b": "synthetic beta fact",
+        }
+        old_supports = sorted(before["fact-a"].supports + before["fact-b"].supports)
+        assert all(set(row.supports).isdisjoint(old_supports) for row in rows)
+        with driver.session() as session:
+            support_rows = session.run("""UNWIND $ids AS sid
+                                          MATCH (s:PiSupport {project:$p,support_id:sid})
+                                          RETURN s.active AS active, s.disputed AS disputed, s.superseded AS superseded""",
+                                       p=project, ids=old_supports).data()
+            assert len(support_rows) == 2
+            assert all(row["active"] is False and row["superseded"] is True for row in support_rows)
+        _expire_pg_leases(dsn, project)
+        store.begin_pi_version_drain(project, 1)
+        assert store.pi_version_drain_blockers(project, 1) == {
+            "graph_actions": 0, "disputes": 0, "unpromoted_receipts": 0,
+            "uncommitted_outputs": 0, "live_leases": 0,
+        }
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def _add_foreign_active_support(store, graph, project, version, lease, session_id_hash, original, cursor,
+                                *, transfer_owner):
+    foreign_window_id = "sha256:" + "8" * 64
+    foreign_window = {"project": project, "session_id_hash": session_id_hash, "window_id": foreign_window_id}
+    foreign_operation = stable_operation_id(foreign_window_id, original["extractor_version"], original["prompt_version"], "window")
+    foreign = {**original, "window_id": foreign_window_id, "operation_id": foreign_operation}
+    store.save_fenced_pi_extraction(lease, foreign_window, foreign, cursor)
+    store.commit_fenced_pi_window(lease, foreign_window_id, foreign_operation, cursor)
+    prepared = graph._prepare(lease, foreign_window, foreign)
+    support = dict(prepared["fact_supports"][0])
+    support_props = {key: value for key, value in {
+        **support, "project": project, "version_key": version,
+        "operation_id": foreign_operation, "session_id_hash": session_id_hash,
+        "lease_epoch": lease["lease_epoch"], "active": True, "disputed": False,
+        "deactivated_by": "",
+    }.items() if value is not None}
+    with graph._session() as session:
+        session.execute_write(lambda tx: tx.run("""
+            CREATE (o:PiOperation {project:$project, operation_id:$operation_id, window_id:$window_id,
+                version_key:$version_key, generation:$generation, lease_epoch:$lease_epoch,
+                session_id_hash:$session_id_hash, status:'PROMOTED', operation_kind:'window'})
+            CREATE (s:PiSupport) SET s += $support_props
+            WITH s, o
+            MATCH (f:PiFact {project:$project, version_key:$version_key, fact_id:$fact_id})
+            CREATE (s)-[:SUPPORTS]->(f)
+            WITH f, o
+            SET f.operation_id = CASE WHEN $transfer_owner THEN o.operation_id ELSE f.operation_id END,
+                f.window_id = CASE WHEN $transfer_owner THEN o.window_id ELSE f.window_id END
+        """, project=project, operation_id=foreign_operation, window_id=foreign_window_id,
+             version_key=version, generation=1, lease_epoch=lease["lease_epoch"], session_id_hash=session_id_hash,
+             support_props=support_props, fact_id=original["facts"][0]["fact_id"], transfer_owner=transfer_owner).consume())
+    foreign_action = "sha256:" + "9" * 64
+    store.begin_fenced_pi_graph_action(lease, foreign_window_id, foreign_operation,
+                                       phase="promote", action_id=foreign_action)
+    store.finish_fenced_pi_graph_action(project, version, 1, foreign_window_id, foreign_operation,
+                                        phase="promote", action_id=foreign_action)
+    return foreign_window_id, foreign_operation, support["support_id"]
+
+
+def _assert_foreign_coverage_correction_rejected(pg_project, isolated_graph, *, transfer_owner):
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, original, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, original, cursor)
+        candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
+        _add_foreign_active_support(store, graph, project, version, lease, lease["session_id_hash"], original, cursor,
+                                    transfer_owner=transfer_owner)
+        receipt = correct_fact(pg=store, store=graph, project=project, fact_id=candidate.fact_id,
+                               support_ids=candidate.supports, correction_id="pi-correction:external")
+        correction = receipt.dispute_id
+        operation = stable_operation_id(window["window_id"], original["extractor_version"], original["prompt_version"],
+                                        "correction", correction)
+        corrected = {**original, "operation_id": operation, "operation_kind": "correction", "correction_id": correction,
+                     "facts": [{**original["facts"][0], "fact_text": "synthetic corrected fact"}]}
+        store.save_fenced_pi_extraction(lease, window, corrected, cursor)
+        store.commit_fenced_pi_window(lease, window["window_id"], operation, cursor, (window["window_id"],))
+        action = "sha256:" + "4" * 64
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], operation, phase="stage", action_id=action)
+        with pytest.raises(PiStoreError, match="already belongs to another operation"):
+            graph.stage_operation(lease, window, corrected, pg=store, ticket=ticket)
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_correction_rejects_fact_owned_by_unsuperseded_window(pg_project, isolated_graph):
+    """(f) the owning operation's window must itself be inside receipt supersession coverage."""
+    _assert_foreign_coverage_correction_rejected(pg_project, isolated_graph, transfer_owner=True)
+
+
+def test_correction_rejects_active_support_outside_supersession_coverage(pg_project, isolated_graph):
+    """(g) live support outside supersession coverage keeps the ownership transfer closed."""
+    _assert_foreign_coverage_correction_rejected(pg_project, isolated_graph, transfer_owner=False)
+
+
+def test_correction_carryover_accepts_live_support_in_covered_window(pg_project, isolated_graph):
+    """Live duplicate representations are transferable when every live window is covered."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, original, cursor = _commit_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, original, cursor)
+        candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
+        foreign_window, _foreign_operation, foreign_support = _add_foreign_active_support(
+            store, graph, project, version, lease, lease["session_id_hash"], original, cursor,
+            transfer_owner=False,
+        )
+        receipt = correct_fact(pg=store, store=graph, project=project, fact_id=candidate.fact_id,
+                               support_ids=candidate.supports, correction_id="pi-correction:external")
+        correction = receipt.dispute_id
+        operation = stable_operation_id(window["window_id"], original["extractor_version"], original["prompt_version"],
+                                        "correction", correction)
+        corrected = {**original, "operation_id": operation, "operation_kind": "correction", "correction_id": correction,
+                     "facts": [{**original["facts"][0], "fact_text": "synthetic corrected fact"}]}
+        coverage = (window["window_id"], foreign_window)
+        store.save_fenced_pi_extraction(lease, window, corrected, cursor)
+        store.commit_fenced_pi_window(lease, window["window_id"], operation, cursor, coverage)
+        _finish_graph_phase(store, graph, project, version, lease, window, corrected, "stage", "sha256:" + "6" * 64)
+        _finish_graph_phase(store, graph, project, version, lease, window, corrected, "promote", "sha256:" + "7" * 64,
+                            superseded=coverage)
+
+        rows = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)
+        assert len(rows) == 1 and rows[0].fact_text == "synthetic corrected fact"
+        with driver.session() as session:
+            row = session.run("""MATCH (s:PiSupport {project:$p,support_id:$sid})
+                                 RETURN s.active AS active, s.superseded AS superseded""",
+                              p=project, sid=foreign_support).single(strict=True)
+            assert dict(row) == {"active": False, "superseded": True}
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def _project_prompt_timeline(store, graph, project, version, lease, window, result):
+    content = "sha256:" + "d" * 64
+    event = TimelineEvent(event_id=stable_event_id(project=project, session_id_hash=lease["session_id_hash"],
+                                                   role="prompt", ordinal=1, content_hash=content),
+                          project=project, provider="synthetic", session_id_hash=lease["session_id_hash"],
+                          role="prompt", ordinal=1, observed_at=None, timestamp_quality="missing",
+                          content_hash=content)
+    timeline = SessionTimeline(project=project, provider="synthetic", session_id_hash=lease["session_id_hash"],
+                               source_hash="sha256:" + "e" * 64, source_locator_hash="sha256:" + "f" * 64,
+                               observed_at_start="", observed_at_end="", events=(event,))
+    for phase, digit in (("timeline_stage", "c"), ("timeline_promote", "d")):
+        action = "sha256:" + digit * 64
+        ticket = store.begin_fenced_pi_graph_action(lease, window["window_id"], result["operation_id"],
+                                                    phase=phase, action_id=action)
+        if phase == "timeline_stage":
+            graph.stage_session_timeline(timeline, version_key=version, generation=1, pg=store, ticket=ticket)
+        else:
+            graph.promote_session_timeline(project, lease["session_id_hash"], version_key=version, generation=1,
+                                           pg=store, ticket=ticket)
+        store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"],
+                                            phase=phase, action_id=action)
+    return event.event_id
+
+
+def test_event_recall_excludes_deactivated_facts_without_failing_event(pg_project, isolated_graph):
+    """(h) live supports derive event facts; dead cached facts do not poison unrelated recall."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, original, cursor = _commit_two_fact_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, original, cursor)
+        _project_prompt_timeline(store, graph, project, version, lease, window, original)
+        adapter = PiNeo4jGraphMemoryAdapter(graph, store)
+        before_rows = {row.fact_id: row for row in graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)}
+        correct_fact(pg=store, store=graph, project=project, fact_id="fact-a",
+                     support_ids=before_rows["fact-a"].supports, correction_id="pi-correction:external")
+
+        found = adapter.search_context(brain_id=project, query="synthetic", entity_types=["PiTimelineEvent"])
+        assert found.status == "available" and found.details == ()
+        assert len(found.episodes) == 1
+        assert found.episodes[0].payload["fact_ids"] == ["fact-b"]
+        assert found.episodes[0].payload["fact_texts"] == ["synthetic beta fact"]
+        events = graph.query_event_candidates(project, "synthetic", version_key=version, generation=1)
+        assert len(events) == 1 and len(events[0].support_triples) == 1
+        assert events[0].support_triples[0][2] in before_rows["fact-b"].supports
+
+        correct_fact(pg=store, store=graph, project=project, fact_id="fact-b",
+                     support_ids=before_rows["fact-b"].supports, correction_id="pi-correction:external")
+        empty = adapter.search_context(brain_id=project, query="synthetic", entity_types=["PiTimelineEvent"])
+        assert empty.status == "available" and empty.details == ()
+        assert len(empty.episodes) == 1
+        assert empty.episodes[0].payload["fact_ids"] == []
+        assert empty.episodes[0].payload["fact_texts"] == []
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_event_recall_still_fails_closed_on_support_target_corruption(pg_project, isolated_graph):
+    """(i) target identity corruption remains a hard provenance error."""
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, original, cursor = _commit_two_fact_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, original, cursor)
+        _project_prompt_timeline(store, graph, project, version, lease, window, original)
+        support = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0].supports[0]
+        with driver.session() as session:
+            session.run("MATCH (s:PiSupport {project:$p,support_id:$sid}) SET s.fact_id='corrupted'",
+                        p=project, sid=support).consume()
+        with pytest.raises(PiStoreError, match="support target mismatch"):
+            graph.query_event_candidates(project, "synthetic", version_key=version, generation=1)
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
 def test_timeline_event_fact_requires_scoped_pg_provenance(pg_project, isolated_graph):
     dsn, project, version = pg_project
     driver, _ = isolated_graph
@@ -503,8 +936,9 @@ def test_timeline_event_fact_requires_scoped_pg_provenance(pg_project, isolated_
         assert found.status == "available" and found.episodes[0].payload["fact_ids"] == ["fact"]
         with driver.session() as session:
             session.run("MATCH (e:PiEvent {project:$p,event_id:$eid}) SET e.fact_texts=['tampered']", p=project, eid=event_id).consume()
-        refused = adapter.search_context(brain_id=project, query="synthetic", entity_types=["PiTimelineEvent"])
-        assert refused.status == "error" and refused.episodes == ()
+        refreshed = adapter.search_context(brain_id=project, query="synthetic", entity_types=["PiTimelineEvent"])
+        assert refreshed.status == "available"
+        assert refreshed.episodes[0].payload["fact_texts"] == ["synthetic fact"]
     finally:
         with driver.session() as session:
             session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()

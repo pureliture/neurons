@@ -913,10 +913,12 @@ def run_graph_fact_correction(
         ) or "").strip()
         if not dispute_id:
             raise PiPipelineError("pi dispute was not recorded")
-        action_id = "sha256:" + __import__("hashlib").sha256(uuid4().bytes).hexdigest()
-        pg.begin_fenced_pi_dispute_action(
-            project, dispute_id, version_key=version_key, generation=generation, action_id=action_id,
-        )
+        requested_action_id = "sha256:" + __import__("hashlib").sha256(uuid4().bytes).hexdigest()
+        action_id = str(pg.begin_fenced_pi_dispute_action(
+            project, dispute_id, version_key=version_key, generation=generation, action_id=requested_action_id,
+        ) or "").strip()
+        if not action_id:
+            raise PiPipelineError("pi dispute action was not admitted")
         store.deactivate_supports(
             project, ids, dispute_id, version_key=version_key, generation=generation, pg=pg,
         )

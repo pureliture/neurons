@@ -625,11 +625,14 @@ class _DisputePg(_VerifyPg):
             raise RuntimeError("PG unavailable")
         return "dispute:1"
 
-    def begin_fenced_pi_dispute_action(self, *args, **kwargs):
+    def begin_fenced_pi_dispute_action(self, project, correction_id, *, version_key, generation, action_id):
+        return action_id
+
+    def finish_fenced_pi_dispute_action(self, project, correction_id, *, version_key, generation, action_id):
         pass
 
-    def finish_fenced_pi_dispute_action(self, *args, **kwargs):
-        pass
+    def pending_pi_dispute_actions(self, project, version_key, generation):
+        return ()
 
 
 class _EventStore(PiNeo4jStore):

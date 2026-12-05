@@ -67,10 +67,12 @@ def correct_fact(
         raise PiCorrectionError("pi dispute was not recorded")
 
     try:
-        action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
-        pg.begin_fenced_pi_dispute_action(
-            scope, str(dispute_id), version_key=version, generation=generation, action_id=action_id,
-        )
+        requested_action_id = "sha256:" + hashlib.sha256(uuid4().bytes).hexdigest()
+        action_id = str(pg.begin_fenced_pi_dispute_action(
+            scope, str(dispute_id), version_key=version, generation=generation, action_id=requested_action_id,
+        ) or "").strip()
+        if not action_id:
+            raise PiCorrectionError("pi dispute action was not admitted")
         store.deactivate_supports(
             scope, ids, str(dispute_id), version_key=version, generation=generation, pg=pg,
         )
@@ -96,13 +98,26 @@ def resume_corrections(
     session_id_hash: str,
     lease: Any,
 ) -> int:
-    """Replay committed correction receipts without re-calling the model."""
-    snapshot = pg.read_pi_version_snapshot(project)
-    return store.resume_unpromoted(
+    """Replay inflight disputes and committed correction receipts without re-calling the model."""
+    scope = require_non_empty(str(project or ""), "project")
+    snapshot = pg.read_pi_version_snapshot(scope)
+    version, generation = snapshot.write_version_key, snapshot.generation
+    recovered = 0
+    for correction_id, _fact_id, support_ids, action_id in pg.pending_pi_dispute_actions(
+        scope, version, generation,
+    ):
+        store.deactivate_supports(
+            scope, support_ids, correction_id, version_key=version, generation=generation, pg=pg,
+        )
+        pg.finish_fenced_pi_dispute_action(
+            scope, correction_id, version_key=version, generation=generation, action_id=action_id,
+        )
+        recovered += 1
+    return recovered + store.resume_unpromoted(
         pg=pg,
-        project=require_non_empty(str(project or ""), "project"),
+        project=scope,
         session_id_hash=require_non_empty(str(session_id_hash or ""), "session_id_hash"),
-        version_key=snapshot.write_version_key, generation=snapshot.generation, lease=lease,
+        version_key=version, generation=generation, lease=lease,
     )
 
 
