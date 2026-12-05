@@ -264,7 +264,9 @@ jobs:
             tests/test_pi_review_lane2_graph_timeline.py::test_migration_allows_history_fact_absent_from_initial_timeline_cache \
             tests/test_pi_review_lane2_graph_timeline.py::test_recovery_finishes_committed_deactivation_after_receipt_supersession \
             tests/test_pi_review_lane2_graph_timeline.py::test_correction_carryover_rejects_partially_disputed_owning_supports \
-            tests/test_pi_review_lane2_graph_timeline.py::test_event_recall_excludes_history_facts_after_cross_session_supersession
+            tests/test_pi_review_lane2_graph_timeline.py::test_event_recall_excludes_history_facts_after_cross_session_supersession \
+            tests/test_pi_review529_correction_replay.py::test_rejected_correction_replay_skips_without_inflight_or_failure \
+            tests/test_pi_cross_store_isolation_integration.py::test_rejected_correction_replay_is_revoked_without_blocking_or_deleting
 
   worker-postgres-parity:
     name: worker PostgreSQL parity (uv)
