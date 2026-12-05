@@ -18,8 +18,12 @@ Phases:
   Neo4j property backfill.
 * ``verify_pi_migration`` — re-runs both inventories and compares fingerprints.
 * ``commit_pi_migration`` — inserts the registry row and verifies the real
-  runtime read path (support verification plus adapter recall) inside that
-  same transaction, so the registry only becomes durable when reads work.
+  runtime read path (support verification plus adapter recall) inside one
+  transaction, so the registry only becomes durable when reads work. The
+  all-project legacy fence is re-acquired only for the final fingerprint
+  recheck, and versioned tables are never locked: versioned writers require
+  the registry row, so publication itself is the fence for the versioned
+  lane and other projects' writers progress independently.
 * ``rollback_pi_migration`` — removes the versioned copies and the backfilled
   properties only when every byte still matches the expected fingerprints and
   no registry row exists. Legacy data is never touched.
@@ -92,8 +96,33 @@ def _pi_migration_advisory_lock_id(project: str) -> int:
 
 
 def _lock_pi_migration(cur: Any, project: str) -> None:
+    """Serialize migration operations for one project without touching tables.
+
+    The advisory key is derived from the project, so concurrent writers and
+    migrations of *other* projects never wait on it. Commit, rollback and
+    execute all take this lock first, which is what makes their mutual
+    exclusion project-scoped: rollback cannot delete a copy while commit
+    publishes it, and a re-execute cannot interleave with either.
+    """
+
     cur.execute("SELECT pg_advisory_xact_lock(%s)", (_pi_migration_advisory_lock_id(project),))
-    for table in _LEGACY_TABLES + _VERSIONED_ALL_TABLES:
+
+
+def _fence_legacy_writer_tables(cur: Any) -> None:
+    """Block legacy writes in every project until the transaction ends.
+
+    This table-wide fence is the only non-cooperative mechanism that stops
+    legacy INSERTs, because row locks cannot cover rows that do not exist yet
+    and the legacy write paths predate any advisory-lock participation. The
+    contract authorizes it for the execute copy; commit re-acquires it only
+    for the final fingerprint recheck so the all-project blocking window is
+    one scan instead of the whole verification. Versioned tables are never
+    locked: versioned writers require the registry row, so none can exist for
+    a project before publication, and rows of other projects never affect the
+    project-scoped fingerprints or deletes.
+    """
+
+    for table in _LEGACY_TABLES:
         cur.execute(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
 
 
@@ -453,12 +482,15 @@ def execute_pi_migration(
 
     with pg.transaction() as conn:
         with conn.cursor() as cur:
-            # SHARE ROW EXCLUSIVE conflicts with ROW EXCLUSIVE. Every legacy write
-            # path (lease acquire/renew, durable save, receipt commit, promotion
-            # marker, dispute) writes or row-locks one of these four tables, so
-            # locking all of them in the writers' own order fences the legacy lane.
-            for table in _LEGACY_TABLES:
-                cur.execute(f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE")
+            # The advisory lock serializes this copy against rollback/commit of
+            # the same project. SHARE ROW EXCLUSIVE then conflicts with ROW
+            # EXCLUSIVE: every legacy write path (lease acquire/renew, durable
+            # save, receipt commit, promotion marker, dispute) writes or
+            # row-locks one of these four tables, so locking all of them in the
+            # writers' own order fences the legacy lane during the copy, which
+            # is the fence the version-isolation contract authorizes.
+            _lock_pi_migration(cur, project)
+            _fence_legacy_writer_tables(cur)
             cur.execute(
                 "SELECT count(*) FROM pi_session_leases WHERE project=%s AND lease_until > clock_timestamp()",
                 (project,),
@@ -651,9 +683,12 @@ def commit_pi_migration(pg: Any, graph: Any, project: str, execution: Mapping[st
         raise PiMigrationError("pi migration execution version unavailable") from exc
     with pg.transaction() as conn:
         with conn.cursor() as cur:
+            # Project-scoped advisory serialization against rollback/execute.
+            # No versioned table lock is taken anywhere in this transaction:
+            # versioned writers require the registry row that only this
+            # transaction can create, and rows of other projects are invisible
+            # to the project-scoped fingerprints.
             _lock_pi_migration(cur, project)
-        _recheck_execution_fingerprints(pg, graph, project, conn, execution)
-        with conn.cursor() as cur:
             cur.execute(
                 """INSERT INTO pi_project_version_registry
                      (project, active_version_key, write_version_key, generation, transition_state, registry_epoch)
@@ -671,7 +706,17 @@ def commit_pi_migration(pg: Any, graph: Any, project: str, execution: Mapping[st
                     or _row_value(row, "generation", 2) != 1
                     or _row_value(row, "transition_state", 3) != "stable"):
                 raise PiMigrationError("pi project registry conflicts with migration")
+        # Runtime verification runs before the legacy fence: it is slow
+        # (Neo4j round trips) and does not depend on legacy writes, so it must
+        # not extend the all-project blocking window.
         reads = _verify_runtime_reads(conn, graph, project, version)
+        with conn.cursor() as cur:
+            # The only correctness-critical fence: no legacy write may commit
+            # between the final fingerprint recheck and transaction end, or the
+            # copy would silently diverge from the published legacy state.
+            # Acquiring the fence here keeps the window to one recheck scan.
+            _fence_legacy_writer_tables(cur)
+        _recheck_execution_fingerprints(pg, graph, project, conn, execution)
     report = {"project": project, "version_key": version, "generation": 1,
               "registry": "registered", **reads}
     ensure_public_safe(report, "pi_migration_commit")

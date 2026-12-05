@@ -1008,6 +1008,7 @@ def test_commit_and_rollback_race_preserves_published_copy(migration_project, is
     try:
         execution = execute_pi_migration(store, graph, project)
         verify_pi_migration(store, graph, project, execution)
+        lock_calls = 0
         with ThreadPoolExecutor(max_workers=2) as pool:
             commit_future = pool.submit(commit_pi_migration, store, graph, project, execution)
             assert verified.wait(10)
@@ -1050,5 +1051,113 @@ def test_rollback_preserves_preexisting_generation_on_fact(migration_project, is
         assert row["version_key"] is None
         assert row["generation"] == 1
     finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def _other_project_versioned_insert(conn, project):
+    """Minimal well-formed versioned-row insert standing in for another
+    project's versioned writer; ROW EXCLUSIVE on versioned tables is what a
+    table-wide migration fence would block."""
+
+    conn.execute(
+        """INSERT INTO pi_version_extraction_outputs
+             (project, version_key, session_id_hash, generation, lease_epoch,
+              window_id, operation_id, window_metadata, target_cursor, output_json, output_hash)
+           VALUES (%s,%s,%s,1,1,%s,%s,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,%s)""",
+        (project, "sha256:" + "c" * 64, SESSION, WINDOW, "sha256:" + "d" * 64, "e" * 64),
+    )
+
+
+def test_commit_does_not_block_other_projects_versioned_writes(migration_project, isolated_graph, monkeypatch):
+    """While the commit transaction is inside its final fingerprint recheck
+    (the critical fenced window), a versioned-table write belonging to another
+    project must complete without waiting."""
+
+    import agent_knowledge.postgres_store.pi_version_migration as migration_module
+
+    dsn, project = migration_project
+    driver, _ = isolated_graph
+    store, _, _ = _seed_legacy(dsn, driver, project)
+    graph = PiNeo4jStore(driver=driver)
+    entered = Event()
+    release = Event()
+    original = migration_module._recheck_execution_fingerprints
+
+    def paused_recheck(pg, graph_arg, project_arg, conn, execution):
+        entered.set()
+        if not release.wait(15):
+            raise RuntimeError("timed out inside commit fence window")
+        return original(pg, graph_arg, project_arg, conn, execution)
+
+    monkeypatch.setattr(migration_module, "_recheck_execution_fingerprints", paused_recheck)
+    try:
+        execution = execute_pi_migration(store, graph, project)
+        verify_pi_migration(store, graph, project, execution)
+        other = project + "-other"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            commit_future = pool.submit(commit_pi_migration, store, graph, project, execution)
+            assert entered.wait(10), "commit did not reach the recheck window"
+
+            def write_other():
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    _other_project_versioned_insert(conn, other)
+
+            write_future = pool.submit(write_other)
+            write_future.result(timeout=10)
+            release.set()
+            assert commit_future.result(timeout=10)["registry"] == "registered"
+    finally:
+        release.set()
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_rollback_allows_other_projects_versioned_and_legacy_writes(migration_project, isolated_graph, monkeypatch):
+    """Rollback holds no table fence at all: another project's writes to both
+    legacy and versioned tables proceed while rollback is inside its locked
+    transaction, because rollback only touches project-scoped rows."""
+
+    import agent_knowledge.postgres_store.pi_version_migration as migration_module
+
+    dsn, project = migration_project
+    driver, _ = isolated_graph
+    store, _, _ = _seed_legacy(dsn, driver, project)
+    graph = PiNeo4jStore(driver=driver)
+    entered = Event()
+    release = Event()
+    original = migration_module._versioned_fingerprint
+
+    def paused_fingerprint(conn, project_arg):
+        entered.set()
+        if not release.wait(15):
+            raise RuntimeError("timed out inside rollback transaction")
+        return original(conn, project_arg)
+
+    try:
+        execution = execute_pi_migration(store, graph, project)
+        verify_pi_migration(store, graph, project, execution)
+        monkeypatch.setattr(migration_module, "_versioned_fingerprint", paused_fingerprint)
+        other = project + "-other"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rollback_future = pool.submit(rollback_pi_migration, store, graph, project, execution)
+            assert entered.wait(10), "rollback did not reach its fingerprint step"
+
+            def write_other():
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    _other_project_versioned_insert(conn, other)
+                    conn.execute(
+                        """INSERT INTO pi_extraction_outputs
+                             (project, session_id_hash, window_id, operation_id, lease_epoch, output_json, output_hash)
+                           VALUES (%s,%s,%s,%s,1,'{}'::jsonb,%s) ON CONFLICT DO NOTHING""",
+                        (other, SESSION, WINDOW, "sha256:" + "d" * 64, "e" * 64),
+                    )
+
+            write_future = pool.submit(write_other)
+            write_future.result(timeout=10)
+            release.set()
+            assert rollback_future.result(timeout=10)["status"] == "rolled_back"
+    finally:
+        release.set()
         with driver.session() as session:
             session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
