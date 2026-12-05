@@ -7,6 +7,7 @@ candidates are dropped; registry or verification failure exposes no graph rows.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from .._util import ensure_public_safe, hash_payload, require_non_empty, require_sha256
@@ -244,23 +245,103 @@ class PiNeo4jGraphMemoryAdapter:
             episodes.append(self._episode(candidate))
         return tuple(episodes)
 
+    def _pending_disputed_support_ids(
+        self, project: str, *, version_key: str, generation: int,
+    ) -> set[str]:
+        pending = getattr(self._pg, "pending_pi_dispute_actions", None)
+        if not callable(pending):
+            raise PiVerificationError("pi dispute provenance unavailable")
+        try:
+            rows = pending(project, version_key, generation)
+        except Exception as exc:
+            raise PiVerificationError("pi dispute provenance unavailable") from exc
+        disputed: set[str] = set()
+        for row in rows or ():
+            try:
+                support_ids = row[2]
+            except (TypeError, IndexError) as exc:
+                raise PiVerificationError("pi dispute provenance malformed") from exc
+            disputed.update(str(item) for item in support_ids)
+        return disputed
+
+    @staticmethod
+    def _drop_disputed_event_facts(
+        candidate: PiEventCandidate, verified: set[str], disputed: set[str],
+    ) -> PiEventCandidate:
+        triples = tuple(tuple(item) for item in getattr(candidate, "support_triples", ()))
+        expected = {item[2] for item in triples}
+        missing = expected - verified
+        if not missing:
+            return candidate
+        if len(candidate.fact_ids) != len(candidate.fact_texts):
+            raise PiVerificationError("pi timeline fact projection is inconsistent")
+        links = tuple(tuple(item) for item in getattr(candidate, "support_fact_ids", ()))
+        if not links:
+            raise PiVerificationError("pi timeline fact support association unavailable")
+        fact_by_support: dict[str, str] = {}
+        for item in links:
+            if len(item) != 2:
+                raise PiVerificationError("pi timeline fact support association malformed")
+            support_id, fact_id = item
+            if fact_id not in candidate.fact_ids or support_id not in expected:
+                raise PiVerificationError("pi timeline fact support association mismatch")
+            if fact_by_support.setdefault(support_id, fact_id) != fact_id:
+                raise PiVerificationError("pi timeline fact support association ambiguous")
+        if any(item[2] not in fact_by_support for item in triples):
+            raise PiVerificationError("pi timeline fact support association unavailable")
+        kept_indexes: list[int] = []
+        for index, fact_id in enumerate(candidate.fact_ids):
+            linked = [sid for sid, linked_fact in fact_by_support.items() if linked_fact == fact_id]
+            if not linked:
+                raise PiVerificationError("pi timeline fact provenance unavailable")
+            if any(sid in verified for sid in linked):
+                kept_indexes.append(index)
+            elif not all(sid in disputed for sid in linked):
+                raise PiVerificationError("pi timeline support verification failed")
+        kept_ids = {candidate.fact_ids[index] for index in kept_indexes}
+        filtered = replace(
+            candidate,
+            fact_ids=tuple(candidate.fact_ids[index] for index in kept_indexes),
+            fact_texts=tuple(candidate.fact_texts[index] for index in kept_indexes),
+            support_triples=tuple(
+                item for item in triples
+                if item[2] in verified and fact_by_support[item[2]] in kept_ids
+            ),
+            support_fact_ids=tuple(
+                item for item in links
+                if item[0] in verified and item[1] in kept_ids
+            ),
+        )
+        return filtered
+
     def _verified_events(
         self, project: str, candidates: Any, *, version_key: str, generation: int,
     ) -> tuple[OntologyEpisode, ...]:
         episodes: list[OntologyEpisode] = []
         for candidate in candidates:
-            triples = getattr(candidate, "support_triples", ())
+            triples = tuple(tuple(item) for item in getattr(candidate, "support_triples", ()))
+            if any(len(item) != 3 for item in triples):
+                raise PiVerificationError("pi timeline support identity malformed")
             if (candidate.fact_ids or candidate.fact_texts) and (
                 candidate.role not in ("prompt", "response") or not triples
             ):
                 raise PiVerificationError("pi timeline fact provenance unavailable")
             if triples:
-                verified = self._pg.verify_fenced_pi_supports(
+                verified = set(self._pg.verify_fenced_pi_supports(
                     project, triples, version_key=version_key, generation=generation,
                     session_id_hash=candidate.session_id_hash,
-                )
-                if set(verified) != {support_id for _, _, support_id in triples}:
+                ) or ())
+                expected = {support_id for _, _, support_id in triples}
+                missing = expected - verified
+                if verified - expected:
                     raise PiVerificationError("pi timeline support verification failed")
+                if missing:
+                    disputed = self._pending_disputed_support_ids(
+                        project, version_key=version_key, generation=generation,
+                    )
+                    if missing - disputed:
+                        raise PiVerificationError("pi timeline support verification failed")
+                    candidate = self._drop_disputed_event_facts(candidate, verified, disputed)
             if candidate.role in {"prompt", "work", "response"}:
                 episodes.append(self._event_episode(candidate))
         return tuple(episodes)
