@@ -19,6 +19,68 @@ from .neo4j_store import PiEventCandidate, PiFactCandidate, PiNeo4jStore
 class PiVerificationError(RuntimeError):
     """Pi read authority is unavailable; no graph result may be exposed."""
 
+    def __init__(self, message: str, *, reason: str = "") -> None:
+        super().__init__(message)
+        self.reason = str(reason or "")
+
+
+# Distinguishable availability reason codes for the version registry lane.
+# ``registry_schema_missing`` means the isolation DDL was never applied (schema
+# migration needed); ``project_not_registered`` means the table exists but this
+# project has no row (registration or legacy migration needed). Both fail closed
+# exactly as before; the codes only make the operator-facing state diagnosable.
+PI_VERSION_AVAILABLE = "available"
+PI_VERSION_SCHEMA_MISSING = "registry_schema_missing"
+PI_VERSION_PROJECT_NOT_REGISTERED = "project_not_registered"
+PI_VERSION_NOT_STABLE = "registry_not_stable"
+PI_VERSION_UNAVAILABLE = "registry_unavailable"
+_PI_VERSION_REASONS = frozenset(
+    {
+        PI_VERSION_AVAILABLE,
+        PI_VERSION_SCHEMA_MISSING,
+        PI_VERSION_PROJECT_NOT_REGISTERED,
+        PI_VERSION_NOT_STABLE,
+        PI_VERSION_UNAVAILABLE,
+    }
+)
+
+
+def probe_pi_version_state(pg: Any, project: str) -> str:
+    """Classify registry availability with one read-only probe, never raising.
+
+    The probe distinguishes a missing registry table (schema apply required)
+    from a missing project row (legacy migration or registration required) and
+    from a non-stable row. Any unexpected shape collapses to the indeterminate
+    ``registry_unavailable`` so callers stay fail-closed. Stores that do not
+    expose the first-party ``_scope`` connection surface (test fakes) cannot be
+    probed and also yield ``registry_unavailable``.
+    """
+
+    scope = getattr(pg, "_scope", None)
+    if not callable(scope):
+        return PI_VERSION_UNAVAILABLE
+    try:
+        with scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute("SELECT to_regclass(%s) AS reg", ("pi_project_version_registry",))
+                marker = cur.fetchone()
+                reg = marker.get("reg") if isinstance(marker, dict) else (marker[0] if marker else None)
+                if reg is None:
+                    return PI_VERSION_SCHEMA_MISSING
+                cur.execute(
+                    "SELECT transition_state FROM pi_project_version_registry WHERE project = %s",
+                    (str(project or ""),),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return PI_VERSION_PROJECT_NOT_REGISTERED
+                state = row.get("transition_state") if isinstance(row, dict) else row[0]
+                if state == "stable":
+                    return PI_VERSION_AVAILABLE
+                return PI_VERSION_NOT_STABLE
+    except Exception:
+        return PI_VERSION_UNAVAILABLE
+
 
 _FACT_ENTITY_TYPE = "PiFact"
 _EVENT_ENTITY_TYPE = "PiTimelineEvent"
@@ -46,7 +108,16 @@ class PiNeo4jGraphMemoryAdapter:
         )
 
     def _snapshot(self, project: str) -> tuple[str, int, int]:
-        snapshot = self._pg.read_pi_version_snapshot(project)
+        try:
+            snapshot = self._pg.read_pi_version_snapshot(project)
+        except Exception as exc:
+            # Failure semantics are unchanged (fail closed); the probe only
+            # attaches a distinguishable reason for operators and migration
+            # tooling. The probe never raises and never leaks backend detail.
+            raise PiVerificationError(
+                "pi version registry unavailable",
+                reason=probe_pi_version_state(self._pg, project),
+            ) from exc
         if snapshot.project != project:
             raise PiVerificationError("pi version registry project mismatch")
         version = require_sha256(snapshot.active_version_key, "active_version_key")

@@ -1,5 +1,11 @@
--- Isolated acceptance schema; not part of the ordinary schema apply path.
--- Production migration requires the complete provenance and writer-fence gate.
+-- Pi version-isolation schema. This file is additive (CREATE ... IF NOT EXISTS
+-- only) and is concatenated onto pgvector_schema.sql by
+-- ``PgVectorStore.schema_sql()``, so it IS part of the ordinary schema apply
+-- path: applying the combined schema to an existing database creates these
+-- tables without touching existing data. Runtime lanes fail closed until a
+-- project row exists in pi_project_version_registry; legacy projects additionally
+-- require the provenance-verified migration (pi_version_migration) before any
+-- registry row is written.
 CREATE TABLE IF NOT EXISTS pi_project_version_registry (
     project TEXT PRIMARY KEY,
     active_version_key TEXT NOT NULL CHECK (active_version_key ~ '^sha256:[0-9a-f]{64}$'),
@@ -105,3 +111,24 @@ CREATE TABLE IF NOT EXISTS pi_version_disputes (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (project, version_key, generation, correction_id)
 );
+
+-- Auxiliary indexes for the actual fenced query patterns in pi_checkpoint_store.
+-- All are additive and idempotent so existing databases accept them without
+-- rewriting any rows.
+CREATE INDEX IF NOT EXISTS idx_pi_version_outputs_session
+    ON pi_version_extraction_outputs(project, version_key, session_id_hash);
+
+CREATE INDEX IF NOT EXISTS idx_pi_version_operations_session
+    ON pi_version_window_operations(project, version_key, session_id_hash);
+
+CREATE INDEX IF NOT EXISTS idx_pi_version_graph_actions_session
+    ON pi_version_graph_actions(project, version_key, session_id_hash);
+
+CREATE INDEX IF NOT EXISTS idx_pi_version_fact_supports_fact
+    ON pi_version_fact_supports(project, version_key, fact_id);
+
+CREATE INDEX IF NOT EXISTS idx_pi_version_graph_actions_inflight
+    ON pi_version_graph_actions(project, session_id_hash, state);
+
+CREATE INDEX IF NOT EXISTS idx_pi_version_disputes_state
+    ON pi_version_disputes(project, state);
