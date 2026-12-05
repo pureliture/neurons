@@ -185,6 +185,48 @@ def _store(connection: _TraceConnection) -> PgVectorStore:
     return store
 
 
+def test_project_version_snapshot_rejects_missing_and_draining_registry() -> None:
+    version = stable_pi_version_key("extractor", "prompt")
+    for rows in ([], [{"active_version_key": version, "write_version_key": version,
+                      "generation": 1, "transition_state": "draining", "registry_epoch": 1}]):
+        with pytest.raises(RuntimeError, match="registry unavailable"):
+            _store(_TraceConnection([(rows, None)])).read_pi_version_snapshot(PROJECT)
+    snapshot = _store(_TraceConnection([([{"active_version_key": version,
+        "write_version_key": version, "generation": 7, "transition_state": "stable",
+        "registry_epoch": 1}], None)])).read_pi_version_snapshot(PROJECT)
+    assert snapshot.project == PROJECT and snapshot.active_version_key == version
+    assert snapshot.generation == 7
+
+
+def test_version_lease_locks_registry_before_lease_and_rejects_stale_generation() -> None:
+    version = stable_pi_version_key("extractor", "prompt")
+    registry = {"write_version_key": version, "generation": 7, "transition_state": "stable"}
+    connection = _TraceConnection([([registry], None), ([], 0)])
+    assert _store(connection).acquire_fenced_pi_lease(
+        PROJECT, SESSION, "owner", 60, version_key=version, generation=7
+    ) is None
+    assert "pi_project_version_registry" in connection.calls[0][0]
+    assert "FOR UPDATE" in connection.calls[0][0]
+    assert "INSERT INTO pi_version_session_leases" in connection.calls[1][0]
+    stale = _TraceConnection([([registry], None)])
+    with pytest.raises(RuntimeError, match="generation"):
+        _store(stale).acquire_fenced_pi_lease(
+            PROJECT, SESSION, "owner", 60, version_key=version, generation=8
+        )
+    assert len(stale.calls) == 1 and "rollback" in stale.events
+
+
+def test_version_lease_renewal_locks_registry_then_lease_before_update() -> None:
+    version = stable_pi_version_key("extractor", "prompt")
+    registry = {"write_version_key": version, "generation": 7, "transition_state": "stable"}
+    connection = _TraceConnection([([registry], None), ([{"lease_epoch": 3}], None), ([], 1)])
+    _store(connection).renew_fenced_pi_lease({"project": PROJECT, "version_key": version,
+        "session_id_hash": SESSION, "owner": "owner", "generation": 7, "lease_epoch": 3}, 60)
+    assert "pi_project_version_registry" in connection.calls[0][0] and "FOR UPDATE" in connection.calls[0][0]
+    assert "pi_version_session_leases" in connection.calls[1][0] and "FOR UPDATE" in connection.calls[1][0]
+    assert "UPDATE pi_version_session_leases" in connection.calls[2][0]
+
+
 def _lease(epoch: int = 2) -> WindowLease:
     return WindowLease(
         project=PROJECT,

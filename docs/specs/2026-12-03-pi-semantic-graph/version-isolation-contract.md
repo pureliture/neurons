@@ -50,6 +50,15 @@ version registry의 generation 변경은 project registry row에 배타 lock을 
 
 Neo4j stage/promote는 PG 트랜잭션에 포함되지 않는다. committed PG receipt의 version/generation을 기준으로 재개하며, version 전환은 admission을 막고 in-flight graph stage/promote를 drain한 뒤 수행한다. 전환 중이거나 검증 불가능한 receipt는 재개·promotion하지 않는다. 사전 PG read 한 번만으로 cross-store 원자성을 보장한다고 간주하지 않는다. 구버전 writer가 registry fencing을 강제하지 못하면 모두 중지·차단된 사실이 확인될 때까지 migration과 전환을 금지한다.
 
+### Generation과 registry epoch
+
+- `generation`은 project registry를 등록할 때 정해지는 writer fence 값이며 **버전 전환으로 바뀌지 않는다.** 저장된 receipt·support·graph node는 기록 당시의 generation을 보존하고, 읽기·검증은 registry의 generation과 일치하는 데이터만 다룬다. generation을 바꾸면 그 project의 기존 Pi 데이터가 모두 조회 불가가 되고 버전별 cursor는 그대로 이어져 해당 구간이 공백으로 남는다. 따라서 전환·rollback 절차는 generation을 변경하지 않으며, generation 변경은 이 계약의 전환 절차에 포함되지 않는 별도 승인 대상이다.
+- 버전 전환은 `active_version_key`와 `write_version_key`만 바꾼다. 허용 상태는 active와 write가 같은 상태, 그리고 active는 이전 버전이고 write는 새 버전인 staged fill 상태다. staged fill 동안 reader는 active 버전만 보고 writer는 write 버전에만 쓴다. correction·dispute와 timeline projection은 active와 write가 같을 때만 허용한다.
+- 모든 registry 변경(drain 시작, 전환 완료, drain 중단)은 `registry_epoch`를 1 증가시킨다. epoch는 데이터에 기록하지 않고 변경 감지에만 쓴다. reader와 check-then-act 경로는 요청 전후의 registry snapshot(active, write, generation, epoch)을 비교해 다르면 결과를 폐기한다. 같은 버전으로 되돌아온 A→B→A 전환도 epoch로 감지한다.
+- 전환 완료는 registry row lock 아래에서 `draining` 상태, 호출자가 본 epoch와의 일치, drain blocker 0건을 확인한 뒤에만 수행한다. 새 active 버전은 현재 active와 같거나 해당 project에 승격된 receipt가 있는 버전이어야 한다. 조건을 충족하지 못하면 registry를 바꾸지 않는다.
+- rollback은 같은 절차로 active와 write를 이전 버전으로 되돌린다. 이전 버전의 데이터와 cursor는 그대로 유효하고 새 버전의 데이터는 삭제하지 않는다.
+- registry 신규 등록은 해당 project에 legacy(비버전) Pi row가 없을 때만 허용한다. legacy 데이터가 있는 project는 아래 비파괴 전환 절차로만 등록한다.
+
 ## 비파괴 전환과 복구
 
 1. 모든 legacy writer와 예약 실행을 중지하고 lease가 없음을 확인한다. pause 이후 새 writer가 시작되지 않도록 admission을 차단한다. 버전 fencing을 강제하지 못하면 중단한다.

@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from uuid import uuid4
 from types import SimpleNamespace
 from typing import Any
 
@@ -34,6 +35,7 @@ from .models import (
     SourceStreamAttestation,
     WindowLease,
     stable_operation_id,
+    stable_pi_version_key,
     stable_window_id,
 )
 from .neo4j_store import PiNeo4jStore, support_id_for
@@ -539,7 +541,7 @@ def _support_triples(
 ) -> list[tuple[str, str, str]]:
     """Build sha256 support ids for canonical extracted facts only."""
     triples: list[tuple[str, str, str]] = []
-    for fact in getattr(result, "facts", ()):
+    for fact in _field(result, "facts", ()):
         supports = tuple(
             support_id_for(
                 project,
@@ -623,32 +625,56 @@ def run_pi_window_pipeline(
             "redaction_version_ref": hash_payload_text(redaction_version),
         }
 
-        pg_lease = pg.acquire_pi_session_lease(project, session_id_hash, owner, ttl_seconds)
+        version_key = stable_pi_version_key(extractor_version, prompt_version)
+        registry = pg.read_pi_version_snapshot(project)
+        generation = _field(registry, "generation")
+        if _field(registry, "write_version_key") != version_key:
+            raise PiPipelineError("pi write version unavailable")
+        pg_lease = pg.acquire_fenced_pi_lease(
+            project, session_id_hash, owner, ttl_seconds,
+            version_key=version_key, generation=generation,
+        )
         if pg_lease is None:
             report["status"] = "already_running"
             return report
-        lease = _canonical_lease(pg_lease)
-        report["lease_epoch"] = lease.lease_epoch
+        lease = dict(pg_lease)
+        report["lease_epoch"] = lease["lease_epoch"]
+
+        def graph_action(phase: str, window_id: str, operation_id: str, action: Any,
+                         superseded: Sequence[str] = ()) -> None:
+            action_id = "sha256:" + __import__("hashlib").sha256(uuid4().bytes).hexdigest()
+            pg.begin_fenced_pi_graph_action(
+                lease, window_id, operation_id, phase=phase, action_id=action_id,
+                superseded_window_ids=superseded,
+            )
+            action()
+            pg.finish_fenced_pi_graph_action(
+                project, version_key, generation, window_id, operation_id,
+                phase=phase, action_id=action_id,
+            )
 
         prior_entries: tuple[Any, ...] = ()
         if cursor_policy == "advance":
-            prior_entries = tuple(
-                pg.load_unpromoted_pi_operations(project, session_id_hash) or ()
-            )
+            prior_entries = tuple(pg.load_fenced_unpromoted_pi_operations(lease) or ())
             for entry in prior_entries:
-                entry_lease = _canonical_lease(_field(entry, "lease", entry))
-                store.promote_operation(
-                    project,
-                    str(_field(entry, "window_id", "")),
-                    str(_field(entry, "operation_id", "")),
-                    entry_lease.lease_epoch,
-                    tuple(_field(entry, "superseded_window_ids", ()) or ()),
+                window_id = str(_field(entry, "window_id", ""))
+                operation_id = str(_field(entry, "operation_id", ""))
+                receipt_lease = {**lease, "lease_epoch": int(_field(entry, "lease_epoch"))}
+                graph_status = store.fenced_operation_status(
+                    project, window_id, operation_id, int(_field(entry, "lease_epoch")),
+                    version_key=version_key, generation=generation,
+                    expected_payload_hash=store.receipt_payload_hash(receipt_lease, _field(entry, "window"), _field(entry, "result")),
                 )
-                pg.mark_pi_operation_promoted(
-                    project,
-                    str(_field(entry, "window_id", "")),
-                    str(_field(entry, "operation_id", "")),
-                )
+                if graph_status is None:
+                    graph_action("stage", window_id, operation_id, lambda: store.stage_operation(
+                        receipt_lease, _field(entry, "window"), _field(entry, "result"), pg=pg,
+                    ))
+                superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
+                graph_action("promote", window_id, operation_id, lambda: store.promote_operation(
+                    project, window_id, operation_id, int(_field(entry, "lease_epoch")),
+                    superseded,
+                    version_key=version_key, generation=generation, pg=pg,
+                ), superseded)
                 counts["windows_resumed"] += 1
 
         committed = {
@@ -663,7 +689,7 @@ def run_pi_window_pipeline(
             source_locator_hash=source_locator_hash,
             redaction_version=redaction_version,
             committed_cursor=(
-                lease.committed_cursor if cursor_policy == "advance" else None
+                cursor_from_mapping(lease["committed_cursor"]) if cursor_policy == "advance" else None
             ),
             budget_bytes=int(budget_bytes),
             context_known_entities=(),
@@ -697,16 +723,14 @@ def run_pi_window_pipeline(
                 counts["windows_reused"] += 1
                 continue
             new_cursor = (
-                window.end_cursor if cursor_policy == "advance" else lease.committed_cursor
+                window.end_cursor if cursor_policy == "advance" else cursor_from_mapping(lease["committed_cursor"])
             )
             result: Any = None
-            load_durable = getattr(pg, "load_durable_pi_extraction", None)
-            if callable(load_durable):
-                result = load_durable(lease, window, operation_id, new_cursor)
+            result = pg.load_fenced_pi_extraction(lease, window, operation_id, new_cursor)
             extracted_now = result is None
             if extracted_now:
                 if cursor_policy == "advance":
-                    lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
+                    pg.renew_fenced_pi_lease(lease, ttl_seconds)
                 result = extract_window(
                     window,
                     client=client,
@@ -716,41 +740,41 @@ def run_pi_window_pipeline(
                     correction_id=correction_id,
                 )
                 counts["model_calls"] += 1
-                lease = _canonical_lease(pg.renew_pi_session_lease(lease, ttl_seconds))
+                pg.renew_fenced_pi_lease(lease, ttl_seconds)
             if _needs_fact_retry(window, result):
                 raise PiPipelineError(
                     "pi extraction returned no facts for a window with candidate tokens"
                 )
             store.validate_output(lease, window, result)
             if extracted_now:
-                pg.save_durable_pi_extraction(lease, window, result)
+                pg.save_fenced_pi_extraction(lease, window, result, new_cursor)
             else:
                 counts["windows_reused"] += 1
-            store.stage_operation(lease, window, result)
-            pg.commit_pi_window_operation(
-                lease,
-                window.window_id,
-                operation_id,
-                new_cursor,
+            pg.commit_fenced_pi_window(
+                lease, window.window_id, operation_id, new_cursor,
                 tuple(superseded_window_ids),
             )
+            lease["committed_cursor"] = new_cursor
+            lease["prefix_digest"] = new_cursor.prefix_digest
+            graph_action("stage", window.window_id, operation_id,
+                         lambda: store.stage_operation(lease, window, result, pg=pg))
             if cursor_policy == "advance":
                 counts["cursor_advances"] += 1
-            store.promote_operation(
-                project,
-                window.window_id,
-                operation_id,
-                lease.lease_epoch,
+            graph_action("promote", window.window_id, operation_id, lambda: store.promote_operation(
+                project, window.window_id, operation_id, lease["lease_epoch"],
                 tuple(superseded_window_ids),
-            )
-            pg.mark_pi_operation_promoted(project, window.window_id, operation_id)
+                version_key=version_key, generation=generation, pg=pg,
+            ), tuple(superseded_window_ids))
             counts["windows_promoted"] += 1
             counts["windows_extracted"] += 1
             if verify_supports:
                 triples = _support_triples(project, window, result)
                 if not triples:
                     raise PiPipelineError("pi correction produced no evidence")
-                accepted = set(pg.verify_committed_pi_supports(project, triples) or ())
+                accepted = set(pg.verify_fenced_pi_supports(
+                    project, triples, version_key=version_key, generation=generation,
+                    session_id_hash=session_id_hash,
+                ) or ())
                 if any(support not in accepted for _, _, support in triples):
                     raise PiPipelineError("pi support re-verification failed")
                 report["verified_supports"] = len(triples)
@@ -872,13 +896,27 @@ def run_graph_fact_correction(
             provider=provider,
             model=model,
         )
-        dispute_id = str(
-            pg.dispute_pi_supports(project, str(fact_id), ids, str(reason_code or ""))
-            or ""
-        ).strip()
+        version_key = stable_pi_version_key(extractor_version, prompt_version)
+        registry = pg.read_pi_version_snapshot(project)
+        generation = _field(registry, "generation")
+        if _field(registry, "write_version_key") != version_key:
+            raise PiPipelineError("pi write version unavailable")
+        dispute_id = str(pg.dispute_fenced_supports(
+            project, str(fact_id), ids, str(reason_code or ""),
+            version_key=version_key, generation=generation,
+        ) or "").strip()
         if not dispute_id:
             raise PiPipelineError("pi dispute was not recorded")
-        store.deactivate_supports(project, ids, dispute_id)
+        action_id = "sha256:" + __import__("hashlib").sha256(uuid4().bytes).hexdigest()
+        pg.begin_fenced_pi_dispute_action(
+            project, dispute_id, version_key=version_key, generation=generation, action_id=action_id,
+        )
+        store.deactivate_supports(
+            project, ids, dispute_id, version_key=version_key, generation=generation, pg=pg,
+        )
+        pg.finish_fenced_pi_dispute_action(
+            project, dispute_id, version_key=version_key, generation=generation, action_id=action_id,
+        )
         report["mutation_performed"] = True
         report["dispute_recorded"] = True
         if source_snapshot is None:

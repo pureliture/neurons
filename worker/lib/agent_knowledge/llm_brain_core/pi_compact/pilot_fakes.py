@@ -14,8 +14,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from . import slicer
-from .correction_cli import _support_triples
-from .models import SourceCursor
+from .correction_cli import _support_triples, DEFAULT_EXTRACTOR_VERSION, DEFAULT_PROMPT_VERSION
+from .models import SourceCursor, stable_pi_version_key
 
 
 class _FakePg:
@@ -29,6 +29,91 @@ class _FakePg:
         self.last_result: Any = SimpleNamespace(facts=(), entities=())
         self.commit_calls = 0
         self.verify_calls = 0
+        self.version = stable_pi_version_key(DEFAULT_EXTRACTOR_VERSION, DEFAULT_PROMPT_VERSION)
+        self.generation = 1
+        self.graph_actions: dict[tuple[str, str, str], str] = {}
+
+    def read_pi_version_snapshot(self, project: str) -> Any:
+        return SimpleNamespace(project=project, active_version_key=self.version,
+                               write_version_key=self.version, generation=self.generation,
+                               registry_epoch=1)
+
+    def acquire_fenced_pi_lease(self, project, session_id_hash, owner, ttl_seconds, *, version_key, generation):
+        if version_key != self.version or generation != self.generation:
+            raise RuntimeError("version unavailable")
+        lease = self.acquire_pi_session_lease(project, session_id_hash, owner, ttl_seconds)
+        return None if lease is None else {**vars(lease), "version_key": version_key, "generation": generation}
+
+    def renew_fenced_pi_lease(self, lease, ttl_seconds):
+        if lease["version_key"] != self.version or lease["generation"] != self.generation:
+            raise RuntimeError("version unavailable")
+
+    def load_fenced_pi_extraction(self, lease, window, operation_id, new_cursor):
+        value = self.outputs.get((str(operation_id), str(window.window_id)))
+        return value if not isinstance(value, str) else None
+
+    def save_fenced_pi_extraction(self, lease, window, result, target_cursor):
+        self.last_result = result
+        self.outputs[(str(result.operation_id), str(window.window_id))] = result
+
+    def commit_fenced_pi_window(self, lease, window_id, operation_id, new_cursor, superseded_window_ids=()):
+        self.commit_pi_window_operation(SimpleNamespace(**lease), window_id, operation_id, new_cursor, superseded_window_ids)
+
+    def load_fenced_unpromoted_pi_operations(self, lease):
+        return self.load_unpromoted_pi_operations(lease["project"], lease["session_id_hash"])
+
+    def begin_fenced_pi_graph_action(self, lease, window_id, operation_id, *, phase, action_id, **kwargs):
+        key = (lease["project"], window_id, operation_id)
+        if key not in self.operations:
+            raise RuntimeError("receipt missing")
+        self.graph_actions[(window_id, operation_id, phase)] = action_id
+
+    def finish_fenced_pi_graph_action(self, project, version, generation, window_id, operation_id, *, phase, action_id):
+        if self.graph_actions.get((window_id, operation_id, phase)) != action_id:
+            raise RuntimeError("graph action unavailable")
+        if phase == "promote":
+            self.mark_pi_operation_promoted(project, window_id, operation_id)
+
+    def dispute_fenced_supports(self, project, fact_id, support_ids, reason_code, **kwargs):
+        return self.dispute_pi_supports(project, fact_id, support_ids, reason_code)
+
+    def begin_fenced_pi_dispute_action(self, *args, **kwargs):
+        pass
+
+    def finish_fenced_pi_dispute_action(self, *args, **kwargs):
+        pass
+
+    def verify_fenced_pi_graph_stage(self, payload):
+        return ((payload["window_id"], payload["operation_id"], "stage") in self.graph_actions
+                and (payload["project"], payload["window_id"], payload["operation_id"]) in self.operations)
+
+    def verify_fenced_pi_graph_promotion(self, payload, graph_payload_hash):
+        return ((payload["window_id"], payload["operation_id"], "promote") in self.graph_actions
+                and (payload["project"], payload["window_id"], payload["operation_id"]) in self.operations
+                and bool(graph_payload_hash))
+
+    def verify_fenced_fact_replacement(self, project, *, version_key, generation, session_id_hash,
+                                       window_id, operation_id, old_operation_id, fact_id,
+                                       correction_id, support_ids):
+        if version_key != self.version or generation != self.generation:
+            return False
+        if (window_id, operation_id, "stage") not in self.graph_actions:
+            return False
+        rows = [row for (sid, _window, op), row in self.supports.items()
+                if sid in support_ids and op == old_operation_id]
+        return len(rows) == len(set(support_ids)) and all(
+            row.get("disputed") and row.get("dispute_correction_id") == correction_id for row in rows
+        )
+
+    def verify_fenced_pi_supports(self, project, supports, *, version_key, generation,
+                                  session_id_hash=None, allow_disputed=False, correction_id=None,
+                                  allow_unpromoted=False):
+        if version_key != self.version or generation != self.generation:
+            raise RuntimeError("version unavailable")
+        self.verify_calls += 1
+        return {sid for window_id, operation_id, sid in supports
+                if (row := self.supports.get((sid, window_id, operation_id))) is not None
+                and (row["disputed"] if allow_disputed else not row["disputed"])}
 
     @staticmethod
     def _key(lease: Any) -> tuple[str, str]:
@@ -98,6 +183,13 @@ class _FakePg:
                 "window_id": window_id,
                 "operation_id": operation_id,
             }
+        from .neo4j_store import support_id_for
+        for entity in getattr(self.last_result, "entities", ()):
+            for evidence in entity.evidence:
+                support = support_id_for(lease.project, window_id, operation_id, "", evidence, entity.canonical_key)
+                self.supports[(support, window_id, operation_id)] = {
+                    "disputed": False, "window_id": window_id, "operation_id": operation_id,
+                }
         self.commit_calls += 1
 
     def load_unpromoted_pi_operations(
@@ -135,11 +227,13 @@ class _FakePg:
         keys = [key for key in self.supports if key[0] in support_ids]
         if len(keys) != len(set(support_ids)):
             raise RuntimeError("dispute did not cover every support")
-        for key in keys:
-            self.supports[key]["disputed"] = True
-        return "pi-correction:" + hashlib.sha256(
+        correction_id = "pi-correction:" + hashlib.sha256(
             "|".join([project, fact_id, *support_ids]).encode("utf-8")
         ).hexdigest()
+        for key in keys:
+            self.supports[key]["disputed"] = True
+            self.supports[key]["dispute_correction_id"] = correction_id
+        return correction_id
 
     def verify_committed_pi_supports(
         self, project: str, supports: Sequence[tuple[str, str, str]]
@@ -198,7 +292,10 @@ class _FakeDriver:
     def __init__(self) -> None:
         self.operations: dict[tuple[str, str], str] = {}
         self.epochs: dict[tuple[str, str], int] = {}
+        self.versions: dict[tuple[str, str], str] = {}
+        self.operation_nodes: dict[tuple[str, str], dict[str, Any]] = {}
         self.facts: dict[tuple[str, str], dict[str, Any]] = {}
+        self.entities: dict[tuple[str, str], dict[str, Any]] = {}
         self.supports: dict[str, dict[str, Any]] = {}
         self.writes = 0
         self.reads = 0
@@ -208,7 +305,57 @@ class _FakeDriver:
 
     def response(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         project = str(params.get("project") or "")
-        if "RETURN f AS fact, o.window_id" in cypher:
+        if "AS invalid" in cypher:
+            return [{"invalid": 0}]
+        if "SHOW CONSTRAINTS" in cypher:
+            return [{"operation_count": 1, "support_count": 1, "fence_count": 1,
+                     "fact_count": 1, "entity_count": 1}]
+        if "SHOW INDEXES" in cypher:
+            return [{key: 1 for key in ("operation_count", "operation_fence_count", "fact_count",
+                                        "entity_count", "support_count", "support_fence_count")}]
+        if "RETURN l.serial AS serial" in cypher:
+            return [{"serial": 1}]
+        if "RETURN s AS support" in cypher:
+            row = dict(params["row"])
+            support_id = str(row["support_id"])
+            if support_id not in self.supports:
+                self.supports[support_id] = {
+                    **row, **{key: params[key] for key in (
+                        "project", "version_key", "operation_id", "session_id_hash")},
+                    "active": True, "disputed": False,
+                }
+            return [{"support": self.supports[support_id]}]
+        if "RETURN f.operation_id AS owning_operation" in cypher:
+            fact = self.facts.get((project, str(params.get("fact_id") or "")))
+            if fact is None or fact.get("version_key") != params.get("version_key"):
+                return []
+            return [{"owning_operation": fact.get("operation_id")}]
+        if "RETURN o AS operation" in cypher:
+            node = self.operation_nodes.get((project, str(params.get("operation_id") or "")))
+            return [{"operation": node}] if node else []
+        if "RETURN sid AS support_id" in cypher:
+            rows = []
+            for sid in params.get("support_ids", ()):
+                support = self.supports.get(str(sid))
+                if support is None:
+                    rows.append({"support_id": sid, "support": None, "operation": None, "targets": []})
+                    continue
+                operation = self.operation_nodes.get((project, str(support.get("operation_id") or "")))
+                if support.get("entity_key"):
+                    target = self.entities.get((project, str(support["entity_key"])))
+                else:
+                    target = self.facts.get((project, str(support.get("fact_id") or "")))
+                rows.append({"support_id": sid, "support": support, "operation": operation,
+                             "targets": [target] if target is not None else []})
+            return rows
+        if "MATCH (f)<-[:SUPPORTS]-(s:PiSupport)" in cypher and "RETURN s.support_id AS support_id" in cypher:
+            return [{"support_id": sid} for sid, support in self.supports.items()
+                    if support.get("project") == project and support.get("fact_id") == params.get("fact_id")]
+        if "RETURN s.support_id AS support_id" in cypher:
+            operation_id = str(params.get("operation_id") or "")
+            return [{"support_id": sid} for sid, support in self.supports.items()
+                    if support.get("project") == project and support.get("operation_id") == operation_id]
+        if "RETURN f AS fact, o AS operation" in cypher:
             rows: list[dict[str, Any]] = []
             for (op_project, fact_id), fact in self.facts.items():
                 operation_id = str(fact.get("operation_id") or "")
@@ -238,27 +385,49 @@ class _FakeDriver:
                     and support.get("active") is True
                     and support.get("disputed") is False
                 ]
+                operation = self.operation_nodes.get((project, operation_id))
+                if operation is None:
+                    continue
                 rows.append(
                     {
                         "fact": dict(fact),
+                        "operation": dict(operation),
                         "window_id": str(fact.get("window_id") or ""),
                         "lease_epoch": self.epochs.get((project, operation_id), 0),
-                        "supports": supports,
+                        "session_id_hash": operation["session_id_hash"],
+                        "support_ids": [s["support_id"] for s in supports],
                     }
                 )
             return rows[: int(params.get("limit") or 50)]
         if "RETURN o.status AS status" in cypher:
             key = (project, str(params.get("operation_id") or ""))
+            if key not in self.operations:
+                return []
             return [
                 {
                     "status": self.operations.get(key, "MISSING"),
                     "lease_epoch": self.epochs.get(key, 0),
+                    "version_key": self.versions.get(key),
+                    "generation": self.operation_nodes[key].get("generation"),
+                    "payload_hash": self.operation_nodes[key].get("payload_hash"),
                 }
             ]
         if "SET o.window_id=$window_id" in cypher:
             key = (project, str(params.get("operation_id") or ""))
             self.operations[key] = "STAGED"
             self.epochs[key] = int(params.get("lease_epoch") or 0)
+            self.versions[key] = str(params.get("version_key") or "")
+            self.operation_nodes[key] = {name: params.get(name) for name in (
+                "project", "operation_id", "window_id", "lease_epoch", "version_key", "generation",
+                "session_id_hash", "extractor_version", "prompt_version", "operation_kind", "correction_id", "source_hash",
+                "source_locator_hash", "provider", "payload_hash")}
+            self.operation_nodes[key]["status"] = "STAGED"
+            return []
+        if "SET e.name=row.name" in cypher:
+            for entity in params.get("entities", ()):
+                self.entities[(project, str(entity["canonical_key"]))] = {
+                    **entity, "project": project, "version_key": params.get("version_key"),
+                }
             return []
         if "SET f.slot_key=row.slot_key" in cypher:
             for fact in params.get("facts", ()):
@@ -266,6 +435,9 @@ class _FakeDriver:
                 stored_fact.setdefault("currentness", "staged")
                 stored_fact["operation_id"] = str(params.get("operation_id") or "")
                 stored_fact["window_id"] = str(params.get("window_id") or "")
+                stored_fact["project"] = project
+                stored_fact["version_key"] = params.get("version_key")
+                stored_fact["status"] = "STAGED"
                 self.facts[(project, str(stored_fact.get("fact_id") or ""))] = stored_fact
             return []
         if "SET s.window_id=row.window_id" in cypher:
@@ -287,21 +459,25 @@ class _FakeDriver:
             ]
         if "c.timestamp_quality AS timestamp_quality" in cypher:
             return []
-        if "SET f.currentness=$currentness" in cypher:
+        if "f.currentness=$currentness" in cypher:
             fact = self.facts.get((project, str(params.get("fact_id") or "")))
             if fact is not None:
                 fact["currentness"] = params.get("currentness")
                 fact["conflict"] = params.get("conflict")
+                fact["status"] = "PROMOTED"
             return []
         if "SET o.status='PROMOTED'" in cypher:
             key = (project, str(params.get("operation_id") or ""))
             self.operations[key] = "PROMOTED"
+            self.operation_nodes[key]["status"] = "PROMOTED"
             return []
-        if "SET s.active=false, s.deactivated_by" in cypher:
+        if "SET s.active=false, s.disputed=true" in cypher:
             for support_id in params.get("support_ids", ()):
                 support = self.supports.get(str(support_id))
                 if support is not None:
                     support["active"] = False
+                    support["disputed"] = True
+                    support["deactivated_by"] = params.get("correction_id")
             return []
         if "UNWIND $window_ids AS wid" in cypher:
             stale = set(params.get("window_ids", ()))

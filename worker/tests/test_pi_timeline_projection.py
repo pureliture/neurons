@@ -32,6 +32,8 @@ def _hash(label: str) -> str:
 _SESSION = _hash("session")
 _PROJECT = "neurons"
 _CONTENT = _hash("content")
+_VERSION = _hash("version")
+_GENERATION = 1
 
 
 class _Result:
@@ -81,10 +83,21 @@ class _FakeDriver:
         return _Session(self)
 
     def response(self, cypher: str) -> list[dict]:
+        scope = {"project": _PROJECT, "version_key": _VERSION, "generation": _GENERATION, "session_id_hash": _SESSION}
+        if "SHOW CONSTRAINTS" in cypher:
+            return [{"session_count": 1, "event_count": 1, "timeline_fence_count": 1, "event_fence_count": 1}]
+        if "SHOW INDEXES" in cypher:
+            return [{"session_count": 1, "event_count": 1, "timeline_fence_count": 1, "event_fence_count": 1}]
+        if "RETURN l.serial AS serial" in cypher:
+            return [{"serial": 1}]
+        if "AS invalid" in cypher:
+            return [{"invalid": 0}]
+        if "RETURN s AS session, e AS event, n AS next_event" in cypher:
+            return [{"session": scope, "event": None, "next_event": None}]
         if "RETURN count(s) AS current" in cypher:
             return [{"current": self.current}]
         if "RETURN e AS event" in cypher:
-            return [{"event": event} for event in self.events]
+            return [{"event": {**event, "version_key": _VERSION, "generation": _GENERATION}, "session": scope} for event in self.events]
         return []
 
 
@@ -162,7 +175,7 @@ def test_stage_timeline_writes_structural_nodes_and_next_pairs() -> None:
     driver = _FakeDriver()
     store = PiNeo4jStore(driver=driver)
 
-    store.stage_session_timeline(_timeline())
+    store.stage_session_timeline(_timeline(), version_key=_VERSION, generation=_GENERATION)
 
     labels = " ".join(cypher for cypher, _ in driver.calls)
     assert "PiSession" in labels
@@ -179,7 +192,7 @@ def test_promote_timeline_runs_fact_attachment() -> None:
     driver = _FakeDriver()
     store = PiNeo4jStore(driver=driver)
 
-    store.promote_session_timeline(_PROJECT, _SESSION)
+    store.promote_session_timeline(_PROJECT, _SESSION, version_key=_VERSION, generation=_GENERATION, pg=SimpleNamespace())
 
     cyphers = [cypher for cypher, _ in driver.calls]
     assert any("SET s.status='PROMOTED'" in cypher for cypher in cyphers)
@@ -189,7 +202,7 @@ def test_promote_timeline_runs_fact_attachment() -> None:
 def test_session_timeline_current_short_circuits() -> None:
     store = PiNeo4jStore(driver=_FakeDriver(current=1))
 
-    assert store.session_timeline_is_current(_PROJECT, _SESSION, _hash("source")) is True
+    assert store.session_timeline_is_current(_PROJECT, _SESSION, _hash("source"), version_key=_VERSION, generation=_GENERATION) is True
 
 
 def test_query_event_candidates_parses_structural_rows() -> None:
@@ -208,19 +221,19 @@ def test_query_event_candidates_parses_structural_rows() -> None:
         "outcome": "ok",
         "command_summary": "edited worker.py",
         "summary": "edit applied",
-        "fact_ids": [_hash("fact")],
-        "fact_texts": ["worker.py changed"],
+        "fact_ids": [],
+        "fact_texts": [],
     }
     driver = _FakeDriver(events=(event,))
     store = PiNeo4jStore(driver=driver)
 
     rows = store.query_event_candidates(
-        _PROJECT, "edit", limit=5, session_id_hash=_SESSION
+        _PROJECT, "edit", limit=5, session_id_hash=_SESSION, version_key=_VERSION, generation=_GENERATION
     )
 
     assert len(rows) == 1
     assert rows[0].role == "work"
-    assert rows[0].fact_texts == ("worker.py changed",)
+    assert rows[0].fact_texts == ()
     query_call = next(call for call in driver.calls if "RETURN e AS event" in call[0])
     assert query_call[1]["session_filter"] == _SESSION
 
@@ -270,24 +283,44 @@ class _TimelineStore:
         self.staged = 0
         self.promoted = 0
 
-    def session_timeline_is_current(self, *args) -> bool:
+    def session_timeline_is_current(self, *args, **kwargs) -> bool:
         return self.current
 
-    def stage_session_timeline(self, timeline) -> None:
+    def stage_session_timeline(self, timeline, **kwargs) -> None:
         if self.fail:
             raise RuntimeError("boom")
         self.staged += 1
 
-    def promote_session_timeline(self, *args) -> None:
+    def promote_session_timeline(self, *args, **kwargs) -> None:
         self.promoted += 1
 
 
 class _SupportPg:
     def __init__(self, ordinals: tuple[int, ...] = (1, 2)) -> None:
         self.ordinals = set(ordinals)
+        self.actions = []
 
-    def promoted_pi_support_ordinals(
-        self, project: str, session_id_hash: str
+    def read_pi_version_snapshot(self, project: str):
+        version = couchdb_backfill.stable_pi_version_key(
+            couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+            couchdb_backfill.DEFAULT_PROMPT_VERSION,
+        )
+        return SimpleNamespace(active_version_key=version, write_version_key=version, generation=1, registry_epoch=1)
+
+    def acquire_fenced_pi_lease(self, *args, **kwargs):
+        return {"lease": "test"}
+
+    def find_fenced_timeline_receipt(self, lease):
+        return _hash("window"), _hash("operation")
+
+    def begin_fenced_pi_graph_action(self, *args, **kwargs):
+        self.actions.append(("begin", kwargs["phase"]))
+
+    def finish_fenced_pi_graph_action(self, *args, **kwargs):
+        self.actions.append(("finish", kwargs["phase"]))
+
+    def fenced_promoted_pi_support_ordinals(
+        self, project: str, session_id_hash: str, **kwargs
     ) -> set[int]:
         return set(self.ordinals)
 

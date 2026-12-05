@@ -729,4 +729,5 @@ def extract_window(
         operation_kind=operation_kind,
         entities=tuple(entities),
         facts=tuple(facts),
+        correction_id=correction_id,
     )

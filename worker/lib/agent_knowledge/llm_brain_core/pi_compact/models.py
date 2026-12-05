@@ -394,6 +394,7 @@ class ExtractionResult:
     operation_kind: str
     entities: tuple[ExtractedEntity, ...]
     facts: tuple[ExtractedFact, ...]
+    correction_id: str | None = None
 
     def __post_init__(self) -> None:
         require_sha256(self.operation_id, "operation_id")
@@ -401,6 +402,7 @@ class ExtractionResult:
         require_non_empty(self.extractor_version, "extractor_version")
         require_non_empty(self.prompt_version, "prompt_version")
         require_non_empty(self.operation_kind, "operation_kind")
+        _require_optional_str(self.correction_id, "correction_id")
         entities = _as_tuple(self.entities, "entities")
         facts = _as_tuple(self.facts, "facts")
         if any(not isinstance(item, ExtractedEntity) for item in entities):

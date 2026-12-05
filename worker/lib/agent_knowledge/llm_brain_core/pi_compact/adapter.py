@@ -2,23 +2,22 @@
 
 A Neo4j candidate is never public on its own: every candidate's supports are
 verified against PG in one batch call. Unverified, disputed, or evidence-free
-candidates are dropped; a PG failure returns status=error with no graph rows.
+candidates are dropped; registry or verification failure exposes no graph rows.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from .._util import ensure_public_safe, hash_payload, require_non_empty
+from .._util import ensure_public_safe, hash_payload, require_non_empty, require_sha256
 from ..context_builder import project_from_brain_id
 from ..graph import UpsertEpisodeResult
 from ..models import GraphMemoryResult, OntologyEpisode
-from .neo4j_store import PiFactCandidate, PiNeo4jStore
-from .timeline import PiEventCandidate
+from .neo4j_store import PiEventCandidate, PiFactCandidate, PiNeo4jStore
 
 
 class PiVerificationError(RuntimeError):
-    """PG support verification failed; no Pi fact may be exposed."""
+    """Pi read authority is unavailable; no graph result may be exposed."""
 
 
 _FACT_ENTITY_TYPE = "PiFact"
@@ -45,6 +44,46 @@ class PiNeo4jGraphMemoryAdapter:
             project_from_brain_id(str(brain_id or self._default_project or "")),
             "brain_id/project",
         )
+
+    def _snapshot(self, project: str) -> tuple[str, int, int]:
+        snapshot = self._pg.read_pi_version_snapshot(project)
+        if snapshot.project != project:
+            raise PiVerificationError("pi version registry project mismatch")
+        version = require_sha256(snapshot.active_version_key, "active_version_key")
+        generation = snapshot.generation
+        if type(generation) is not int or generation < 1:
+            raise PiVerificationError("pi version registry generation invalid")
+        epoch = snapshot.registry_epoch
+        if type(epoch) is not int or epoch < 1:
+            raise PiVerificationError("pi version registry epoch invalid")
+        if self._version_key and self._version_key != version:
+            raise PiVerificationError("pi active version mismatch")
+        return version, generation, epoch
+
+    def _check_snapshot(self, project: str, snapshot: tuple[str, int, int]) -> None:
+        # Cross-store reads are not atomic. Discard the entire response if the
+        # registered active version/generation changed, including empty results.
+        if self._snapshot(project) != snapshot:
+            raise PiVerificationError("pi version registry changed")
+
+    @staticmethod
+    def _validate_candidates(
+        project: str, version: str, generation: int, candidates: Any, identity: str,
+        session_id_hash: str = "",
+    ) -> None:
+        seen: set[str] = set()
+        for candidate in candidates:
+            if (
+                candidate.project != project
+                or getattr(candidate, "version_key", None) != version
+                or getattr(candidate, "generation", None) != generation
+                or (session_id_hash and candidate.session_id_hash != session_id_hash)
+            ):
+                raise PiVerificationError("pi candidate scope mismatch")
+            logical_id = getattr(candidate, identity)
+            if logical_id in seen:
+                raise PiVerificationError("pi candidate identity ambiguous")
+            seen.add(logical_id)
 
     @staticmethod
     def _episode(candidate: PiFactCandidate) -> OntologyEpisode:
@@ -107,7 +146,8 @@ class PiNeo4jGraphMemoryAdapter:
         )
 
     def _verified(
-        self, project: str, candidates: list[PiFactCandidate]
+        self, project: str, candidates: list[PiFactCandidate], *,
+        version_key: str, generation: int, session_id_hash: str = "",
     ) -> tuple[OntologyEpisode, ...]:
         usable = [candidate for candidate in candidates if candidate.evidence_refs]
         if not usable:
@@ -119,7 +159,10 @@ class PiNeo4jGraphMemoryAdapter:
             for ref in candidate.evidence_refs
         ]
         try:
-            verified = self._pg.verify_committed_pi_supports(project, triples)
+            verified = self._pg.verify_fenced_pi_supports(
+                project, triples, version_key=version_key, generation=generation,
+                session_id_hash=session_id_hash or None,
+            )
         except Exception as exc:
             raise PiVerificationError("pi support verification failed") from exc
         accepted: set[str] = set(verified or ())
@@ -128,6 +171,27 @@ class PiNeo4jGraphMemoryAdapter:
             if not all(ref.support_id in accepted for ref in candidate.evidence_refs):
                 continue
             episodes.append(self._episode(candidate))
+        return tuple(episodes)
+
+    def _verified_events(
+        self, project: str, candidates: Any, *, version_key: str, generation: int,
+    ) -> tuple[OntologyEpisode, ...]:
+        episodes: list[OntologyEpisode] = []
+        for candidate in candidates:
+            triples = getattr(candidate, "support_triples", ())
+            if (candidate.fact_ids or candidate.fact_texts) and (
+                candidate.role not in ("prompt", "response") or not triples
+            ):
+                raise PiVerificationError("pi timeline fact provenance unavailable")
+            if triples:
+                verified = self._pg.verify_fenced_pi_supports(
+                    project, triples, version_key=version_key, generation=generation,
+                    session_id_hash=candidate.session_id_hash,
+                )
+                if set(verified) != {support_id for _, _, support_id in triples}:
+                    raise PiVerificationError("pi timeline support verification failed")
+            if candidate.role in {"prompt", "work", "response"}:
+                episodes.append(self._event_episode(candidate))
         return tuple(episodes)
 
     @staticmethod
@@ -194,50 +258,42 @@ class PiNeo4jGraphMemoryAdapter:
         session_id_hash: str = "",
     ) -> GraphMemoryResult:
         project = self._project(brain_id)
-        if not self._type_allowed(entity_types):
-            return GraphMemoryResult(status="available", episodes=(), details=())
-        bounded = max(1, min(int(limit), 100))
-        requested = set(entity_types or ())
-        want_facts = not requested or _FACT_ENTITY_TYPE in requested
-        want_events = not requested or _EVENT_ENTITY_TYPE in requested
-        episodes: list[OntologyEpisode] = []
-        fact_kwargs: dict[str, Any] = {
-            "as_of": as_of,
-            "include_historical": include_historical,
-            "limit": bounded,
-            "version_key": self._version_key,
-        }
-        event_kwargs: dict[str, Any] = {"limit": bounded}
-        if session_id_hash:
-            fact_kwargs["session_id_hash"] = session_id_hash
-            event_kwargs["session_id_hash"] = session_id_hash
-        if want_facts:
-            candidates = self._store.query_fact_candidates(
-                project, query, **fact_kwargs
-            )
-            try:
-                episodes.extend(self._verified(project, candidates))
-            except PiVerificationError:
-                return GraphMemoryResult(
-                    status="error", episodes=(), details=("pg_verification_failed",)
-                )
-            if want_events:
-                episodes.extend(
-                    self._event_episode(candidate)
-                    for candidate in self._store.query_event_candidates(
-                        project, query, **event_kwargs
+        try:
+            snapshot = self._snapshot(project)
+            version, generation, _ = snapshot
+            episodes: list[OntologyEpisode] = []
+            if self._type_allowed(entity_types):
+                bounded = max(1, min(int(limit), 100))
+                requested = set(entity_types or ())
+                scope: dict[str, Any] = {
+                    "limit": bounded, "version_key": version, "generation": generation,
+                }
+                if session_id_hash:
+                    scope["session_id_hash"] = session_id_hash
+                if not requested or _FACT_ENTITY_TYPE in requested:
+                    candidates = self._store.query_fact_candidates(
+                        project, query, as_of=as_of,
+                        include_historical=include_historical, **scope,
                     )
-                    if candidate.role in {"prompt", "work", "response"}
-                )
-        elif want_events:
-            episodes.extend(
-                self._event_episode(candidate)
-                for candidate in self._store.query_event_candidates(
-                    project, query, **event_kwargs
-                )
-                if candidate.role in {"prompt", "work", "response"}
-            )
-        return GraphMemoryResult(status="available", episodes=tuple(episodes), details=())
+                    self._validate_candidates(
+                        project, version, generation, candidates, "fact_id", session_id_hash,
+                    )
+                    episodes.extend(self._verified(
+                        project, candidates, version_key=version, generation=generation,
+                        session_id_hash=session_id_hash,
+                    ))
+                if not requested or _EVENT_ENTITY_TYPE in requested:
+                    events = self._store.query_event_candidates(project, query, **scope)
+                    self._validate_candidates(
+                        project, version, generation, events, "event_id", session_id_hash,
+                    )
+                    episodes.extend(self._verified_events(
+                        project, events, version_key=version, generation=generation,
+                    ))
+            self._check_snapshot(project, snapshot)
+            return GraphMemoryResult(status="available", episodes=tuple(episodes), details=())
+        except Exception:
+            return GraphMemoryResult(status="error", episodes=(), details=("pi_unavailable",))
 
     def get_episodes_by_ids(
         self,
@@ -249,46 +305,51 @@ class PiNeo4jGraphMemoryAdapter:
         include_historical: bool = False,
     ) -> tuple[OntologyEpisode, ...]:
         project = self._project(brain_id)
-        if not self._type_allowed(entity_types):
-            return ()
-        wanted = [str(item) for item in episode_ids if str(item or "")]
-        if not wanted:
-            return ()
-        seen: set[str] = set()
-        candidates: list[GraphFactCandidate] = []
-        event_wanted = [item for item in wanted if item.startswith("pi_event:")]
-        fact_wanted = [item for item in wanted if item not in event_wanted]
-        for fact_id in fact_wanted:
-            for candidate in self._store.query_fact_candidates(
-                project,
-                fact_id,
-                as_of=as_of,
-                include_historical=include_historical,
-                limit=max(1, min(len(wanted), 50)),
-                version_key=self._version_key,
-            ):
-                if candidate.fact_id != fact_id or candidate.fact_id in seen:
-                    continue
-                seen.add(candidate.fact_id)
-                candidates.append(candidate)
         try:
-            verified = self._verified(project, candidates)
-        except PiVerificationError:
-            return ()
-        by_id = {str(episode.payload.get("fact_id") or ""): episode for episode in verified}
-        wanted_events = {
-            item.removeprefix("pi_event:"): item for item in event_wanted
-        }
-        for event_id in wanted_events:
-            for candidate in self._store.query_event_candidates(
-                project, event_id, limit=max(1, min(len(wanted), 50))
-            ):
-                if candidate.event_id != event_id:
-                    continue
-                episode = self._event_episode(candidate)
-                by_id[wanted_events[event_id]] = episode
-                break
-        return tuple(by_id[fact_id] for fact_id in wanted if fact_id in by_id)
+            snapshot = self._snapshot(project)
+            version, generation, _ = snapshot
+            wanted = [str(item) for item in episode_ids if str(item or "")]
+            requested = set(entity_types or ())
+            candidates: list[PiFactCandidate] = []
+            by_id: dict[str, OntologyEpisode] = {}
+            if self._type_allowed(entity_types):
+                scope = {
+                    "limit": max(1, min(len(wanted), 50)),
+                    "version_key": version, "generation": generation,
+                }
+                for logical_id in dict.fromkeys(wanted):
+                    if logical_id.startswith("pi_event:"):
+                        if requested and _EVENT_ENTITY_TYPE not in requested:
+                            continue
+                        event_id = logical_id.removeprefix("pi_event:")
+                        events = self._store.query_event_candidates(project, event_id, **scope)
+                        self._validate_candidates(project, version, generation, events, "event_id")
+                        for episode in self._verified_events(
+                            project, events, version_key=version, generation=generation,
+                        ):
+                            if episode.payload["event_id"] == event_id:
+                                by_id[logical_id] = episode
+                    elif not requested or _FACT_ENTITY_TYPE in requested:
+                        facts = self._store.query_fact_candidates(
+                            project, logical_id, as_of=as_of,
+                            include_historical=include_historical, **scope,
+                        )
+                        self._validate_candidates(project, version, generation, facts, "fact_id")
+                        candidates.extend(
+                            candidate for candidate in facts if candidate.fact_id == logical_id
+                        )
+                verified = self._verified(
+                    project, candidates, version_key=version, generation=generation,
+                )
+                by_id.update(
+                    (str(episode.payload["fact_id"]), episode) for episode in verified
+                )
+            self._check_snapshot(project, snapshot)
+            return tuple(by_id[logical_id] for logical_id in wanted if logical_id in by_id)
+        except Exception as exc:
+            # This API has no status field: an empty success would conceal an
+            # unavailable registry or stale generation from metadata callers.
+            raise PiVerificationError("pi graph unavailable") from exc
 
     def upsert_episode(self, episode: OntologyEpisode) -> UpsertEpisodeResult:
         # Pi graph is derived-only. Authority episodes belong to the user graph

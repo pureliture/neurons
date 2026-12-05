@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 from agent_knowledge.llm_brain_core.graph_first_resolver import (
@@ -13,13 +14,20 @@ from agent_knowledge.llm_brain_core.graph_first_resolver import (
 from agent_knowledge.llm_brain_core.pi_compact.adapter import (
     PiNeo4jGraphMemoryAdapter,
 )
-from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiFactCandidate
-from agent_knowledge.llm_brain_core.pi_compact.timeline import PiEventCandidate
+import pytest
+
+from agent_knowledge.llm_brain_core.pi_compact.adapter import PiVerificationError
+from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
+    PiEventCandidate,
+    PiFactCandidate,
+)
 
 _PROJECT = "neurons"
 _SESSION = "sha256:" + "a" * 64
 _EVENT = "sha256:" + "b" * 64
 _FACT = "sha256:" + "c" * 64
+_VERSION = "sha256:" + "d" * 64
+_OTHER_VERSION = "sha256:" + "e" * 64
 
 
 def _hash(label: str) -> str:
@@ -27,12 +35,27 @@ def _hash(label: str) -> str:
 
 
 class _FakePg:
-    def __init__(self, accepted: set[str] | None = None) -> None:
+    def __init__(self, accepted: set[str] | None = None, *, version=_VERSION) -> None:
         self.accepted = accepted or set()
         self.calls = 0
+        self.version = version
+        self.generation = 7
+        self.snapshots = 0
+        self.scopes = []
 
-    def verify_committed_pi_supports(self, project, triples):
+    def read_pi_version_snapshot(self, project):
+        self.snapshots += 1
+        return SimpleNamespace(
+            project=project, active_version_key=self.version,
+            write_version_key=self.version, generation=self.generation,
+            registry_epoch=1,
+        )
+
+    def verify_fenced_pi_supports(
+        self, project, triples, *, version_key, generation, session_id_hash=None,
+    ):
         self.calls += 1
+        self.scopes.append((project, version_key, generation, session_id_hash))
         return {
             support_id
             for _window_id, _operation_id, support_id in triples
@@ -48,21 +71,27 @@ class _FakeStore:
         self.event_queries: list[str] = []
         self.fact_filters: list[str] = []
         self.event_filters: list[str] = []
+        self.fact_scopes = []
+        self.event_scopes = []
 
     def query_fact_candidates(self, project, query, **kwargs):
         self.fact_queries.append(query)
         self.fact_filters.append(str(kwargs.get("session_id_hash") or ""))
+        self.fact_scopes.append(kwargs)
         return list(self.facts)
 
     def query_event_candidates(self, project, query, **kwargs):
         self.event_queries.append(query)
         self.event_filters.append(str(kwargs.get("session_id_hash") or ""))
+        self.event_scopes.append(kwargs)
         return list(self.events)
 
 
 def _event(**overrides) -> PiEventCandidate:
     values = dict(
         event_id=_EVENT,
+        version_key=_VERSION,
+        generation=7,
         project=_PROJECT,
         session_id_hash=_SESSION,
         provider="codex",
@@ -77,8 +106,8 @@ def _event(**overrides) -> PiEventCandidate:
         outcome="failed",
         command_summary="pytest -q",
         summary="3 failed",
-        fact_ids=(_FACT,),
-        fact_texts=("Tests failed after the edit",),
+        fact_ids=(),
+        fact_texts=(),
     )
     values.update(overrides)
     return PiEventCandidate(**values)
@@ -96,6 +125,8 @@ def _fact_candidate(*, fact_id: str = _FACT) -> PiFactCandidate:
     )
     return PiFactCandidate(
         fact_id=fact_id,
+        version_key=_VERSION,
+        generation=7,
         operation_id=_hash("op"),
         window_id=_hash("window"),
         subject_key="pi_subject:abc",
@@ -112,6 +143,18 @@ def _fact_candidate(*, fact_id: str = _FACT) -> PiFactCandidate:
         currentness="current",
         evidence_refs=(evidence,),
     )
+
+
+def test_attached_timeline_fact_requires_pg_verified_support() -> None:
+    triple = (_hash("window"), _hash("op"), _hash("support"))
+    event = _event(role="response", fact_ids=(_FACT,), fact_texts=("synthetic fact",),
+                   support_triples=(triple,))
+    accepted = PiNeo4jGraphMemoryAdapter(_FakeStore(events=[event]), _FakePg({_hash("support")}))
+    result = accepted.search_context(brain_id=_PROJECT, query="fact", entity_types=["PiTimelineEvent"])
+    assert result.status == "available" and result.episodes[0].payload["fact_ids"] == [_FACT]
+    denied = PiNeo4jGraphMemoryAdapter(_FakeStore(events=[event]), _FakePg())
+    result = denied.search_context(brain_id=_PROJECT, query="fact", entity_types=["PiTimelineEvent"])
+    assert result.status == "error" and result.episodes == ()
 
 
 def test_adapter_returns_only_requested_lane() -> None:
@@ -177,7 +220,7 @@ def test_event_episode_carries_session_provenance_and_no_source_text() -> None:
     assert payload["session_id_hash"] == _SESSION
     assert payload["role"] == "work"
     assert payload["call_ref"] == "pi_event:call-1"
-    assert payload["fact_ids"] == [_FACT]
+    assert payload["fact_ids"] == []
     assert "pytest -q" in payload["command_summary"]
     assert repr(payload).find("hello") == -1
 
@@ -263,4 +306,158 @@ def test_timeline_card_rejects_malformed_event() -> None:
         _FakeStore(events=[_event(role="unknown")]), _FakePg(), default_project=_PROJECT
     )
     result = adapter.search_context(brain_id=f"/project/{_PROJECT}", query="pytest")
+    assert result.episodes == ()
+
+
+@pytest.mark.parametrize("version", [_VERSION, _OTHER_VERSION])
+def test_registry_active_version_selects_one_fact_and_timeline_projection(version) -> None:
+    class VersionedStore(_FakeStore):
+        def query_fact_candidates(self, project, query, **kwargs):
+            return [
+                item for item in super().query_fact_candidates(project, query, **kwargs)
+                if item.version_key == kwargs["version_key"]
+            ]
+
+        def query_event_candidates(self, project, query, **kwargs):
+            return [
+                item for item in super().query_event_candidates(project, query, **kwargs)
+                if item.version_key == kwargs["version_key"]
+            ]
+
+    store = VersionedStore(
+        facts=[
+            replace(_fact_candidate(), version_key=v, fact_text=f"Decision {i}")
+            for i, v in enumerate((_VERSION, _OTHER_VERSION))
+        ],
+        events=[
+            _event(version_key=v, summary=f"Work {i}")
+            for i, v in enumerate((_VERSION, _OTHER_VERSION))
+        ],
+    )
+    pg = _FakePg({_hash("support")}, version=version)
+    adapter = PiNeo4jGraphMemoryAdapter(store, pg)
+    index = (_VERSION, _OTHER_VERSION).index(version)
+    result = adapter.search_context(
+        brain_id=_PROJECT, query="decision", session_id_hash=_SESSION,
+    )
+    assert result.status == "available"
+    assert [ep.payload.get("fact_text", ep.payload.get("summary")) for ep in result.episodes] == [
+        f"Decision {index}", f"Work {index}",
+    ]
+    assert pg.snapshots == 2
+    assert pg.scopes == [(_PROJECT, version, 7, _SESSION)]
+    assert store.fact_scopes[0]["version_key"] == store.event_scopes[0]["version_key"] == version
+    assert store.fact_scopes[0]["generation"] == store.event_scopes[0]["generation"] == 7
+
+
+@pytest.mark.parametrize("lane", ["PiFact", "PiTimelineEvent", None])
+@pytest.mark.parametrize("by_ids", [False, True])
+@pytest.mark.parametrize("change", ["generation", "version", "unavailable"])
+def test_registry_change_discards_entire_read(lane, by_ids, change) -> None:
+    class SwitchingPg(_FakePg):
+        def read_pi_version_snapshot(self, project):
+            if self.snapshots:
+                if change == "generation":
+                    self.generation += 1
+                elif change == "version":
+                    self.version = _OTHER_VERSION
+                else:
+                    raise RuntimeError("private backend detail")
+            return super().read_pi_version_snapshot(project)
+
+    pg = SwitchingPg({_hash("support")})
+    store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
+    adapter = PiNeo4jGraphMemoryAdapter(store, pg)
+    kwargs = {"brain_id": _PROJECT, "entity_types": [lane] if lane else None}
+    if by_ids:
+        with pytest.raises(PiVerificationError, match="pi graph unavailable"):
+            adapter.get_episodes_by_ids([_FACT, "pi_event:" + _EVENT], **kwargs)
+    else:
+        result = adapter.search_context(query="decision", **kwargs)
+        assert result.status == "error"
+        assert result.episodes == ()
+        assert result.details == ("pi_unavailable",)
+    assert all(scope["version_key"] == _VERSION for scope in store.fact_scopes + store.event_scopes)
+    assert all(scope["generation"] == 7 for scope in store.fact_scopes + store.event_scopes)
+
+
+@pytest.mark.parametrize("by_ids", [False, True])
+@pytest.mark.parametrize("lane", ["fact", "event"])
+@pytest.mark.parametrize("invalid", ["missing_version", "wrong_version", "wrong_project", "duplicate"])
+def test_invalid_or_ambiguous_candidate_is_unavailable(by_ids, lane, invalid) -> None:
+    candidate = _fact_candidate() if lane == "fact" else _event()
+    if invalid == "missing_version":
+        candidate = replace(candidate, version_key="")
+    elif invalid == "wrong_version":
+        candidate = replace(candidate, version_key=_OTHER_VERSION)
+    elif invalid == "wrong_project":
+        candidate = replace(candidate, project="other")
+    rows = [candidate, candidate] if invalid == "duplicate" else [candidate]
+    store = _FakeStore(**{f"{lane}s": rows})
+    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}))
+    if by_ids:
+        with pytest.raises(PiVerificationError):
+            adapter.get_episodes_by_ids(
+                [_FACT if lane == "fact" else "pi_event:" + _EVENT], brain_id=_PROJECT,
+            )
+    else:
+        result = adapter.search_context(brain_id=_PROJECT, query="decision")
+        assert result.status == "error"
+        assert result.episodes == ()
+
+
+@pytest.mark.parametrize("by_ids", [False, True])
+@pytest.mark.parametrize("invalid", ["unregistered", "bad_version", "bad_generation", "wrong_project", "pinned_inactive"])
+def test_registry_unavailable_never_falls_back_to_configured_version(by_ids, invalid) -> None:
+    class InvalidPg(_FakePg):
+        def read_pi_version_snapshot(self, project):
+            if invalid == "unregistered":
+                raise RuntimeError("private backend detail")
+            snapshot = super().read_pi_version_snapshot(project)
+            if invalid == "bad_version":
+                snapshot.active_version_key = ""
+            elif invalid == "bad_generation":
+                snapshot.generation = True
+            elif invalid == "wrong_project":
+                snapshot.project = "other"
+            return snapshot
+
+    store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
+    adapter = PiNeo4jGraphMemoryAdapter(
+        store, InvalidPg({_hash("support")}),
+        version_key=_OTHER_VERSION if invalid == "pinned_inactive" else _VERSION,
+    )
+    if by_ids:
+        with pytest.raises(PiVerificationError):
+            adapter.get_episodes_by_ids([_FACT, "pi_event:" + _EVENT], brain_id=_PROJECT)
+    else:
+        result = adapter.search_context(brain_id=_PROJECT, query="decision")
+        assert result.status == "error"
+        assert result.episodes == ()
+    assert store.fact_queries == store.event_queries == []
+
+
+def test_exact_id_read_preserves_requested_order_and_scopes_both_lanes() -> None:
+    pg = _FakePg({_hash("support")})
+    store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
+    adapter = PiNeo4jGraphMemoryAdapter(store, pg)
+    episodes = adapter.get_episodes_by_ids(
+        ["pi_event:" + _EVENT, _FACT, _FACT], brain_id=_PROJECT,
+    )
+    assert [ep.entity_type for ep in episodes] == ["PiTimelineEvent", "PiFact", "PiFact"]
+    assert pg.snapshots == 2
+    assert pg.scopes == [(_PROJECT, _VERSION, 7, None)]
+    assert store.fact_scopes[0]["version_key"] == store.event_scopes[0]["version_key"] == _VERSION
+    assert store.fact_scopes[0]["generation"] == store.event_scopes[0]["generation"] == 7
+
+
+@pytest.mark.parametrize("lane", ["PiFact", "PiTimelineEvent"])
+def test_session_scope_mismatch_is_unavailable(lane) -> None:
+    store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
+    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}))
+    result = adapter.search_context(
+        brain_id=_PROJECT, query="decision", entity_types=[lane],
+        session_id_hash=_hash("other_session"),
+    )
+    assert result.status == "error"
     assert result.episodes == ()
