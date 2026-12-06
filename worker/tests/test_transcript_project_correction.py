@@ -36,7 +36,7 @@ from agent_knowledge.rag_ingress.server_runtime import job_id_for_payload
 from agent_knowledge.rag_ingress.source_correction import (
     correct_transcript_project_payload,
 )
-from agent_knowledge.rag_ingress.state_db import RAGIngressStateDB, StateDBError
+from agent_knowledge.rag_ingress.state_db import RAGIngressStateDB, StaleOwnerRejected, StateDBError
 from agent_knowledge.session_memory.transcript_model import TranscriptChunk
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -348,3 +348,50 @@ def test_correction_preflight_rejects_conflicting_existing_chunk_before_audit(tm
 
     assert state_db.get_domain_record("source-correction:" + drifted_job_id) is None
     assert state_db.get_delivery_job(drifted_job_id)["status"] == "quarantined"
+
+
+@pytest.mark.parametrize("fault", ["version", "payload_identity"])
+def test_correction_preimage_mismatch_rejects_before_audit(tmp_path, fault):
+    state_db, store, backend, executor, first, drifted = _fixture(tmp_path)
+    quarantined = _quarantine_drifted_job(state_db, store, backend, executor, first, drifted)
+    drifted_job_id = str(quarantined["job_id"])
+    expected_error = StaleOwnerRejected if fault == "version" else StateDBError
+
+    with pytest.raises(expected_error):
+        executor.correct_and_execute_transcript_project_once(
+            drifted_job_id,
+            expected_updated_at=(
+                "2000-01-01T00:00:00+00:00" if fault == "version" else quarantined["updated_at"]
+            ),
+            expected_payload_identity=(
+                _payload_identity(drifted) if fault == "version" else "sha256:not_the_retained_payload"
+            ),
+            now=NOW + timedelta(minutes=3),
+        )
+
+    assert state_db.get_domain_record("source-correction:" + drifted_job_id) is None
+    assert state_db.get_delivery_job(drifted_job_id)["status"] == "quarantined"
+    assert store.get(conversation_chunk_doc_id(SESSION_ID_HASH, "chunk_drifted")) is None
+
+
+def test_correction_rejects_live_foreign_lease_before_audit(tmp_path):
+    state_db, store, backend, executor, first, drifted = _fixture(tmp_path)
+    quarantined = _quarantine_drifted_job(state_db, store, backend, executor, first, drifted)
+    drifted_job_id = str(quarantined["job_id"])
+    with state_db.connect() as connection:
+        connection.execute(
+            "UPDATE delivery_jobs SET lease_owner = ?, lease_until = ? WHERE job_id = ?",
+            ("foreign-owner", "2027-01-01T00:00:00+00:00", drifted_job_id),
+        )
+
+    with pytest.raises(StaleOwnerRejected):
+        executor.correct_and_execute_transcript_project_once(
+            drifted_job_id,
+            expected_updated_at=quarantined["updated_at"],
+            expected_payload_identity=_payload_identity(drifted),
+            now=NOW + timedelta(minutes=3),
+        )
+
+    assert state_db.get_domain_record("source-correction:" + drifted_job_id) is None
+    assert state_db.get_delivery_job(drifted_job_id)["status"] == "quarantined"
+    assert store.get(conversation_chunk_doc_id(SESSION_ID_HASH, "chunk_drifted")) is None
