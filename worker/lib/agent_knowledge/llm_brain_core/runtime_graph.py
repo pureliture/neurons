@@ -7,9 +7,9 @@ from .graph import GraphMemoryAdapter, NullGraphMemoryAdapter, UnavailableGraphM
 
 _TRUTHY = {"1", "true", "yes", "on"}
 
-# No graph backend is configured in this runtime. `required` fails here, before
-# any write or outbox claim; best-effort enable reports a real failure instead
-# of fabricating a successful graph projection.
+# No generic graph backend is active unless explicitly selected. `required`
+# fails here, before any write or outbox claim; best-effort enable reports a
+# real failure instead of fabricating a successful graph projection.
 GRAPH_BACKEND_UNAVAILABLE_MESSAGE = (
     "graph backend is not configured; graph projection cannot be performed"
 )
@@ -18,6 +18,19 @@ PI_GRAPH_UNAVAILABLE_MESSAGE = (
     "Pi graph backend is not configured; Pi semantic recall is unavailable"
 )
 PI_GRAPH_UNAVAILABLE_REASON = "pi_graph_backend_unavailable"
+GRAPH_BACKEND_UNSUPPORTED_MESSAGE = (
+    "graph backend is unsupported; graph projection cannot be performed"
+)
+GRAPH_BACKEND_UNSUPPORTED_REASON = "graph_backend_unsupported"
+DETERMINISTIC_GRAPH_BACKEND = "deterministic_neo4j"
+DETERMINISTIC_GRAPH_UNAVAILABLE_MESSAGE = (
+    "deterministic Neo4j graph backend is not configured or reachable; "
+    "graph projection cannot be performed"
+)
+DETERMINISTIC_GRAPH_CONFIG_MISSING_REASON = "deterministic_graph_config_missing"
+DETERMINISTIC_GRAPH_UNAVAILABLE_REASON = "deterministic_graph_unavailable"
+_GRAPH_BACKEND_ENV = "LLM_BRAIN_GRAPH_BACKEND"
+_DETERMINISTIC_BACKEND_NAMES = {DETERMINISTIC_GRAPH_BACKEND, "neo4j_deterministic"}
 _PI_GRAPH_ENV = "LLM_BRAIN_PI_GRAPH_ENABLED"
 _PI_DSN_ENV_NAMES = ("NEURON_LBRAIN_PGVECTOR_DSN", "LLM_BRAIN_PGVECTOR_DSN")
 _PI_NEO4J_URI_ENV_NAMES = ("LLM_BRAIN_NEO4J_URI", "NEO4J_URI")
@@ -99,9 +112,51 @@ def build_graph_adapter_from_env(
         return adapter
 
     should_enable = require or (graph_env_enabled(env) if enable is None else bool(enable))
-
-    if require:
-        raise RuntimeError(GRAPH_BACKEND_UNAVAILABLE_MESSAGE)
     if not should_enable:
         return NullGraphMemoryAdapter()
+
+    backend = str(env.get(_GRAPH_BACKEND_ENV) or "").strip().lower()
+    if backend in _DETERMINISTIC_BACKEND_NAMES:
+        adapter = _build_deterministic_graph_adapter(env)
+        if not isinstance(adapter, UnavailableGraphMemoryAdapter):
+            return adapter
+        if require:
+            raise RuntimeError(DETERMINISTIC_GRAPH_UNAVAILABLE_MESSAGE)
+        return adapter
+    if backend:
+        if require:
+            raise RuntimeError(GRAPH_BACKEND_UNSUPPORTED_MESSAGE)
+        return UnavailableGraphMemoryAdapter(GRAPH_BACKEND_UNSUPPORTED_REASON)
+    if require:
+        raise RuntimeError(GRAPH_BACKEND_UNAVAILABLE_MESSAGE)
     return UnavailableGraphMemoryAdapter(GRAPH_BACKEND_UNAVAILABLE_REASON)
+
+
+def _build_deterministic_graph_adapter(env: Mapping[str, str]) -> GraphMemoryAdapter:
+    uri = next(
+        (str(env.get(name, "")).strip() for name in _PI_NEO4J_URI_ENV_NAMES if env.get(name)),
+        "",
+    )
+    if not uri:
+        return UnavailableGraphMemoryAdapter(DETERMINISTIC_GRAPH_CONFIG_MISSING_REASON)
+    adapter = None
+    try:
+        from .deterministic_neo4j_graph import DeterministicNeo4jGraphMemoryAdapter
+
+        adapter = DeterministicNeo4jGraphMemoryAdapter(
+            uri=uri,
+            user=str(env.get("LLM_BRAIN_NEO4J_USER", "neo4j") or "neo4j"),
+            password=str(env.get("LLM_BRAIN_NEO4J_PASSWORD", "") or ""),
+            database=str(env.get("LLM_BRAIN_NEO4J_DATABASE", "") or ""),
+            auth_disabled=str(env.get("LLM_BRAIN_NEO4J_AUTH_DISABLED", "")).lower() in _TRUTHY,
+            default_group_id=str(env.get("LLM_BRAIN_GRAPH_GROUP_ID") or ""),
+        )
+        adapter.probe_connectivity()
+        return adapter
+    except Exception:
+        if adapter is not None:
+            try:
+                adapter.close()
+            except Exception:
+                pass
+        return UnavailableGraphMemoryAdapter(DETERMINISTIC_GRAPH_UNAVAILABLE_REASON)
