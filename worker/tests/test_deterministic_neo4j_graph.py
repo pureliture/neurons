@@ -275,11 +275,8 @@ def _adapter() -> tuple[DeterministicNeo4jGraphMemoryAdapter, FakeDriver]:
 
 def _store_for(card: dict[str, Any]):
     class Store:
-        def graph_projection_health(self, project, *, as_of=None, steward_only=False):
-            return {"unprojected": False, "projection_lag_ms": 0}
-
-        def list_authorized_cards(self, **kwargs):
-            return [card] if card["memory_id"] in set(kwargs.get("memory_ids") or []) else []
+        def graph_projection_health(self, project, *, as_of=None, steward_only=False): return {"unprojected": False, "projection_lag_ms": 0}
+        def list_authorized_cards(self, **kwargs): return [card] if card["memory_id"] in set(kwargs.get("memory_ids") or []) else []
 
     return Store()
 
@@ -525,14 +522,10 @@ def test_late_old_revision_does_not_hide_latest_pg_authority_card():
 
     assert adapter.upsert_episode(latest) == "inserted"
     assert adapter.upsert_episode(old) == "inserted"
-    assert len(driver.state["episodes"]) == 2
-    assert len(driver.state["revisions"]) == 2
-    assert len(driver.state["episode_revision_edges"]) == 2
+    assert (len(driver.state["episodes"]), len(driver.state["revisions"]), len(driver.state["episode_revision_edges"])) == (2, 2, 2)
 
     assert adapter.upsert_episode(old) == "duplicate"
-    assert len(driver.state["episodes"]) == 2
-    assert len(driver.state["revisions"]) == 2
-    assert len(driver.state["episode_revision_edges"]) == 2
+    assert (len(driver.state["episodes"]), len(driver.state["revisions"]), len(driver.state["episode_revision_edges"])) == (2, 2, 2)
 
     latest_card = _card(content_hash=HASH_B, summary="Latest authority revision.")
     latest_card["source"] = "graph_card"
@@ -553,31 +546,19 @@ def test_late_lifecycle_snapshot_cannot_overwrite_immutable_revision_identity():
     assert adapter.upsert_episode(demoted_snapshot) == "inserted"
     assert adapter.upsert_episode(current_snapshot) == "inserted"
 
-    assert len(driver.state["episodes"]) == 2
-    assert len(driver.state["revisions"]) == 1
+    assert (len(driver.state["episodes"]), len(driver.state["revisions"])) == (2, 1)
     revision = next(iter(driver.state["revisions"].values()))
     assert revision == {"project": "alpha", "card_type": "decision"}
     assert len(driver.state["episode_revision_edges"]) == 2
 
 
 def test_schema_and_write_results_are_consumed_before_durable_outcome(monkeypatch):
-    consumed = 0
-
-    def counting_consume(self):
-        nonlocal consumed
-        consumed += 1
-
-    monkeypatch.setattr(FakeResult, "consume", counting_consume)
+    consumed = []
+    monkeypatch.setattr(FakeResult, "consume", lambda self: consumed.append(1))
     adapter, driver = _adapter()
-    episode = _episode(
-        relations=({
-            "source": "PostgreSQL",
-            "target": "Neo4j",
-            "type": "projects_to",
-            "fact": "PostgreSQL authority cards project to Neo4j.",
-        },)
-    )
+    relation = {"source": "PostgreSQL", "target": "Neo4j", "type": "projects_to", "fact": "PostgreSQL authority cards project to Neo4j."}
+    episode = _episode(relations=(relation,))
 
     assert adapter.upsert_episode(episode) == "inserted"
-    assert consumed == len(_SCHEMA_STATEMENTS) + 5
+    assert len(consumed) == len(_SCHEMA_STATEMENTS) + 5
     assert driver.state["relations"]
