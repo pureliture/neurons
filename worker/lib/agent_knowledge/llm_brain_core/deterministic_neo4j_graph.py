@@ -103,11 +103,6 @@ MERGE (r:{_REVISION_LABEL} {{
 }})
 SET r.project = $project,
     r.card_type = $card_type,
-    r.lifecycle_state = $lifecycle_state,
-    r.currentness = $currentness,
-    r.valid_from = $valid_from,
-    r.valid_to = $valid_to,
-    r.observed_at = $observed_at,
     r.writer_schema_version = $writer_schema_version
 WITH c, r
 MATCH (e:{_EPISODE_LABEL} {{group_id: $group_id, episode_id: $episode_id}})
@@ -396,7 +391,7 @@ class DeterministicNeo4jGraphMemoryAdapter:
                 instant = _parse_instant(as_of)
                 valid = [episode for episode in valid if _valid_at(episode, instant)]
             if not include_historical:
-                valid = _dedupe_authority_revisions(valid)
+                valid = [episode for episode in valid if episode.currentness == "current"]
             valid.sort(key=lambda item: _read_sort_key(item, terms), reverse=True)
             details = (DETERMINISTIC_READ_DETAIL,)
             if legacy_episodes:
@@ -788,36 +783,6 @@ def _valid_at(episode: OntologyEpisode, instant: datetime) -> bool:
         return False
     target = instant.timestamp()
     return (not valid_from or valid_from <= target) and (not valid_to or target < valid_to)
-
-
-def _revision_sort_key(episode: OntologyEpisode) -> tuple[int, float, str]:
-    current = 1 if episode.currentness == "current" else 0
-    stamp = max(
-        _instant_value(episode.valid_to),
-        _instant_value(episode.valid_from),
-        _instant_value(episode.observed_at),
-        _instant_value(episode.reference_time),
-    )
-    return (current, stamp, episode.episode_id)
-
-
-def _dedupe_authority_revisions(episodes: list[OntologyEpisode]) -> list[OntologyEpisode]:
-    grouped: dict[str, list[OntologyEpisode]] = {}
-    passthrough: list[OntologyEpisode] = []
-    for episode in episodes:
-        memory_id = str(
-            episode.payload.get("authority_memory_id") or episode.payload.get("memory_id") or ""
-        )
-        if not memory_id:
-            passthrough.append(episode)
-            continue
-        grouped.setdefault(memory_id, []).append(episode)
-    selected = passthrough
-    for revisions in grouped.values():
-        current = [episode for episode in revisions if episode.currentness == "current"]
-        pool = current or revisions
-        selected.append(max(pool, key=_revision_sort_key))
-    return selected
 
 
 def _read_sort_key(episode: OntologyEpisode, terms: list[str]) -> tuple[int, float, str]:

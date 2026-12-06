@@ -71,11 +71,6 @@ class FakeTx:
             state["revisions"][revision_key] = {
                 "project": params["project"],
                 "card_type": params["card_type"],
-                "lifecycle_state": params["lifecycle_state"],
-                "currentness": params["currentness"],
-                "valid_from": params["valid_from"],
-                "valid_to": params["valid_to"],
-                "observed_at": params["observed_at"],
             }
             state["episode_revision_edges"].add((params["group_id"], params["episode_id"], *revision_key[1:]))
             state["revision_card_edges"].add((revision_key, card_key))
@@ -275,6 +270,17 @@ def _adapter() -> tuple[DeterministicNeo4jGraphMemoryAdapter, FakeDriver]:
     return DeterministicNeo4jGraphMemoryAdapter(driver=driver), driver
 
 
+def _store_for(card: dict[str, Any]):
+    class Store:
+        def graph_projection_health(self, project, *, as_of=None, steward_only=False):
+            return {"unprojected": False, "projection_lag_ms": 0}
+
+        def list_authorized_cards(self, **kwargs):
+            return [card] if card["memory_id"] in set(kwargs.get("memory_ids") or []) else []
+
+    return Store()
+
+
 def test_upsert_replay_is_idempotent_and_uses_authority_revision_identity():
     adapter, driver = _adapter()
     episode = _episode()
@@ -317,8 +323,8 @@ def test_revision_nodes_separate_authority_entity_from_content_revision():
     first = _episode(content_hash=HASH_A)
     second = _episode(content_hash=HASH_B, summary="Revised authority card summary.")
 
-    assert adapter.upsert_episode(first) == "inserted"
     assert adapter.upsert_episode(second) == "inserted"
+    assert adapter.upsert_episode(first) == "inserted"
 
     assert len(driver.state["episodes"]) == 2
     assert len(driver.state["cards"]) == 1
@@ -348,15 +354,7 @@ def test_read_contract_and_resolver_join_metadata_remain_available():
     card["source"] = "graph_card"
     card["authority_source"] = "postgres"
 
-    class Store:
-        def graph_projection_health(self, project, *, as_of=None, steward_only=False):
-            return {"unprojected": False, "projection_lag_ms": 0}
-
-        def list_authorized_cards(self, **kwargs):
-            wanted = set(kwargs.get("memory_ids") or [])
-            return [card] if card["memory_id"] in wanted else []
-
-    payload = GraphFirstResolver(Store(), adapter).resolve(
+    payload = GraphFirstResolver(_store_for(card), adapter).resolve(
         project="alpha",
         query="deterministic writer",
     )
@@ -447,7 +445,7 @@ def test_backend_error_is_explicit_for_get_and_error_status_for_search():
         adapter.get_episodes_by_ids(["episode:x"], brain_id="/project/alpha")
 
 
-def test_default_read_dedupes_revisions_to_current_authority_card():
+def test_default_read_filters_noncurrent_authority_revision():
     adapter, _driver = _adapter()
     old = _episode(content_hash=HASH_A, currentness="superseded")
     current = _episode(content_hash=HASH_B, summary="Revised authority card summary.")
@@ -510,15 +508,45 @@ def test_legacy_episodic_read_is_pg_authority_verified_without_graphiti_restore(
     card["source"] = "graph_card"
     card["authority_source"] = "postgres"
 
-    class Store:
-        def graph_projection_health(self, project, *, as_of=None, steward_only=False):
-            return {"unprojected": False, "projection_lag_ms": 0}
-
-        def list_authorized_cards(self, **kwargs):
-            return [card] if card["memory_id"] in set(kwargs.get("memory_ids") or []) else []
-
-    payload = GraphFirstResolver(Store(), adapter).resolve(project="alpha", query="deterministic writer")
+    payload = GraphFirstResolver(_store_for(card), adapter).resolve(project="alpha", query="deterministic writer")
     assert payload["metadata"]["graph_status"] == "available"
     assert payload["metadata"]["retrieval_path"] == "graph_neo4j"
     assert payload["metadata"]["authority_join_status"] == "verified"
     assert payload["items"][0]["id"] == "mc_deterministic_1"
+
+
+def test_late_old_revision_does_not_hide_latest_pg_authority_card():
+    adapter, driver = _adapter()
+    latest = _episode(content_hash=HASH_B, summary="Latest authority revision.")
+    old = _episode(content_hash=HASH_A, summary="Old authority revision.")
+
+    assert adapter.upsert_episode(latest) == "inserted"
+    assert adapter.upsert_episode(old) == "inserted"
+    assert len(driver.state["episodes"]) == 2
+    assert len(driver.state["revisions"]) == 2
+    assert len(driver.state["episode_revision_edges"]) == 2
+
+    latest_card = _card(content_hash=HASH_B, summary="Latest authority revision.")
+    latest_card["source"] = "graph_card"
+    latest_card["authority_source"] = "postgres"
+
+    payload = GraphFirstResolver(_store_for(latest_card), adapter).resolve(project="alpha", query="authority revision")
+    assert payload["items"][0]["id"] == latest_card["memory_id"]
+    assert payload["metadata"]["retrieval_path"] == "graph_neo4j"
+    assert payload["metadata"]["authority_join_status"] == "mismatch"
+    assert payload["metadata"]["fallback_used"] is False
+
+
+def test_late_lifecycle_snapshot_cannot_overwrite_immutable_revision_identity():
+    adapter, driver = _adapter()
+    current_snapshot = _episode(content_hash=HASH_A, currentness="current")
+    demoted_snapshot = _episode(content_hash=HASH_A, currentness="superseded")
+
+    assert adapter.upsert_episode(demoted_snapshot) == "inserted"
+    assert adapter.upsert_episode(current_snapshot) == "inserted"
+
+    assert len(driver.state["episodes"]) == 2
+    assert len(driver.state["revisions"]) == 1
+    revision = next(iter(driver.state["revisions"].values()))
+    assert revision == {"project": "alpha", "card_type": "decision"}
+    assert len(driver.state["episode_revision_edges"]) == 2
