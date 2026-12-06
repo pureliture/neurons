@@ -71,10 +71,10 @@ class FakeTx:
                 "project": params["project"],
                 "card_type": params["card_type"],
             })
-            state["revisions"][revision_key] = {
+            state["revisions"].setdefault(revision_key, {
                 "project": params["project"],
                 "card_type": params["card_type"],
-            }
+            })
             state["episode_revision_edges"].add((params["group_id"], params["episode_id"], *revision_key[1:]))
             state["revision_card_edges"].add((revision_key, card_key))
             return FakeResult()
@@ -525,6 +525,11 @@ def test_late_old_revision_does_not_hide_latest_pg_authority_card():
 
     assert adapter.upsert_episode(latest) == "inserted"
     assert adapter.upsert_episode(old) == "inserted"
+    assert len(driver.state["episodes"]) == 2
+    assert len(driver.state["revisions"]) == 2
+    assert len(driver.state["episode_revision_edges"]) == 2
+
+    assert adapter.upsert_episode(old) == "duplicate"
     assert len(driver.state["episodes"]) == 2
     assert len(driver.state["revisions"]) == 2
     assert len(driver.state["episode_revision_edges"]) == 2
