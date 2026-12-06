@@ -40,6 +40,9 @@ class FakeResult:
     def single(self) -> dict[str, Any] | None:
         return self._rows[0] if self._rows else None
 
+    def consume(self) -> None:
+        return None
+
     def __iter__(self):
         return iter(self._rows)
 
@@ -550,3 +553,26 @@ def test_late_lifecycle_snapshot_cannot_overwrite_immutable_revision_identity():
     revision = next(iter(driver.state["revisions"].values()))
     assert revision == {"project": "alpha", "card_type": "decision"}
     assert len(driver.state["episode_revision_edges"]) == 2
+
+
+def test_schema_and_write_results_are_consumed_before_durable_outcome(monkeypatch):
+    consumed = 0
+
+    def counting_consume(self):
+        nonlocal consumed
+        consumed += 1
+
+    monkeypatch.setattr(FakeResult, "consume", counting_consume)
+    adapter, driver = _adapter()
+    episode = _episode(
+        relations=({
+            "source": "PostgreSQL",
+            "target": "Neo4j",
+            "type": "projects_to",
+            "fact": "PostgreSQL authority cards project to Neo4j.",
+        },)
+    )
+
+    assert adapter.upsert_episode(episode) == "inserted"
+    assert consumed == len(_SCHEMA_STATEMENTS) + 5
+    assert driver.state["relations"]

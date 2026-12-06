@@ -101,9 +101,9 @@ MERGE (r:{_REVISION_LABEL} {{
     authority_memory_id: $authority_memory_id,
     content_hash: $authority_content_hash
 }})
-SET r.project = $project,
-    r.card_type = $card_type,
-    r.writer_schema_version = $writer_schema_version
+ON CREATE SET r.project = $project,
+              r.card_type = $card_type,
+              r.writer_schema_version = $writer_schema_version
 WITH c, r
 MATCH (e:{_EPISODE_LABEL} {{group_id: $group_id, episode_id: $episode_id}})
 MERGE (e)-[describes:LBRAIN_DESCRIBES_REVISION]->(r)
@@ -460,18 +460,18 @@ class DeterministicNeo4jGraphMemoryAdapter:
         created = prior is None
         if prior is not None and str(prior.get("content_json") or "") != validated.content_json:
             raise DeterministicNeo4jGraphConflictError("deterministic_neo4j_identity_conflict")
-        tx.run(_MERGE_EPISODE, params)
-        tx.run(_MERGE_AUTHORITY, params)
+        tx.run(_MERGE_EPISODE, params).consume()
+        tx.run(_MERGE_AUTHORITY, params).consume()
         for source_ref_id in validated.source_ref_ids:
             tx.run(
                 _MERGE_SOURCE_REF,
                 {**params, "source_ref_id": source_ref_id},
-            )
+            ).consume()
         for source_event_id in validated.source_event_ids:
             tx.run(
                 _MERGE_SOURCE_EVENT,
                 {**params, "source_event_id": source_event_id},
-            )
+            ).consume()
         for relation in validated.relations:
             tx.run(
                 _MERGE_STRUCTURED_RELATION,
@@ -485,7 +485,7 @@ class DeterministicNeo4jGraphMemoryAdapter:
                     "fact": relation.fact,
                     "relation_key": relation.relation_key,
                 },
-            )
+            ).consume()
         return created
 
     def _read_rows(self, cypher: str, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -512,7 +512,7 @@ class DeterministicNeo4jGraphMemoryAdapter:
             if not callable(run):
                 raise DeterministicNeo4jGraphError("deterministic_neo4j_schema_unavailable")
             for statement in _SCHEMA_STATEMENTS:
-                run(statement)
+                run(statement).consume()
         self._schema_ready = True
 
 
