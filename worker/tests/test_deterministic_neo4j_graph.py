@@ -14,6 +14,8 @@ from agent_knowledge.llm_brain_core.deterministic_neo4j_graph import (
     _MERGE_SOURCE_EVENT,
     _MERGE_SOURCE_REF,
     _MERGE_STRUCTURED_RELATION,
+    _LEGACY_EPISODES_BY_IDS,
+    _LEGACY_SEARCH_EPISODES,
     _SCHEMA_STATEMENTS,
     _SEARCH_EPISODES,
     AuthorityEpisodeRejected,
@@ -23,6 +25,7 @@ from agent_knowledge.llm_brain_core.deterministic_neo4j_graph import (
     DeterministicNeo4jGraphMemoryAdapter,
 )
 from agent_knowledge.llm_brain_core.graph_first_resolver import GraphFirstResolver
+from agent_knowledge.llm_brain_core.graph_scope import graph_group_id
 from agent_knowledge.llm_brain_core.models import OntologyEpisode
 from agent_knowledge.llm_brain_core.ontology import episode_from_memory_card
 
@@ -104,7 +107,7 @@ class FakeTx:
         if query == _SEARCH_EPISODES:
             rows = []
             for stored in state["episodes"].values():
-                if stored["group_id"] != params["group_id"]:
+                if stored["group_id"] not in params["group_ids"]:
                     continue
                 if params["entity_types"] and stored["entity_type"] not in params["entity_types"]:
                     continue
@@ -121,7 +124,24 @@ class FakeTx:
             return FakeResult([
                 {"content_json": stored["content_json"]}
                 for stored in state["episodes"].values()
-                if stored["group_id"] == params["group_id"] and stored["episode_id"] in wanted
+                if stored["group_id"] in params["group_ids"] and stored["episode_id"] in wanted
+            ])
+        if query == _LEGACY_SEARCH_EPISODES:
+            rows = [
+                stored for key, stored in state["legacy_episodic"].items()
+                if key[0] in params["group_ids"]
+            ]
+            rows.sort(key=lambda item: (item["valid_at"], item["episode_id"]), reverse=True)
+            return FakeResult([
+                {"content_json": item["content_json"]}
+                for item in rows[: params["candidate_limit"]]
+            ])
+        if query == _LEGACY_EPISODES_BY_IDS:
+            wanted = set(params["episode_ids"])
+            return FakeResult([
+                {"content_json": stored["content_json"]}
+                for key, stored in state["legacy_episodic"].items()
+                if key[0] in params["group_ids"] and key[1] in wanted
             ])
         if query.strip() == "RETURN 1 AS ok":
             return FakeResult([{"ok": 1}])
@@ -166,6 +186,7 @@ class FakeDriver:
     def _empty_state() -> dict[str, Any]:
         return {
             "schema_statements": [],
+            "legacy_episodic": {},
             "episodes": {},
             "cards": {},
             "revisions": {},
@@ -467,3 +488,37 @@ def test_project_group_isolation_for_write_and_read():
     assert [item.episode_id for item in beta_result.episodes] == [beta.episode_id]
     assert adapter.get_episodes_by_ids([beta.episode_id], brain_id="/project/alpha") == ()
     assert len({key[0] for key in driver.state["episodes"]}) == 2
+
+
+def test_legacy_episodic_read_is_pg_authority_verified_without_graphiti_restore():
+    adapter, driver = _adapter()
+    legacy = _episode()
+    group_id = graph_group_id("/project/alpha")
+    driver.state["legacy_episodic"][(group_id, legacy.episode_id)] = {
+        "content_json": json.dumps(legacy.to_dict(), ensure_ascii=True, sort_keys=True, separators=(",", ":")),
+        "valid_at": legacy.valid_from,
+        "episode_id": legacy.episode_id,
+    }
+
+    result = adapter.search_context(brain_id="/project/alpha", query="deterministic writer", limit=5)
+    assert result.status == "available"
+    assert "legacy_episodic_read" in result.details
+    assert [item.episode_id for item in result.episodes] == [legacy.episode_id]
+    assert adapter.get_episodes_by_ids([legacy.episode_id], brain_id="/project/alpha") == (legacy,)
+
+    card = _card()
+    card["source"] = "graph_card"
+    card["authority_source"] = "postgres"
+
+    class Store:
+        def graph_projection_health(self, project, *, as_of=None, steward_only=False):
+            return {"unprojected": False, "projection_lag_ms": 0}
+
+        def list_authorized_cards(self, **kwargs):
+            return [card] if card["memory_id"] in set(kwargs.get("memory_ids") or []) else []
+
+    payload = GraphFirstResolver(Store(), adapter).resolve(project="alpha", query="deterministic writer")
+    assert payload["metadata"]["graph_status"] == "available"
+    assert payload["metadata"]["retrieval_path"] == "graph_neo4j"
+    assert payload["metadata"]["authority_join_status"] == "verified"
+    assert payload["items"][0]["id"] == "mc_deterministic_1"

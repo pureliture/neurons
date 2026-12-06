@@ -19,7 +19,7 @@ from neo4j.exceptions import ConstraintError, Neo4jError, TransientError
 
 from ._util import ensure_public_safe, hash_payload, require_sha256, short_hash, stable_json
 from .graph import UpsertEpisodeResult
-from .graph_scope import graph_group_id, graph_group_id_for_episode
+from .graph_scope import graph_group_id, graph_group_id_for_episode, graph_group_ids
 from .models import GraphMemoryResult, OntologyEpisode
 
 DETERMINISTIC_GRAPH_SCHEMA_VERSION = "deterministic_neo4j_graph.v1"
@@ -166,8 +166,9 @@ SET r.relation_type = $relation_type,
 """
 
 _SEARCH_EPISODES = f"""
-MATCH (e:{_EPISODE_LABEL} {{group_id: $group_id}})
-WHERE ($entity_types_empty OR e.entity_type IN $entity_types)
+MATCH (e:{_EPISODE_LABEL})
+WHERE e.group_id IN $group_ids
+  AND ($entity_types_empty OR e.entity_type IN $entity_types)
   AND ($terms_empty OR any(term IN $terms WHERE e.search_text CONTAINS term))
 RETURN e.content_json AS content_json
 ORDER BY e.observed_at DESC, e.episode_id DESC
@@ -175,9 +176,25 @@ LIMIT $candidate_limit
 """
 
 _EPISODES_BY_IDS = f"""
-MATCH (e:{_EPISODE_LABEL} {{group_id: $group_id}})
-WHERE e.episode_id IN $episode_ids
+MATCH (e:{_EPISODE_LABEL})
+WHERE e.group_id IN $group_ids AND e.episode_id IN $episode_ids
 RETURN e.content_json AS content_json
+"""
+
+_LEGACY_SEARCH_EPISODES = """
+MATCH (e:Episodic)
+WHERE e.group_id IN $group_ids
+  AND size(coalesce(e.content, '')) <= $max_content_chars
+RETURN e.content AS content_json
+ORDER BY e.valid_at DESC, e.uuid DESC
+LIMIT $candidate_limit
+"""
+
+_LEGACY_EPISODES_BY_IDS = """
+MATCH (e:Episodic)
+WHERE e.group_id IN $group_ids AND e.uuid IN $episode_ids
+  AND size(coalesce(e.content, '')) <= $max_content_chars
+RETURN e.content AS content_json
 """
 
 _TERM_RE = re.compile(r"[^a-zA-Z0-9_가-힣]+")
@@ -329,25 +346,46 @@ class DeterministicNeo4jGraphMemoryAdapter:
     ) -> GraphMemoryResult:
         try:
             bounded = max(1, min(int(limit), 100))
-            group_id = self._read_group_id(brain_id)
+            group_ids = self._read_group_ids(brain_id)
             types = [str(item) for item in (entity_types or []) if str(item or "")]
             terms = _terms(query)
             candidate_limit = max(200, bounded * 10)
-            rows = self._read_rows(
-                _SEARCH_EPISODES,
-                {
-                    "group_id": group_id,
-                    "entity_types": types,
-                    "entity_types_empty": not types,
-                    "terms": terms,
-                    "terms_empty": not terms,
-                    "candidate_limit": candidate_limit,
-                },
-            )
-            episodes = [_episode_from_json(row.get("content_json")) for row in rows]
-            if any(episode is None for episode in episodes):
-                raise DeterministicNeo4jGraphError("deterministic_neo4j_stored_episode_invalid")
-            valid = [episode for episode in episodes if episode is not None]
+            read_params = {
+                "group_ids": list(group_ids),
+                "entity_types": types,
+                "entity_types_empty": not types,
+                "terms": terms,
+                "terms_empty": not terms,
+                "candidate_limit": candidate_limit,
+                "max_content_chars": 65536,
+            }
+            rows = self._read_rows(_SEARCH_EPISODES, read_params)
+            legacy_rows = self._read_rows(_LEGACY_SEARCH_EPISODES, read_params)
+            new_episodes: list[OntologyEpisode] = []
+            for row in rows:
+                episode = _episode_from_json(row.get("content_json"))
+                if episode is None:
+                    raise DeterministicNeo4jGraphError("deterministic_neo4j_stored_episode_invalid")
+                new_episodes.append(episode)
+            legacy_episodes = [
+                episode
+                for row in legacy_rows
+                if (episode := _episode_from_json(row.get("content_json"))) is not None
+            ]
+            by_id: dict[str, OntologyEpisode] = {}
+            for episode in legacy_episodes:
+                by_id.setdefault(episode.episode_id, episode)
+            for episode in new_episodes:
+                by_id[episode.episode_id] = episode
+            valid = list(by_id.values())
+            if types:
+                valid = [episode for episode in valid if episode.entity_type in types]
+            if terms:
+                valid = [
+                    episode
+                    for episode in valid
+                    if any(term in episode.search_text() for term in terms)
+                ]
             if session_id_hash:
                 valid = [
                     episode
@@ -360,10 +398,13 @@ class DeterministicNeo4jGraphMemoryAdapter:
             if not include_historical:
                 valid = _dedupe_authority_revisions(valid)
             valid.sort(key=lambda item: _read_sort_key(item, terms), reverse=True)
+            details = (DETERMINISTIC_READ_DETAIL,)
+            if legacy_episodes:
+                details += ("legacy_episodic_read",)
             return GraphMemoryResult(
                 status="available",
                 episodes=tuple(valid[:bounded]),
-                details=(DETERMINISTIC_READ_DETAIL,),
+                details=details,
             )
         except Exception:
             return GraphMemoryResult(
@@ -383,20 +424,27 @@ class DeterministicNeo4jGraphMemoryAdapter:
         if not wanted:
             return ()
         try:
-            group_id = self._read_group_id(brain_id)
-            rows = self._read_rows(
-                _EPISODES_BY_IDS,
-                {"group_id": group_id, "episode_ids": wanted},
-            )
+            group_ids = self._read_group_ids(brain_id)
+            params = {"group_ids": list(group_ids), "episode_ids": wanted, "max_content_chars": 65536}
+            rows = self._read_rows(_EPISODES_BY_IDS, params)
+            legacy_rows = self._read_rows(_LEGACY_EPISODES_BY_IDS, params)
             by_id: dict[str, OntologyEpisode] = {}
-            requested = set(entity_types or ())
+            for row in legacy_rows:
+                episode = _episode_from_json(row.get("content_json"))
+                if episode is not None:
+                    by_id.setdefault(episode.episode_id, episode)
             for row in rows:
                 episode = _episode_from_json(row.get("content_json"))
                 if episode is None:
                     raise DeterministicNeo4jGraphError("deterministic_neo4j_stored_episode_invalid")
-                if requested and episode.entity_type not in requested:
-                    continue
                 by_id[episode.episode_id] = episode
+            requested = set(entity_types or ())
+            if requested:
+                by_id = {
+                    episode_id: episode
+                    for episode_id, episode in by_id.items()
+                    if episode.entity_type in requested
+                }
             return tuple(by_id[item] for item in wanted if item in by_id)
         except DeterministicNeo4jGraphError:
             raise
@@ -449,12 +497,12 @@ class DeterministicNeo4jGraphMemoryAdapter:
         with self._session() as session:
             return list(session.execute_read(lambda tx: list(tx.run(cypher, params))))
 
-    def _read_group_id(self, brain_id: str) -> str:
+    def _read_group_ids(self, brain_id: str) -> tuple[str, ...]:
         scope = str(brain_id or self._default_group_id or "")
-        group_id = graph_group_id(scope)
-        if not group_id:
+        group_ids = graph_group_ids(scope)
+        if not group_ids:
             raise DeterministicNeo4jGraphError("deterministic_neo4j_scope_missing")
-        return group_id
+        return group_ids
 
     def _session(self) -> Any:
         if self._database:
