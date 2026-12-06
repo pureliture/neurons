@@ -58,8 +58,8 @@ class FakeTx:
             row = state["episodes"].get((params["group_id"], params["episode_id"]))
             return FakeResult([{"content_json": row["content_json"]}] if row else [])
         if query == _MERGE_EPISODE:
-            state["episodes"][(params["group_id"], params["episode_id"])] = copy.deepcopy(params)
-            return FakeResult()
+            stored = state["episodes"].setdefault((params["group_id"], params["episode_id"]), copy.deepcopy(params))
+            return FakeResult([{"content_json": stored["content_json"]}])
         if query == _MERGE_AUTHORITY:
             card_key = (params["group_id"], params["authority_memory_id"])
             revision_key = (
@@ -560,5 +560,5 @@ def test_schema_and_write_results_are_consumed_before_durable_outcome(monkeypatc
     episode = _episode(relations=(relation,))
 
     assert adapter.upsert_episode(episode) == "inserted"
-    assert len(consumed) == len(_SCHEMA_STATEMENTS) + 5
+    assert len(consumed) == len(_SCHEMA_STATEMENTS) + 4
     assert driver.state["relations"]

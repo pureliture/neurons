@@ -1,8 +1,7 @@
 """Deterministic Neo4j authority-card graph adapter.
 
-This lane stores canonical authority-card episodes and already-structured
-provenance only. It performs no LLM extraction and does not claim Graphiti-level
-entity/recall quality.
+Stores canonical authority-card episodes and structured provenance without LLM
+extraction or a Graphiti-level recall claim.
 """
 
 from __future__ import annotations
@@ -67,28 +66,29 @@ RETURN e.content_json AS content_json
 
 _MERGE_EPISODE = f"""
 MERGE (e:{_EPISODE_LABEL} {{group_id: $group_id, episode_id: $episode_id}})
-SET e.content_json = $content_json,
-    e.content_hash = $content_hash,
-    e.idempotency_key = $idempotency_key,
-    e.event_id = $event_id,
-    e.entity_type = $entity_type,
-    e.natural_id = $natural_id,
-    e.lifecycle_state = $lifecycle_state,
-    e.currentness = $currentness,
-    e.valid_from = $valid_from,
-    e.valid_to = $valid_to,
-    e.observed_at = $observed_at,
-    e.reference_time = $reference_time,
-    e.ontology_version = $ontology_version,
-    e.extractor_version = $extractor_version,
-    e.project = $project,
-    e.brain_id = $brain_id,
-    e.card_type = $card_type,
-    e.authority_memory_id = $authority_memory_id,
-    e.authority_content_hash = $authority_content_hash,
-    e.session_id_hash = $session_id_hash,
-    e.search_text = $search_text,
-    e.writer_schema_version = $writer_schema_version
+ON CREATE SET e.content_json = $content_json,
+              e.content_hash = $content_hash,
+              e.idempotency_key = $idempotency_key,
+              e.event_id = $event_id,
+              e.entity_type = $entity_type,
+              e.natural_id = $natural_id,
+              e.lifecycle_state = $lifecycle_state,
+              e.currentness = $currentness,
+              e.valid_from = $valid_from,
+              e.valid_to = $valid_to,
+              e.observed_at = $observed_at,
+              e.reference_time = $reference_time,
+              e.ontology_version = $ontology_version,
+              e.extractor_version = $extractor_version,
+              e.project = $project,
+              e.brain_id = $brain_id,
+              e.card_type = $card_type,
+              e.authority_memory_id = $authority_memory_id,
+              e.authority_content_hash = $authority_content_hash,
+              e.session_id_hash = $session_id_hash,
+              e.search_text = $search_text,
+              e.writer_schema_version = $writer_schema_version
+RETURN e.content_json AS content_json
 """
 
 _MERGE_AUTHORITY = f"""
@@ -458,9 +458,9 @@ class DeterministicNeo4jGraphMemoryAdapter:
             {"group_id": validated.group_id, "episode_id": episode.episode_id},
         ).single()
         created = prior is None
-        if prior is not None and str(prior.get("content_json") or "") != validated.content_json:
+        merged = tx.run(_MERGE_EPISODE, params).single()
+        if merged is None or str(merged.get("content_json") or "") != validated.content_json:
             raise DeterministicNeo4jGraphConflictError("deterministic_neo4j_identity_conflict")
-        tx.run(_MERGE_EPISODE, params).consume()
         tx.run(_MERGE_AUTHORITY, params).consume()
         for source_ref_id in validated.source_ref_ids:
             tx.run(
