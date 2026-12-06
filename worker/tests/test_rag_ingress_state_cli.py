@@ -348,3 +348,137 @@ def test_state_cli_couchdb_factory_rejects_blank_required_config(
     assert backend is None
     assert missing_name in error
     assert "test-password" not in error
+
+
+def _drain_live_binding(tmp_path, payload):
+    from agent_knowledge.rag_ingress.delivery_drain import drain_pending_deliveries
+
+    state_db = RAGIngressStateDB(_state_db_path(tmp_path))
+    job_id = job_id_for_payload(payload)
+    dry = drain_pending_deliveries(
+        state_db=state_db,
+        dry_run=True,
+        job_ids=(job_id,),
+    )
+    return job_id, dry["candidate_set_digest"]
+
+
+def _write_drain_approval(path, *, argv, digest, job_count=1):
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": "agent_knowledge_live_approval.v1",
+                "operation": "rag_ingress_drain_deliveries",
+                "target": {"candidate_set_digest": digest, "job_count": job_count},
+                "command": {"argv": ["rag-ingress-state", *argv]},
+                "timeout_seconds": 300,
+                "redaction_required": True,
+                "rollback_or_abort_criteria": ["digest mismatch", "row version mismatch"],
+                "operator_approval": {"approved": True, "approved_by": "test-operator"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _drain_live_argv(tmp_path, approval_path, *, digest, job_id):
+    return [
+        "drain-deliveries",
+        "--state-db",
+        str(_state_db_path(tmp_path)),
+        "--job-id",
+        job_id,
+        "--candidate-set-digest",
+        digest,
+        "--approval",
+        str(approval_path),
+        "--redact-paths",
+    ]
+
+
+def test_state_cli_drain_live_requires_approval_file_before_backend(tmp_path, capsys):
+    payload = _payload(key="cli-live-no-approval", body="cli live no approval")
+    _seed_state_db(tmp_path, payload)
+    job_id, digest = _drain_live_binding(tmp_path, payload)
+    approval_path = tmp_path / "approval.json"
+    argv = _drain_live_argv(tmp_path, approval_path, digest=digest, job_id=job_id)
+
+    rc = main(argv)
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "approval file not found" in captured.err
+
+
+def test_state_cli_drain_live_rejects_approval_digest_mismatch(tmp_path, capsys):
+    payload = _payload(key="cli-live-digest-mismatch", body="cli live digest mismatch")
+    _seed_state_db(tmp_path, payload)
+    job_id, digest = _drain_live_binding(tmp_path, payload)
+    approval_path = tmp_path / "approval.json"
+    argv = _drain_live_argv(tmp_path, approval_path, digest=digest, job_id=job_id)
+    _write_drain_approval(
+        approval_path,
+        argv=argv,
+        digest="sha256:" + "0" * 64,
+    )
+
+    rc = main(argv)
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "approval candidate_set_digest mismatch" in captured.err
+
+
+def test_state_cli_drain_live_rejects_approval_argv_mismatch(tmp_path, capsys):
+    payload = _payload(key="cli-live-argv-mismatch", body="cli live argv mismatch")
+    _seed_state_db(tmp_path, payload)
+    job_id, digest = _drain_live_binding(tmp_path, payload)
+    approval_path = tmp_path / "approval.json"
+    argv = _drain_live_argv(tmp_path, approval_path, digest=digest, job_id=job_id)
+    approved_argv = list(argv)
+    approved_argv.append("--max-runtime-seconds")
+    approved_argv.append("30")
+    _write_drain_approval(approval_path, argv=approved_argv, digest=digest)
+
+    rc = main(argv)
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "approval argv mismatch" in captured.err
+
+
+def test_state_cli_drain_live_passes_candidate_binding_to_drain(tmp_path, capsys, monkeypatch):
+    import agent_knowledge.rag_ingress.state_cli as state_cli
+
+    payload = _payload(key="cli-live-bound", body="cli live bound")
+    _seed_state_db(tmp_path, payload)
+    job_id, digest = _drain_live_binding(tmp_path, payload)
+    approval_path = tmp_path / "approval.json"
+    argv = _drain_live_argv(tmp_path, approval_path, digest=digest, job_id=job_id)
+    _write_drain_approval(approval_path, argv=argv, digest=digest)
+    captured_kwargs = {}
+
+    monkeypatch.setattr(state_cli, "_build_live_backend", lambda *args, **kwargs: object())
+
+    def fake_drain(**kwargs):
+        captured_kwargs.update(kwargs)
+        return {
+            "execution_status": "executed",
+            "selected_count": 1,
+            "mutation_performed": True,
+            "network_used": True,
+        }
+
+    monkeypatch.setattr(state_cli, "drain_pending_deliveries", fake_drain)
+    rc = main(argv)
+
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert report["execution_status"] == "executed"
+    assert captured_kwargs["job_ids"] == (job_id,)
+    assert captured_kwargs["expected_candidate_set_digest"] == digest
+    assert captured_kwargs["dry_run"] is False

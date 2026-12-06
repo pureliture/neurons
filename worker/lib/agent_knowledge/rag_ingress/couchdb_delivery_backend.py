@@ -127,7 +127,13 @@ from ..couchdb_source.source_store import (
     payload_hash,
     payload_hash as source_payload_hash,
 )
-from ..session_memory.transcript_model import REDACTION_VERSION, TranscriptChunk, TranscriptSession
+from ..session_memory.transcript_model import (
+    REDACTION_VERSION,
+    TranscriptChunk,
+    TranscriptSession,
+    canonicalize_project,
+    canonicalize_provider,
+)
 from .delivery_payload_gate import (
     PAYLOAD_HASH_MISMATCH,
     PAYLOAD_MISSING,
@@ -143,6 +149,11 @@ from .delivery_executor import (
 from .server_runtime import (
     apply_server_redaction,
     public_ingress_leak_violations,
+)
+from .source_correction import (
+    TranscriptProjectCorrectionPlan,
+    correct_transcript_project_payload,
+    transcript_project_labels,
 )
 from ..couchdb_source.historical_import import ImportStatus, import_pi_source_stream_live
 from ..redaction import redact_text_v2
@@ -513,6 +524,78 @@ class CouchDBDeliveryBackend:
         existing = self._store.get(expected["_id"])
         if existing is not None and payload_hash(existing) != payload_hash(expected):
             raise SourceStoreConflict("procedural correction natural key conflict")
+
+    def plan_transcript_project_correction(
+        self,
+        job: DeliveryJobView,
+        original: dict,
+    ) -> TranscriptProjectCorrectionPlan:
+        """GET-only plan for aligning one drifted chunk to its session project.
+
+        Every store access here is a read. The planner accepts only the narrow
+        shape that could have produced ``transcript_session_project_changed``:
+        same session hash/provider, a non-empty stable session project, and no
+        conflicting document already occupying the deterministic chunk key.
+        """
+        if job.document_kind != SourceDocType.CONVERSATION_CHUNK:
+            raise ValueError("transcript project correction requires a conversation_chunk job")
+        effective_project, _metadata_project, _source_project = transcript_project_labels(original)
+        package = original["payload"]
+        source = original["source"]
+        document = package["document"]
+        metadata = document["metadata"]
+        session_id_hash = str(metadata.get("session_id_hash") or "")
+        chunk_id = str(metadata.get("chunk_id") or "")
+        if not session_id_hash or not chunk_id:
+            raise ValueError("transcript project correction requires session and chunk ids")
+        raw_provider = str(
+            metadata.get("provider") or source.get("provider") or source.get("namespace") or "ingress"
+        )
+        provider = canonicalize_provider(raw_provider)
+        if provider != raw_provider:
+            raise ValueError("transcript project correction does not rewrite provider normalization")
+        original_project = canonicalize_project(effective_project)
+
+        existing_session = self._store.get(session_doc_id(session_id_hash))
+        if existing_session is None:
+            raise ValueError("transcript project correction requires an existing session")
+        if existing_session.get("doc_type") != SourceDocType.TRANSCRIPT_SESSION:
+            raise ValueError("transcript project correction session contract is invalid")
+        if str(existing_session.get("session_id_hash") or "") != session_id_hash:
+            raise ValueError("transcript project correction session identity mismatch")
+        if str(existing_session.get("provider") or "") != provider:
+            raise ValueError("transcript project correction is not a provider correction")
+        canonical_project = str(existing_session.get("project") or "")
+        if not canonical_project or canonicalize_project(canonical_project) != canonical_project:
+            raise ValueError("transcript project correction requires a stable canonical project")
+        if original_project == canonical_project:
+            raise ValueError("transcript project correction is not required")
+
+        corrected = correct_transcript_project_payload(original, canonical_project)
+        corrected_project = canonicalize_project(transcript_project_labels(corrected)[0])
+        if corrected_project != canonical_project:
+            raise ValueError("transcript project correction did not converge")
+        expected_chunk = _chunk_document_for_payload_identity(corrected)
+        if expected_chunk is None:
+            raise ValueError("corrected transcript payload preparation failed")
+        existing_chunk = self._store.get(str(expected_chunk["_id"]))
+        if existing_chunk is not None and not _chunk_documents_match(existing_chunk, expected_chunk):
+            raise SourceStoreConflict("transcript project correction natural key conflict")
+
+        active_revision = _active_source_revision_before_ingress(
+            store=self._store,
+            session_id_hash=session_id_hash,
+        )
+        if active_revision is not None:
+            _assert_active_revision_matches_ingress(
+                active_revision=active_revision,
+                provider=provider,
+                project=canonical_project,
+            )
+        return TranscriptProjectCorrectionPlan(
+            canonical_project=canonical_project,
+            corrected_payload=corrected,
+        )
 
     def submit(self, job: DeliveryJobView) -> DeliveryBackendEvidence:
         # One request-scoped memo per delivery attempt: the same session source

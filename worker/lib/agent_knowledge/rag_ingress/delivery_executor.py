@@ -129,13 +129,59 @@ class DeliveryExecutor:
         )
         return self.execute_once_with_receipt(job_id, now=now)
 
-    def execute_once(self, job_id: str, *, now: datetime | None = None, max_attempts: int = 3) -> str:
+    def correct_and_execute_transcript_project_once(
+        self, job_id: str, *, expected_updated_at: str,
+        expected_payload_identity: str, now: datetime | None = None,
+    ) -> DeliveryExecutionReceipt:
+        """Correct one quarantined project-label mismatch and execute that job.
+
+        The backend planner is GET-only and must prove the existing session is
+        the canonical authority before the state transition. The one-shot audit
+        then overlay-corrects the retained payload; no queue message is created.
+        """
+        from .state_db import StateDBError
+
+        row = self._state_db.get_delivery_job(job_id)
+        if row is None:
+            raise KeyError(job_id)
+        if self._state_db.get_domain_record("source-correction:" + job_id) is not None:
+            raise StateDBError("source_correction_already_recorded_get_only")
+        original = self._state_db.get_delivery_payload(str(row["idempotency_key"]))
+        if original is None:
+            raise StateDBError("source_correction_payload_missing")
+        planner = getattr(self._backend, "plan_transcript_project_correction", None)
+        if planner is None:
+            raise StateDBError("source_correction_backend_not_supported")
+        plan = planner(DeliveryJobView.from_row(row), original)
+        self._state_db.correct_transcript_project_mismatch(
+            job_id,
+            expected_updated_at=expected_updated_at,
+            expected_payload_identity=expected_payload_identity,
+            canonical_project=plan.canonical_project,
+            lease_owner=self._lease_owner,
+            now=now,
+        )
+        return self.execute_once_with_receipt(job_id, now=now)
+
+    def execute_once(
+        self,
+        job_id: str,
+        *,
+        now: datetime | None = None,
+        max_attempts: int = 3,
+        expected_updated_at: str = "",
+    ) -> str:
         return self.execute_once_with_receipt(
-            job_id, now=now, max_attempts=max_attempts
+            job_id, now=now, max_attempts=max_attempts, expected_updated_at=expected_updated_at
         ).status
 
     def execute_once_with_receipt(
-        self, job_id: str, *, now: datetime | None = None, max_attempts: int = 3
+        self,
+        job_id: str,
+        *,
+        now: datetime | None = None,
+        max_attempts: int = 3,
+        expected_updated_at: str = "",
     ) -> DeliveryExecutionReceipt:
         row = self._state_db.get_delivery_job(job_id)
         if row is None:
@@ -149,12 +195,15 @@ class DeliveryExecutor:
         if correction is not None and row.get("lease_owner") != self._lease_owner:
             return DeliveryExecutionReceipt("stale_owner_rejected")
         if status in {"pending", "replayable", "failed_retryable", "claimed", "executing"}:
+            if expected_updated_at and str(row.get("updated_at") or "") != expected_updated_at:
+                return DeliveryExecutionReceipt("stale_owner_rejected")
             if not self._state_db.claim_delivery_job(
                 job_id,
                 lease_owner=self._lease_owner,
                 lease_seconds=self._lease_seconds,
                 now=now,
                 max_attempts=max_attempts,
+                expected_updated_at=expected_updated_at,
             ):
                 current = self._state_db.get_delivery_job(job_id)
                 if current is not None and current.get("status") == "quarantined":

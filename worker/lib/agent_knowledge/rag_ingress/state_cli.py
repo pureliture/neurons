@@ -11,6 +11,12 @@ backend.  ``couchdb`` is the only accepted value:
 
 The switch is read only when ``--dry-run`` is NOT set (live drain path).
 Dry-run always short-circuits before constructing a backend.
+
+Live ``drain-deliveries`` is candidate-bound: repeat ``--job-id`` for the exact
+approved cohort, pass the dry-run ``--candidate-set-digest``, and provide a v1
+approval whose operation is ``rag_ingress_drain_deliveries``. The approval must
+match the exact argv, target digest, job count, redaction requirement, timeout,
+and rollback/abort criteria. Other due jobs are outside the execution set.
 """
 
 from __future__ import annotations
@@ -22,6 +28,10 @@ import sqlite3
 import sys
 
 from ..ledger import Ledger
+from ..session_memory.native_memory_sync_approval import (
+    ApprovalError,
+    validate_memory_enqueue_approval,
+)
 from .backfill_apply import apply_backfill_to_state_db, read_queue_payloads
 from .delivery_drain import drain_pending_deliveries
 from .ingress_journal import IngressJournal
@@ -75,6 +85,17 @@ def _build_parser() -> argparse.ArgumentParser:
     drain = subparsers.add_parser("drain-deliveries")
     drain.add_argument("--state-db", required=True)
     drain.add_argument("--limit", type=int, default=10)
+    drain.add_argument(
+        "--job-id",
+        action="append",
+        default=[],
+        help="exact delivery job id to include; repeatable and required for live drain",
+    )
+    drain.add_argument(
+        "--candidate-set-digest",
+        default="",
+        help="candidate_set_digest reported by the matching dry run; required for live drain",
+    )
     drain.add_argument("--lease-owner", default="m8_drain")
     drain.add_argument("--max-attempts", type=int, default=3)
     drain.add_argument("--redact-paths", action="store_true")
@@ -266,10 +287,41 @@ def _build_live_backend(args: argparse.Namespace, state_db: RAGIngressStateDB, *
     return None
 
 
-def _run_drain_deliveries(args: argparse.Namespace) -> int:
+def _validate_drain_approval(args: argparse.Namespace, raw_argv: list[str]) -> None:
+    """Bind live drain approval to exact argv and the selected candidate digest."""
+    job_ids = tuple(dict.fromkeys(str(job_id or "") for job_id in (args.job_id or []) if str(job_id or "")))
+    if not job_ids:
+        raise ApprovalError("drain-deliveries live execution requires explicit --job-id selection")
+    if not str(args.candidate_set_digest or ""):
+        raise ApprovalError("drain-deliveries live execution requires --candidate-set-digest")
+    approval = validate_memory_enqueue_approval(
+        args.approval,
+        operation="rag_ingress_drain_deliveries",
+        command_argv=["rag-ingress-state", *raw_argv],
+    )
+    target = approval.get("target") or {}
+    if not isinstance(target, dict):
+        raise ApprovalError("approval target must be an object")
+    if str(target.get("candidate_set_digest") or "") != str(args.candidate_set_digest or ""):
+        raise ApprovalError("approval candidate_set_digest mismatch")
+    job_count = target.get("job_count")
+    if isinstance(job_count, bool) or not isinstance(job_count, int):
+        raise ApprovalError("approval job_count is required")
+    if job_count != len(job_ids):
+        raise ApprovalError("approval job_count mismatch")
+    if float(approval.get("timeout_seconds") or 0) < float(args.max_runtime_seconds):
+        raise ApprovalError("approval timeout is below command timeout")
+
+
+def _run_drain_deliveries(args: argparse.Namespace, *, raw_argv: list[str]) -> int:
     if not _require_redaction("drain-deliveries", bool(args.redact_paths)):
         return 2
     if not args.dry_run:
+        try:
+            _validate_drain_approval(args, raw_argv)
+        except ApprovalError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         # Live path: select backend via INGRESS_DELIVERY_BACKEND env var.
         backend_name = os.environ.get(_BACKEND_ENV_VAR, _BACKEND_COUCHDB).strip().lower()
         if backend_name != _BACKEND_COUCHDB:
@@ -291,6 +343,8 @@ def _run_drain_deliveries(args: argparse.Namespace) -> int:
                 dry_run=False,
                 max_attempts=args.max_attempts,
                 max_runtime_seconds=args.max_runtime_seconds,
+                job_ids=tuple(args.job_id or []),
+                expected_candidate_set_digest=args.candidate_set_digest,
             )
         except (ValueError, OSError) as exc:
             print(str(exc), file=sys.stderr)
@@ -310,6 +364,8 @@ def _run_drain_deliveries(args: argparse.Namespace) -> int:
             dry_run=True,
             max_attempts=args.max_attempts,
             max_runtime_seconds=args.max_runtime_seconds,
+            job_ids=tuple(args.job_id or []),
+            expected_candidate_set_digest=args.candidate_set_digest,
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
@@ -388,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "backfill-apply":
         return _run_backfill_apply(args)
     if args.command == "drain-deliveries":
-        return _run_drain_deliveries(args)
+        return _run_drain_deliveries(args, raw_argv=raw_argv)
     if args.command == "reconcile-deliveries":
         return _run_reconcile_deliveries(args)
     if args.command == "retry-quarantine":
