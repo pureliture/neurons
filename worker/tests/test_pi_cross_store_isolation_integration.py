@@ -430,6 +430,8 @@ def test_dispute_deactivates_only_pg_verified_version_support(pg_project, isolat
         restarted_action = "sha256:" + "4" * 64
         assert store.begin_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1,
                                                     action_id=restarted_action) == restarted_action
+        assert _dispute_row(dsn, project) == (dispute, "inflight", restarted_action)
+        assert store.count_inflight_pi_graph_actions(project, 1) == 1
         store.finish_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1,
                                               action_id=restarted_action)
         assert store.count_inflight_pi_graph_actions(project, 1) == 0
@@ -575,6 +577,11 @@ def test_correction_retry_after_graph_commit_before_finish_is_idempotent(pg_proj
                          support_ids=candidate.supports, correction_id="pi-correction:external")
         correction_id, state, durable_action = _dispute_row(dsn, project)
         assert state == "inflight"
+        with driver.session() as session:
+            before_retry = session.run("""MATCH (s:PiSupport {project:$p,support_id:$sid})
+                                          RETURN s.active AS active, s.disputed AS disputed, s.deactivated_by AS by""",
+                                       p=project, sid=candidate.supports[0]).single(strict=True)
+            assert dict(before_retry) == {"active": False, "disputed": True, "by": correction_id}
         monkeypatch.setattr(graph, "deactivate_supports", original_deactivate)
 
         correct_fact(pg=store, store=graph, project=project, fact_id=candidate.fact_id,
@@ -1312,10 +1319,12 @@ def test_hold_cursor_correction_crash_before_finish_resumes_without_reextraction
             (project,)).fetchone()
         assert row is not None
         window_id = row[0]
-        support = conn.execute(
-            "SELECT support_id, fact_id FROM pi_version_fact_supports WHERE project=%s AND window_id=%s LIMIT 1",
-            (project, window_id)).fetchone()
-    assert support is not None
+        support_rows = conn.execute(
+            """SELECT support_id, fact_id FROM pi_version_fact_supports
+                WHERE project=%s AND window_id=%s AND entity_key=''""",
+            (project, window_id)).fetchall()
+    assert len(support_rows) == 1 and support_rows[0][1].startswith("pi_fact:")
+    support = support_rows[0]
     dispute = store.dispute_fenced_supports(project, support[1], (support[0],), "pi_fact_correction",
                                             version_key=version, generation=1)
     dispute_action = "sha256:" + "c" * 64
@@ -1371,3 +1380,361 @@ def test_hold_cursor_correction_crash_before_finish_resumes_without_reextraction
     blockers = store.pi_version_drain_blockers(project, 1)
     assert not any(blockers.values()), blockers
     store.abort_pi_version_drain(project, registry_epoch=epoch)
+
+
+def _promote_pg_only(store, project, version, lease, window_id, operation_id, digit):
+    action = "sha256:" + digit * 64
+    store.begin_fenced_pi_graph_action(lease, window_id, operation_id, phase="promote", action_id=action)
+    store.finish_fenced_pi_graph_action(project, version, 1, window_id, operation_id,
+                                        phase="promote", action_id=action)
+
+
+def test_owner_window_coverage_check_is_isolated_from_live_support_coverage(pg_project):
+    """A covered live support cannot hide an owning window outside supersession coverage."""
+    dsn, project, version = pg_project
+    store, lease, window, original, cursor = _commit_case(dsn, project, version)
+    session = lease["session_id_hash"]
+    fact_id = original["facts"][0]["fact_id"]
+
+    def save_commit_promote(window_id, digit):
+        operation = stable_operation_id(window_id, original["extractor_version"], original["prompt_version"], "window")
+        result = {**original, "window_id": window_id, "operation_id": operation}
+        scoped_window = {"project": project, "session_id_hash": session, "window_id": window_id}
+        store.save_fenced_pi_extraction(lease, scoped_window, result, cursor)
+        store.commit_fenced_pi_window(lease, window_id, operation, cursor)
+        _promote_pg_only(store, project, version, lease, window_id, operation, digit)
+        return operation
+
+    original_operation = original["operation_id"]
+    store.commit_fenced_pi_window(lease, window["window_id"], original_operation, cursor)
+    lease["committed_cursor"] = cursor
+    lease["prefix_digest"] = cursor.prefix_digest
+    _promote_pg_only(store, project, version, lease, window["window_id"], original_operation, "a")
+    covered_window = "sha256:" + "6" * 64
+    owner_window = "sha256:" + "7" * 64
+    covered_operation = save_commit_promote(covered_window, "b")
+    owner_operation = save_commit_promote(owner_window, "c")
+
+    with psycopg.connect(dsn) as conn:
+        original_support = conn.execute(
+            """SELECT support_id FROM pi_version_fact_supports
+                WHERE project=%s AND window_id=%s AND operation_id=%s AND entity_key=''""",
+            (project, window["window_id"], original_operation)).fetchone()[0]
+        covered_support = conn.execute(
+            """SELECT support_id FROM pi_version_fact_supports
+                WHERE project=%s AND window_id=%s AND operation_id=%s AND entity_key=''""",
+            (project, covered_window, covered_operation)).fetchone()[0]
+    dispute = store.dispute_fenced_supports(project, fact_id, (original_support,), "pi_fact_correction",
+                                            version_key=version, generation=1)
+    dispute_action = "sha256:" + "d" * 64
+    store.begin_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+    store.finish_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+
+    correction_operation = stable_operation_id(window["window_id"], original["extractor_version"],
+                                               original["prompt_version"], "correction", dispute)
+    corrected = {**original, "operation_id": correction_operation, "operation_kind": "correction",
+                 "correction_id": dispute}
+    store.save_fenced_pi_extraction(lease, window, corrected, cursor)
+    store.commit_fenced_pi_window(lease, window["window_id"], correction_operation, cursor,
+                                  (window["window_id"], covered_window))
+    stage_action = "sha256:" + "e" * 64
+    store.begin_fenced_pi_graph_action(lease, window["window_id"], correction_operation,
+                                       phase="stage", action_id=stage_action)
+    verify = {
+        "project": project, "version_key": version, "generation": 1, "session_id_hash": session,
+        "window_id": window["window_id"], "operation_id": correction_operation, "fact_id": fact_id,
+        "correction_id": dispute, "support_ids": (covered_support,),
+    }
+    assert store.verify_fenced_fact_supersession(old_operation_id=covered_operation, **verify) is True
+    assert store.verify_fenced_fact_supersession(old_operation_id=owner_operation, **verify) is False
+
+
+def test_resume_corrections_recovers_pending_and_inflight_disputes_during_drain(pg_project, isolated_graph):
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store, lease, window, original, cursor = _commit_two_fact_case(dsn, project, version)
+    graph = PiNeo4jStore(driver=driver)
+    try:
+        _project_committed(store, graph, project, version, lease, window, original, cursor)
+        candidates = {row.fact_id: row for row in graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)}
+        pending_dispute = store.dispute_fenced_supports(
+            project, "fact-a", candidates["fact-a"].supports, "pi_fact_correction", version_key=version, generation=1)
+        inflight_dispute = store.dispute_fenced_supports(
+            project, "fact-b", candidates["fact-b"].supports, "pi_fact_correction", version_key=version, generation=1)
+        inflight_action = "sha256:" + "3" * 64
+        store.begin_fenced_pi_dispute_action(project, inflight_dispute, version_key=version, generation=1,
+                                             action_id=inflight_action)
+        epoch = store.begin_pi_version_drain(project, 1)
+        assert store.pi_version_drain_blockers(project, 1)["disputes"] == 2
+
+        assert resume_corrections(pg=store, store=graph, project=project,
+                                  session_id_hash=lease["session_id_hash"], lease=lease) == 2
+
+        with psycopg.connect(dsn) as conn:
+            rows = dict(conn.execute("SELECT correction_id, state || ':' || COALESCE(action_id, '') FROM pi_version_disputes WHERE project=%s", (project,)).fetchall())
+        assert rows[pending_dispute].startswith("completed:sha256:")
+        assert rows[inflight_dispute] == "completed:" + inflight_action
+        assert store.pi_version_drain_blockers(project, 1)["disputes"] == 0
+        with driver.session() as session:
+            states = session.run("MATCH (s:PiSupport {project:$p}) RETURN s.active AS active, s.disputed AS disputed", p=project).data()
+        assert states and all(row["active"] is False and row["disputed"] is True for row in states)
+        store.abort_pi_version_drain(project, registry_epoch=epoch)
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_recovered_unpromoted_correction_is_reverified_without_reextraction(pg_project, isolated_graph):
+    from agent_knowledge.llm_brain_core.pi_compact import pilot_runner
+    from agent_knowledge.llm_brain_core.pi_compact.correction_cli import run_pi_window_pipeline
+
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store = PgVectorStore(dsn=dsn)
+    graph = PiNeo4jStore(driver=driver)
+    client = pilot_runner._FixtureClient()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="rev-1")
+    base = dict(pg=store, store=graph, client=client, snapshot=snapshot, project=project,
+                owner="owner", extractor_version="synthetic-extractor", prompt_version="synthetic-prompt")
+    try:
+        assert run_pi_window_pipeline(**base)["status"] == "ok"
+        with psycopg.connect(dsn) as conn:
+            window_id = conn.execute("SELECT window_id FROM pi_version_window_operations WHERE project=%s LIMIT 1", (project,)).fetchone()[0]
+            support = conn.execute(
+                """SELECT support_id, fact_id FROM pi_version_fact_supports
+                    WHERE project=%s AND window_id=%s AND entity_key=''""",
+                (project, window_id)).fetchone()
+        dispute = store.dispute_fenced_supports(project, support[1], (support[0],), "pi_fact_correction",
+                                                version_key=version, generation=1)
+        dispute_action = "sha256:" + "c" * 64
+        store.begin_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+        graph.deactivate_supports(project, (support[0],), dispute, version_key=version, generation=1, pg=store)
+        store.finish_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+        correction = dict(base, operation_kind="correction", correction_id=dispute, cursor_policy="hold",
+                          superseded_window_ids=(window_id,), window_id_filter=window_id, verify_supports=True)
+        real_stage = graph.stage_operation
+        def fail_stage(*args, **kwargs):
+            raise PiStoreError("injected crash before graph stage")
+        graph.stage_operation = fail_stage
+        crashed = run_pi_window_pipeline(**correction)
+        graph.stage_operation = real_stage
+        assert crashed["status"] == "failed"
+        calls_after_crash = len(client.calls)
+
+        verify_calls = []
+        real_verify = store.verify_fenced_pi_supports
+        def counting_verify(*args, **kwargs):
+            verify_calls.append(True)
+            return real_verify(*args, **kwargs)
+        store.verify_fenced_pi_supports = counting_verify
+        _expire_pg_leases(dsn, project)
+        retried = run_pi_window_pipeline(**correction)
+
+        assert retried["status"] == "ok", retried
+        assert retried["counts"]["model_calls"] == 0 and len(client.calls) == calls_after_crash
+        assert verify_calls and retried["verified_supports"] >= 1
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+class _TwoEvidenceClient:
+    """Fixture client whose single fact has two distinct verified evidence spans."""
+
+    def __init__(self):
+        self.calls = []
+
+    def prompt(self, message: str) -> str:
+        import json as _json
+        self.calls.append(message)
+        _head, separator, payload_text = message.partition("\n")
+        if not separator:
+            raise RuntimeError("fixture prompt has no payload")
+        payload = _json.loads(payload_text)
+        target = list(payload.get("target_records") or ())
+        ordinal = int(target[0]["source_ordinal"])
+        window_id = str(payload.get("window_id") or "")
+        digest = __import__("hashlib").sha256(window_id.encode("utf-8")).hexdigest()[:12]
+        evidence = [
+            {"source_ordinal": ordinal, "exact_quote": "synthetic"},
+            {"source_ordinal": ordinal, "exact_quote": f"PI_EVIDENCE_{ordinal}"},
+        ]
+        return _json.dumps({
+            "entities": [],
+            "facts": [{
+                "fact_id": "pi_fact:" + digest,
+                "slot_key": "pi_slot",
+                "subject_key": "pi_subject:" + digest,
+                "predicate": "records",
+                "object_value": "pi_value",
+                "object_entity_key": None,
+                "fact_text": "synthetic pi fact",
+                "slot_cardinality": "one",
+                "state_change": "assert",
+                "prior_value_hint": None,
+                "evidence": evidence,
+            }],
+        }, separators=(",", ":"))
+
+
+def test_rejected_correction_replay_is_revoked_without_blocking_or_deleting(pg_project, isolated_graph):
+    """A deterministic ownership rejection is excluded for that replay pass.
+
+    The durable correction receipt and all evidence remain, the sibling support
+    is not retired, the witness is revoked, and a later normal replay is not
+    blocked by the rejected correction replacement.
+    """
+    from agent_knowledge.llm_brain_core.pi_compact import pilot_runner
+    from agent_knowledge.llm_brain_core.pi_compact.correction_cli import run_pi_window_pipeline
+
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store = PgVectorStore(dsn=dsn)
+    graph = PiNeo4jStore(driver=driver)
+    client = _TwoEvidenceClient()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="rev-1")
+    base = dict(pg=store, store=graph, client=client, snapshot=snapshot, project=project,
+                owner="owner", extractor_version="synthetic-extractor", prompt_version="synthetic-prompt")
+    try:
+        initial = run_pi_window_pipeline(**base)
+        assert initial["status"] == "ok", initial
+        with psycopg.connect(dsn) as conn:
+            window_id = conn.execute(
+                "SELECT window_id FROM pi_version_window_operations WHERE project=%s AND state='committed' LIMIT 1",
+                (project,),
+            ).fetchone()[0]
+            supports = conn.execute(
+                """SELECT support_id, fact_id FROM pi_version_fact_supports
+                    WHERE project=%s AND window_id=%s AND entity_key='' ORDER BY support_id""",
+                (project, window_id),
+            ).fetchall()
+        assert len(supports) == 2
+        disputed_support, sibling_support = supports[0][0], supports[1][0]
+        fact_id = supports[0][1]
+        dispute = store.dispute_fenced_supports(
+            project, fact_id, (disputed_support,), "pi_fact_correction",
+            version_key=version, generation=1,
+        )
+        dispute_action = "sha256:" + "c" * 64
+        store.begin_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+        graph.deactivate_supports(project, (disputed_support,), dispute, version_key=version, generation=1, pg=store)
+        store.finish_fenced_pi_dispute_action(project, dispute, version_key=version, generation=1, action_id=dispute_action)
+
+        correction = dict(base, operation_kind="correction", correction_id=dispute, cursor_policy="hold",
+                          superseded_window_ids=(window_id,), window_id_filter=window_id, verify_supports=True)
+        correction_operation = stable_operation_id(
+            window_id, "synthetic-extractor", "synthetic-prompt", "correction", dispute,
+        )
+        # Force the first attempt past the conservative pre-probe so the
+        # cross-store race path exercises immediate witness revocation.  Later
+        # retries use the real probe and therefore never open an action.
+        real_probe = graph.correction_replacement_is_blocked
+        graph.correction_replacement_is_blocked = lambda **kwargs: False
+        try:
+            rejected = run_pi_window_pipeline(**correction)
+        finally:
+            graph.correction_replacement_is_blocked = real_probe
+        assert rejected["status"] == "failed", rejected
+        calls_after_rejection = len(client.calls)
+
+        with psycopg.connect(dsn) as conn:
+            receipt = conn.execute(
+                """SELECT state, promoted_at FROM pi_version_window_operations
+                    WHERE project=%s AND window_id=%s AND operation_id=%s""",
+                (project, window_id, correction_operation),
+            ).fetchone()
+            assert receipt is not None and receipt[0] == "committed" and receipt[1] is None
+            output_count = conn.execute(
+                """SELECT count(*) FROM pi_version_extraction_outputs
+                    WHERE project=%s AND window_id=%s AND operation_id=%s""",
+                (project, window_id, correction_operation),
+            ).fetchone()[0]
+            support_count = conn.execute(
+                "SELECT count(*) FROM pi_version_fact_supports WHERE project=%s AND fact_id=%s",
+                (project, fact_id),
+            ).fetchone()[0]
+            inflight = conn.execute(
+                "SELECT count(*) FROM pi_version_graph_actions WHERE project=%s AND state='inflight'",
+                (project,),
+            ).fetchone()[0]
+        assert output_count == 1
+        assert support_count == 4
+        assert inflight == 0
+        with driver.session() as session:
+            revoked = session.run(
+                """MATCH (l:PiOperationFence {project:$p})
+                   WHERE l.operation_id STARTS WITH 'pi-action:' AND l.outcome='revoked'
+                   RETURN count(l) AS n""",
+                p=project,
+            ).single(strict=True)["n"]
+            original_states = session.run(
+                """MATCH (s:PiSupport {project:$p, version_key:$v})
+                   WHERE s.support_id IN [$disputed,$sibling]
+                   RETURN s.support_id AS support_id, s.active AS active, s.disputed AS disputed""",
+                p=project, v=version, disputed=disputed_support, sibling=sibling_support,
+            )
+            states = {row["support_id"]: (row["active"], row["disputed"]) for row in original_states}
+        assert revoked >= 1
+        assert states[disputed_support] == (False, True)
+        assert states[sibling_support] == (True, False)
+
+        retried = run_pi_window_pipeline(**correction)
+        assert retried["status"] == "failed", retried
+        assert len(client.calls) == calls_after_rejection
+        normal = run_pi_window_pipeline(**base)
+        assert normal["status"] == "ok", normal
+        with psycopg.connect(dsn) as conn:
+            inflight = conn.execute(
+                "SELECT count(*) FROM pi_version_graph_actions WHERE project=%s AND state='inflight'",
+                (project,),
+            ).fetchone()[0]
+            receipt = conn.execute(
+                """SELECT state, promoted_at FROM pi_version_window_operations
+                    WHERE project=%s AND window_id=%s AND operation_id=%s""",
+                (project, window_id, correction_operation),
+            ).fetchone()
+        assert inflight == 0
+        assert receipt[0] == "committed" and receipt[1] is None
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+def test_graph_fact_correction_retry_after_completion_reuses_terminal_receipt(pg_project, isolated_graph):
+    from agent_knowledge.llm_brain_core.pi_compact import pilot_runner
+    from agent_knowledge.llm_brain_core.pi_compact.correction_cli import run_graph_fact_correction, run_pi_window_pipeline
+
+    dsn, project, version = pg_project
+    driver, _ = isolated_graph
+    store = PgVectorStore(dsn=dsn)
+    graph = PiNeo4jStore(driver=driver)
+    client = pilot_runner._FixtureClient()
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="rev-1")
+    base = dict(pg=store, store=graph, client=client, snapshot=snapshot, project=project,
+                owner="owner", extractor_version="synthetic-extractor", prompt_version="synthetic-prompt")
+    try:
+        assert run_pi_window_pipeline(**base)["status"] == "ok"
+        with psycopg.connect(dsn) as conn:
+            window_id = conn.execute("SELECT window_id FROM pi_version_window_operations WHERE project=%s LIMIT 1", (project,)).fetchone()[0]
+            support = conn.execute(
+                """SELECT support_id, fact_id FROM pi_version_fact_supports
+                    WHERE project=%s AND window_id=%s AND entity_key=''""",
+                (project, window_id)).fetchone()
+        correction = dict(project=project, fact_id=support[1], support_ids=(support[0],),
+                          source_snapshot=snapshot, window_id=window_id, pg=store, store=graph, client=client,
+                          owner="owner", extractor_version="synthetic-extractor", prompt_version="synthetic-prompt")
+        first = run_graph_fact_correction(**correction)
+        assert first["status"] == "ok", first
+        calls_after_first = len(client.calls)
+        dispute_before = _dispute_row(dsn, project)
+
+        retried = run_graph_fact_correction(**correction)
+
+        assert retried["status"] == "ok", retried
+        assert len(client.calls) == calls_after_first
+        assert retried["pipeline"]["counts"]["model_calls"] == 0
+        assert retried["pipeline"]["verified_supports"] >= 1
+        assert _dispute_row(dsn, project) == dispute_before
+    finally:
+        with driver.session() as session:
+            session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()

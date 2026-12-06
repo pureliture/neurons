@@ -38,7 +38,7 @@ from .models import (
     stable_pi_version_key,
     stable_window_id,
 )
-from .neo4j_store import PiNeo4jStore, support_id_for
+from .neo4j_store import PiFactOwnershipConflictError, PiNeo4jStore, support_id_for
 
 PI_PIPELINE_SCHEMA_VERSION = "neuron_pi_pipeline.v1"
 PI_CORRECTION_SCHEMA_VERSION = "neuron_pi_graph_fact_correction.v1"
@@ -537,15 +537,16 @@ def canonical_window(
 
 
 def _support_triples(
-    project: str, window: ExtractionWindow, result: Any
+    project: str, window: Any, result: Any
 ) -> list[tuple[str, str, str]]:
     """Build sha256 support ids for canonical extracted facts only."""
     triples: list[tuple[str, str, str]] = []
+    window_id = str(_field(window, "window_id", ""))
     for fact in _field(result, "facts", ()):
         supports = tuple(
             support_id_for(
                 project,
-                window.window_id,
+                window_id,
                 str(_field(result, "operation_id", "")),
                 str(_field(fact, "fact_id", "")),
                 item,
@@ -556,7 +557,7 @@ def _support_triples(
         GraphFactCandidate(
             fact_id=str(_field(fact, "fact_id", "")),
             operation_id=str(_field(result, "operation_id", "")),
-            window_id=window.window_id,
+            window_id=window_id,
             subject_key=str(_field(fact, "subject_key", "")),
             predicate=str(_field(fact, "predicate", "")),
             object_value=_field(fact, "object_value"),
@@ -567,7 +568,7 @@ def _support_triples(
             supports=supports,
         )
         triples.extend(
-            (window.window_id, str(_field(result, "operation_id", "")), support)
+            (window_id, str(_field(result, "operation_id", "")), support)
             for support in supports
         )
     return triples
@@ -598,6 +599,7 @@ def run_pi_window_pipeline(
         "windows_extracted": 0,
         "windows_reused": 0,
         "windows_resumed": 0,
+        "windows_blocked": 0,
         "windows_promoted": 0,
         "model_calls": 0,
         "cursor_advances": 0,
@@ -611,6 +613,7 @@ def run_pi_window_pipeline(
         "gaps": [],
         "raw_paths_printed": False,
     }
+    verified_support_count = 0
     try:
         attestation, records = load_source_snapshot(snapshot)
         provider = str(attestation.provider)
@@ -643,24 +646,51 @@ def run_pi_window_pipeline(
         lease = dict(pg_lease)
         report["lease_epoch"] = lease["lease_epoch"]
 
+        def verify_output_supports(window: Any, result: Any) -> None:
+            nonlocal verified_support_count
+            triples = _support_triples(project, window, result)
+            if not triples:
+                raise PiPipelineError("pi correction produced no evidence")
+            accepted = set(pg.verify_fenced_pi_supports(
+                project, triples, version_key=version_key, generation=generation,
+                session_id_hash=session_id_hash,
+            ) or ())
+            if any(support not in accepted for _, _, support in triples):
+                raise PiPipelineError("pi support re-verification failed")
+            verified_support_count += len(triples)
+            report["verified_supports"] = verified_support_count
+
         def graph_action(phase: str, window_id: str, operation_id: str, action: Any,
-                         superseded: Sequence[str] = ()) -> None:
+                         superseded: Sequence[str] = (), *, rejectable: bool = False) -> bool:
             action_id = "sha256:" + __import__("hashlib").sha256(uuid4().bytes).hexdigest()
             ticket = pg.begin_fenced_pi_graph_action(
                 lease, window_id, operation_id, phase=phase, action_id=action_id,
                 superseded_window_ids=superseded,
             )
-            action(ticket)
+            try:
+                action(ticket)
+            except PiFactOwnershipConflictError:
+                if not rejectable:
+                    raise
+                # The ownership guard runs before the Neo4j transaction commits,
+                # so the witness can be sealed revoked immediately.  PG cleanup
+                # removes only the action witness row; the durable receipt,
+                # extraction output, evidence rows, and sibling supports remain.
+                store.revoke_action_witness(ticket)
+                pg.finish_revoked_pi_graph_action(ticket)
+                return False
             pg.finish_fenced_pi_graph_action(
                 project, version_key, generation, window_id, operation_id,
                 phase=phase, action_id=action_id,
             )
+            return True
 
         # Committed-but-unpromoted receipts are replayed for every cursor
         # policy: a hold-cursor correction can crash between graph commit and
         # PG finish exactly like an advance window can, and the durable
         # receipt must be promoted without re-extraction either way.
         prior_entries: tuple[Any, ...] = tuple(pg.load_fenced_unpromoted_pi_operations(lease) or ())
+        rejected_replacements: set[tuple[str, str]] = set()
         for entry in prior_entries:
             window_id = str(_field(entry, "window_id", ""))
             operation_id = str(_field(entry, "operation_id", ""))
@@ -670,20 +700,42 @@ def run_pi_window_pipeline(
                 version_key=version_key, generation=generation,
                 expected_payload_hash=store.receipt_payload_hash(receipt_lease, _field(entry, "window"), _field(entry, "result")),
             )
-            if graph_status is None:
-                graph_action("stage", window_id, operation_id, lambda ticket: store.stage_operation(
-                    receipt_lease, _field(entry, "window"), _field(entry, "result"), pg=pg, ticket=ticket,
-                ))
             superseded = tuple(_field(entry, "superseded_window_ids", ()) or ())
+            if graph_status is None:
+                result = _field(entry, "result")
+                if store.correction_replacement_is_blocked(
+                    project=project, lease=receipt_lease,
+                    window=_field(entry, "window"), result=result,
+                    superseded_window_ids=superseded,
+                ):
+                    # A certainly rejected correction replacement is excluded
+                    # before opening any inflight action.  It is not discarded:
+                    # every later replay re-probes current graph state.
+                    rejected_replacements.add((window_id, operation_id))
+                    counts["windows_blocked"] += 1
+                    continue
+                staged = graph_action(
+                    "stage", window_id, operation_id,
+                    lambda ticket: store.stage_operation(
+                        receipt_lease, _field(entry, "window"), result, pg=pg, ticket=ticket,
+                    ),
+                    rejectable=str(_field(result, "operation_kind", "")) == "correction",
+                )
+                if not staged:
+                    rejected_replacements.add((window_id, operation_id))
+                    continue
             graph_action("promote", window_id, operation_id, lambda ticket: store.promote_operation(
                 project, window_id, operation_id, int(_field(entry, "lease_epoch")),
                 superseded,
                 version_key=version_key, generation=generation, pg=pg, ticket=ticket,
             ), superseded)
+            if verify_supports and window_id == window_id_filter:
+                verify_output_supports(_field(entry, "window"), _field(entry, "result"))
             counts["windows_resumed"] += 1
 
         committed = {
             str(_field(entry, "window_id", "")): entry for entry in prior_entries
+            if (str(_field(entry, "window_id", "")), str(_field(entry, "operation_id", ""))) not in rejected_replacements
         }
         slice_result = slicer.slice_source_stream(
             records=records,
@@ -723,6 +775,8 @@ def run_pi_window_pipeline(
                 operation_kind,
                 correction_id,
             )
+            if (window.window_id, operation_id) in rejected_replacements:
+                raise PiPipelineError("pi correction replacement rejected")
             entry = committed.get(window.window_id)
             if entry is not None and str(_field(entry, "operation_id", "")) == operation_id:
                 counts["windows_reused"] += 1
@@ -749,16 +803,7 @@ def run_pi_window_pipeline(
                     raise PiPipelineError("pi committed receipt and graph state are inconsistent")
                 counts["windows_resumed"] += 1
                 if verify_supports:
-                    triples = _support_triples(project, window, receipt_result)
-                    if not triples:
-                        raise PiPipelineError("pi correction produced no evidence")
-                    accepted = set(pg.verify_fenced_pi_supports(
-                        project, triples, version_key=version_key, generation=generation,
-                        session_id_hash=session_id_hash,
-                    ) or ())
-                    if any(support not in accepted for _, _, support in triples):
-                        raise PiPipelineError("pi support re-verification failed")
-                    report["verified_supports"] = len(triples)
+                    verify_output_supports(window, receipt_result)
                 continue
             new_cursor = (
                 window.end_cursor if cursor_policy == "advance" else cursor_from_mapping(lease["committed_cursor"])
@@ -797,8 +842,13 @@ def run_pi_window_pipeline(
             )
             lease["committed_cursor"] = new_cursor
             lease["prefix_digest"] = new_cursor.prefix_digest
-            graph_action("stage", window.window_id, operation_id,
-                         lambda ticket: store.stage_operation(lease, window, result, pg=pg, ticket=ticket))
+            staged = graph_action(
+                "stage", window.window_id, operation_id,
+                lambda ticket: store.stage_operation(lease, window, result, pg=pg, ticket=ticket),
+                rejectable=operation_kind == "correction",
+            )
+            if not staged:
+                raise PiPipelineError("pi correction replacement rejected")
             if cursor_policy == "advance":
                 counts["cursor_advances"] += 1
             graph_action("promote", window.window_id, operation_id, lambda ticket: store.promote_operation(
@@ -809,16 +859,7 @@ def run_pi_window_pipeline(
             counts["windows_promoted"] += 1
             counts["windows_extracted"] += 1
             if verify_supports:
-                triples = _support_triples(project, window, result)
-                if not triples:
-                    raise PiPipelineError("pi correction produced no evidence")
-                accepted = set(pg.verify_fenced_pi_supports(
-                    project, triples, version_key=version_key, generation=generation,
-                    session_id_hash=session_id_hash,
-                ) or ())
-                if any(support not in accepted for _, _, support in triples):
-                    raise PiPipelineError("pi support re-verification failed")
-                report["verified_supports"] = len(triples)
+                verify_output_supports(window, result)
         report["status"] = "ok"
     except Exception as exc:
         report["status"] = "failed"
@@ -942,10 +983,20 @@ def run_graph_fact_correction(
         generation = _field(registry, "generation")
         if _field(registry, "write_version_key") != version_key:
             raise PiPipelineError("pi write version unavailable")
-        dispute_id = str(pg.dispute_fenced_supports(
-            project, str(fact_id), ids, str(reason_code or ""),
-            version_key=version_key, generation=generation,
-        ) or "").strip()
+        ensure_dispute = getattr(pg, "ensure_fenced_pi_dispute", None)
+        if callable(ensure_dispute):
+            dispute_info = ensure_dispute(
+                project, str(fact_id), ids, str(reason_code or ""),
+                version_key=version_key, generation=generation,
+            )
+            dispute_id = str(_field(dispute_info, "correction_id", "")).strip()
+            dispute_state = str(_field(dispute_info, "state", ""))
+        else:
+            dispute_id = str(pg.dispute_fenced_supports(
+                project, str(fact_id), ids, str(reason_code or ""),
+                version_key=version_key, generation=generation,
+            ) or "").strip()
+            dispute_state = "pending"
         if not dispute_id:
             raise PiPipelineError("pi dispute was not recorded")
         # The dispute rows are durable at this point: the bad evidence is already
@@ -953,18 +1004,19 @@ def run_graph_fact_correction(
         # flags accurate even though the overall status stays failed.
         report["dispute_recorded"] = True
         report["mutation_performed"] = True
-        requested_action_id = "sha256:" + __import__("hashlib").sha256(uuid4().bytes).hexdigest()
-        action_id = str(pg.begin_fenced_pi_dispute_action(
-            project, dispute_id, version_key=version_key, generation=generation, action_id=requested_action_id,
-        ) or "").strip()
-        if not action_id:
-            raise PiPipelineError("pi dispute action was not admitted")
-        store.deactivate_supports(
-            project, ids, dispute_id, version_key=version_key, generation=generation, pg=pg,
-        )
-        pg.finish_fenced_pi_dispute_action(
-            project, dispute_id, version_key=version_key, generation=generation, action_id=action_id,
-        )
+        if dispute_state != "completed":
+            requested_action_id = "sha256:" + __import__("hashlib").sha256(uuid4().bytes).hexdigest()
+            action_id = str(pg.begin_fenced_pi_dispute_action(
+                project, dispute_id, version_key=version_key, generation=generation, action_id=requested_action_id,
+            ) or "").strip()
+            if not action_id:
+                raise PiPipelineError("pi dispute action was not admitted")
+            store.deactivate_supports(
+                project, ids, dispute_id, version_key=version_key, generation=generation, pg=pg,
+            )
+            pg.finish_fenced_pi_dispute_action(
+                project, dispute_id, version_key=version_key, generation=generation, action_id=action_id,
+            )
         if source_snapshot is None:
             report["status"] = "excluded_source_missing"
             return report

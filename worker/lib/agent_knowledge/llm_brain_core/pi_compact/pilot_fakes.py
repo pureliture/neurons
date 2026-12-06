@@ -442,6 +442,18 @@ class _FakeDriver:
         if "MATCH (f)<-[:SUPPORTS]-(s:PiSupport)" in cypher and "RETURN s.support_id AS support_id" in cypher:
             return [{"support_id": sid} for sid, support in self.supports.items()
                     if support.get("project") == project and support.get("fact_id") == params.get("fact_id")]
+        if "UNWIND $window_ids AS wid" in cypher and "RETURN s.support_id AS support_id" in cypher:
+            window_ids = {str(value) for value in params.get("window_ids", ())}
+            operation_id = str(params.get("operation_id") or "")
+            active_only = "WHERE s.active=true AND s.disputed=false" in cypher
+            return [
+                {"support_id": sid}
+                for sid, support in self.supports.items()
+                if support.get("project") == project
+                and str(support.get("window_id") or "") in window_ids
+                and str(support.get("operation_id") or "") != operation_id
+                and (not active_only or (support.get("active") is True and support.get("disputed") is False))
+            ]
         if "RETURN s.support_id AS support_id" in cypher:
             operation_id = str(params.get("operation_id") or "")
             return [{"support_id": sid} for sid, support in self.supports.items()
@@ -561,6 +573,13 @@ class _FakeDriver:
             key = (project, str(params.get("operation_id") or ""))
             self.operations[key] = "PROMOTED"
             self.operation_nodes[key]["status"] = "PROMOTED"
+            return []
+        if "SET s.active=false, s.superseded=true" in cypher:
+            for support_id in params.get("support_ids", ()):
+                support = self.supports.get(str(support_id))
+                if support is not None:
+                    support["active"] = False
+                    support["superseded"] = True
             return []
         if "SET s.active=false, s.disputed=true" in cypher:
             for support_id in params.get("support_ids", ()):

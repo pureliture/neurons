@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -718,6 +719,43 @@ def test_backfill_skips_timeline_for_failed_pipeline(monkeypatch) -> None:
     assert report["status"] == "failed"
     assert store.staged == 0
     assert store.promoted == 0
+
+
+def test_backfill_holds_cursor_before_busy_session(monkeypatch) -> None:
+    base = _candidate()
+    first = replace(base, session_id_hash=_hash("session-first"))
+    busy = replace(base, session_id_hash=_hash("session-busy"))
+    third = replace(base, session_id_hash=_hash("session-third"))
+    selection = FeedSelection(
+        candidates=(first, busy, third),
+        exclusions=(),
+        next_cursor=FeedCursor.from_scan_position(_PROJECT, third.session_id_hash),
+        truncated=False,
+        scanned_sessions=3,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {}, "gaps": ()},
+    )
+
+    class Store(_TimelineStore):
+        def reconcile_session_action(self, *args, **kwargs) -> bool:
+            return args[4] != busy.session_id_hash
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_SupportPg(), store=Store(), client=object()
+    )
+
+    assert report["scheduler"]["cursor_advance"] == 1
+    assert report["scheduler"]["next_cursor"] == FeedCursor.from_scan_position(
+        _PROJECT, first.session_id_hash
+    ).token()
 
 
 def test_backfill_marks_partial_when_timeline_projection_fails(monkeypatch) -> None:

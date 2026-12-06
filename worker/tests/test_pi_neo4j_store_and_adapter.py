@@ -493,10 +493,11 @@ def test_query_and_adapter_can_scope_to_version_key() -> None:
     adapter = PiNeo4jGraphMemoryAdapter(
         store, _VerifyPg(set()), default_project=_PROJECT, version_key=_VERSION_KEY
     )
+    direct_call_count = len(driver.calls)
     adapter.search_context(brain_id=_PROJECT, query="decision")
     assert any(
         params.get("version_key") == _VERSION_KEY
-        for cypher, params in driver.calls
+        for cypher, params in driver.calls[direct_call_count:]
         if "RETURN f AS fact, o AS operation" in cypher
     )
 
@@ -685,6 +686,8 @@ class _ResumePg(_VerifyPg):
     def __init__(self) -> None:
         super().__init__(set())
         self.marked: list[tuple[str, str, str]] = []
+        self.begun: list[tuple[str, str]] = []
+        self.finished: list[tuple[str, str]] = []
 
     def load_fenced_unpromoted_pi_operations(self, lease):
         return (SimpleNamespace(
@@ -697,14 +700,17 @@ class _ResumePg(_VerifyPg):
 
     def begin_fenced_pi_graph_action(self, lease, window_id, operation_id, *, phase, action_id, **kwargs):
         scope = lease if isinstance(lease, dict) else vars(lease)
+        self.begun.append((phase, action_id))
         return _ticket(
             phase,
+            action_id=action_id,
             generation=int(scope.get("generation", _GENERATION)),
             lease_epoch=int(scope.get("lease_epoch", _LEASE_EPOCH)),
         )
 
     def finish_fenced_pi_graph_action(self, project, version, generation, window_id, operation_id, **kwargs):
         self.marked.append((project, window_id, operation_id))
+        self.finished.append((str(kwargs.get("phase") or ""), str(kwargs.get("action_id") or "")))
 
 
 def test_resume_replays_committed_receipt_without_model_or_restage() -> None:
@@ -720,6 +726,10 @@ def test_resume_replays_committed_receipt_without_model_or_restage() -> None:
                                    version_key=_VERSION_KEY, generation=_GENERATION, lease=lease) == 1
     assert driver.writes == 1
     assert pg.marked == [(_PROJECT, _WINDOW, _OP_ID)]
+    assert pg.begun == pg.finished
+    assert pg.begun and all(phase == "promote" for phase, _ in pg.begun)
+    witness_keys = [params.get("key") for cypher, params in driver.calls if "pi-action:" in str(params.get("key") or "")]
+    assert witness_keys and set(witness_keys) == {"pi-action:" + pg.begun[0][1]}
     assert not any("MERGE (o:PiOperation " in cypher for cypher, _ in driver.calls)
 
 
