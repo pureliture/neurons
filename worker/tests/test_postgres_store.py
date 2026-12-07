@@ -981,3 +981,58 @@ def test_live_dag_traversal_diamond_visits_both_branches(pg_store):
     dag = store.traverse_provenance_dag(nodes["A"], max_depth=5)
     assert len(dag) == 4
     assert [row["dst_id"] for row in dag].count(nodes["D"]) == 2
+
+
+def test_hybrid_search_applies_session_scope_before_candidate_limit_sql():
+    captured = {}
+
+    class Cursor:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def execute(self, query, params): captured.update(query=query, params=params)
+        def fetchall(self): return []
+
+    class Connection:
+        def cursor(self): return Cursor()
+
+    store = PgVectorStore(connection=Connection())
+    store.set_guc_relaxed_order = lambda **_kwargs: True
+    session = "sha256:" + "1" * 64
+    store.hybrid_search(project="neurons", query_vector=make_dummy_vector(2), limit=5, session_id_hash=session)
+
+    query = captured["query"]
+    assert "typed_payload->>'session_id_hash' = %s" in query
+    assert query.index("typed_payload->>'session_id_hash'") < query.index("LIMIT %s")
+    assert session in captured["params"]
+    assert query.count("%s") == len(captured["params"])
+
+    store.hybrid_search(project="neurons", query_vector=[0.1] * 256, limit=5, session_id_hash=session)
+    local_query = captured["query"]
+    assert "mc.typed_payload->>'session_id_hash' = %s" in local_query
+    assert local_query.index("mc.typed_payload->>'session_id_hash'") < local_query.index("LIMIT %s")
+    assert session in captured["params"]
+    assert local_query.count("%s") == len(captured["params"])
+
+
+def test_lexical_search_applies_session_scope_before_limit_sql():
+    captured = {}
+
+    class Cursor:
+        description = []
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def execute(self, query, params): captured.update(query=query, params=params)
+        def fetchall(self): return []
+
+    class Connection:
+        def cursor(self): return Cursor()
+
+    session = "sha256:" + "1" * 64
+    store = PgVectorStore(connection=Connection())
+    store.search_cards_lexical(project="neurons", text="postgres", limit=5, session_id_hash=session)
+
+    query = captured["query"]
+    assert "mc.typed_payload->>'session_id_hash' = %s" in query
+    assert query.index("mc.typed_payload->>'session_id_hash'") < query.index("LIMIT %s")
+    assert session in captured["params"]
+    assert query.count("%s") == len(captured["params"])

@@ -1553,3 +1553,72 @@ def test_session_scope_survives_cross_session_duplicate_chunk_dedupe():
 
     # 범위 밖 사본이 먼저 정렬돼도 범위 안 청크가 결과에서 사라지면 안 된다.
     assert [item["id"] for item in result["items"]] == ["chunk:chk_wanted"]
+
+
+def test_fallback_hybrid_scope_is_applied_before_candidate_limit():
+    wanted = "sha256:" + "1" * 64
+    other = "sha256:" + "2" * 64
+    wanted_card = _card("mem_wanted", HASH_C)
+    wanted_card["typed_payload"]["session_id_hash"] = wanted
+    wanted_card["semantic_score"] = 0.9
+
+    class FallbackStore(Store):
+        def __init__(self):
+            super().__init__(cards=[wanted_card])
+            self.scopes = []
+
+        def hybrid_search(self, **kwargs):
+            self.scopes.append(kwargs.get("session_id_hash"))
+            rows = []
+            for index in range(100):
+                row = _card(f"mem_other_{index}", "sha256:" + f"{index + 20:064x}")
+                row["typed_payload"]["session_id_hash"] = other
+                row["semantic_score"] = 0.99
+                rows.append(row)
+            rows.append(dict(wanted_card))
+            if kwargs.get("session_id_hash"):
+                rows = [row for row in rows if row["typed_payload"].get("session_id_hash") == kwargs["session_id_hash"]]
+            return rows[:100]
+
+    store = FallbackStore()
+    resolver = GraphFirstResolver(store, None, lambda _: [0.1])
+    cards, error, fallback_used, _join = resolver._fallback_cards(
+        _ResolveRequest(project="neurons", query="postgres authority", session_id_hash=wanted)
+    )
+
+    assert error is None and fallback_used is True
+    assert store.scopes == [wanted]
+    assert [card["memory_id"] for card in cards] == ["mem_wanted"]
+
+
+def test_lexical_scope_is_applied_before_candidate_limit():
+    wanted = "sha256:" + "1" * 64
+    other = "sha256:" + "2" * 64
+    wanted_card = _card("mem_wanted", HASH_C)
+    wanted_card["typed_payload"]["session_id_hash"] = wanted
+
+    class LexicalStore(Store):
+        def __init__(self):
+            super().__init__(cards=[wanted_card])
+            self.scopes = []
+
+        def search_cards_lexical(self, *, project, text, limit=5, as_of=None, steward_only=False, session_id_hash=None):
+            self.scopes.append(session_id_hash)
+            rows = []
+            for index in range(20):
+                row = _card(f"mem_other_{index}", "sha256:" + f"{index + 20:064x}")
+                row["typed_payload"]["session_id_hash"] = other
+                rows.append(row)
+            rows.append(dict(wanted_card))
+            if session_id_hash:
+                rows = [row for row in rows if row["typed_payload"].get("session_id_hash") == session_id_hash]
+            return rows[:limit]
+
+    store = LexicalStore()
+    resolver = GraphFirstResolver(store, None)
+    cards = resolver._lexical_cards(
+        _ResolveRequest(project="neurons", query="postgres", session_id_hash=wanted)
+    )
+
+    assert store.scopes == [wanted]
+    assert [card["memory_id"] for card in cards] == ["mem_wanted"]

@@ -2133,6 +2133,7 @@ class PgVectorStore(PiCheckpointStore):
         as_of: datetime | date | str | None = None,
         text_query: str | None = None,
         steward_only: bool = False,
+        session_id_hash: str | None = None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         """Run filtered pgvector search with deterministic tie-breaking."""
@@ -2163,6 +2164,7 @@ class PgVectorStore(PiCheckpointStore):
                 as_of=as_of,
                 text_query=text_query,
                 steward_only=steward_only,
+                session_id_hash=session_id_hash,
                 profile_id=LOCAL_EMBEDDING_PROFILE_ID,
             )
         _validate_vector(actual_query_vector)
@@ -2174,6 +2176,9 @@ class PgVectorStore(PiCheckpointStore):
         if actual_project:
             clauses.append("project = %s")
             params.append(actual_project)
+        if session_id_hash:
+            clauses.append("typed_payload->>'session_id_hash' = %s")
+            params.append(str(session_id_hash))
         if steward_only:
             clauses.extend(("steward_envelope IS NOT NULL",
                             "steward_envelope->>'approval_state' IN ('approved', 'auto_accepted')",
@@ -4204,6 +4209,7 @@ class PgVectorStore(PiCheckpointStore):
         as_of: datetime | date | str | None = None,
         text_query: str | None = None,
         steward_only: bool = False,
+        session_id_hash: str | None = None,
         *,
         profile_id: str = LOCAL_EMBEDDING_PROFILE_ID,
     ) -> list[dict[str, Any]]:
@@ -4228,6 +4234,9 @@ class PgVectorStore(PiCheckpointStore):
         if project:
             clauses.append("mc.project = %s")
             params.append(project)
+        if session_id_hash:
+            clauses.append("mc.typed_payload->>'session_id_hash' = %s")
+            params.append(str(session_id_hash))
         if steward_only:
             clauses.extend(
                 (
@@ -4354,6 +4363,7 @@ class PgVectorStore(PiCheckpointStore):
         limit: int = 5,
         as_of: Any = None,
         steward_only: bool = False,
+        session_id_hash: str | None = None,
     ) -> list[dict[str, Any]]:
         """Substring identifier lane over memory card title/summary.
 
@@ -4388,6 +4398,9 @@ class PgVectorStore(PiCheckpointStore):
             *clauses,
         ]
         params = [LOCAL_EMBEDDING_PROFILE_ID, *params]
+        if session_id_hash:
+            clauses.append("mc.typed_payload->>'session_id_hash' = %s")
+            params.append(str(session_id_hash))
         if steward_only:
             clauses.extend(
                 (

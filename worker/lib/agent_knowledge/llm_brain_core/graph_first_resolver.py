@@ -897,6 +897,14 @@ class GraphFirstResolver:
         vector = self._query_vector(request)
         if vector is None:
             return None, "embedding_unavailable", False, "unavailable"
+        scope_kwargs = (
+            _supported_kwargs(
+                self._store.hybrid_search,
+                {"session_id_hash": request.session_id_hash},
+            )
+            if request.session_id_hash
+            else {}
+        )
         try:
             ranked = self._store.hybrid_search(
                 project=request.project,
@@ -905,6 +913,7 @@ class GraphFirstResolver:
                 limit=_CARD_LIMIT,
                 as_of=request.as_of or None,
                 steward_only=True,
+                **scope_kwargs,
             )
         except Exception:
             return None, "authority_store_unavailable", True, "unavailable"
@@ -958,6 +967,11 @@ class GraphFirstResolver:
         search = getattr(self._store, "search_cards_lexical", None)
         if not callable(search):
             return []
+        scope_kwargs = (
+            _supported_kwargs(search, {"session_id_hash": request.session_id_hash})
+            if request.session_id_hash
+            else {}
+        )
         try:
             ranked = search(
                 project=request.project,
@@ -965,6 +979,7 @@ class GraphFirstResolver:
                 limit=_LEXICAL_CANDIDATE_LIMIT,
                 as_of=request.as_of or None,
                 steward_only=True,
+                **scope_kwargs,
             )
         except Exception:
             return []
