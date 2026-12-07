@@ -64,6 +64,7 @@ def test_server_state_primitives_are_vendored_without_client_or_ledger_wiring():
         "agent_knowledge.rag_ingress.delivery_reconcile",
         "agent_knowledge.rag_ingress.delivery_payload_gate",
         "agent_knowledge.rag_ingress.delivery_drain",
+        "agent_knowledge.rag_ingress.source_correction",
         "agent_knowledge.rag_ingress.backfill",
         "agent_knowledge.rag_ingress.backfill_apply",
         "agent_knowledge.rag_ingress.product_surface_switch_plan",

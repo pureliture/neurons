@@ -76,6 +76,20 @@ def _seed(state_db, *payloads):
     return result
 
 
+def _candidate_kwargs(state_db, *payloads, now=None):
+    job_ids = tuple(job_id_for_payload(payload) for payload in payloads)
+    dry = drain_pending_deliveries(
+        state_db=state_db,
+        dry_run=True,
+        job_ids=job_ids,
+        now=now,
+    )
+    return {
+        "job_ids": job_ids,
+        "expected_candidate_set_digest": dry["candidate_set_digest"],
+    }
+
+
 # ---- Slice A: delivery_payloads persistence ----
 
 def test_record_delivery_payload_outcomes(tmp_path):
@@ -248,10 +262,16 @@ def test_drain_dry_run_mutates_nothing_and_gates_payloads(tmp_path):
 
 def test_drain_live_succeeds_with_fake_backend(tmp_path):
     state_db = _state_db(tmp_path)
-    _seed(state_db, _payload(key="d3", body="drain 3"))
+    payload = _payload(key="d3", body="drain 3")
+    _seed(state_db, payload)
     backend = _FakeDeliveryBackend(status="succeeded")
 
-    report = drain_pending_deliveries(state_db=state_db, backend=backend, dry_run=False)
+    report = drain_pending_deliveries(
+        state_db=state_db,
+        backend=backend,
+        dry_run=False,
+        **_candidate_kwargs(state_db, payload),
+    )
 
     assert report["execution_status"] == "executed"
     assert report["selected_count"] == 1
@@ -262,9 +282,102 @@ def test_drain_live_succeeds_with_fake_backend(tmp_path):
     assert state_db.get_row("delivery_jobs", "idempotency_key", "d3")["status"] == "succeeded"
 
 
+def test_drain_live_requires_explicit_candidate_binding(tmp_path):
+    state_db = _state_db(tmp_path)
+    payload = _payload(key="unbound-drain", body="unbound drain")
+    _seed(state_db, payload)
+    backend = _FakeDeliveryBackend(status="succeeded")
+
+    report = drain_pending_deliveries(state_db=state_db, backend=backend, dry_run=False)
+
+    assert report["execution_status"] == "blocked"
+    assert report["executed_count"] == 0
+    assert "job_ids_required" in report["blockers"]
+    assert "candidate_set_digest_required" in report["blockers"]
+    assert state_db.get_row("delivery_jobs", "idempotency_key", "unbound-drain")["status"] == "pending"
+
+
+def test_drain_live_executes_only_selected_job_ids(tmp_path):
+    state_db = _state_db(tmp_path)
+    selected_payload = _payload(key="selected-drain", body="selected drain")
+    other_payload = _payload(key="other-due-drain", body="other due drain")
+    _seed(state_db, selected_payload, other_payload)
+    backend = _FakeDeliveryBackend(status="succeeded")
+
+    report = drain_pending_deliveries(
+        state_db=state_db,
+        backend=backend,
+        dry_run=False,
+        **_candidate_kwargs(state_db, selected_payload),
+    )
+
+    assert report["execution_status"] == "executed"
+    assert report["selected_count"] == 1
+    assert report["succeeded_count"] == 1
+    assert state_db.get_row("delivery_jobs", "idempotency_key", "selected-drain")["status"] == "succeeded"
+    assert state_db.get_row("delivery_jobs", "idempotency_key", "other-due-drain")["status"] == "pending"
+
+
+def test_drain_live_rejects_candidate_digest_mismatch_before_mutation(tmp_path):
+    state_db = _state_db(tmp_path)
+    payload = _payload(key="digest-race-drain", body="digest race drain")
+    _seed(state_db, payload)
+    backend = _FakeDeliveryBackend(status="succeeded")
+    binding = _candidate_kwargs(state_db, payload)
+    binding["expected_candidate_set_digest"] = "sha256:not_current"
+
+    report = drain_pending_deliveries(
+        state_db=state_db,
+        backend=backend,
+        dry_run=False,
+        **binding,
+    )
+
+    assert report["execution_status"] == "blocked"
+    assert report["executed_count"] == 0
+    assert "candidate_set_digest_mismatch" in report["blockers"]
+    assert state_db.get_row("delivery_jobs", "idempotency_key", "digest-race-drain")["status"] == "pending"
+
+
+def test_drain_live_rejects_row_version_race_before_backend_submit(tmp_path, monkeypatch):
+    state_db = _state_db(tmp_path)
+    payload = _payload(key="row-race-drain", body="row race drain")
+    _seed(state_db, payload)
+    backend = _FakeDeliveryBackend(status="succeeded")
+    binding = _candidate_kwargs(state_db, payload)
+    original_execute_once = DeliveryExecutor.execute_once_with_receipt
+
+    def racing_execute_once(self, job_id, **kwargs):
+        with state_db.connect() as connection:
+            connection.execute(
+                "UPDATE delivery_jobs SET updated_at = ? WHERE job_id = ?",
+                ("2027-01-01T00:00:00+00:00", job_id),
+            )
+        return original_execute_once(self, job_id, **kwargs)
+
+    monkeypatch.setattr(DeliveryExecutor, "execute_once_with_receipt", racing_execute_once)
+    report = drain_pending_deliveries(
+        state_db=state_db,
+        backend=backend,
+        dry_run=False,
+        **binding,
+    )
+
+    assert report["execution_status"] == "blocked"
+    assert report["executed_count"] == 1
+    assert report["succeeded_count"] == 0
+    assert report["blocked_count"] == 1
+    assert "candidate_row_version_mismatch" in report["blockers"]
+    assert report["mutation_performed"] is False
+    assert report["network_used"] is False
+    assert state_db.get_row("delivery_jobs", "idempotency_key", "row-race-drain")["status"] == "pending"
+
+
 def test_drain_live_counts_retryable_and_quarantined(tmp_path):
     state_db = _state_db(tmp_path)
-    _seed(state_db, _payload(key="d4", body="drain 4"), _payload(key="d5", body="drain 5"))
+    first_payload = _payload(key="d4", body="drain 4")
+    second_payload = _payload(key="d5", body="drain 5")
+    _seed(state_db, first_payload, second_payload)
     backend = _FakeDeliveryBackend(raise_uncertain=True)
 
     # M8.2 policy: claim only leases; only an actual uncertain/failed outcome
@@ -275,6 +388,7 @@ def test_drain_live_counts_retryable_and_quarantined(tmp_path):
         dry_run=False,
         max_attempts=2,
         now=DRAIN_NOW,
+        **_candidate_kwargs(state_db, first_payload, second_payload, now=DRAIN_NOW),
     )
     assert first["retryable_count"] == 2
     assert first["quarantined_count"] == 0
@@ -289,6 +403,12 @@ def test_drain_live_counts_retryable_and_quarantined(tmp_path):
         dry_run=False,
         max_attempts=2,
         now=DRAIN_NOW + timedelta(seconds=59),
+        **_candidate_kwargs(
+            state_db,
+            first_payload,
+            second_payload,
+            now=DRAIN_NOW + timedelta(seconds=59),
+        ),
     )
     assert not_due["selected_count"] == 0
     assert not_due["executed_count"] == 0
@@ -299,6 +419,12 @@ def test_drain_live_counts_retryable_and_quarantined(tmp_path):
         dry_run=False,
         max_attempts=2,
         now=DRAIN_NOW + timedelta(seconds=60),
+        **_candidate_kwargs(
+            state_db,
+            first_payload,
+            second_payload,
+            now=DRAIN_NOW + timedelta(seconds=60),
+        ),
     )
     assert second["quarantined_count"] == 2
     assert second["execution_status"] == "executed"

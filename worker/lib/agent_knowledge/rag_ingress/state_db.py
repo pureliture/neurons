@@ -25,6 +25,13 @@ from .idempotency import (
     classify_idempotency,
     envelope_fingerprint,
 )
+from .source_correction import (
+    TRANSCRIPT_PROJECT_CHANGED_RUN,
+    TRANSCRIPT_PROJECT_CORRECTION_DOMAIN_KIND,
+    TRANSCRIPT_PROJECT_CORRECTION_SCHEMA,
+    correct_transcript_project_payload,
+    transcript_project_labels,
+)
 
 
 SQLITE_BUSY_TIMEOUT_MS = 60000
@@ -581,6 +588,7 @@ class RAGIngressStateDB:
         now: datetime | None = None,
         lease_seconds: int = 60,
         max_attempts: int = 3,
+        expected_updated_at: str = "",
     ) -> bool:
         stamp_dt = now or _utc_now()
         stamp = _iso(stamp_dt)
@@ -591,6 +599,8 @@ class RAGIngressStateDB:
             if row is None:
                 raise KeyError(job_id)
             row_dict = _row_to_dict(row)
+            if expected_updated_at and str(row_dict.get("updated_at") or "") != expected_updated_at:
+                return False
             status = str(row_dict.get("status") or "")
             if status in {"succeeded", "quarantined"}:
                 return False
@@ -791,11 +801,20 @@ class RAGIngressStateDB:
                 (status, dataset_ref, document_ref, run, last_error_class, evidence_stamp, stamp, job_id),
             )
             audit_id = "source-correction:" + job_id
-            if connection.execute("SELECT 1 FROM domain_records WHERE domain_record_id = ?", (audit_id,)).fetchone():
+            audit_row = connection.execute(
+                "SELECT domain_kind FROM domain_records WHERE domain_record_id = ?",
+                (audit_id,),
+            ).fetchone()
+            if audit_row:
+                audit_kind = str(audit_row["domain_kind"] or "")
+                correction_family = {
+                    "procedural_source_correction": "procedural_source",
+                    TRANSCRIPT_PROJECT_CORRECTION_DOMAIN_KIND: "transcript_project",
+                }.get(audit_kind, "source")
                 connection.execute(
                     """INSERT INTO command_results (result_id, command_id, decision, domain_versions_written, error_class, created_at)
                        VALUES (?, ?, ?, ?, ?, ?)""",
-                    (_new_id("correction_attempt"), row_dict["command_id"], "procedural_source_attempt_" + status,
+                    (_new_id("correction_attempt"), row_dict["command_id"], correction_family + "_attempt_" + status,
                      _json_dumps({"job_id": job_id, "correction_audit_id": audit_id, "run": run,
                                   "document_ref": document_ref, "dataset_ref": dataset_ref}), last_error_class, stamp),
                 )
@@ -1020,17 +1039,41 @@ class RAGIngressStateDB:
         if audit is None:
             return original
         projection = json.loads(audit["projection_json"])
-        corrected = copy.deepcopy(original)
-        old_hash = original["payload"]["document"]["metadata"]["session_id_hash"]
-        if not re.fullmatch(r"[0-9a-f]{64}", old_hash):
-            raise StateDBError("source_correction_original_drift")
-        corrected["payload"]["document"]["metadata"]["session_id_hash"] = "sha256:" + old_hash
-        if (projection["old_payload"] != original or projection["corrected_payload"] != corrected
-                or projection["job_id"] != job["job_id"]
-                or job["document_kind"] != "repo_usage_pattern"
-                or job["target_profile"] != "index-procedural-memory"):
-            raise StateDBError("source_correction_original_drift")
-        return corrected
+        schema_version = str(projection.get("schema_version") or "")
+
+        if schema_version == "procedural_source_correction.v1":
+            if str(audit.get("domain_kind") or "") != "procedural_source_correction":
+                raise StateDBError("source_correction_original_drift")
+            corrected = copy.deepcopy(original)
+            old_hash = original["payload"]["document"]["metadata"]["session_id_hash"]
+            if not re.fullmatch(r"[0-9a-f]{64}", old_hash):
+                raise StateDBError("source_correction_original_drift")
+            corrected["payload"]["document"]["metadata"]["session_id_hash"] = "sha256:" + old_hash
+            if (projection["old_payload"] != original or projection["corrected_payload"] != corrected
+                    or projection["job_id"] != job["job_id"]
+                    or job["document_kind"] != "repo_usage_pattern"
+                    or job["target_profile"] != "index-procedural-memory"):
+                raise StateDBError("source_correction_original_drift")
+            return corrected
+
+        if schema_version == TRANSCRIPT_PROJECT_CORRECTION_SCHEMA:
+            if str(audit.get("domain_kind") or "") != TRANSCRIPT_PROJECT_CORRECTION_DOMAIN_KIND:
+                raise StateDBError("source_correction_original_drift")
+            try:
+                corrected = correct_transcript_project_payload(
+                    original,
+                    str(projection.get("canonical_project") or ""),
+                )
+            except ValueError as exc:
+                raise StateDBError("source_correction_original_drift") from exc
+            if (projection.get("old_payload") != original or projection.get("corrected_payload") != corrected
+                    or projection.get("job_id") != job["job_id"]
+                    or projection.get("contract_violation") != "transcript_session_project_changed"
+                    or job["document_kind"] != "conversation_chunk"):
+                raise StateDBError("source_correction_original_drift")
+            return corrected
+
+        raise StateDBError("source_correction_original_drift")
 
     def retry_quarantined_delivery_job(
         self, job_id: str, *, expected_updated_at: str, reason: str,
@@ -1172,6 +1215,112 @@ class RAGIngressStateDB:
             connection.execute(
                 """INSERT INTO command_results (result_id, command_id, decision, domain_versions_written, created_at)
                    VALUES (?, ?, 'procedural_source_correction_preserved', ?, ?)""",
+                (audit_id, job["command_id"], _json_dumps({audit_id: 1}), stamp),
+            )
+            connection.execute(
+                """UPDATE delivery_jobs SET status = 'claimed', lease_owner = ?, lease_until = ?,
+                   updated_at = ? WHERE job_id = ? AND updated_at = ?""",
+                (lease_owner, _iso(stamp_dt + timedelta(seconds=600)), stamp, job_id, expected_updated_at),
+            )
+            return audit_id
+
+    def correct_transcript_project_mismatch(
+        self, job_id: str, *, expected_updated_at: str,
+        expected_payload_identity: str, canonical_project: str,
+        lease_owner: str, now: datetime | None = None,
+    ) -> str:
+        """One audited transcript project correction; preserve the original wire.
+
+        The lane is intentionally narrower than quarantine retry: it accepts only
+        a job whose terminal evidence is the deterministic project-identity
+        violation, recomputes the metadata-only correction from the retained
+        payload, and claims that same job for one execution. No queue message or
+        replacement payload row is created.
+        """
+        stamp_dt = now or _utc_now()
+        stamp = _iso(stamp_dt)
+        if not lease_owner:
+            raise ValueError("source correction lease owner is required")
+        if not str(canonical_project or ""):
+            raise ValueError("canonical project is required")
+        with self.connect() as connection:
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM delivery_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(job_id)
+            job = _row_to_dict(row)
+            audit_id = "source-correction:" + job_id
+            if connection.execute("SELECT 1 FROM domain_records WHERE domain_record_id = ?", (audit_id,)).fetchone():
+                raise StateDBError("source_correction_already_recorded_get_only")
+            if (job["updated_at"] != expected_updated_at or _lease_is_live(job, stamp_dt)
+                    or job["status"] != "quarantined"
+                    or job["last_error_class"] != "delivery_payload_integrity_mismatch"
+                    or job["index_run_id"] != TRANSCRIPT_PROJECT_CHANGED_RUN
+                    or job["document_kind"] != "conversation_chunk"):
+                raise StaleOwnerRejected("source_correction_preimage_or_lease")
+            retained = connection.execute("SELECT * FROM delivery_payloads WHERE idempotency_key = ?", (job["idempotency_key"],)).fetchone()
+            if retained is None:
+                raise StateDBError("source_correction_payload_missing")
+            original = json.loads(retained["payload_json"])
+            identity = "sha256:" + hashlib.sha256(_json_dumps(original).encode()).hexdigest()
+            if identity != expected_payload_identity:
+                raise StateDBError("source_correction_payload_identity_mismatch")
+            body = original["payload"]["document"]["body"]
+            content_hash = "sha256:" + hashlib.sha256(body.encode()).hexdigest()
+            if (content_hash != job["payload_hash"] or content_hash != retained["payload_hash"]
+                    or content_hash != original["contentHash"]
+                    or original["idempotencyKey"] != job["idempotency_key"]
+                    or original["kind"] != job["document_kind"]
+                    or original["targetProfile"] != job["target_profile"]):
+                raise StateDBError("source_correction_payload_contract_mismatch")
+            try:
+                _effective, metadata_project, source_project = transcript_project_labels(original)
+                corrected = correct_transcript_project_payload(original, canonical_project)
+            except ValueError as exc:
+                raise StateDBError("source_correction_project_transform_invalid") from exc
+            if (
+                corrected.get("contentHash") != original.get("contentHash")
+                or corrected["payload"]["document"]["body"] != body
+            ):
+                raise StateDBError("source_correction_project_transform_invalid")
+            changed_fields = []
+            if metadata_project:
+                changed_fields.append("payload.document.metadata.project")
+            if source_project:
+                changed_fields.append("source.project")
+            projection = {
+                "schema_version": TRANSCRIPT_PROJECT_CORRECTION_SCHEMA,
+                "job_id": job_id,
+                "old_job": job,
+                "old_payload": original,
+                "corrected_payload": corrected,
+                "old_payload_identity": identity,
+                "new_payload_identity": "sha256:" + hashlib.sha256(_json_dumps(corrected).encode()).hexdigest(),
+                "changed_fields": changed_fields,
+                "canonical_project": str(canonical_project),
+                "contract_violation": "transcript_session_project_changed",
+                "scope": "transcript_source_only",
+                "historical_error": job["last_error_class"],
+            }
+            connection.execute(
+                """INSERT INTO domain_records (domain_record_id, command_id, resource_id_hash,
+                   domain_kind, lifecycle_status, version, payload_hash, projection_json, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, 'preserved', 1, ?, ?, ?, ?)""",
+                (
+                    audit_id,
+                    job["command_id"],
+                    job_id,
+                    TRANSCRIPT_PROJECT_CORRECTION_DOMAIN_KIND,
+                    identity,
+                    _json_dumps(projection),
+                    stamp,
+                    stamp,
+                ),
+            )
+            connection.execute(
+                """INSERT INTO command_results (result_id, command_id, decision, domain_versions_written, created_at)
+                   VALUES (?, ?, 'transcript_project_correction_preserved', ?, ?)""",
                 (audit_id, job["command_id"], _json_dumps({audit_id: 1}), stamp),
             )
             connection.execute(
