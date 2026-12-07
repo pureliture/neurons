@@ -271,20 +271,6 @@ def cursor_from_mapping(value: Any) -> SourceCursor:
         raise PiPipelineError("pi committed cursor is malformed") from exc
 
 
-def _canonical_lease(value: Any) -> WindowLease:
-    if isinstance(value, WindowLease):
-        return value
-    return WindowLease(
-        project=str(_field(value, "project", "") or ""),
-        session_id_hash=str(_field(value, "session_id_hash", "") or ""),
-        owner=str(_field(value, "owner", "") or ""),
-        lease_epoch=int(_field(value, "lease_epoch", 0) or 0),
-        lease_until=str(_field(value, "lease_until", "") or ""),
-        committed_cursor=cursor_from_mapping(_field(value, "committed_cursor")),
-        prefix_digest=str(_field(value, "prefix_digest", "") or ""),
-    )
-
-
 class PiPgAuthorityAdapter:
     """Delegating PG authority with the unpromoted-receipt lookup in one place.
 
