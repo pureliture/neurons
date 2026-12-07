@@ -278,6 +278,79 @@ def _card_mapping_from_outbox_payload(payload: dict[str, Any]) -> dict[str, Any]
     return card
 
 
+class GraphProjectionNotPersistedError(RuntimeError):
+    """The adapter completed without durable graph persistence."""
+
+
+def _graph_outbox_retryable(exc: BaseException) -> bool:
+    """Classify projection failures without persisting exception text."""
+    explicit = getattr(exc, "retryable", None)
+    if explicit is not None:
+        return bool(explicit)
+    return not isinstance(exc, (ValueError, TypeError, AttributeError, KeyError))
+
+
+class _GraphOutboxLeaseHeartbeat:
+    """Renew claimed graph projection leases while a slow upsert is in flight.
+
+    This mirrors ``_LocalOutboxLeaseHeartbeat``: renewal is fence-aware, a
+    transient DB error is retried on the next tick, and deterministic ownership
+    loss makes the worker skip its completion/failure acknowledgement instead
+    of overwriting the recovery owner's state.
+    """
+
+    def __init__(self, store, worker_id: str, jobs, lease_seconds: int) -> None:
+        self._store = store
+        self._worker_id = worker_id
+        self._lease_seconds = max(1, int(lease_seconds))
+        self._active: dict[int, int] = {
+            int(job.projection_id): int(getattr(job, "fencing_token", 0)) for job in jobs
+        }
+        self._lost: set[int] = set()
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._interval = max(0.1, float(lease_seconds) / 3.0)
+        self._thread = threading.Thread(
+            target=self._run, name="graph-projection-lease-heartbeat", daemon=True
+        )
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=max(1.0, self._interval))
+        return False
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            with self._lock:
+                active = list(self._active.items())
+            for projection_id, fencing_token in active:
+                try:
+                    renewed = self._store.renew_graph_projection_lease(
+                        projection_id=projection_id,
+                        worker_id=self._worker_id,
+                        fencing_token=fencing_token,
+                        lease_seconds=self._lease_seconds,
+                    )
+                except Exception:
+                    continue
+                if renewed is False:
+                    with self._lock:
+                        self._lost.add(projection_id)
+
+    def mark_done(self, projection_id: int) -> None:
+        with self._lock:
+            self._active.pop(int(projection_id), None)
+
+    def lease_lost(self, projection_id: int) -> bool:
+        with self._lock:
+            return int(projection_id) in self._lost
+
+
 class GraphProjectionWorker:
     """Leased worker for graph_projection_outbox projecting episodes to Graphiti / Neo4j."""
 
@@ -301,7 +374,11 @@ class GraphProjectionWorker:
         self.poll_interval = poll_interval_seconds
         self.max_retries = max_retries
         self._stop_event = threading.Event()
+        self._lease_heartbeat: _GraphOutboxLeaseHeartbeat | None = None
         self.last_batch_failed = 0
+        self.last_batch_completed = 0
+        self.last_batch_stale = 0
+        self.last_batch_attempted = 0
 
     def process_job(self, job: Any) -> None:
         """Project one episode payload through the Graphiti adapter seam."""
@@ -332,50 +409,99 @@ class GraphProjectionWorker:
         # A disabled/unavailable graph did not persist an episode. Do not retire
         # the leased job as completed: it must remain retryable or dead-letter.
         if outcome not in {"inserted", "duplicate"}:
-            raise RuntimeError(f"graph_projection_not_persisted:{outcome}")
+            raise GraphProjectionNotPersistedError(f"graph_projection_not_persisted:{outcome}")
 
     def run_once(self) -> int:
         """Claim and process a single batch of graph projection outbox jobs."""
         self.last_batch_failed = 0
+        self.last_batch_completed = 0
+        self.last_batch_stale = 0
+        self.last_batch_attempted = 0
         jobs = self.store.claim_graph_projection_leases(
             worker_id=self.worker_id,
             batch_size=self.batch_size,
             lease_seconds=self.lease_seconds,
+            max_retries=self.max_retries,
         )
         if not jobs:
             return 0
 
         processed_count = 0
-        for job in jobs:
-            try:
-                self.process_job(job)
-                self.store.mark_graph_projection_completed(
-                    projection_id=job.projection_id,
-                    worker_id=self.worker_id,
-                )
-            except Exception as e:
-                self.last_batch_failed += 1
-                logger.error(
-                    "[%s] graph projection job %s failed (%s)",
-                    self.worker_id,
-                    job.projection_id,
-                    type(e).__name__,
-                )
-                try:
-                    self.store.mark_graph_projection_failed(
-                        projection_id=job.projection_id,
-                        error_message=type(e).__name__,
-                        max_retries=self.max_retries,
-                        worker_id=self.worker_id,
-                    )
-                except ValueError as lease_error:
-                    logger.warning(
-                        "[%s] graph projection job %s was not owned while recording failure: %s",
-                        self.worker_id,
-                        job.projection_id,
-                        lease_error,
-                    )
-            processed_count += 1
+        heartbeat = (
+            _GraphOutboxLeaseHeartbeat(
+                self.store, self.worker_id, jobs, self.lease_seconds
+            )
+            if getattr(self.store, "connection", None) is None
+            else None
+        )
+        self._lease_heartbeat = heartbeat
+        try:
+            with (heartbeat if heartbeat is not None else nullcontext()):
+                for job in jobs:
+                    self.last_batch_attempted += 1
+                    fencing_token = int(getattr(job, "fencing_token", 0) or 0)
+                    try:
+                        if heartbeat is not None and heartbeat.lease_lost(job.projection_id):
+                            self.last_batch_stale += 1
+                        else:
+                            self.process_job(job)
+                            if heartbeat is not None and heartbeat.lease_lost(job.projection_id):
+                                self.last_batch_stale += 1
+                            else:
+                                try:
+                                    self.store.mark_graph_projection_completed(
+                                        projection_id=job.projection_id,
+                                        worker_id=self.worker_id,
+                                        fencing_token=fencing_token,
+                                    )
+                                except ValueError as lease_error:
+                                    self.last_batch_stale += 1
+                                    logger.warning(
+                                        "[%s] graph projection job %s completion rejected: %s",
+                                        self.worker_id,
+                                        job.projection_id,
+                                        lease_error,
+                                    )
+                                else:
+                                    self.last_batch_completed += 1
+                    except Exception as e:
+                        if heartbeat is not None and heartbeat.lease_lost(job.projection_id):
+                            self.last_batch_stale += 1
+                            logger.warning(
+                                "[%s] graph projection job %s lease was lost while processing",
+                                self.worker_id,
+                                job.projection_id,
+                            )
+                        else:
+                            self.last_batch_failed += 1
+                            logger.error(
+                                "[%s] graph projection job %s failed (%s)",
+                                self.worker_id,
+                                job.projection_id,
+                                type(e).__name__,
+                            )
+                            try:
+                                self.store.mark_graph_projection_failed(
+                                    projection_id=job.projection_id,
+                                    error_message=type(e).__name__,
+                                    max_retries=self.max_retries,
+                                    worker_id=self.worker_id,
+                                    fencing_token=fencing_token,
+                                    retryable=_graph_outbox_retryable(e),
+                                )
+                            except ValueError as lease_error:
+                                logger.warning(
+                                    "[%s] graph projection job %s was not owned while recording failure: %s",
+                                    self.worker_id,
+                                    job.projection_id,
+                                    lease_error,
+                                )
+                    finally:
+                        if heartbeat is not None:
+                            heartbeat.mark_done(job.projection_id)
+                        processed_count += 1
+        finally:
+            self._lease_heartbeat = None
 
         return processed_count
 

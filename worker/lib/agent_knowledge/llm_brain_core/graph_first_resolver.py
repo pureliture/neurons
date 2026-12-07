@@ -226,7 +226,7 @@ class GraphFirstResolver:
         store: Any,
         graph_adapter: Any | None = None,
         embed_query: Callable[[str], list[float]] | None = None,
-        session_memory_search: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        session_memory_search: Callable[..., list[dict[str, Any]]] | None = None,
         session_memory_fetch: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     ) -> None:
         self._store = store
@@ -446,9 +446,17 @@ class GraphFirstResolver:
                 chunk_executor.shutdown(wait=True)
 
         try:
-            health = self._store.graph_projection_health(request.project, as_of=request.as_of or None,
-                                                         steward_only=True)
-            unprojected = bool(health.get("unprojected"))
+            # freshness는 실효 backend의 명시적 signal만 따른다. backend가
+            # first-party probe를 노출하면 legacy memory-card outbox는 이 read와
+            # 무관하므로 읽지 않는다. probe가 없는 backend만 legacy 경로다.
+            adapter_probe = getattr(self._graph_adapter, "projection_health", None)
+            if callable(adapter_probe):
+                health = adapter_probe(request.project)
+            else:
+                health = self._store.graph_projection_health(request.project, as_of=request.as_of or None,
+                                                             steward_only=True)
+            unprojected_value = health.get("unprojected")
+            unprojected = None if unprojected_value is None else bool(unprojected_value)
             lag = _lag(health.get("projection_lag_ms"))
         except Exception:
             return self._error_payload(request, error_code="authority_store_unavailable")
@@ -481,7 +489,7 @@ class GraphFirstResolver:
         )
         if graph_cards is None:
             return self._error_payload(request, error_code="authority_store_unavailable")
-        if unprojected:
+        if unprojected is True:
             fallback_cards, error_code, fallback_used, fallback_join = self._fallback_cards(request)
             if fallback_cards is not None:
                 cards = _dedupe_cards([*graph_cards, *fallback_cards])
@@ -826,6 +834,15 @@ class GraphFirstResolver:
         lexical_tagged = [
             _tag_source(card, SOURCE_GRAPH_CARD) for card in lexical_cards
         ]
+        if request.session_id_hash:
+            tagged = [
+                card for card in tagged
+                if _card_session_id_hash(card) == request.session_id_hash
+            ]
+            lexical_tagged = [
+                card for card in lexical_tagged
+                if _card_session_id_hash(card) == request.session_id_hash
+            ]
         lexical_count = (
             len(lexical_cards)
             if callable(getattr(self._store, "search_cards_lexical", None))
@@ -844,12 +861,12 @@ class GraphFirstResolver:
         return _rank_fuse_lanes([*lanes, chunk_cards]), True, lexical_count
 
     def _freshness(
-        self, request: _ResolveRequest, *, lag: int | None, unprojected: bool
+        self, request: _ResolveRequest, *, lag: int | None, unprojected: bool | None
     ) -> dict[str, Any]:
         """프로젝트 반영 지연 정보. 계산 가능한 값만 넣고, 모르면 None으로 둔다."""
         freshness: dict[str, Any] = {
             "projection_lag_ms": lag,
-            "unprojected_cards": bool(unprojected),
+            "unprojected_cards": unprojected,
             "session_memory_last_built_at": None,
             "session_memory_last_observed_at": None,
             "session_memory_pending_chunks": None,
@@ -880,6 +897,14 @@ class GraphFirstResolver:
         vector = self._query_vector(request)
         if vector is None:
             return None, "embedding_unavailable", False, "unavailable"
+        scope_kwargs = (
+            _supported_kwargs(
+                self._store.hybrid_search,
+                {"session_id_hash": request.session_id_hash},
+            )
+            if request.session_id_hash
+            else {}
+        )
         try:
             ranked = self._store.hybrid_search(
                 project=request.project,
@@ -888,6 +913,7 @@ class GraphFirstResolver:
                 limit=_CARD_LIMIT,
                 as_of=request.as_of or None,
                 steward_only=True,
+                **scope_kwargs,
             )
         except Exception:
             return None, "authority_store_unavailable", True, "unavailable"
@@ -941,6 +967,11 @@ class GraphFirstResolver:
         search = getattr(self._store, "search_cards_lexical", None)
         if not callable(search):
             return []
+        scope_kwargs = (
+            _supported_kwargs(search, {"session_id_hash": request.session_id_hash})
+            if request.session_id_hash
+            else {}
+        )
         try:
             ranked = search(
                 project=request.project,
@@ -948,6 +979,7 @@ class GraphFirstResolver:
                 limit=_LEXICAL_CANDIDATE_LIMIT,
                 as_of=request.as_of or None,
                 steward_only=True,
+                **scope_kwargs,
             )
         except Exception:
             return []
@@ -985,16 +1017,27 @@ class GraphFirstResolver:
         ):
             return []
         if callable(self._session_memory_search):
+            search_scope_kwargs = (
+                _supported_kwargs(
+                    self._session_memory_search,
+                    {"session_id_hash": request.session_id_hash},
+                )
+                if request.session_id_hash
+                else {}
+            )
             try:
                 authorized_hits = self._session_memory_search(
                     request.query,
                     request.project,
+                    **search_scope_kwargs,
                 )
             except Exception:
                 return []
             cards: list[dict[str, Any]] = []
             for hit in authorized_hits or ():
                 if not isinstance(hit, Mapping):
+                    continue
+                if request.session_id_hash and str(hit.get("session_id_hash") or "") != request.session_id_hash:
                     continue
                 card = self._session_memory_card(request, hit)
                 if card is None:
@@ -1007,11 +1050,20 @@ class GraphFirstResolver:
             vector = self._query_vector(request)
             if vector is None:
                 return []
+        chunk_scope_kwargs = (
+            _supported_kwargs(
+                self._store.search_session_chunks,
+                {"session_id_hash": request.session_id_hash},
+            )
+            if request.session_id_hash
+            else {}
+        )
         try:
             chunks = self._store.search_session_chunks(
                 vector,
                 project=request.project,
                 limit=max(request.limit * 2, 10),
+                **chunk_scope_kwargs,
             )
         except Exception:
             return []
@@ -1020,6 +1072,8 @@ class GraphFirstResolver:
         seen_hashes: set[str] = set()
         for row in chunks or ():
             if not isinstance(row, Mapping):
+                continue
+            if request.session_id_hash and str(row.get("session_id_hash") or "") != request.session_id_hash:
                 continue
             text = str(row.get("content_markdown") or row.get("content") or "").strip()
             if not text:
@@ -1067,6 +1121,8 @@ class GraphFirstResolver:
                 "content_hash": content_hash,
                 "source": SOURCE_SESSION_MEMORY,
             }
+            if row.get("session_id_hash"):
+                chunk_card["session_id_hash"] = str(row.get("session_id_hash") or "")
             if row.get("observed_at") is not None:
                 chunk_card["observed_at"] = row.get("observed_at")
             if row.get("created_at") is not None:
@@ -1109,6 +1165,8 @@ class GraphFirstResolver:
             "source": SOURCE_SESSION_MEMORY,
             "semantic_score": hit.get("score"),
         }
+        if hit.get("session_id_hash"):
+            card["session_id_hash"] = str(hit.get("session_id_hash") or "")
         if typed_payload:
             card["typed_payload"] = typed_payload
         if segment_range is not None:
@@ -1253,6 +1311,12 @@ class GraphFirstResolver:
         error_code: str | None = None,
         keyset: bool = False,
     ) -> dict[str, Any]:
+        if request.mode == "query" and request.memory_id is None and request.session_id_hash:
+            cards = [
+                card
+                for card in cards
+                if _card_session_id_hash(card) == request.session_id_hash
+            ]
         deduped: list[dict[str, Any]] = []
         seen: set[str] = set()
         for card in cards:
@@ -2855,6 +2919,16 @@ def _lag(value: Any) -> int | None:
         return max(0, int(value))
     except (TypeError, ValueError):
         return None
+
+
+def _supported_kwargs(fn: Any, values: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return dict(values)
+    return {key: value for key, value in values.items() if key in parameters}
 
 
 def _card_session_id_hash(card: Mapping[str, Any]) -> str:

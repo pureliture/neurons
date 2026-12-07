@@ -200,3 +200,61 @@ def test_brain_query_reports_pg_verification_error_without_facts():
 
     assert result["session_graph"] == []
     assert result["audit"]["session_graph_status"] == "error"
+
+
+class LaggyOutboxStore(Store):
+    def graph_projection_health(self, project, *, as_of=None, steward_only=False):
+        return {"unprojected": True, "projection_lag_ms": 3_600_000}
+
+
+def test_healthy_pi_read_is_not_degraded_by_unrelated_legacy_outbox_backlog():
+    class PiSignaledGraph(Graph):
+        def projection_health(self, project):
+            return {}
+
+    result = GraphFirstResolver(LaggyOutboxStore(), PiSignaledGraph([_fact()])).resolve(
+        project="neurons", query="deploy 상태"
+    )
+
+    assert result["metadata"]["graph_status"] == "available"
+    assert result["metadata"]["retrieval_path"] == "session_graph"
+    assert result["metadata"]["projection_lag_ms"] is None
+    assert result["metadata"]["fallback_used"] is False
+    assert result["items"] and result["items"][0]["source"] == "session_graph"
+
+
+def test_shadow_wrapped_pi_read_is_not_degraded_by_unrelated_legacy_outbox_backlog():
+    from agent_knowledge.llm_brain_core.shadow_search_adapter import ShadowSearchAdapter
+
+    class PiSignaledGraph(Graph):
+        def projection_health(self, project):
+            return {}
+
+    class EmptyShadow:
+        def search_context(self, **kwargs):
+            return GraphMemoryResult(status="unavailable", episodes=(), details=())
+
+    wrapped = ShadowSearchAdapter(PiSignaledGraph([_fact()]), EmptyShadow())
+    result = GraphFirstResolver(LaggyOutboxStore(), wrapped).resolve(
+        project="neurons", query="deploy 상태"
+    )
+
+    assert result["metadata"]["graph_status"] == "available"
+    assert result["metadata"]["retrieval_path"] == "session_graph"
+    assert result["metadata"]["projection_lag_ms"] is None
+
+
+def test_shadow_wrapper_without_probe_keeps_legacy_outbox_lag_behavior():
+    from agent_knowledge.llm_brain_core.shadow_search_adapter import ShadowSearchAdapter
+
+    class EmptyShadow:
+        def search_context(self, **kwargs):
+            return GraphMemoryResult(status="unavailable", episodes=(), details=())
+
+    wrapped = ShadowSearchAdapter(Graph([_fact()]), EmptyShadow())
+    result = GraphFirstResolver(LaggyOutboxStore(), wrapped).resolve(
+        project="neurons", query="deploy 상태"
+    )
+
+    assert result["metadata"]["graph_status"] == "projection_lag"
+    assert result["metadata"]["projection_lag_ms"] == 3_600_000

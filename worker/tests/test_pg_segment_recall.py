@@ -264,21 +264,30 @@ def _install_diversity_search(
         def __init__(self):
             self.round_calls = []
             self.approved_id_calls = []
+            self.scoped_sessions = []
 
         def search_session_chunks_local(
             self,
             *,
             limit,
             exclude_session_id_hashes=(),
+            session_id_hash=None,
             **_kwargs,
         ):
             excluded = set(exclude_session_id_hashes)
             self.round_calls.append((limit, set(excluded)))
+            self.scoped_sessions.append(session_id_hash)
             candidates = [
                 candidate
                 for _row, candidate in stage1_candidates
                 if candidate["session_id_hash"] not in excluded
             ]
+            if session_id_hash:
+                candidates = [
+                    candidate
+                    for candidate in candidates
+                    if candidate["session_id_hash"] == session_id_hash
+                ]
             return sorted(
                 candidates,
                 key=lambda item: (float(item["distance"]), item["chunk_id"]),
@@ -507,6 +516,55 @@ def test_segment_fetch_propagates_authority_errors(monkeypatch):
     authority.resolve_session_segments = fail
     with pytest.raises(RuntimeError, match="authority unavailable"):
         search.fetch_session_memory_segment(row.chunk_id[:56], "synthetic")
+
+
+def test_segment_recall_session_scope_survives_other_session_topk(monkeypatch):
+    target_session = "sha256:" + "1" * 64
+    other_session = "sha256:" + "2" * 64
+    stage1_candidates = []
+    approved_candidates = {}
+    other_rows = []
+    for index in range(100):
+        row, candidate = _candidate_row(
+            other_session,
+            f"seg-other-{index:03d}",
+            index,
+            index / 10_000,
+            f"other session top-ranked segment {index}",
+        )
+        other_rows.append(row)
+        stage1_candidates.append((row, candidate))
+        approved_candidates[row.chunk_id] = candidate
+    target_row, target_candidate = _candidate_row(
+        target_session,
+        "seg-target-tail",
+        0,
+        0.9,
+        "target session tail-ranked segment",
+    )
+    stage1_candidates.append((target_row, target_candidate))
+    approved_candidates[target_row.chunk_id] = target_candidate
+
+    search, store, _authority = _install_diversity_search(
+        monkeypatch,
+        stage1_candidates=stage1_candidates,
+        approved_candidates=approved_candidates,
+        receipts={
+            target_session: _receipt(target_session, [target_row]),
+            other_session: _receipt(other_session, other_rows),
+        },
+    )
+
+    results = search.search_session_memory_segments(
+        "synthetic query",
+        "synthetic",
+        session_id_hash=target_session,
+    )
+
+    assert store.scoped_sessions
+    assert all(scope == target_session for scope in store.scoped_sessions)
+    assert [hit["memory_id"] for hit in results] == ["seg-target-tail"]
+    assert all(hit["session_id_hash"] == target_session for hit in results)
 
 
 def test_segment_recall_uses_session_diversity_rounds_to_find_fifth_session(monkeypatch):

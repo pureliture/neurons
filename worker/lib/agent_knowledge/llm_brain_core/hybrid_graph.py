@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from collections.abc import Mapping
@@ -9,6 +10,22 @@ from typing import Any, Protocol
 from ._util import ensure_public_safe, hash_payload, public_safe_text, stable_json
 from .graph import GraphMemoryAdapter, UpsertEpisodeResult
 from .models import GraphMemoryResult, OntologyEpisode
+
+
+def _supported_kwargs(fn: Any, values: Mapping[str, Any]) -> dict[str, Any]:
+    """Return optional scope kwargs accepted by one adapter implementation.
+
+    Graph adapters predate the temporal/session scope arguments. The hybrid
+    wrapper must forward them when the wrapped Pi adapter supports them, but it
+    must not make older metadata-only adapters fail with an unexpected kwarg.
+    """
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return dict(values)
+    return {key: value for key, value in values.items() if key in parameters}
 
 
 METADATA_FIRST_HYBRID_GRAPH_SCHEMA = "llm_brain_metadata_first_hybrid_graph.v1"
@@ -212,6 +229,15 @@ class MetadataFirstHybridGraphAdapter:
             return "failed"
         return graph_result
 
+    @property
+    def projection_health(self) -> Any:
+        """Expose the wrapped backend's optional freshness probe, chain-only.
+
+        Absent on the inner adapter means absent here (AttributeError), so
+        probe-less backends keep the resolver's legacy outbox fallback.
+        """
+        return self._graph_adapter.projection_health
+
     def search_context(
         self,
         *,
@@ -219,15 +245,30 @@ class MetadataFirstHybridGraphAdapter:
         query: str,
         entity_types: list[str] | None = None,
         limit: int = 10,
+        as_of: str | None = None,
+        include_historical: bool = False,
+        session_id_hash: str = "",
     ) -> GraphMemoryResult:
         bounded = max(1, min(int(limit), 100))
+        scope = {
+            "as_of": as_of,
+            "include_historical": include_historical,
+            "session_id_hash": session_id_hash,
+        }
+
+        def search_graph(*, search_limit: int, search_query: str = query) -> GraphMemoryResult:
+            search = self._graph_adapter.search_context
+            kwargs = {
+                "brain_id": brain_id,
+                "query": search_query,
+                "entity_types": entity_types,
+                "limit": search_limit,
+            }
+            kwargs.update(_supported_kwargs(search, scope))
+            return search(**kwargs)
+
         if self._text_mirror is None:
-            result = self._graph_adapter.search_context(
-                brain_id=brain_id,
-                query=query,
-                entity_types=entity_types,
-                limit=bounded,
-            )
+            result = search_graph(search_limit=bounded)
             return _with_details(result, "metadata_first_graph_only")
 
         try:
@@ -238,12 +279,7 @@ class MetadataFirstHybridGraphAdapter:
                 limit=bounded,
             )
         except Exception as exc:
-            fallback = self._graph_adapter.search_context(
-                brain_id=brain_id,
-                query=query,
-                entity_types=entity_types,
-                limit=bounded,
-            )
+            fallback = search_graph(search_limit=bounded)
             status = "degraded" if fallback.status == "available" else fallback.status
             return GraphMemoryResult(
                 status=status,
@@ -252,12 +288,7 @@ class MetadataFirstHybridGraphAdapter:
             )
 
         if not hits:
-            fallback = self._graph_adapter.search_context(
-                brain_id=brain_id,
-                query=query,
-                entity_types=entity_types,
-                limit=bounded,
-            )
+            fallback = search_graph(search_limit=bounded)
             return _with_details(fallback, "metadata_first_hybrid", "text_mirror_hits:0")
 
         episode_ids = tuple(hit.episode_id for hit in hits)
@@ -267,6 +298,7 @@ class MetadataFirstHybridGraphAdapter:
             brain_id=brain_id,
             entity_types=entity_types,
             fallback_limit=max(bounded, min(100, max(len(hits) * 4, bounded * 4))),
+            scope=scope,
         )
         by_id = {episode.episode_id: episode for episode in metadata_episodes}
         episodes: list[OntologyEpisode] = []
@@ -367,27 +399,30 @@ def _metadata_episodes_by_ids(
     brain_id: str,
     entity_types: list[str] | None,
     fallback_limit: int,
+    scope: Mapping[str, Any],
 ) -> tuple[tuple[OntologyEpisode, ...], str, tuple[str, ...]]:
     getter = getattr(graph_adapter, "get_episodes_by_ids", None)
     if callable(getter):
         try:
-            episodes = tuple(
-                getter(
-                    list(episode_ids),
-                    brain_id=brain_id,
-                    entity_types=entity_types,
-                )
-            )
+            kwargs = {
+                "brain_id": brain_id,
+                "entity_types": entity_types,
+            }
+            kwargs.update(_supported_kwargs(getter, scope))
+            episodes = tuple(getter(list(episode_ids), **kwargs))
             return episodes, "available", ("metadata_exact_join",)
         except Exception as exc:
             return (), "degraded", (f"metadata_exact_join:{type(exc).__name__}",)
 
-    fallback = graph_adapter.search_context(
-        brain_id=brain_id,
-        query="",
-        entity_types=entity_types,
-        limit=fallback_limit,
-    )
+    search = graph_adapter.search_context
+    kwargs = {
+        "brain_id": brain_id,
+        "query": "",
+        "entity_types": entity_types,
+        "limit": fallback_limit,
+    }
+    kwargs.update(_supported_kwargs(search, scope))
+    fallback = search(**kwargs)
     return fallback.episodes, fallback.status, tuple([*fallback.details, "metadata_pool_join"])
 
 

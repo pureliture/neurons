@@ -173,11 +173,14 @@ def build_pg_brain_query_search_from_env(environ: Any) -> BrainQuerySearch | Non
         *,
         as_of: str | None = None,
         include_historical: bool = False,
+        session_id_hash: str | None = None,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
         project = project_from_brain_id(brain_id)
         if project is None:
             raise RuntimeError("PG recall requires project scope")
+        session_scope = str(session_id_hash or "")
+        session_scope_kwargs = {"session_id_hash": session_scope} if session_scope else {}
 
         as_of_dt = None
         if as_of:
@@ -316,6 +319,7 @@ def build_pg_brain_query_search_from_env(environ: Any) -> BrainQuerySearch | Non
                     limit=_RECALL_CANDIDATE_LIMIT,
                     exclude_session_id_hashes=sorted(candidate_session_hints),
                     profile_id=active_profile,
+                    **session_scope_kwargs,
                 )
                 raw_chunks.sort(
                     key=lambda candidate: (
@@ -395,6 +399,7 @@ def build_pg_brain_query_search_from_env(environ: Any) -> BrainQuerySearch | Non
                 query_vector=vector,
                 project=project,
                 limit=_RECALL_CANDIDATE_LIMIT + 1,
+                **session_scope_kwargs,
             )
             validated_hits, integrity_rejections = _validate_candidates(
                 raw_chunks[:_RECALL_CANDIDATE_LIMIT]
@@ -501,8 +506,17 @@ def build_pg_brain_query_search_from_env(environ: Any) -> BrainQuerySearch | Non
         return results[:_RECALL_LIMIT]
 
     if representation == "segment_v1" and active_profile == LOCAL_EMBEDDING_PROFILE_ID:
-        def _search_session_memory_segments(query: str, project: str) -> list[dict[str, Any]]:
-            return _search(query, f"/project/{project}")
+        def _search_session_memory_segments(
+            query: str,
+            project: str,
+            *,
+            session_id_hash: str | None = None,
+        ) -> list[dict[str, Any]]:
+            return _search(
+                query,
+                f"/project/{project}",
+                session_id_hash=session_id_hash,
+            )
 
         setattr(_search, "search_session_memory_segments", _search_session_memory_segments)
 

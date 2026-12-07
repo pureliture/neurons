@@ -130,8 +130,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.once:
         processed = worker.run_once()
         failed = worker.last_batch_failed
-        print(f"claimed {processed} graph projection job(s); failed {failed}")
-        return 1 if failed else 0
+        stale = getattr(worker, "last_batch_stale", 0)
+        print(f"claimed {processed} graph projection job(s); failed {failed}; stale {stale}")
+        return 1 if failed or stale else 0
 
     try:
         worker.run_loop(max_iterations=args.max_iterations)

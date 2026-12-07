@@ -899,3 +899,16 @@ def test_adapter_discards_response_when_only_registry_epoch_changes() -> None:
 
     assert result.status == "error"
     assert result.details == ("pi_unavailable",)
+
+
+def test_adapter_projection_health_is_explicit_and_free_of_invented_values() -> None:
+    adapter = PiNeo4jGraphMemoryAdapter(
+        PiNeo4jStore(driver=_FakeDriver()), _VerifyPg(set()),
+        default_project=_PROJECT, version_key=_VERSION_KEY,
+    )
+
+    health = adapter.projection_health(_PROJECT)
+
+    # Pi read는 legacy memory-card outbox와 무관하고, stage/promotion 지연을
+    # 읽는 first-party probe는 아직 없다. 값을 꾸며내지 않고 빈 매핑이 정직한 계약이다.
+    assert health == {}

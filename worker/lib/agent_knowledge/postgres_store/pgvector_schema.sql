@@ -288,6 +288,7 @@ CREATE TABLE IF NOT EXISTS graph_projection_outbox (
     content_hash VARCHAR(71) NOT NULL,
     episode_payload JSONB NOT NULL,
     status VARCHAR(32) NOT NULL DEFAULT 'queued',
+    fencing_token BIGINT NOT NULL DEFAULT 0,
     claimed_at TIMESTAMPTZ,
     lease_until TIMESTAMPTZ,
     worker_id VARCHAR(64),
@@ -302,6 +303,10 @@ CREATE TABLE IF NOT EXISTS graph_projection_outbox (
     CONSTRAINT uq_graph_projection_outbox_source_revision
         UNIQUE (source_type, source_id, source_revision)
 );
+
+-- Repeatable additive migration for databases created before lease fencing.
+ALTER TABLE graph_projection_outbox
+    ADD COLUMN IF NOT EXISTS fencing_token BIGINT NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_graph_projection_outbox_queue
     ON graph_projection_outbox(status, created_at)
