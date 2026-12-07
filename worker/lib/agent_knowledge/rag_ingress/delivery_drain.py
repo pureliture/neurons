@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime, timezone
+from typing import Iterable
 
 from .delivery_payload_gate import PAYLOAD_OK, resolve_delivery_payload
 from .delivery_executor import DeliveryBackend, DeliveryExecutor
@@ -25,6 +26,18 @@ from .state_db import RAGIngressStateDB
 
 _BLOCKED_OUTCOMES = {"claim_rejected", "stale_owner_rejected"}
 _EXECUTABLE_STATUSES = ("replayable", "failed_retryable", "pending")
+
+
+def _normalized_drain_job_ids(job_ids: tuple[str, ...] | Iterable[str]) -> tuple[str, ...]:
+    if isinstance(job_ids, str):
+        job_ids = (job_ids,)
+    normalized: list[str] = []
+    for job_id in job_ids:
+        value = str(job_id or "")
+        if not value.strip():
+            raise ValueError("drain job_ids entries must be non-empty")
+        normalized.append(value)
+    return tuple(dict.fromkeys(normalized))
 
 
 def drain_pending_deliveries(
@@ -36,17 +49,24 @@ def drain_pending_deliveries(
     dry_run: bool = True,
     max_attempts: int = 3,
     max_runtime_seconds: float = 300.0,
+    job_ids: tuple[str, ...] | Iterable[str] = (),
     now: datetime | None = None,
 ) -> dict:
     selection_time = now or datetime.now(timezone.utc)
+    normalized_job_ids = _normalized_drain_job_ids(job_ids)
     selected: list[dict] = []
     for status in _EXECUTABLE_STATUSES:
         remaining = max(int(limit) - len(selected), 0)
         if remaining <= 0:
             break
-        selected.extend(
-            state_db.list_delivery_jobs(status=status, limit=remaining, due_at=selection_time)
-        )
+        selection = {
+            "status": status,
+            "limit": remaining,
+            "due_at": selection_time,
+        }
+        if normalized_job_ids:
+            selection["job_ids"] = normalized_job_ids
+        selected.extend(state_db.list_delivery_jobs(**selection))
 
     payload_available = 0
     payload_missing = 0

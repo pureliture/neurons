@@ -76,6 +76,10 @@ def _seed(state_db, *payloads):
     return result
 
 
+def _delivery_row(state_db, payload):
+    return state_db.get_row("delivery_jobs", "idempotency_key", payload["idempotencyKey"])
+
+
 # ---- Slice A: delivery_payloads persistence ----
 
 def test_record_delivery_payload_outcomes(tmp_path):
@@ -357,11 +361,121 @@ def test_drain_due_retries_are_not_starved_by_pending_backlog(tmp_path):
     assert report["blockers"] == ["delivery_payload_missing"]
 
 
+def _seed_job_id_filter_fixture(state_db):
+    pending_ahead = _payload(key="job-filter-pending-ahead", body="job filter pending ahead")
+    target = _payload(key="job-filter-target", body="job filter target")
+    replayable = _payload(key="job-filter-replayable", body="job filter replayable")
+    _seed(state_db, pending_ahead, target, replayable)
+    assert state_db.record_replayable_attempt(
+        job_id_for_payload(replayable),
+        now=DRAIN_NOW - timedelta(seconds=60),
+        max_attempts=3,
+        next_retry_seconds=60,
+    ) == "replayable"
+    return pending_ahead, target, replayable
+
+
+def test_drain_job_ids_select_only_target_dry_run(tmp_path):
+    state_db = _state_db(tmp_path)
+    pending_ahead, target, replayable = _seed_job_id_filter_fixture(state_db)
+    target_job_id = job_id_for_payload(target)
+    before_pending = dict(_delivery_row(state_db, pending_ahead))
+    before_replayable = dict(_delivery_row(state_db, replayable))
+    calls = []
+    original_list_delivery_jobs = state_db.list_delivery_jobs
+
+    def list_delivery_jobs_spy(**kwargs):
+        rows = original_list_delivery_jobs(**kwargs)
+        calls.append((kwargs, rows))
+        return rows
+
+    state_db.list_delivery_jobs = list_delivery_jobs_spy
+
+    report = drain_pending_deliveries(
+        state_db=state_db,
+        dry_run=True,
+        job_ids=(target_job_id,),
+        now=DRAIN_NOW,
+    )
+
+    assert report["execution_status"] == "dry_run"
+    assert report["selected_count"] == 1
+    assert calls
+    assert all(kwargs["job_ids"] == (target_job_id,) for kwargs, _rows in calls)
+    assert [row["job_id"] for _kwargs, rows in calls for row in rows] == [target_job_id]
+    assert _delivery_row(state_db, pending_ahead) == before_pending
+    assert _delivery_row(state_db, replayable) == before_replayable
+    assert _delivery_row(state_db, target)["status"] == "pending"
+    assert _delivery_row(state_db, target)["lease_owner"] == ""
+
+
+def test_drain_job_ids_execute_only_target_live(tmp_path):
+    state_db = _state_db(tmp_path)
+    pending_ahead, target, replayable = _seed_job_id_filter_fixture(state_db)
+    target_job_id = job_id_for_payload(target)
+    before_pending = dict(_delivery_row(state_db, pending_ahead))
+    before_replayable = dict(_delivery_row(state_db, replayable))
+    backend = _FakeDeliveryBackend(status="succeeded")
+
+    report = drain_pending_deliveries(
+        state_db=state_db,
+        backend=backend,
+        dry_run=False,
+        job_ids=(target_job_id,),
+        now=DRAIN_NOW,
+    )
+
+    assert report["execution_status"] == "executed"
+    assert report["selected_count"] == 1
+    assert report["executed_count"] == 1
+    assert report["succeeded_count"] == 1
+    assert backend.calls == [target["idempotencyKey"]]
+    assert _delivery_row(state_db, target)["status"] == "succeeded"
+    assert _delivery_row(state_db, pending_ahead) == before_pending
+    assert _delivery_row(state_db, replayable) == before_replayable
+    assert target_job_id not in json.dumps(report)
+
+
+@pytest.mark.parametrize("job_ids", (("",), ("   ",), ("valid-job-id", "")))
+def test_drain_job_ids_reject_blank_entries(tmp_path, job_ids):
+    state_db = _state_db(tmp_path)
+    with pytest.raises(ValueError, match="drain job_ids entries must be non-empty"):
+        drain_pending_deliveries(state_db=state_db, dry_run=True, job_ids=job_ids)
+
+
+def test_drain_job_ids_deduplicates_entries(tmp_path):
+    state_db = _state_db(tmp_path)
+    _pending_ahead, target, _replayable = _seed_job_id_filter_fixture(state_db)
+    target_job_id = job_id_for_payload(target)
+    calls = []
+    original_list_delivery_jobs = state_db.list_delivery_jobs
+
+    def list_delivery_jobs_spy(**kwargs):
+        rows = original_list_delivery_jobs(**kwargs)
+        calls.append(kwargs)
+        return rows
+
+    state_db.list_delivery_jobs = list_delivery_jobs_spy
+
+    report = drain_pending_deliveries(
+        state_db=state_db,
+        dry_run=True,
+        job_ids=(target_job_id, target_job_id),
+        now=DRAIN_NOW,
+    )
+
+    assert report["selected_count"] == 1
+    assert calls
+    assert all(kwargs["job_ids"] == (target_job_id,) for kwargs in calls)
+
+
 def test_drain_report_is_redacted(tmp_path):
     state_db = _state_db(tmp_path)
-    _seed(state_db, _payload(key="secret-key-d8", body="secret drain body"))
+    payload = _payload(key="secret-key-d8", body="secret drain body")
+    _seed(state_db, payload)
     report = drain_pending_deliveries(state_db=state_db, dry_run=True)
     blob = json.dumps(report)
+    assert job_id_for_payload(payload) not in blob
     assert "secret-key-d8" not in blob
     assert "secret drain body" not in blob
     assert str(tmp_path) not in blob

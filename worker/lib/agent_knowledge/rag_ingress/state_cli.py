@@ -76,6 +76,7 @@ def _build_parser() -> argparse.ArgumentParser:
     drain.add_argument("--state-db", required=True)
     drain.add_argument("--limit", type=int, default=10)
     drain.add_argument("--lease-owner", default="m8_drain")
+    drain.add_argument("--job-id", action="append", default=[])
     drain.add_argument("--max-attempts", type=int, default=3)
     drain.add_argument("--redact-paths", action="store_true")
     drain.add_argument("--dry-run", action="store_true")
@@ -291,6 +292,7 @@ def _run_drain_deliveries(args: argparse.Namespace) -> int:
                 dry_run=False,
                 max_attempts=args.max_attempts,
                 max_runtime_seconds=args.max_runtime_seconds,
+                job_ids=tuple(args.job_id),
             )
         except (ValueError, OSError) as exc:
             print(str(exc), file=sys.stderr)
@@ -310,6 +312,7 @@ def _run_drain_deliveries(args: argparse.Namespace) -> int:
             dry_run=True,
             max_attempts=args.max_attempts,
             max_runtime_seconds=args.max_runtime_seconds,
+            job_ids=tuple(args.job_id),
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
