@@ -3,12 +3,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from agent_knowledge.ledger import Ledger
 from agent_knowledge.rag_ingress.backfill_apply import apply_backfill_to_state_db
+from agent_knowledge.rag_ingress.delivery_executor import DeliveryBackendEvidence
 from agent_knowledge.rag_ingress.server_runtime import job_id_for_payload
 from agent_knowledge.rag_ingress.state_cli import main
 from agent_knowledge.rag_ingress.state_db import RAGIngressStateDB
@@ -59,6 +61,62 @@ def _seed_state_db(tmp_path, *payloads: dict):
     result = apply_backfill_to_state_db(state_db=state_db, payloads=list(payloads), dry_run=False)
     assert result["conflict_count"] == 0
     return state_db
+
+
+def _delivery_row(state_db, payload):
+    return state_db.get_row("delivery_jobs", "idempotency_key", payload["idempotencyKey"])
+
+
+def _seed_drain_job_filter_state_db(tmp_path):
+    pending_ahead = _payload(key="cli-drain-pending-ahead", body="cli drain pending ahead")
+    target = _payload(key="cli-drain-target", body="cli drain target")
+    replayable = _payload(key="cli-drain-replayable", body="cli drain replayable")
+    state_db = _seed_state_db(tmp_path, pending_ahead, target, replayable)
+    assert state_db.record_replayable_attempt(
+        job_id_for_payload(replayable),
+        now=datetime.now(timezone.utc) - timedelta(seconds=120),
+        max_attempts=3,
+        next_retry_seconds=60,
+    ) == "replayable"
+    return state_db, pending_ahead, target, replayable
+
+
+class _CliFakeDeliveryBackend:
+    def __init__(self):
+        self.calls = []
+
+    def submit(self, job):
+        self.calls.append(job.idempotency_key)
+        return DeliveryBackendEvidence(
+            idempotency_key=job.idempotency_key,
+            payload_hash=job.payload_hash,
+            dataset_ref="ds",
+            document_ref="doc",
+            run="UNSTART",
+            status="succeeded",
+        )
+
+    def find_by_natural_key(self, idempotency_key, payload_hash):
+        return None
+
+    def status(self, dataset_ref, document_ref):
+        raise AssertionError("not used")
+
+
+def _install_fake_live_backend(monkeypatch, backend):
+    import agent_knowledge.rag_ingress.couchdb_delivery_backend as couchdb_delivery_backend
+
+    monkeypatch.setattr(
+        couchdb_delivery_backend,
+        "build_couchdb_delivery_backend",
+        lambda **kwargs: backend,
+    )
+    monkeypatch.setenv("INGRESS_DELIVERY_BACKEND", "couchdb")
+    monkeypatch.setenv("COUCHDB_URL", "http://couchdb.invalid")
+    monkeypatch.setenv("COUCHDB_USER", "test-user")
+    monkeypatch.setenv("COUCHDB_PASSWORD", "test-password")
+    monkeypatch.setenv("COUCHDB_DB", "test-db")
+    monkeypatch.delenv("SESSION_MEMORY_EVENTS_PUBLISH", raising=False)
 
 
 def _replay_requested_ledger(tmp_path):
@@ -183,6 +241,144 @@ def test_state_cli_drain_deliveries_dry_run(tmp_path, capsys):
     assert report["payload_available_count"] == 1
     assert report["network_used"] is False
     assert report["mutation_performed"] is False
+
+
+def test_state_cli_drain_deliveries_job_id_dry_run_filters_target_and_redacts(tmp_path, capsys):
+    state_db, pending_ahead, target, replayable = _seed_drain_job_filter_state_db(tmp_path)
+    target_job_id = job_id_for_payload(target)
+    before_pending = dict(_delivery_row(state_db, pending_ahead))
+    before_target = dict(_delivery_row(state_db, target))
+    before_replayable = dict(_delivery_row(state_db, replayable))
+    with state_db.connect() as connection:
+        connection.execute(
+            "DELETE FROM delivery_payloads WHERE idempotency_key = ?",
+            (target["idempotencyKey"],),
+        )
+
+    rc = main([
+        "drain-deliveries",
+        "--state-db",
+        str(_state_db_path(tmp_path)),
+        "--job-id",
+        target_job_id,
+        "--redact-paths",
+        "--dry-run",
+    ])
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert rc == 0
+    assert report["execution_status"] == "dry_run"
+    assert report["selected_count"] == 1
+    assert report["payload_available_count"] == 0
+    assert report["payload_missing_count"] == 1
+    assert report["blockers"] == ["delivery_payload_missing"]
+    assert report["raw_ids_printed"] is False
+    assert target_job_id not in captured.out + captured.err
+    assert target["idempotencyKey"] not in captured.out + captured.err
+    assert _delivery_row(state_db, pending_ahead) == before_pending
+    assert _delivery_row(state_db, target) == before_target
+    assert _delivery_row(state_db, replayable) == before_replayable
+
+
+def test_state_cli_drain_deliveries_job_id_live_filters_target_and_redacts(tmp_path, monkeypatch, capsys):
+    state_db, pending_ahead, target, replayable = _seed_drain_job_filter_state_db(tmp_path)
+    target_job_id = job_id_for_payload(target)
+    before_pending = dict(_delivery_row(state_db, pending_ahead))
+    before_replayable = dict(_delivery_row(state_db, replayable))
+    backend = _CliFakeDeliveryBackend()
+    _install_fake_live_backend(monkeypatch, backend)
+
+    rc = main([
+        "drain-deliveries",
+        "--state-db",
+        str(_state_db_path(tmp_path)),
+        "--job-id",
+        target_job_id,
+        "--redact-paths",
+    ])
+
+    captured = capsys.readouterr()
+    report = json.loads(captured.out)
+    assert rc == 0
+    assert report["execution_status"] == "executed"
+    assert report["selected_count"] == 1
+    assert report["executed_count"] == 1
+    assert report["succeeded_count"] == 1
+    assert report["raw_ids_printed"] is False
+    assert backend.calls == [target["idempotencyKey"]]
+    assert _delivery_row(state_db, target)["status"] == "succeeded"
+    assert _delivery_row(state_db, pending_ahead) == before_pending
+    assert _delivery_row(state_db, replayable) == before_replayable
+    assert target_job_id not in captured.out + captured.err
+    assert target["idempotencyKey"] not in captured.out + captured.err
+
+
+def test_state_cli_drain_deliveries_blank_job_id_dry_run_is_fail_closed(tmp_path, capsys):
+    _seed_state_db(tmp_path, _payload(key="blank-dry", body="blank dry"))
+
+    rc = main([
+        "drain-deliveries",
+        "--state-db",
+        str(_state_db_path(tmp_path)),
+        "--job-id",
+        "",
+        "--redact-paths",
+        "--dry-run",
+    ])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "drain job_ids entries must be non-empty" in captured.err
+
+
+def test_state_cli_drain_deliveries_blank_job_id_live_is_fail_closed(tmp_path, monkeypatch, capsys):
+    payload = _payload(key="blank-live", body="blank live")
+    state_db = _seed_state_db(tmp_path, payload)
+    before = dict(_delivery_row(state_db, payload))
+    backend = _CliFakeDeliveryBackend()
+    _install_fake_live_backend(monkeypatch, backend)
+
+    rc = main([
+        "drain-deliveries",
+        "--state-db",
+        str(_state_db_path(tmp_path)),
+        "--job-id",
+        "   ",
+        "--redact-paths",
+    ])
+
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.out == ""
+    assert "drain job_ids entries must be non-empty" in captured.err
+    assert backend.calls == []
+    assert _delivery_row(state_db, payload) == before
+
+
+def test_state_cli_drain_deliveries_without_job_id_preserves_unfiltered_selection(tmp_path, capsys):
+    _seed_state_db(
+        tmp_path,
+        _payload(key="unfiltered-drain-1", body="unfiltered drain 1"),
+        _payload(key="unfiltered-drain-2", body="unfiltered drain 2"),
+    )
+
+    rc = main([
+        "drain-deliveries",
+        "--state-db",
+        str(_state_db_path(tmp_path)),
+        "--redact-paths",
+        "--dry-run",
+    ])
+
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert report["execution_status"] == "dry_run"
+    assert report["selected_count"] == 2
+    assert report["payload_available_count"] == 2
+    assert report["mutation_performed"] is False
+    assert report["network_used"] is False
 
 
 def test_state_cli_reconcile_deliveries_dry_run(tmp_path, capsys):
