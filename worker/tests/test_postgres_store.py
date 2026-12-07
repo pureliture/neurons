@@ -283,6 +283,91 @@ def test_local_session_search_excludes_seen_sessions_with_relaxed_order():
     assert len(relaxed_calls) == 1
 
 
+def test_session_chunk_search_applies_session_scope_before_limit_sql():
+    captured = {}
+
+    class Cursor:
+        description = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, query, params):
+            captured["query"] = query
+            captured["params"] = params
+
+        def fetchall(self):
+            return []
+
+    class Connection:
+        def cursor(self):
+            return Cursor()
+
+    session_id_hash = "sha256:" + "1" * 64
+    store = PgVectorStore(connection=Connection(), embedding_profile="shared-test")
+
+    assert store.search_session_chunks(
+        make_dummy_vector(1),
+        project="synthetic",
+        limit=3,
+        profile_id="shared-test",
+        session_id_hash=session_id_hash,
+    ) == []
+
+    assert "session_id_hash = %s" in captured["query"]
+    assert captured["query"].index("session_id_hash = %s") < captured["query"].index("LIMIT %s")
+    assert captured["params"][2] == session_id_hash
+    assert captured["params"][-1] == 3
+    assert captured["query"].count("%s") == len(captured["params"])
+
+
+def test_local_session_chunk_search_applies_session_scope_before_limit_sql():
+    captured = {}
+
+    class Cursor:
+        description = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, query, params):
+            captured["query"] = query
+            captured["params"] = params
+
+        def fetchall(self):
+            return []
+
+    class Connection:
+        def cursor(self):
+            return Cursor()
+
+    session_id_hash = "sha256:" + "1" * 64
+    store = PgVectorStore(
+        connection=Connection(),
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+    )
+
+    assert store.search_session_chunks_local(
+        [0.1] * 256,
+        project="synthetic",
+        limit=3,
+        profile_id=LOCAL_EMBEDDING_PROFILE_ID,
+        session_id_hash=session_id_hash,
+    ) == []
+
+    assert "smc.session_id_hash = %s" in captured["query"]
+    assert captured["query"].index("smc.session_id_hash = %s") < captured["query"].index("LIMIT %s")
+    assert captured["params"][3] == session_id_hash
+    assert captured["params"][-1] == 3
+    assert captured["query"].count("%s") == len(captured["params"])
+
+
 def test_local_session_search_by_receipt_ids_uses_ready_profile_hash_guards():
     captured = {}
 

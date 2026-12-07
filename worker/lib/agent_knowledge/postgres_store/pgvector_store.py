@@ -1363,6 +1363,7 @@ class PgVectorStore(PiCheckpointStore):
         conn: Any | None = None,
         *,
         profile_id: str | None = None,
+        session_id_hash: str | None = None,
     ) -> list[dict[str, Any]]:
         """Run vector similarity search over session_memory_chunks."""
         effective_profile = str(profile_id or self.embedding_profile)
@@ -1377,14 +1378,19 @@ class PgVectorStore(PiCheckpointStore):
                 limit=limit,
                 conn=conn,
                 profile_id=LOCAL_EMBEDDING_PROFILE_ID,
+                session_id_hash=session_id_hash,
             )
         _validate_vector(query_vector)
         vector_literal = _vector_literal(query_vector)
+        session_scope = str(session_id_hash or "")
         clauses = ["embedding IS NOT NULL"]
         params: list[Any] = [vector_literal]
         if project:
             clauses.append("project = %s")
             params.append(project)
+        if session_scope:
+            clauses.append("session_id_hash = %s")
+            params.append(session_scope)
         params.extend([vector_literal, int(limit)])
         with self._scope(conn=conn) as db:
             with db.cursor() as cur:
@@ -2552,6 +2558,11 @@ class PgVectorStore(PiCheckpointStore):
                             AND (lease_until IS NULL OR lease_until < clock_timestamp())
                         )
                         OR (
+                            status = 'failed'
+                            AND retry_count >= %s
+                            AND (lease_until IS NULL OR lease_until < clock_timestamp())
+                        )
+                        OR (
                             status = 'processing'
                             AND (lease_until IS NULL OR lease_until < clock_timestamp())
                         )
@@ -2559,7 +2570,7 @@ class PgVectorStore(PiCheckpointStore):
                      LIMIT %s
                      FOR UPDATE SKIP LOCKED
                     """,
-                    (int(max_retries), int(batch_size)),
+                    (int(max_retries), int(max_retries), int(batch_size)),
                 )
                 candidates = cur.fetchall()
 
@@ -2567,6 +2578,18 @@ class PgVectorStore(PiCheckpointStore):
                     projection_id = int(_row_value(candidate, "projection_id", 0))
                     prior_status = str(_row_value(candidate, "status", 1) or "")
                     retry_count = int(_row_value(candidate, "retry_count", 2) or 0)
+                    if prior_status == "failed" and retry_count >= int(max_retries):
+                        cur.execute(
+                            """
+                            UPDATE graph_projection_outbox
+                               SET status = 'dead_letter',
+                                   lease_until = NULL,
+                                   updated_at = clock_timestamp()
+                             WHERE projection_id = %s
+                            """,
+                            (projection_id,),
+                        )
+                        continue
                     if prior_status == "processing" and retry_count + 1 >= int(max_retries):
                         cur.execute(
                             """
@@ -2648,38 +2671,17 @@ class PgVectorStore(PiCheckpointStore):
                 if cur.fetchone() is None:
                     cur.execute(
                         """
-                        SELECT worker_id, fencing_token, lease_until
+                        SELECT 1
                           FROM graph_projection_outbox
                          WHERE projection_id = %s
                            AND status = 'processing'
+                           AND worker_id = %s
+                           AND fencing_token = %s
+                           AND lease_until > clock_timestamp()
                         """,
-                        (int(projection_id),),
+                        (int(projection_id), worker_id, int(fencing_token)),
                     )
-                    row = cur.fetchone()
-                    if row is None:
-                        return False
-                    owner = str(_row_value(row, "worker_id", 0) or "")
-                    token = _row_value(row, "fencing_token", 1)
-                    lease_until = _row_value(row, "lease_until", 2)
-                    try:
-                        token_int = int(token)
-                    except (TypeError, ValueError):
-                        token_int = -1
-                    if owner != worker_id or token_int != int(fencing_token):
-                        return False
-                    lease_dt = lease_until
-                    if isinstance(lease_dt, str):
-                        try:
-                            lease_dt = datetime.fromisoformat(lease_dt.replace("Z", "+00:00"))
-                        except ValueError:
-                            return False
-                    if not isinstance(lease_dt, datetime):
-                        return False
-                    if lease_dt.tzinfo is None:
-                        lease_dt = lease_dt.replace(tzinfo=timezone.utc)
-                    if lease_dt <= datetime.now(timezone.utc):
-                        return False
-                    return None
+                    return None if cur.fetchone() is not None else False
 
                 cur.execute(
                     """
@@ -2709,6 +2711,15 @@ class PgVectorStore(PiCheckpointStore):
             )
         with self._scope(write=True) as db:
             with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT projection_id
+                      FROM graph_projection_outbox
+                     WHERE projection_id = %s
+                     FOR UPDATE
+                    """,
+                    (int(projection_id),),
+                )
                 cur.execute(
                     """
                     UPDATE graph_projection_outbox
@@ -2747,6 +2758,15 @@ class PgVectorStore(PiCheckpointStore):
             raise ValueError("outbox failure requires worker_id and fencing_token")
         with self._scope(write=True) as db:
             with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT projection_id
+                      FROM graph_projection_outbox
+                     WHERE projection_id = %s
+                     FOR UPDATE
+                    """,
+                    (int(projection_id),),
+                )
                 params: list[Any] = [
                     error_message,
                     int(max_retries),
@@ -4422,6 +4442,7 @@ class PgVectorStore(PiCheckpointStore):
         *,
         profile_id: str = LOCAL_EMBEDDING_PROFILE_ID,
         exclude_session_id_hashes: list[str] | tuple[str, ...] = (),
+        session_id_hash: str | None = None,
     ) -> list[dict[str, Any]]:
         """Run vector similarity search over session_local_embeddings joined to session_memory_chunks."""
 
@@ -4429,6 +4450,7 @@ class PgVectorStore(PiCheckpointStore):
             raise ValueError(f"unsupported local embedding profile_id: {profile_id}")
         _validate_local_vector(query_vector)
         vector_literal = _local_vector_literal(query_vector)
+        session_scope = str(session_id_hash or "")
         excluded_sessions = sorted(
             {str(value) for value in exclude_session_id_hashes if str(value)}
         )
@@ -4442,6 +4464,9 @@ class PgVectorStore(PiCheckpointStore):
         if project:
             clauses.append("smc.project = %s")
             params.append(project)
+        if session_scope:
+            clauses.append("smc.session_id_hash = %s")
+            params.append(session_scope)
         if excluded_sessions:
             clauses.append("NOT (smc.session_id_hash = ANY(%s))")
             params.append(excluded_sessions)

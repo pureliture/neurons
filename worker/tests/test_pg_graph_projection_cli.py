@@ -49,6 +49,27 @@ def test_once_clean_batch_succeeds(monkeypatch, capsys):
     assert "failed 0" in capsys.readouterr().out
 
 
+def test_once_stale_completion_exits_nonzero(monkeypatch, capsys):
+    monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://test-only/unused")
+
+    class Worker:
+        last_batch_failed = 0
+        last_batch_stale = 1
+
+        def __init__(self, **_kwargs):
+            pass
+
+        def run_once(self):
+            return 1
+
+    with patch("agent_knowledge.postgres_store.graph_projection_cli.PgVectorStore"), patch(
+        "agent_knowledge.postgres_store.graph_projection_cli.build_graph_adapter_from_env"
+    ), patch("agent_knowledge.postgres_store.graph_projection_cli.GraphProjectionWorker", Worker):
+        assert main(["--once"]) == 1
+    output = capsys.readouterr().out
+    assert "failed 0" in output and "stale 1" in output
+
+
 def test_retry_dead_letters_requires_source_ids(monkeypatch, capsys):
     monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://test-only/unused")
 

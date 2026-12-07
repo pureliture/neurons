@@ -122,7 +122,10 @@ class FakeTx:
                     continue
                 if params["session_id_hash"] and stored.get("session_id_hash") != params["session_id_hash"]:
                     continue
-                if not params["include_historical"] and stored.get("currentness") != "current":
+                if (
+                    not params["include_historical"]
+                    and stored.get("currentness") not in params["allowed_currentness"]
+                ):
                     continue
                 observed_at = stored.get("observed_at") or ""
                 episode_id = stored.get("episode_id") or ""
@@ -264,6 +267,7 @@ def _card(
     summary: str = "Store approved authority cards in Neo4j.",
     currentness: str = "current",
     valid_from: str = "2026-01-01T00:00:00+00:00",
+    valid_to: str = "",
     observed_at: str = "2026-01-01T00:00:00+00:00",
     session_id_hash: str = "",
 ) -> dict[str, Any]:
@@ -281,7 +285,7 @@ def _card(
         "lifecycle_state": "accepted",
         "currentness": currentness,
         "valid_from": valid_from,
-        "valid_to": "",
+        "valid_to": valid_to,
         "observed_at": observed_at,
         "created_at": observed_at,
         "content_hash": content_hash,
@@ -524,6 +528,62 @@ def test_default_read_filters_noncurrent_authority_revision():
     empty_query = adapter.search_context(brain_id="/project/alpha", query="", limit=10)
     assert empty_query.status == "available"
     assert empty_query.episodes
+
+
+def test_as_of_read_includes_superseded_episode_valid_at_that_instant():
+    adapter, _driver = _adapter()
+    superseded = _episode(
+        "mc_as_of_superseded",
+        _hash256(700),
+        currentness="superseded",
+        valid_from="2026-01-01T00:00:00+00:00",
+        valid_to="2026-02-01T00:00:00+00:00",
+        observed_at="2026-01-01T00:00:00+00:00",
+    )
+    assert adapter.upsert_episode(superseded) == "inserted"
+
+    result = adapter.search_context(
+        brain_id="/project/alpha",
+        query="deterministic",
+        limit=10,
+        as_of="2026-01-15T00:00:00+00:00",
+        include_historical=False,
+    )
+
+    assert result.status == "available"
+    assert [item.episode_id for item in result.episodes] == [superseded.episode_id]
+
+    outside_validity = adapter.search_context(
+        brain_id="/project/alpha",
+        query="deterministic",
+        limit=10,
+        as_of="2026-02-15T00:00:00+00:00",
+        include_historical=False,
+    )
+    assert outside_validity.status == "available"
+    assert outside_validity.episodes == ()
+
+
+def test_default_read_preserves_conflicted_but_excludes_superseded_and_retired():
+    adapter, _driver = _adapter()
+    episodes = [
+        _episode("mc_default_current", _hash256(701), currentness="current"),
+        _episode("mc_default_conflicted", _hash256(702), currentness="conflicted"),
+        _episode("mc_default_superseded", _hash256(703), currentness="superseded"),
+        _episode("mc_default_retired", _hash256(704), currentness="retired"),
+    ]
+    for episode in episodes:
+        assert adapter.upsert_episode(episode) == "inserted"
+
+    result = adapter.search_context(
+        brain_id="/project/alpha",
+        query="deterministic",
+        limit=10,
+    )
+
+    assert result.status == "available"
+    memory_ids = {item.payload["authority_memory_id"] for item in result.episodes}
+    assert memory_ids == {"mc_default_current", "mc_default_conflicted"}
 
 
 def test_project_group_isolation_for_write_and_read():

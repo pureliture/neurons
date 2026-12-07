@@ -1270,6 +1270,24 @@ def test_freshness_probe_failure_is_reported_as_unavailable_not_error():
     assert result["metadata"]["session_memory_merged"] is False
 
 
+@pytest.mark.parametrize("health", [{}, {"unprojected": None}])
+def test_adapter_projection_health_unknown_is_preserved_not_false(health):
+    class UnknownHealthGraph(Graph):
+        def projection_health(self, _project):
+            return dict(health)
+
+    store = Store(cards=[_card()], unprojected=True)
+    result = GraphFirstResolver(store, UnknownHealthGraph([_episode()])).resolve(
+        project="neurons",
+        query="authority",
+    )
+
+    assert result["metadata"]["graph_status"] == "available"
+    assert result["metadata"]["fallback_used"] is False
+    assert result["metadata"]["freshness"]["unprojected_cards"] is None
+    assert result["metadata"]["freshness"]["projection_lag_ms"] is None
+
+
 def test_as_of_query_does_not_merge_session_memory():
     store = SharedBrainStore(cards=[_card()], chunks=[_chunk_row("chk_x", "user: authority\n", HASH_B)])
     result = GraphFirstResolver(store, Graph([_episode()]), lambda _: [0.1]).resolve(
@@ -1419,6 +1437,84 @@ def test_session_filter_applies_to_session_memory_lane_not_only_graph_cards():
 
     # Provenance-less authority cards are excluded together with other-session chunks.
     assert [item["id"] for item in result["items"]] == ["chunk:chk_wanted"]
+
+
+def test_session_scope_is_passed_to_chunk_store_before_limiting():
+    wanted = "sha256:" + "1" * 64
+    other = "sha256:" + "2" * 64
+
+    class ScopedChunkStore(Store):
+        def __init__(self):
+            super().__init__(cards=[])
+            self.scopes = []
+
+        def search_session_chunks(self, query_vector, project=None, limit=5, conn=None, session_id_hash=None):
+            self.scopes.append(session_id_hash)
+            rows = [
+                {
+                    "chunk_id": f"chk_other_{index}",
+                    "session_id_hash": other,
+                    "project": project,
+                    "content_markdown": f"postgres authority other session {index}",
+                    "content_hash": "sha256:" + f"{index + 10:064x}",
+                    "distance": 0.01,
+                }
+                for index in range(12)
+            ]
+            rows.append(
+                {
+                    "chunk_id": "chk_wanted_tail",
+                    "session_id_hash": wanted,
+                    "project": project,
+                    "content_markdown": "postgres authority wanted session",
+                    "content_hash": HASH_C,
+                    "distance": 0.2,
+                }
+            )
+            if session_id_hash:
+                rows = [row for row in rows if row["session_id_hash"] == session_id_hash]
+            return rows[:limit]
+
+    store = ScopedChunkStore()
+    result = GraphFirstResolver(store, None, lambda _: [0.1]).resolve(
+        project="neurons",
+        query="postgres authority",
+        session_id_hash=wanted,
+        limit=5,
+    )
+
+    assert store.scopes == [wanted]
+    assert [item["id"] for item in result["items"]] == ["chunk:chk_wanted_tail"]
+
+
+def test_session_scope_is_passed_to_session_memory_search_callback():
+    wanted = "sha256:" + "1" * 64
+    other = "sha256:" + "2" * 64
+    calls = []
+
+    wanted_hit = _segment_hit(1)
+    wanted_hit["session_id_hash"] = wanted
+    other_hit = _segment_hit(2)
+    other_hit["session_id_hash"] = other
+
+    def search(query, project, *, session_id_hash=None):
+        calls.append((query, project, session_id_hash))
+        return [wanted_hit] if session_id_hash == wanted else [other_hit]
+
+    resolver = GraphFirstResolver(
+        SessionMemoryStore(cards=[]),
+        session_memory_search=search,
+    )
+    cards = resolver._session_chunk_cards(
+        _ResolveRequest(
+            project="neurons",
+            query="segment",
+            session_id_hash=wanted,
+        )
+    )
+
+    assert calls == [("segment", "neurons", wanted)]
+    assert [card["memory_id"] for card in cards] == ["chunk:segment-1"]
 
 
 def test_session_scope_survives_cross_session_duplicate_chunk_dedupe():

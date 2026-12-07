@@ -226,7 +226,7 @@ class GraphFirstResolver:
         store: Any,
         graph_adapter: Any | None = None,
         embed_query: Callable[[str], list[float]] | None = None,
-        session_memory_search: Callable[[str, str], list[dict[str, Any]]] | None = None,
+        session_memory_search: Callable[..., list[dict[str, Any]]] | None = None,
         session_memory_fetch: Callable[[str, str], Mapping[str, Any] | None] | None = None,
     ) -> None:
         self._store = store
@@ -455,7 +455,8 @@ class GraphFirstResolver:
             else:
                 health = self._store.graph_projection_health(request.project, as_of=request.as_of or None,
                                                              steward_only=True)
-            unprojected = bool(health.get("unprojected"))
+            unprojected_value = health.get("unprojected")
+            unprojected = None if unprojected_value is None else bool(unprojected_value)
             lag = _lag(health.get("projection_lag_ms"))
         except Exception:
             return self._error_payload(request, error_code="authority_store_unavailable")
@@ -488,7 +489,7 @@ class GraphFirstResolver:
         )
         if graph_cards is None:
             return self._error_payload(request, error_code="authority_store_unavailable")
-        if unprojected:
+        if unprojected is True:
             fallback_cards, error_code, fallback_used, fallback_join = self._fallback_cards(request)
             if fallback_cards is not None:
                 cards = _dedupe_cards([*graph_cards, *fallback_cards])
@@ -860,12 +861,12 @@ class GraphFirstResolver:
         return _rank_fuse_lanes([*lanes, chunk_cards]), True, lexical_count
 
     def _freshness(
-        self, request: _ResolveRequest, *, lag: int | None, unprojected: bool
+        self, request: _ResolveRequest, *, lag: int | None, unprojected: bool | None
     ) -> dict[str, Any]:
         """프로젝트 반영 지연 정보. 계산 가능한 값만 넣고, 모르면 None으로 둔다."""
         freshness: dict[str, Any] = {
             "projection_lag_ms": lag,
-            "unprojected_cards": bool(unprojected),
+            "unprojected_cards": unprojected,
             "session_memory_last_built_at": None,
             "session_memory_last_observed_at": None,
             "session_memory_pending_chunks": None,
@@ -1001,10 +1002,19 @@ class GraphFirstResolver:
         ):
             return []
         if callable(self._session_memory_search):
+            search_scope_kwargs = (
+                _supported_kwargs(
+                    self._session_memory_search,
+                    {"session_id_hash": request.session_id_hash},
+                )
+                if request.session_id_hash
+                else {}
+            )
             try:
                 authorized_hits = self._session_memory_search(
                     request.query,
                     request.project,
+                    **search_scope_kwargs,
                 )
             except Exception:
                 return []
@@ -1025,11 +1035,20 @@ class GraphFirstResolver:
             vector = self._query_vector(request)
             if vector is None:
                 return []
+        chunk_scope_kwargs = (
+            _supported_kwargs(
+                self._store.search_session_chunks,
+                {"session_id_hash": request.session_id_hash},
+            )
+            if request.session_id_hash
+            else {}
+        )
         try:
             chunks = self._store.search_session_chunks(
                 vector,
                 project=request.project,
                 limit=max(request.limit * 2, 10),
+                **chunk_scope_kwargs,
             )
         except Exception:
             return []
@@ -2885,6 +2904,16 @@ def _lag(value: Any) -> int | None:
         return max(0, int(value))
     except (TypeError, ValueError):
         return None
+
+
+def _supported_kwargs(fn: Any, values: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return dict(values)
+    return {key: value for key, value in values.items() if key in parameters}
 
 
 def _card_session_id_hash(card: Mapping[str, Any]) -> str:

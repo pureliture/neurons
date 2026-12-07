@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 import threading
-import time
 
 from agent_knowledge.postgres_store.outbox_worker import GraphProjectionWorker
 from agent_knowledge.postgres_store.pgvector_store import GraphOutboxJob
@@ -50,7 +49,15 @@ def _job(projection_id: int, fencing_token: int, *, source_id: str | None = None
 class _LeaseStore:
     _UNSET = object()
 
-    def __init__(self, jobs, *, renew=True, renew_raises=False, renew_result=_UNSET):
+    def __init__(
+        self,
+        jobs,
+        *,
+        renew=True,
+        renew_raises=False,
+        renew_result=_UNSET,
+        renewal_events: dict[int, list[threading.Event]] | None = None,
+    ):
         self._jobs = list(jobs)
         self.renew = renew
         self.renew_raises = renew_raises
@@ -60,6 +67,11 @@ class _LeaseStore:
         self.failures: list[dict] = []
         self.claims: list[dict] = []
         self._lock = threading.Lock()
+        self._renewal_events = {
+            int(projection_id): list(events)
+            for projection_id, events in (renewal_events or {}).items()
+        }
+        self._renewal_counts: dict[int, int] = {}
 
     def claim_graph_projection_leases(self, **kwargs):
         self.claims.append(dict(kwargs))
@@ -67,9 +79,19 @@ class _LeaseStore:
         return jobs
 
     def renew_graph_projection_lease(self, **kwargs):
+        projection_id = int(kwargs.get("projection_id") or 0)
         with self._lock:
             self.renewals.append(dict(kwargs))
-        if self.renew_raises:
+            renewal_index = self._renewal_counts.get(projection_id, 0)
+            self._renewal_counts[projection_id] = renewal_index + 1
+            events = self._renewal_events.get(projection_id, [])
+            if renewal_index < len(events):
+                events[renewal_index].set()
+        if isinstance(self.renew_raises, bool):
+            should_raise = self.renew_raises
+        else:
+            should_raise = len(self.renewals) <= int(self.renew_raises)
+        if should_raise:
             raise RuntimeError("synthetic db down")
         if self.renew_result is not self._UNSET:
             return self.renew_result
@@ -85,16 +107,36 @@ class _LeaseStore:
 
 
 class _Adapter:
-    def __init__(self, *, seconds: float = 0.0, outcome: str = "inserted"):
-        self.seconds = seconds
+    def __init__(
+        self,
+        *,
+        outcome: str = "inserted",
+        started: threading.Event | None = None,
+        release: threading.Event | None = None,
+    ):
         self.outcome = outcome
+        self.started = started
+        self.release = release
         self.calls = []
 
     def upsert_episode(self, episode):
         self.calls.append(episode)
-        if self.seconds:
-            time.sleep(self.seconds)
+        if self.started is not None:
+            self.started.set()
+        if self.release is not None and not self.release.wait(2.0):
+            raise RuntimeError("synthetic adapter release timeout")
         return self.outcome
+
+
+def _start_worker(worker) -> threading.Thread:
+    thread = threading.Thread(target=worker.run_once)
+    thread.start()
+    return thread
+
+
+def _join_worker(thread: threading.Thread) -> None:
+    thread.join(timeout=2.0)
+    assert not thread.is_alive()
 
 
 def _worker(store, adapter, *, lease_seconds=1) -> GraphProjectionWorker:
@@ -109,11 +151,18 @@ def _worker(store, adapter, *, lease_seconds=1) -> GraphProjectionWorker:
 
 def test_heartbeat_renews_lease_during_slow_graph_upsert():
     job = _job(1, 7)
-    store = _LeaseStore([job])
-    adapter = _Adapter(seconds=0.8)
+    renewed = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    store = _LeaseStore([job], renewal_events={1: [renewed]})
+    adapter = _Adapter(started=started, release=release)
     worker = _worker(store, adapter, lease_seconds=1)
 
-    worker.run_once()
+    thread = _start_worker(worker)
+    assert started.wait(1.0)
+    assert renewed.wait(1.0)
+    release.set()
+    _join_worker(thread)
 
     assert worker.last_batch_completed == 1
     assert store.completions and store.completions[0]["fencing_token"] == 7
@@ -124,8 +173,15 @@ def test_heartbeat_renews_lease_during_slow_graph_upsert():
 
 def test_heartbeat_renews_waiting_jobs_in_the_same_claimed_batch():
     jobs = [_job(1, 7), _job(2, 8)]
-    store = _LeaseStore(jobs)
-    adapter = _Adapter(seconds=0.7)
+    first_renewed = threading.Event()
+    second_renewed = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    store = _LeaseStore(
+        jobs,
+        renewal_events={1: [first_renewed], 2: [second_renewed]},
+    )
+    adapter = _Adapter(started=started, release=release)
     worker = GraphProjectionWorker(
         store=store,
         graph_adapter=adapter,
@@ -134,7 +190,12 @@ def test_heartbeat_renews_waiting_jobs_in_the_same_claimed_batch():
         poll_interval_seconds=0.01,
     )
 
-    worker.run_once()
+    thread = _start_worker(worker)
+    assert started.wait(1.0)
+    assert first_renewed.wait(1.0)
+    assert second_renewed.wait(1.0)
+    release.set()
+    _join_worker(thread)
 
     assert {r["projection_id"] for r in store.renewals} == {1, 2}
     assert worker.last_batch_completed == 2
@@ -142,10 +203,21 @@ def test_heartbeat_renews_waiting_jobs_in_the_same_claimed_batch():
 
 def test_lease_contention_keeps_processing():
     job = _job(1, 7)
-    store = _LeaseStore([job], renew_result=None)
-    worker = _worker(store, _Adapter(seconds=0.6), lease_seconds=0.6)
+    renewed = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    store = _LeaseStore([job], renew_result=None, renewal_events={1: [renewed]})
+    worker = _worker(
+        store,
+        _Adapter(started=started, release=release),
+        lease_seconds=0.6,
+    )
 
-    worker.run_once()
+    thread = _start_worker(worker)
+    assert started.wait(1.0)
+    assert renewed.wait(1.0)
+    release.set()
+    _join_worker(thread)
 
     assert store.renewals
     assert store.completions
@@ -155,10 +227,21 @@ def test_lease_contention_keeps_processing():
 
 def test_lost_lease_skips_completion_ack():
     job = _job(1, 7)
-    store = _LeaseStore([job], renew=False)
-    worker = _worker(store, _Adapter(seconds=0.6), lease_seconds=0.6)
+    renewed = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    store = _LeaseStore([job], renew=False, renewal_events={1: [renewed]})
+    worker = _worker(
+        store,
+        _Adapter(started=started, release=release),
+        lease_seconds=0.6,
+    )
 
-    worker.run_once()
+    thread = _start_worker(worker)
+    assert started.wait(1.0)
+    assert renewed.wait(1.0)
+    release.set()
+    _join_worker(thread)
 
     assert store.renewals
     assert store.completions == []
@@ -169,11 +252,29 @@ def test_lost_lease_skips_completion_ack():
 
 def test_transient_renew_error_keeps_processing():
     job = _job(1, 7)
-    store = _LeaseStore([job], renew_raises=True)
-    worker = _worker(store, _Adapter(seconds=0.4), lease_seconds=0.6)
+    first_attempt = threading.Event()
+    second_attempt = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    store = _LeaseStore(
+        [job],
+        renew_raises=1,
+        renewal_events={1: [first_attempt, second_attempt]},
+    )
+    worker = _worker(
+        store,
+        _Adapter(started=started, release=release),
+        lease_seconds=0.6,
+    )
 
-    worker.run_once()
+    thread = _start_worker(worker)
+    assert started.wait(1.0)
+    assert first_attempt.wait(1.0)
+    assert second_attempt.wait(1.0)
+    release.set()
+    _join_worker(thread)
 
+    assert len(store.renewals) >= 2
     assert store.completions
     assert worker.last_batch_completed == 1
     assert worker.last_batch_failed == 0
@@ -182,13 +283,27 @@ def test_transient_renew_error_keeps_processing():
 def test_heartbeat_stops_after_run_once():
     job = _job(1, 7)
     store = _LeaseStore([job])
-    worker = _worker(store, _Adapter(seconds=0.25), lease_seconds=0.6)
+    started = threading.Event()
+    release = threading.Event()
+    heartbeats = []
 
-    worker.run_once()
-    count = len(store.renewals)
-    time.sleep(0.9)
+    class InspectAdapter:
+        def upsert_episode(self, _episode):
+            heartbeats.append(worker._lease_heartbeat)
+            started.set()
+            if not release.wait(2.0):
+                raise RuntimeError("synthetic adapter release timeout")
+            return "inserted"
 
-    assert len(store.renewals) == count
+    worker = _worker(store, InspectAdapter(), lease_seconds=0.6)
+    thread = _start_worker(worker)
+    assert started.wait(1.0)
+    release.set()
+    _join_worker(thread)
+
+    assert len(heartbeats) == 1
+    assert heartbeats[0] is not None
+    assert not heartbeats[0]._thread.is_alive()
 
 
 class _RaceStore:
@@ -207,14 +322,19 @@ class _RaceStore:
             for job in jobs
         }
         self._deny_renew_for = deny_renew_for
+        self._now = 0.0
         self.completions: list[dict] = []
         self.claims: list[dict] = []
         self.renewals: list[dict] = []
 
+    def advance(self, seconds: float) -> None:
+        with self._lock:
+            self._now += seconds
+
     def claim_graph_projection_leases(self, *, worker_id, batch_size, lease_seconds, **_kwargs):
-        now = time.monotonic()
         claimed = []
         with self._lock:
+            now = self._now
             for row in self._rows.values():
                 if len(claimed) >= batch_size:
                     break
@@ -247,9 +367,9 @@ class _RaceStore:
                     row["status"] == "processing"
                     and row["worker"] == worker_id
                     and row["token"] == fencing_token
-                    and row["lease_until"] > time.monotonic()
+                    and row["lease_until"] > self._now
                 ):
-                    row["lease_until"] = time.monotonic() + lease_seconds
+                    row["lease_until"] = self._now + lease_seconds
                     renewed = True
         self.renewals.append({"worker_id": worker_id, "projection_id": projection_id, "renewed": renewed})
         return renewed
@@ -261,7 +381,7 @@ class _RaceStore:
                 row["status"] == "processing"
                 and row["worker"] == worker_id
                 and row["token"] == fencing_token
-                and row["lease_until"] > time.monotonic()
+                and row["lease_until"] > self._now
             ):
                 row["status"] = "completed"
                 self.completions.append({"projection_id": projection_id, "worker": worker_id})
@@ -280,41 +400,24 @@ class _RaceStore:
             return self._rows[projection_id]["lease_until"]
 
 
-def _wait_for(condition, *, timeout=2.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if condition():
-            return
-        time.sleep(0.01)
-    raise AssertionError("condition was not met before timeout")
-
-
 def test_active_projection_lease_blocks_second_worker_claim():
     job = _job(1, 1)
     store = _RaceStore([job])
-    released = threading.Event()
-
-    class SlowAdapter:
-        def upsert_episode(self, _episode):
-            released.set()
-            time.sleep(1.2)
-            return "inserted"
-
-    worker_a = _worker(store, SlowAdapter(), lease_seconds=1)
-    worker_b = _worker(store, _Adapter(), lease_seconds=1)
-    thread = threading.Thread(target=worker_a.run_once)
-    thread.start()
-    assert released.wait(1.0)
-    _wait_for(
-        lambda: any(
-            renewal["worker_id"] == worker_a.worker_id and renewal["renewed"]
-            for renewal in store.renewals
-        )
+    started = threading.Event()
+    release = threading.Event()
+    worker_a = _worker(
+        store,
+        _Adapter(started=started, release=release),
+        lease_seconds=1,
     )
+    worker_b = _worker(store, _Adapter(), lease_seconds=1)
+    thread = _start_worker(worker_a)
+    assert started.wait(1.0)
 
     attempts_b = worker_b.run_once()
 
-    thread.join(timeout=3)
+    release.set()
+    _join_worker(thread)
     assert attempts_b == 0
     assert worker_a.last_batch_completed == 1
     assert store.status(1) == "completed"
@@ -324,15 +427,22 @@ def test_active_projection_lease_blocks_second_worker_claim():
 def test_expired_projection_lease_is_reclaimed_and_stale_worker_skips_ack():
     job = _job(1, 1)
     store = _RaceStore([job])
-    worker_a = _worker(store, _Adapter(seconds=1.6), lease_seconds=1)
+    started = threading.Event()
+    release = threading.Event()
+    worker_a = _worker(
+        store,
+        _Adapter(started=started, release=release),
+        lease_seconds=1,
+    )
     store._deny_renew_for = worker_a.worker_id
     worker_b = _worker(store, _Adapter(), lease_seconds=1)
-    thread = threading.Thread(target=worker_a.run_once)
-    thread.start()
-    _wait_for(lambda: 0 < store.lease_until(1) < time.monotonic())
+    thread = _start_worker(worker_a)
+    assert started.wait(1.0)
 
+    store.advance(1.1)
     worker_b.run_once()
-    thread.join(timeout=3)
+    release.set()
+    _join_worker(thread)
 
     assert store.status(1) == "completed"
     assert store.completions == [{"projection_id": 1, "worker": worker_b.worker_id}]
@@ -373,15 +483,24 @@ def test_transient_projection_failure_is_marked_retryable():
 
 def test_lost_lease_skips_failure_ack():
     job = _job(1, 7)
-    store = _LeaseStore([job], renew=False)
+    renewed = threading.Event()
+    started = threading.Event()
+    release = threading.Event()
+    store = _LeaseStore([job], renew=False, renewal_events={1: [renewed]})
 
     class SlowDownAdapter:
         def upsert_episode(self, _episode):
-            time.sleep(0.6)
+            started.set()
+            if not release.wait(2.0):
+                raise RuntimeError("synthetic adapter release timeout")
             raise ConnectionError("synthetic graph down")
 
     worker = _worker(store, SlowDownAdapter(), lease_seconds=0.6)
-    worker.run_once()
+    thread = _start_worker(worker)
+    assert started.wait(1.0)
+    assert renewed.wait(1.0)
+    release.set()
+    _join_worker(thread)
 
     assert store.renewals
     assert store.failures == []

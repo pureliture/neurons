@@ -615,6 +615,112 @@ def test_live_graph_projection_lease_renewal_requires_current_fence(pg_store):
 
 
 @live_pg
+def test_live_graph_projection_same_worker_reclaim_rejects_old_fence(pg_store):
+    store, tag = pg_store
+    memory_id = f"{tag}_graph_same_worker_fence"
+    store.upsert_card(_pending_card(memory_id, f"{tag}_proj", "sha256:graph_same_worker_fence"))
+    worker_id = f"{tag}_same_owner"
+
+    first = store.claim_graph_projection_leases(
+        worker_id=worker_id, batch_size=1, lease_seconds=30
+    )[0]
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE graph_projection_outbox SET lease_until = clock_timestamp() - INTERVAL '1 second' WHERE projection_id = %s",
+            (first.projection_id,),
+        )
+    second = store.claim_graph_projection_leases(
+        worker_id=worker_id, batch_size=1, lease_seconds=30
+    )[0]
+    assert second.projection_id == first.projection_id
+    assert second.fencing_token == first.fencing_token + 1
+
+    assert store.renew_graph_projection_lease(
+        first.projection_id,
+        worker_id=worker_id,
+        fencing_token=first.fencing_token,
+        lease_seconds=30,
+    ) is False
+    with pytest.raises(ValueError, match="not owned, lease-expired, or not processing"):
+        store.mark_graph_projection_completed(
+            first.projection_id,
+            worker_id=worker_id,
+            fencing_token=first.fencing_token,
+        )
+    with pytest.raises(ValueError, match="not owned, lease-expired, or not processing"):
+        store.mark_graph_projection_failed(
+            first.projection_id,
+            "ConnectionError",
+            worker_id=worker_id,
+            fencing_token=first.fencing_token,
+            retryable=True,
+        )
+
+    assert store.renew_graph_projection_lease(
+        second.projection_id,
+        worker_id=worker_id,
+        fencing_token=second.fencing_token,
+        lease_seconds=30,
+    ) is True
+    store.mark_graph_projection_completed(
+        second.projection_id,
+        worker_id=worker_id,
+        fencing_token=second.fencing_token,
+    )
+    stored = next(job for job in store.list_graph_projection_jobs() if job.projection_id == first.projection_id)
+    assert stored.status == "completed"
+    assert stored.fencing_token == second.fencing_token
+
+
+@live_pg
+def test_live_graph_projection_failed_retry_floor_is_dead_lettered_after_max_retries_shrink(pg_store):
+    store, tag = pg_store
+    memory_id = f"{tag}_graph_failed_floor"
+    store.upsert_card(_pending_card(memory_id, f"{tag}_proj", "sha256:graph_failed_floor"))
+
+    first = store.claim_graph_projection_leases(
+        worker_id=f"{tag}_owner", batch_size=1, lease_seconds=30, max_retries=5
+    )[0]
+    store.mark_graph_projection_failed(
+        first.projection_id,
+        "ConnectionError",
+        max_retries=5,
+        worker_id=f"{tag}_owner",
+        fencing_token=first.fencing_token,
+        retryable=True,
+    )
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE graph_projection_outbox SET lease_until = clock_timestamp() - INTERVAL '1 second' WHERE projection_id = %s",
+            (first.projection_id,),
+        )
+    second = store.claim_graph_projection_leases(
+        worker_id=f"{tag}_owner", batch_size=1, lease_seconds=30, max_retries=5
+    )[0]
+    store.mark_graph_projection_failed(
+        second.projection_id,
+        "ConnectionError",
+        max_retries=5,
+        worker_id=f"{tag}_owner",
+        fencing_token=second.fencing_token,
+        retryable=True,
+    )
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE graph_projection_outbox SET lease_until = clock_timestamp() - INTERVAL '1 second' WHERE projection_id = %s",
+            (second.projection_id,),
+        )
+
+    assert store.claim_graph_projection_leases(
+        worker_id=f"{tag}_recovery", batch_size=1, lease_seconds=30, max_retries=2
+    ) == []
+    stored = next(job for job in store.list_graph_projection_jobs() if job.projection_id == second.projection_id)
+    assert stored.status == "dead_letter"
+    assert stored.retry_count == 2
+    assert stored.lease_until is None
+
+
+@live_pg
 def test_live_graph_projection_expired_lease_budget_exhaustion_dead_letters(pg_store):
     store, tag = pg_store
     memory_id = f"{tag}_graph_crash_budget"

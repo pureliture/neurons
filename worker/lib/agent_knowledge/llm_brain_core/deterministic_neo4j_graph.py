@@ -167,7 +167,7 @@ WHERE e.group_id IN $group_ids
   AND ($entity_types_empty OR e.entity_type IN $entity_types)
   AND ($terms_empty OR any(term IN $terms WHERE e.search_text CONTAINS term))
   AND ($session_id_hash = '' OR e.session_id_hash = $session_id_hash)
-  AND ($include_historical OR e.currentness = 'current')
+  AND ($include_historical OR e.currentness IN $allowed_currentness)
   AND (NOT $has_cursor OR coalesce(e.observed_at, '') < $cursor_observed_at OR (coalesce(e.observed_at, '') = $cursor_observed_at AND e.episode_id < $cursor_episode_id))
 RETURN e.content_json AS content_json, coalesce(e.observed_at, '') AS observed_at, e.episode_id AS episode_id
 ORDER BY coalesce(e.observed_at, '') DESC, e.episode_id DESC
@@ -351,6 +351,11 @@ class DeterministicNeo4jGraphMemoryAdapter:
             terms = _terms(query)
             session_scope = str(session_id_hash or "")
             instant = _parse_instant(as_of) if as_of else None
+            allowed_currentness = (
+                ("current", "conflicted", "superseded")
+                if instant is not None
+                else ("current", "conflicted")
+            )
             candidate_limit = max(200, bounded * 10)
             read_params = {
                 "group_ids": list(group_ids),
@@ -360,6 +365,7 @@ class DeterministicNeo4jGraphMemoryAdapter:
                 "terms_empty": not terms,
                 "session_id_hash": session_scope,
                 "include_historical": bool(include_historical),
+                "allowed_currentness": list(allowed_currentness),
                 "candidate_limit": candidate_limit,
                 "max_content_chars": 65536,
             }
@@ -374,6 +380,7 @@ class DeterministicNeo4jGraphMemoryAdapter:
                 session_id_hash=session_scope,
                 instant=instant,
                 include_historical=include_historical,
+                allowed_currentness=allowed_currentness,
             )
             legacy_episodes, legacy_episode_rows_seen = self._search_candidate_episodes(
                 _LEGACY_SEARCH_EPISODES,
@@ -386,6 +393,7 @@ class DeterministicNeo4jGraphMemoryAdapter:
                 session_id_hash=session_scope,
                 instant=instant,
                 include_historical=include_historical,
+                allowed_currentness=allowed_currentness,
             )
             by_id: dict[str, OntologyEpisode] = {}
             for episode in legacy_episodes:
@@ -410,7 +418,11 @@ class DeterministicNeo4jGraphMemoryAdapter:
             if instant is not None:
                 valid = [episode for episode in valid if _valid_at(episode, instant)]
             if not include_historical:
-                valid = [episode for episode in valid if episode.currentness == "current"]
+                valid = [
+                    episode
+                    for episode in valid
+                    if episode.currentness in allowed_currentness
+                ]
             valid.sort(key=lambda item: _read_sort_key(item, terms), reverse=True)
             details = (DETERMINISTIC_READ_DETAIL,)
             if legacy_episode_rows_seen:
@@ -440,6 +452,7 @@ class DeterministicNeo4jGraphMemoryAdapter:
         session_id_hash: str,
         instant: datetime | None,
         include_historical: bool,
+        allowed_currentness: tuple[str, ...],
     ) -> tuple[list[OntologyEpisode], bool]:
         candidate_limit = int(read_params["candidate_limit"])
         episodes: list[OntologyEpisode] = []
@@ -471,6 +484,7 @@ class DeterministicNeo4jGraphMemoryAdapter:
                     session_id_hash=session_id_hash,
                     instant=instant,
                     include_historical=include_historical,
+                    allowed_currentness=allowed_currentness,
                 ):
                     episodes.append(episode)
             if len(episodes) >= candidate_limit or len(page_rows) < candidate_limit:
@@ -878,6 +892,7 @@ def _episode_matches_read_scope(
     session_id_hash: str,
     instant: datetime | None,
     include_historical: bool,
+    allowed_currentness: tuple[str, ...],
 ) -> bool:
     if types and episode.entity_type not in types:
         return False
@@ -887,7 +902,7 @@ def _episode_matches_read_scope(
         return False
     if instant is not None and not _valid_at(episode, instant):
         return False
-    return include_historical or episode.currentness == "current"
+    return include_historical or episode.currentness in allowed_currentness
 
 
 def _parse_instant(value: str) -> datetime:
