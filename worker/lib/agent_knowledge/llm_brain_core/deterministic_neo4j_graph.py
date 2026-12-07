@@ -19,6 +19,7 @@ from neo4j.exceptions import ConstraintError, Neo4jError, TransientError
 from ._util import ensure_public_safe, hash_payload, require_sha256, short_hash, stable_json
 from .graph import UpsertEpisodeResult
 from .graph_scope import graph_group_id, graph_group_id_for_episode, graph_group_ids
+from .hybrid_graph import METADATA_FIRST_HYBRID_GRAPH_SCHEMA
 from .models import GraphMemoryResult, OntologyEpisode
 
 DETERMINISTIC_GRAPH_SCHEMA_VERSION = "deterministic_neo4j_graph.v1"
@@ -165,8 +166,11 @@ MATCH (e:{_EPISODE_LABEL})
 WHERE e.group_id IN $group_ids
   AND ($entity_types_empty OR e.entity_type IN $entity_types)
   AND ($terms_empty OR any(term IN $terms WHERE e.search_text CONTAINS term))
-RETURN e.content_json AS content_json
-ORDER BY e.observed_at DESC, e.episode_id DESC
+  AND ($session_id_hash = '' OR e.session_id_hash = $session_id_hash)
+  AND ($include_historical OR e.currentness = 'current')
+  AND (NOT $has_cursor OR coalesce(e.observed_at, '') < $cursor_observed_at OR (coalesce(e.observed_at, '') = $cursor_observed_at AND e.episode_id < $cursor_episode_id))
+RETURN e.content_json AS content_json, coalesce(e.observed_at, '') AS observed_at, e.episode_id AS episode_id
+ORDER BY coalesce(e.observed_at, '') DESC, e.episode_id DESC
 LIMIT $candidate_limit
 """
 
@@ -180,8 +184,9 @@ _LEGACY_SEARCH_EPISODES = """
 MATCH (e:Episodic)
 WHERE e.group_id IN $group_ids
   AND size(coalesce(e.content, '')) <= $max_content_chars
-RETURN e.content AS content_json
-ORDER BY e.valid_at DESC, e.uuid DESC
+  AND (NOT $has_cursor OR coalesce(e.valid_at, '') < $cursor_observed_at OR (coalesce(e.valid_at, '') = $cursor_observed_at AND e.uuid < $cursor_episode_id))
+RETURN e.content AS content_json, coalesce(e.valid_at, '') AS valid_at, e.uuid AS uuid
+ORDER BY coalesce(e.valid_at, '') DESC, e.uuid DESC
 LIMIT $candidate_limit
 """
 
@@ -344,6 +349,8 @@ class DeterministicNeo4jGraphMemoryAdapter:
             group_ids = self._read_group_ids(brain_id)
             types = [str(item) for item in (entity_types or []) if str(item or "")]
             terms = _terms(query)
+            session_scope = str(session_id_hash or "")
+            instant = _parse_instant(as_of) if as_of else None
             candidate_limit = max(200, bounded * 10)
             read_params = {
                 "group_ids": list(group_ids),
@@ -351,22 +358,35 @@ class DeterministicNeo4jGraphMemoryAdapter:
                 "entity_types_empty": not types,
                 "terms": terms,
                 "terms_empty": not terms,
+                "session_id_hash": session_scope,
+                "include_historical": bool(include_historical),
                 "candidate_limit": candidate_limit,
                 "max_content_chars": 65536,
             }
-            rows = self._read_rows(_SEARCH_EPISODES, read_params)
-            legacy_rows = self._read_rows(_LEGACY_SEARCH_EPISODES, read_params)
-            new_episodes: list[OntologyEpisode] = []
-            for row in rows:
-                episode = _episode_from_json(row.get("content_json"))
-                if episode is None:
-                    raise DeterministicNeo4jGraphError("deterministic_neo4j_stored_episode_invalid")
-                new_episodes.append(episode)
-            legacy_episodes = [
-                episode
-                for row in legacy_rows
-                if (episode := _episode_from_json(row.get("content_json"))) is not None
-            ]
+            new_episodes, _new_episode_rows_seen = self._search_candidate_episodes(
+                _SEARCH_EPISODES,
+                read_params,
+                sort_field="observed_at",
+                id_field="episode_id",
+                strict=True,
+                types=types,
+                terms=terms,
+                session_id_hash=session_scope,
+                instant=instant,
+                include_historical=include_historical,
+            )
+            legacy_episodes, legacy_episode_rows_seen = self._search_candidate_episodes(
+                _LEGACY_SEARCH_EPISODES,
+                read_params,
+                sort_field="valid_at",
+                id_field="uuid",
+                strict=False,
+                types=types,
+                terms=terms,
+                session_id_hash=session_scope,
+                instant=instant,
+                include_historical=include_historical,
+            )
             by_id: dict[str, OntologyEpisode] = {}
             for episode in legacy_episodes:
                 by_id.setdefault(episode.episode_id, episode)
@@ -381,20 +401,19 @@ class DeterministicNeo4jGraphMemoryAdapter:
                     for episode in valid
                     if any(term in episode.search_text() for term in terms)
                 ]
-            if session_id_hash:
+            if session_scope:
                 valid = [
                     episode
                     for episode in valid
-                    if _episode_session_id_hash(episode) == session_id_hash
+                    if _episode_session_id_hash(episode) == session_scope
                 ]
-            if as_of:
-                instant = _parse_instant(as_of)
+            if instant is not None:
                 valid = [episode for episode in valid if _valid_at(episode, instant)]
             if not include_historical:
                 valid = [episode for episode in valid if episode.currentness == "current"]
             valid.sort(key=lambda item: _read_sort_key(item, terms), reverse=True)
             details = (DETERMINISTIC_READ_DETAIL,)
-            if legacy_episodes:
+            if legacy_episode_rows_seen:
                 details += ("legacy_episodic_read",)
             return GraphMemoryResult(
                 status="available",
@@ -407,6 +426,67 @@ class DeterministicNeo4jGraphMemoryAdapter:
                 episodes=(),
                 details=("deterministic_neo4j_read_failed",),
             )
+
+    def _search_candidate_episodes(
+        self,
+        cypher: str,
+        read_params: dict[str, Any],
+        *,
+        sort_field: str,
+        id_field: str,
+        strict: bool,
+        types: list[str],
+        terms: list[str],
+        session_id_hash: str,
+        instant: datetime | None,
+        include_historical: bool,
+    ) -> tuple[list[OntologyEpisode], bool]:
+        candidate_limit = int(read_params["candidate_limit"])
+        episodes: list[OntologyEpisode] = []
+        episode_rows_seen = False
+        cursor_observed_at = ""
+        cursor_episode_id = ""
+        has_cursor = False
+        for _page in range(50):
+            page_params = dict(read_params)
+            page_params.update(
+                {
+                    "has_cursor": has_cursor,
+                    "cursor_observed_at": cursor_observed_at,
+                    "cursor_episode_id": cursor_episode_id,
+                }
+            )
+            page_rows = self._read_rows(cypher, page_params)
+            for row in page_rows:
+                episode = _episode_from_json(row.get("content_json"))
+                if episode is None:
+                    if strict:
+                        raise DeterministicNeo4jGraphError("deterministic_neo4j_stored_episode_invalid")
+                    continue
+                episode_rows_seen = True
+                if _episode_matches_read_scope(
+                    episode,
+                    types=types,
+                    terms=terms,
+                    session_id_hash=session_id_hash,
+                    instant=instant,
+                    include_historical=include_historical,
+                ):
+                    episodes.append(episode)
+            if len(episodes) >= candidate_limit or len(page_rows) < candidate_limit:
+                break
+            last = page_rows[-1]
+            next_observed_at = str(last.get(sort_field) or "")
+            next_episode_id = str(last.get(id_field) or "")
+            if not next_episode_id or (
+                next_observed_at == cursor_observed_at
+                and next_episode_id == cursor_episode_id
+            ):
+                break
+            cursor_observed_at = next_observed_at
+            cursor_episode_id = next_episode_id
+            has_cursor = True
+        return episodes, episode_rows_seen
 
     def get_episodes_by_ids(
         self,
@@ -531,17 +611,21 @@ def _validate_authority_episode(
 ) -> _ValidatedEpisode:
     if not isinstance(episode, OntologyEpisode):
         raise AuthorityEpisodeRejected("authority_episode_type_unsupported")
-    expected_hash = hash_payload(
-        {
-            "entity_type": episode.entity_type,
-            "natural_id": episode.natural_id,
-            "payload": episode.payload,
-            "currentness": episode.currentness,
-            "relations": list(episode.relations),
-        }
-    )
-    if episode.content_hash != expected_hash:
-        raise AuthorityEpisodeRejected("authority_episode_revision_integrity_mismatch")
+    metadata_first = episode.payload.get("metadata_first") is True
+    if metadata_first:
+        _validate_metadata_first_integrity(episode)
+    else:
+        expected_hash = hash_payload(
+            {
+                "entity_type": episode.entity_type,
+                "natural_id": episode.natural_id,
+                "payload": episode.payload,
+                "currentness": episode.currentness,
+                "relations": list(episode.relations),
+            }
+        )
+        if episode.content_hash != expected_hash:
+            raise AuthorityEpisodeRejected("authority_episode_revision_integrity_mismatch")
     if episode.idempotency_key != f"ontology-episode:{short_hash([episode.natural_id, episode.content_hash])}":
         raise AuthorityEpisodeRejected("authority_episode_identity_mismatch")
     expected_episode_id = (
@@ -588,7 +672,11 @@ def _validate_authority_episode(
         _required_text(item, "authority_source_event_invalid", 240)
         for item in episode.source_event_ids
     )
-    relations = tuple(_validate_relation(item) for item in episode.relations)
+    if metadata_first:
+        _validate_metadata_first_relations(episode.relations)
+        relations = ()
+    else:
+        relations = tuple(_validate_relation(item) for item in episode.relations)
     content_json = stable_json(episode.to_dict())
     return _ValidatedEpisode(
         group_id=group_id,
@@ -633,6 +721,36 @@ def _episode_params(episode: OntologyEpisode, validated: _ValidatedEpisode) -> d
         "search_text": validated.search_text,
         "writer_schema_version": DETERMINISTIC_GRAPH_SCHEMA_VERSION,
     }
+
+
+def _validate_metadata_first_integrity(episode: OntologyEpisode) -> None:
+    payload = episode.payload
+    mismatch = "authority_episode_revision_integrity_mismatch"
+    if payload.get("metadata_schema_version") != METADATA_FIRST_HYBRID_GRAPH_SCHEMA:
+        raise AuthorityEpisodeRejected(mismatch)
+    try:
+        require_sha256(episode.content_hash, "episode content_hash")
+        require_sha256(str(payload.get("source_payload_hash") or ""), "source_payload_hash")
+        require_sha256(str(payload.get("source_text_hash") or ""), "source_text_hash")
+    except ValueError:
+        raise AuthorityEpisodeRejected(mismatch) from None
+    unsigned_payload = {
+        key: value
+        for key, value in payload.items()
+        if key != "graph_payload_hash"
+    }
+    if hash_payload(unsigned_payload) != payload.get("graph_payload_hash"):
+        raise AuthorityEpisodeRejected(mismatch)
+
+
+def _validate_metadata_first_relations(relations: tuple[dict[str, Any], ...]) -> None:
+    for item in relations:
+        if not isinstance(item, dict):
+            raise AuthorityEpisodeRejected("authority_relation_invalid")
+        try:
+            require_sha256(str(item.get("source_relation_hash") or ""), "source_relation_hash")
+        except ValueError:
+            raise AuthorityEpisodeRejected("authority_relation_invalid") from None
 
 
 def _validate_relation(value: Any) -> _ValidatedRelation:
@@ -750,6 +868,26 @@ def _episode_session_id_hash(episode: OntologyEpisode) -> str:
     typed = episode.payload.get("typed_payload")
     typed = typed if isinstance(typed, dict) else {}
     return str(episode.payload.get("session_id_hash") or typed.get("session_id_hash") or "")
+
+
+def _episode_matches_read_scope(
+    episode: OntologyEpisode,
+    *,
+    types: list[str],
+    terms: list[str],
+    session_id_hash: str,
+    instant: datetime | None,
+    include_historical: bool,
+) -> bool:
+    if types and episode.entity_type not in types:
+        return False
+    if terms and not any(term in episode.search_text() for term in terms):
+        return False
+    if session_id_hash and _episode_session_id_hash(episode) != session_id_hash:
+        return False
+    if instant is not None and not _valid_at(episode, instant):
+        return False
+    return include_historical or episode.currentness == "current"
 
 
 def _parse_instant(value: str) -> datetime:

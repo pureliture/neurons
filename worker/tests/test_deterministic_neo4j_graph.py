@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -31,6 +32,14 @@ from agent_knowledge.llm_brain_core.ontology import episode_from_memory_card
 
 HASH_A = "sha256:" + "a" * 64
 HASH_B = "sha256:" + "b" * 64
+
+
+def _hash256(index: int) -> str:
+    return "sha256:" + f"{index:064x}"
+
+
+def _iso_minute(index: int) -> str:
+    return f"2026-02-01T{index // 60:02d}:{index % 60:02d}:00+00:00"
 
 
 class FakeResult:
@@ -111,10 +120,31 @@ class FakeTx:
                     continue
                 if params["terms"] and not any(term in stored["search_text"] for term in params["terms"]):
                     continue
+                if params["session_id_hash"] and stored.get("session_id_hash") != params["session_id_hash"]:
+                    continue
+                if not params["include_historical"] and stored.get("currentness") != "current":
+                    continue
+                observed_at = stored.get("observed_at") or ""
+                episode_id = stored.get("episode_id") or ""
+                if params["has_cursor"] and not (
+                    observed_at < params["cursor_observed_at"]
+                    or (
+                        observed_at == params["cursor_observed_at"]
+                        and episode_id < params["cursor_episode_id"]
+                    )
+                ):
+                    continue
                 rows.append(stored)
-            rows.sort(key=lambda item: (item["observed_at"], item["episode_id"]), reverse=True)
+            rows.sort(
+                key=lambda item: (item.get("observed_at") or "", item.get("episode_id") or ""),
+                reverse=True,
+            )
             return FakeResult([
-                {"content_json": item["content_json"]}
+                {
+                    "content_json": item["content_json"],
+                    "observed_at": item.get("observed_at") or "",
+                    "episode_id": item.get("episode_id") or "",
+                }
                 for item in rows[: params["candidate_limit"]]
             ])
         if query == _EPISODES_BY_IDS:
@@ -125,14 +155,31 @@ class FakeTx:
                 if stored["group_id"] in params["group_ids"] and stored["episode_id"] in wanted
             ])
         if query == _LEGACY_SEARCH_EPISODES:
-            rows = [
-                stored for key, stored in state["legacy_episodic"].items()
-                if key[0] in params["group_ids"]
-            ]
-            rows.sort(key=lambda item: (item["valid_at"], item["episode_id"]), reverse=True)
+            rows = []
+            for key, stored in state["legacy_episodic"].items():
+                if key[0] not in params["group_ids"]:
+                    continue
+                if len(stored.get("content_json") or "") > params["max_content_chars"]:
+                    continue
+                valid_at = stored.get("valid_at") or ""
+                uuid = stored.get("uuid") or stored.get("episode_id") or key[1]
+                if params["has_cursor"] and not (
+                    valid_at < params["cursor_observed_at"]
+                    or (
+                        valid_at == params["cursor_observed_at"]
+                        and uuid < params["cursor_episode_id"]
+                    )
+                ):
+                    continue
+                rows.append((valid_at, uuid, stored))
+            rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
             return FakeResult([
-                {"content_json": item["content_json"]}
-                for item in rows[: params["candidate_limit"]]
+                {
+                    "content_json": stored["content_json"],
+                    "valid_at": valid_at,
+                    "uuid": uuid,
+                }
+                for valid_at, uuid, stored in rows[: params["candidate_limit"]]
             ])
         if query == _LEGACY_EPISODES_BY_IDS:
             wanted = set(params["episode_ids"])
@@ -216,7 +263,13 @@ def _card(
     title: str = "Use deterministic graph writer",
     summary: str = "Store approved authority cards in Neo4j.",
     currentness: str = "current",
+    valid_from: str = "2026-01-01T00:00:00+00:00",
+    observed_at: str = "2026-01-01T00:00:00+00:00",
+    session_id_hash: str = "",
 ) -> dict[str, Any]:
+    typed_payload: dict[str, Any] = {"decision": "Use deterministic graph writer"}
+    if session_id_hash:
+        typed_payload["session_id_hash"] = session_id_hash
     return {
         "memory_id": memory_id,
         "project": project,
@@ -224,13 +277,13 @@ def _card(
         "card_type": "decision",
         "title": title,
         "summary": summary,
-        "typed_payload": {"decision": "Use deterministic graph writer"},
+        "typed_payload": typed_payload,
         "lifecycle_state": "accepted",
         "currentness": currentness,
-        "valid_from": "2026-01-01T00:00:00+00:00",
+        "valid_from": valid_from,
         "valid_to": "",
-        "observed_at": "2026-01-01T00:00:00+00:00",
-        "created_at": "2026-01-01T00:00:00+00:00",
+        "observed_at": observed_at,
+        "created_at": observed_at,
         "content_hash": content_hash,
         "source_refs": [{"source_ref_id": "src_decision_1"}],
         "derived_from": ["evt_source_1"],
@@ -496,6 +549,7 @@ def test_legacy_episodic_read_is_pg_authority_verified_without_graphiti_restore(
         "content_json": json.dumps(legacy.to_dict(), ensure_ascii=True, sort_keys=True, separators=(",", ":")),
         "valid_at": legacy.valid_from,
         "episode_id": legacy.episode_id,
+        "uuid": legacy.episode_id,
     }
 
     result = adapter.search_context(brain_id="/project/alpha", query="deterministic writer", limit=5)
@@ -562,3 +616,141 @@ def test_schema_and_write_results_are_consumed_before_durable_outcome(monkeypatc
     assert adapter.upsert_episode(episode) == "inserted"
     assert len(consumed) == len(_SCHEMA_STATEMENTS) + 4
     assert driver.state["relations"]
+
+
+def test_session_scope_filter_is_applied_before_candidate_limit():
+    adapter, _driver = _adapter()
+    target_session = _hash256(1000)
+    other_session = _hash256(2000)
+    target = _episode(
+        "mc_session_target",
+        _hash256(1),
+        session_id_hash=target_session,
+    )
+    assert adapter.upsert_episode(target) == "inserted"
+    for index in range(205):
+        observed_at = _iso_minute(index)
+        filler = _episode(
+            f"mc_session_filler_{index}",
+            _hash256(100 + index),
+            session_id_hash=other_session,
+            valid_from=observed_at,
+            observed_at=observed_at,
+        )
+        assert adapter.upsert_episode(filler) == "inserted"
+
+    result = adapter.search_context(
+        brain_id="/project/alpha",
+        query="deterministic",
+        limit=10,
+        session_id_hash=target_session,
+    )
+
+    assert result.status == "available"
+    assert [item.episode_id for item in result.episodes] == [target.episode_id]
+
+
+def test_as_of_scope_keyset_paginates_past_newer_mismatches():
+    adapter, _driver = _adapter()
+    target = _episode(
+        "mc_as_of_target",
+        _hash256(301),
+    )
+    assert adapter.upsert_episode(target) == "inserted"
+    for index in range(205):
+        observed_at = _iso_minute(index)
+        filler = _episode(
+            f"mc_as_of_filler_{index}",
+            _hash256(400 + index),
+            valid_from=observed_at,
+            observed_at=observed_at,
+        )
+        assert adapter.upsert_episode(filler) == "inserted"
+
+    result = adapter.search_context(
+        brain_id="/project/alpha",
+        query="deterministic",
+        limit=10,
+        as_of="2026-01-15T00:00:00+00:00",
+        include_historical=True,
+    )
+
+    assert result.status == "available"
+    assert [item.episode_id for item in result.episodes] == [target.episode_id]
+
+
+def test_metadata_first_hybrid_adapter_roundtrip_through_deterministic_graph():
+    from agent_knowledge.llm_brain_core.hybrid_graph import (
+        InMemoryHybridTextMirror,
+        MetadataFirstHybridGraphAdapter,
+        metadata_first_episode,
+    )
+
+    graph, driver = _adapter()
+    adapter = MetadataFirstHybridGraphAdapter(graph, text_mirror=InMemoryHybridTextMirror())
+    relation = {
+        "source": "PostgreSQL",
+        "target": "Neo4j",
+        "type": "projects_to",
+        "fact": "PostgreSQL authority cards project to Neo4j.",
+    }
+    with_relation = _episode(
+        "mc_metadata_relation",
+        HASH_A,
+        relations=(relation,),
+        title="Metadata relation decision",
+    )
+    plain = _episode(
+        "mc_metadata_plain",
+        HASH_B,
+        title="Metadata plain decision",
+    )
+
+    assert adapter.upsert_episode(with_relation) == "inserted"
+    assert adapter.upsert_episode(with_relation) == "duplicate"
+    assert adapter.upsert_episode(plain) == "inserted"
+
+    result = adapter.search_context(
+        brain_id="/project/alpha",
+        query="relation",
+        limit=10,
+    )
+    assert result.status == "available"
+    assert [item.episode_id for item in result.episodes] == [with_relation.episode_id]
+    assert "metadata_first_hybrid" in result.details
+
+    exact = adapter.get_episodes_by_ids(
+        [with_relation.episode_id, plain.episode_id],
+        brain_id="/project/alpha",
+    )
+    assert [item.episode_id for item in exact] == [with_relation.episode_id, plain.episode_id]
+    assert exact[0] == metadata_first_episode(with_relation)
+    assert exact[1] == metadata_first_episode(plain)
+    assert exact[0].payload["metadata_first"] is True
+    assert exact[0].relations[0]["source_relation_hash"].startswith("sha256:")
+    assert "source" not in exact[0].relations[0]
+    assert driver.state["relations"] == {}
+
+
+def test_metadata_first_hybrid_adapter_rejects_tampered_graph_payload_hash(monkeypatch):
+    import agent_knowledge.llm_brain_core.hybrid_graph as hybrid_graph
+
+    graph, driver = _adapter()
+    original_metadata_first_episode = hybrid_graph.metadata_first_episode
+
+    def tampered_metadata_first_episode(episode: OntologyEpisode) -> OntologyEpisode:
+        metadata_episode = original_metadata_first_episode(episode)
+        payload = dict(metadata_episode.payload)
+        payload["graph_payload_hash"] = HASH_B
+        return replace(metadata_episode, payload=payload)
+
+    monkeypatch.setattr(
+        hybrid_graph,
+        "metadata_first_episode",
+        tampered_metadata_first_episode,
+    )
+    adapter = hybrid_graph.MetadataFirstHybridGraphAdapter(graph)
+
+    with pytest.raises(AuthorityEpisodeRejected, match="authority_episode_revision_integrity_mismatch"):
+        adapter.upsert_episode(_episode("mc_metadata_tampered", HASH_A))
+    assert driver.state["episodes"] == {}
