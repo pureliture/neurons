@@ -208,3 +208,96 @@ def _episode_with(key: str, *, title: str, next_action: str, observed_at: str) -
         source_ref_ids=[f"src_{key}"],
         observed_at=observed_at,
     )
+
+
+def test_hybrid_wrapper_forwards_temporal_and_session_scope_to_wrapped_adapter():
+    from agent_knowledge.llm_brain_core.models import GraphMemoryResult
+
+    class RecordingGraph:
+        def __init__(self):
+            self.calls = []
+
+        def search_context(self, **kwargs):
+            self.calls.append(dict(kwargs))
+            return GraphMemoryResult(status="available", episodes=(), details=())
+
+    graph = RecordingGraph()
+    adapter = MetadataFirstHybridGraphAdapter(graph, text_mirror=None)
+    session = "sha256:" + "1" * 64
+
+    result = adapter.search_context(
+        brain_id="/project/neurons",
+        query="task",
+        limit=5,
+        as_of="2026-12-06T00:00:00+00:00",
+        include_historical=True,
+        session_id_hash=session,
+    )
+
+    assert result.status == "available"
+    assert graph.calls == [{
+        "brain_id": "/project/neurons",
+        "query": "task",
+        "entity_types": None,
+        "limit": 5,
+        "as_of": "2026-12-06T00:00:00+00:00",
+        "include_historical": True,
+        "session_id_hash": session,
+    }]
+
+
+def test_resolver_scope_reaches_wrapped_adapter_through_hybrid_wrapper():
+    from agent_knowledge.llm_brain_core.graph_first_resolver import GraphFirstResolver
+    from agent_knowledge.llm_brain_core.models import GraphMemoryResult
+
+    class RecordingGraph:
+        def __init__(self):
+            self.calls = []
+
+        def search_context(self, **kwargs):
+            self.calls.append(dict(kwargs))
+            return GraphMemoryResult(status="available", episodes=(), details=())
+
+    class Store:
+        def graph_projection_health(self, project, *, as_of=None, steward_only=False):
+            assert project == "neurons" and steward_only is True
+            return {"unprojected": False, "projection_lag_ms": None}
+
+    graph = RecordingGraph()
+    session = "sha256:" + "3" * 64
+    resolver = GraphFirstResolver(
+        Store(),
+        MetadataFirstHybridGraphAdapter(graph, text_mirror=None),
+    )
+
+    result = resolver.resolve(
+        project="neurons",
+        query="task",
+        as_of="2026-12-06T00:00:00+00:00",
+        include_historical=True,
+        session_id_hash=session,
+    )
+
+    assert result["metadata"]["graph_status"] == "available"
+    assert graph.calls == [{
+        "brain_id": "/project/neurons",
+        "query": "task",
+        "entity_types": None,
+        "limit": 100,
+        "as_of": "2026-12-06T00:00:00+00:00",
+        "include_historical": True,
+        "session_id_hash": session,
+    }]
+
+
+def test_hybrid_wrapper_exposes_probe_only_when_wrapped_backend_has_one():
+    class ProbedGraph(FakeGraphMemoryAdapter):
+        def projection_health(self, project):
+            return {}
+
+    probed = MetadataFirstHybridGraphAdapter(ProbedGraph(), text_mirror=None)
+    assert callable(probed.projection_health)
+    assert probed.projection_health("/project/neurons") == {}
+
+    plain = MetadataFirstHybridGraphAdapter(FakeGraphMemoryAdapter(), text_mirror=None)
+    assert getattr(plain, "projection_health", None) is None

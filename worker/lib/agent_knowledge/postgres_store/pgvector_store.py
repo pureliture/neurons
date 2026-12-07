@@ -243,6 +243,7 @@ class GraphOutboxJob:
     content_hash: str
     episode_payload: dict[str, Any]
     status: str = "queued"
+    fencing_token: int = 0
     claimed_at: datetime | None = None
     lease_until: datetime | None = None
     worker_id: str | None = None
@@ -2522,73 +2523,207 @@ class PgVectorStore(PiCheckpointStore):
         worker_id: str,
         batch_size: int = 10,
         lease_seconds: int = 30,
+        *,
+        max_retries: int = OUTBOX_RETRY_LIMIT,
     ) -> list[GraphOutboxJob]:
-        """Claim graph projection outbox jobs with atomic FOR UPDATE SKIP LOCKED lease."""
-        if not worker_id or batch_size < 1 or lease_seconds < 1:
+        """Claim graph projection jobs and issue a monotonically increasing lease fence.
+
+        Reclaiming an expired ``processing`` lease consumes retry budget: the
+        previous owner disappeared without recording a failure. When that
+        budget is exhausted the row is dead-lettered instead of being claimed
+        forever by successive recovery workers.
+        """
+        if not worker_id or batch_size < 1 or lease_seconds < 1 or max_retries < 1:
             raise ValueError("invalid outbox lease arguments")
+        claimed: list[GraphOutboxJob] = []
         with self._scope(write=True) as db:
             with db.cursor() as cur:
                 cur.execute(
                     """
-                    WITH candidates AS (
-                        SELECT projection_id
-                          FROM graph_projection_outbox
-                         WHERE (
-                                status = 'queued'
-                                OR (status = 'failed' AND retry_count < %s)
-                                OR (status = 'processing' AND retry_count < %s)
-                               )
-                           AND (lease_until IS NULL OR lease_until < NOW())
-                         ORDER BY created_at, projection_id
-                         LIMIT %s
-                         FOR UPDATE SKIP LOCKED
-                    )
-                    UPDATE graph_projection_outbox AS job
-                       SET status = 'processing',
-                           worker_id = %s,
-                           claimed_at = NOW(),
-                           lease_until = NOW() + (%s * INTERVAL '1 second'),
-                           updated_at = NOW()
-                      FROM candidates
-                     WHERE job.projection_id = candidates.projection_id
-                    RETURNING job.projection_id, job.source_type, job.source_id,
-                              job.source_revision, job.content_hash, job.episode_payload,
-                              job.status, job.claimed_at, job.lease_until,
-                              job.worker_id, job.retry_count, job.last_error,
-                              job.created_at, job.updated_at
+                    SELECT projection_id, status, retry_count
+                      FROM graph_projection_outbox
+                     WHERE (
+                            status = 'queued'
+                            AND (lease_until IS NULL OR lease_until < clock_timestamp())
+                        )
+                        OR (
+                            status = 'failed'
+                            AND retry_count < %s
+                            AND (lease_until IS NULL OR lease_until < clock_timestamp())
+                        )
+                        OR (
+                            status = 'processing'
+                            AND (lease_until IS NULL OR lease_until < clock_timestamp())
+                        )
+                     ORDER BY created_at, projection_id
+                     LIMIT %s
+                     FOR UPDATE SKIP LOCKED
                     """,
-                    (
-                        OUTBOX_RETRY_LIMIT,
-                        OUTBOX_RETRY_LIMIT,
-                        int(batch_size),
-                        worker_id,
-                        int(lease_seconds),
-                    ),
+                    (int(max_retries), int(batch_size)),
                 )
-                rows = cur.fetchall()
-        return [_graph_outbox_from_row(row) for row in rows]
+                candidates = cur.fetchall()
+
+                for candidate in candidates:
+                    projection_id = int(_row_value(candidate, "projection_id", 0))
+                    prior_status = str(_row_value(candidate, "status", 1) or "")
+                    retry_count = int(_row_value(candidate, "retry_count", 2) or 0)
+                    if prior_status == "processing" and retry_count + 1 >= int(max_retries):
+                        cur.execute(
+                            """
+                            UPDATE graph_projection_outbox
+                               SET status = 'dead_letter',
+                                   retry_count = retry_count + 1,
+                                   last_error = 'lease expired; retry budget exhausted',
+                                   lease_until = NULL,
+                                   updated_at = clock_timestamp()
+                             WHERE projection_id = %s
+                            """,
+                            (projection_id,),
+                        )
+                        continue
+
+                    cur.execute(
+                        """
+                        UPDATE graph_projection_outbox
+                           SET status = 'processing',
+                               retry_count = CASE
+                                   WHEN status = 'processing' THEN retry_count + 1
+                                   ELSE retry_count
+                               END,
+                               fencing_token = fencing_token + 1,
+                               worker_id = %s,
+                               claimed_at = clock_timestamp(),
+                               lease_until = clock_timestamp() + (%s * INTERVAL '1 second'),
+                               last_error = CASE
+                                   WHEN status = 'processing' THEN 'lease expired; reclaimed'
+                                   ELSE last_error
+                               END,
+                               updated_at = clock_timestamp()
+                         WHERE projection_id = %s
+                        RETURNING projection_id, source_type, source_id,
+                                  source_revision, content_hash, episode_payload,
+                                  status, claimed_at, lease_until,
+                                  worker_id, retry_count, last_error,
+                                  created_at, updated_at, fencing_token
+                        """,
+                        (worker_id, int(lease_seconds), projection_id),
+                    )
+                    row = cur.fetchone()
+                    if row is not None:
+                        claimed.append(_graph_outbox_from_row(row))
+        return claimed
+
+    def renew_graph_projection_lease(
+        self,
+        projection_id: int,
+        worker_id: str,
+        fencing_token: int,
+        lease_seconds: int = 60,
+    ) -> bool | None:
+        """Renew a still-owned projection lease without blocking behind another writer.
+
+        ``None`` means a transient row-lock conflict; the heartbeat retries on
+        the next tick. ``False`` means deterministic ownership loss.
+        """
+        if not worker_id or projection_id < 1 or fencing_token < 1 or lease_seconds < 1:
+            raise ValueError(
+                "invalid graph projection lease renewal arguments: "
+                "projection_id, worker_id, fencing_token, lease_seconds"
+            )
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT projection_id
+                      FROM graph_projection_outbox
+                     WHERE projection_id = %s
+                       AND status = 'processing'
+                       AND worker_id = %s
+                       AND fencing_token = %s
+                       AND lease_until > clock_timestamp()
+                     FOR UPDATE SKIP LOCKED
+                    """,
+                    (int(projection_id), worker_id, int(fencing_token)),
+                )
+                if cur.fetchone() is None:
+                    cur.execute(
+                        """
+                        SELECT worker_id, fencing_token, lease_until
+                          FROM graph_projection_outbox
+                         WHERE projection_id = %s
+                           AND status = 'processing'
+                        """,
+                        (int(projection_id),),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        return False
+                    owner = str(_row_value(row, "worker_id", 0) or "")
+                    token = _row_value(row, "fencing_token", 1)
+                    lease_until = _row_value(row, "lease_until", 2)
+                    try:
+                        token_int = int(token)
+                    except (TypeError, ValueError):
+                        token_int = -1
+                    if owner != worker_id or token_int != int(fencing_token):
+                        return False
+                    lease_dt = lease_until
+                    if isinstance(lease_dt, str):
+                        try:
+                            lease_dt = datetime.fromisoformat(lease_dt.replace("Z", "+00:00"))
+                        except ValueError:
+                            return False
+                    if not isinstance(lease_dt, datetime):
+                        return False
+                    if lease_dt.tzinfo is None:
+                        lease_dt = lease_dt.replace(tzinfo=timezone.utc)
+                    if lease_dt <= datetime.now(timezone.utc):
+                        return False
+                    return None
+
+                cur.execute(
+                    """
+                    UPDATE graph_projection_outbox
+                       SET lease_until = clock_timestamp() + (%s * INTERVAL '1 second'),
+                           updated_at = clock_timestamp()
+                     WHERE projection_id = %s
+                       AND status = 'processing'
+                       AND worker_id = %s
+                       AND fencing_token = %s
+                       AND lease_until > clock_timestamp()
+                    """,
+                    (int(lease_seconds), int(projection_id), worker_id, int(fencing_token)),
+                )
+                return cur.rowcount == 1
 
     def mark_graph_projection_completed(
         self,
         projection_id: int,
         worker_id: str,
+        fencing_token: int,
     ) -> None:
-        """Mark a graph projection job completed after successful projection."""
+        """Mark a projection completed only while its exact lease fence is unexpired on the DB clock."""
+        if not worker_id or projection_id < 1 or fencing_token < 1:
+            raise ValueError(
+                "graph projection completion requires projection_id, worker_id, and fencing_token"
+            )
         with self._scope(write=True) as db:
             with db.cursor() as cur:
                 cur.execute(
                     """
                     UPDATE graph_projection_outbox
                        SET status = 'completed',
-                           updated_at = NOW()
+                           updated_at = clock_timestamp()
                      WHERE projection_id = %s
                        AND worker_id = %s
+                       AND fencing_token = %s
                        AND status = 'processing'
+                       AND lease_until > clock_timestamp()
                     """,
-                    (int(projection_id), str(worker_id)),
+                    (int(projection_id), str(worker_id), int(fencing_token)),
                 )
                 if cur.rowcount == 0:
-                    raise ValueError(f"graph projection job {projection_id} not owned or not processing")
+                    raise ValueError(f"graph projection job {projection_id} not owned, lease-expired, or not processing")
 
     def mark_graph_projection_failed(
         self,
@@ -2597,20 +2732,30 @@ class PgVectorStore(PiCheckpointStore):
         max_retries: int = OUTBOX_RETRY_LIMIT,
         *,
         worker_id: str | None = None,
+        fencing_token: int = 0,
+        retryable: bool = True,
     ) -> None:
-        """Record graph projection failure, schedule retry, or move to dead letter."""
+        """Record a failure only while its exact lease fence is unexpired on the DB clock.
+
+        Retryable failures keep the existing exponential backoff. Terminal
+        contract/payload failures move directly to ``dead_letter`` so they can
+        be inspected and explicitly reset rather than retried noiselessly.
+        """
         if max_retries < 1:
             raise ValueError("max_retries must be positive")
-        if not worker_id:
-            raise ValueError("outbox failure requires worker_id")
+        if not worker_id or fencing_token < 1:
+            raise ValueError("outbox failure requires worker_id and fencing_token")
         with self._scope(write=True) as db:
             with db.cursor() as cur:
                 params: list[Any] = [
                     error_message,
                     int(max_retries),
+                    bool(retryable),
                     int(max_retries),
+                    bool(retryable),
                     int(projection_id),
                     str(worker_id),
+                    int(fencing_token),
                 ]
                 cur.execute(
                     """
@@ -2618,22 +2763,24 @@ class PgVectorStore(PiCheckpointStore):
                        SET retry_count = retry_count + 1,
                            last_error = %s,
                            status = CASE
-                               WHEN retry_count + 1 >= %s THEN 'dead_letter'
+                               WHEN (retry_count + 1 >= %s) OR (%s = false) THEN 'dead_letter'
                                ELSE 'failed'
                            END,
                            lease_until = CASE
-                               WHEN retry_count + 1 >= %s THEN NULL
-                               ELSE NOW() + (LEAST(60, POWER(2, retry_count + 1)) * INTERVAL '1 second')
+                               WHEN (retry_count + 1 >= %s) OR (%s = false) THEN NULL
+                               ELSE clock_timestamp() + (LEAST(60, POWER(2, retry_count + 1)) * INTERVAL '1 second')
                            END,
-                           updated_at = NOW()
+                           updated_at = clock_timestamp()
                      WHERE projection_id = %s
                        AND worker_id = %s
+                       AND fencing_token = %s
                        AND status = 'processing'
+                       AND lease_until > clock_timestamp()
                     """,
                     params,
                 )
                 if cur.rowcount == 0:
-                    raise ValueError(f"graph projection job {projection_id} not owned or not processing")
+                    raise ValueError(f"graph projection job {projection_id} not owned, lease-expired, or not processing")
 
     def list_graph_projection_jobs(
         self,
@@ -2653,7 +2800,7 @@ class PgVectorStore(PiCheckpointStore):
                     SELECT projection_id, source_type, source_id, source_revision,
                            content_hash, episode_payload, status, claimed_at,
                            lease_until, worker_id, retry_count, last_error,
-                           created_at, updated_at
+                           created_at, updated_at, fencing_token
                       FROM graph_projection_outbox
                     """
                     + where
@@ -5504,6 +5651,7 @@ def _graph_outbox_from_row(row: Any) -> GraphOutboxJob:
         last_error=_optional_str(_row_value(row, "last_error", 11)),
         created_at=_as_aware_datetime(_row_value(row, "created_at", 12)),
         updated_at=_as_aware_datetime(_row_value(row, "updated_at", 13)),
+        fencing_token=int(_row_value(row, "fencing_token", 14, default=0) or 0),
     )
 
 

@@ -91,6 +91,16 @@ class ShadowSearchAdapter:
         self.chunk_state = chunk_state
         self.source_hash_validator = source_hash_validator
 
+    @property
+    def projection_health(self) -> Any:
+        """Expose the primary adapter's optional freshness probe, chain-only.
+
+        The inner attribute access raises AttributeError when the primary has
+        no probe, so the capability stays absent and the resolver keeps its
+        legacy outbox fallback. Shadow freshness is never merged here.
+        """
+        return self.legacy.projection_health
+
     def _groups_for(self, brain_id: str) -> tuple[str, ...]:
         if self.policy_version and brain_id.startswith("/project/"):
             return shadow_group_ids(brain_id, self.policy_version)

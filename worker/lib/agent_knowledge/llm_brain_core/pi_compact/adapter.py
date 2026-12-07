@@ -431,6 +431,16 @@ class PiNeo4jGraphMemoryAdapter:
             relations=(),
         )
 
+    def projection_health(self, project: str) -> dict[str, Any]:
+        """Explicit backend freshness signal for the read path.
+
+        Pi reads never depend on the legacy memory-card projection outbox, and
+        the Pi stage/promotion pipeline exposes no read-side freshness probe in
+        this baseline. Returning no data is the honest answer: absent keys mean
+        unknown, never borrowed outbox state or invented lag values.
+        """
+        return {}
+
     def search_context(
         self,
         *,

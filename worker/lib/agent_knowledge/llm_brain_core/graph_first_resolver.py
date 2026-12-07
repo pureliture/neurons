@@ -446,8 +446,15 @@ class GraphFirstResolver:
                 chunk_executor.shutdown(wait=True)
 
         try:
-            health = self._store.graph_projection_health(request.project, as_of=request.as_of or None,
-                                                         steward_only=True)
+            # freshness는 실효 backend의 명시적 signal만 따른다. backend가
+            # first-party probe를 노출하면 legacy memory-card outbox는 이 read와
+            # 무관하므로 읽지 않는다. probe가 없는 backend만 legacy 경로다.
+            adapter_probe = getattr(self._graph_adapter, "projection_health", None)
+            if callable(adapter_probe):
+                health = adapter_probe(request.project)
+            else:
+                health = self._store.graph_projection_health(request.project, as_of=request.as_of or None,
+                                                             steward_only=True)
             unprojected = bool(health.get("unprojected"))
             lag = _lag(health.get("projection_lag_ms"))
         except Exception:
@@ -826,6 +833,15 @@ class GraphFirstResolver:
         lexical_tagged = [
             _tag_source(card, SOURCE_GRAPH_CARD) for card in lexical_cards
         ]
+        if request.session_id_hash:
+            tagged = [
+                card for card in tagged
+                if _card_session_id_hash(card) == request.session_id_hash
+            ]
+            lexical_tagged = [
+                card for card in lexical_tagged
+                if _card_session_id_hash(card) == request.session_id_hash
+            ]
         lexical_count = (
             len(lexical_cards)
             if callable(getattr(self._store, "search_cards_lexical", None))
@@ -996,6 +1012,8 @@ class GraphFirstResolver:
             for hit in authorized_hits or ():
                 if not isinstance(hit, Mapping):
                     continue
+                if request.session_id_hash and str(hit.get("session_id_hash") or "") != request.session_id_hash:
+                    continue
                 card = self._session_memory_card(request, hit)
                 if card is None:
                     continue
@@ -1020,6 +1038,8 @@ class GraphFirstResolver:
         seen_hashes: set[str] = set()
         for row in chunks or ():
             if not isinstance(row, Mapping):
+                continue
+            if request.session_id_hash and str(row.get("session_id_hash") or "") != request.session_id_hash:
                 continue
             text = str(row.get("content_markdown") or row.get("content") or "").strip()
             if not text:
@@ -1067,6 +1087,8 @@ class GraphFirstResolver:
                 "content_hash": content_hash,
                 "source": SOURCE_SESSION_MEMORY,
             }
+            if row.get("session_id_hash"):
+                chunk_card["session_id_hash"] = str(row.get("session_id_hash") or "")
             if row.get("observed_at") is not None:
                 chunk_card["observed_at"] = row.get("observed_at")
             if row.get("created_at") is not None:
@@ -1109,6 +1131,8 @@ class GraphFirstResolver:
             "source": SOURCE_SESSION_MEMORY,
             "semantic_score": hit.get("score"),
         }
+        if hit.get("session_id_hash"):
+            card["session_id_hash"] = str(hit.get("session_id_hash") or "")
         if typed_payload:
             card["typed_payload"] = typed_payload
         if segment_range is not None:
@@ -1253,6 +1277,12 @@ class GraphFirstResolver:
         error_code: str | None = None,
         keyset: bool = False,
     ) -> dict[str, Any]:
+        if request.mode == "query" and request.memory_id is None and request.session_id_hash:
+            cards = [
+                card
+                for card in cards
+                if _card_session_id_hash(card) == request.session_id_hash
+            ]
         deduped: list[dict[str, Any]] = []
         seen: set[str] = set()
         for card in cards:

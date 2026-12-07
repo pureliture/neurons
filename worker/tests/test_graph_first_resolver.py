@@ -1070,7 +1070,8 @@ def test_session_chunk_unknown_currentness_is_not_promoted_to_current():
         ChunkStore(cards=[]), Graph([]), lambda _: [0.1, 0.2]
     )._session_chunk_cards(
         SimpleNamespace(
-            project="neurons", query="작업", limit=5, mode="query", response_mode="answer"
+            project="neurons", query="작업", limit=5, mode="query", response_mode="answer",
+            session_id_hash="",
         )
     )
     assert cards
@@ -1381,3 +1382,78 @@ def test_stale_graph_without_embedder_is_explicit_error_not_empty_success():
     assert result["items"] == []
     assert result["error_code"] == "embedding_unavailable"
     assert result["metadata"]["graph_status"] == "available"
+
+
+def test_session_filter_applies_to_session_memory_lane_not_only_graph_cards():
+    wanted = "sha256:" + "1" * 64
+    other = "sha256:" + "2" * 64
+
+    class ChunkStore(Store):
+        def search_session_chunks(self, query_vector, project=None, limit=5, conn=None):
+            return [
+                {
+                    "chunk_id": "chk_wanted",
+                    "session_id_hash": wanted,
+                    "project": project,
+                    "content_markdown": "# wanted session\npostgres authority decision",
+                    "content_hash": HASH_A,
+                    "distance": 0.1,
+                },
+                {
+                    "chunk_id": "chk_other",
+                    "session_id_hash": other,
+                    "project": project,
+                    "content_markdown": "# other session\npostgres authority decision",
+                    "content_hash": HASH_B,
+                    "distance": 0.1,
+                },
+            ]
+
+    resolver = GraphFirstResolver(ChunkStore(cards=[_card("mem_a", HASH_A)]), None, lambda _: [0.1])
+
+    result = resolver.resolve(
+        project="neurons",
+        query="postgres authority",
+        session_id_hash=wanted,
+    )
+
+    # Provenance-less authority cards are excluded together with other-session chunks.
+    assert [item["id"] for item in result["items"]] == ["chunk:chk_wanted"]
+
+
+def test_session_scope_survives_cross_session_duplicate_chunk_dedupe():
+    wanted = "sha256:" + "1" * 64
+    other = "sha256:" + "2" * 64
+    shared_body = "# session\npostgres authority decision"
+
+    class ChunkStore(Store):
+        def search_session_chunks(self, query_vector, project=None, limit=5, conn=None):
+            return [
+                {
+                    "chunk_id": "chk_other",
+                    "session_id_hash": other,
+                    "project": project,
+                    "content_markdown": shared_body,
+                    "content_hash": HASH_A,
+                    "distance": 0.05,
+                },
+                {
+                    "chunk_id": "chk_wanted",
+                    "session_id_hash": wanted,
+                    "project": project,
+                    "content_markdown": shared_body,
+                    "content_hash": HASH_A,
+                    "distance": 0.1,
+                },
+            ]
+
+    resolver = GraphFirstResolver(ChunkStore(cards=[]), None, lambda _: [0.1])
+
+    result = resolver.resolve(
+        project="neurons",
+        query="postgres authority",
+        session_id_hash=wanted,
+    )
+
+    # 범위 밖 사본이 먼저 정렬돼도 범위 안 청크가 결과에서 사라지면 안 된다.
+    assert [item["id"] for item in result["items"]] == ["chunk:chk_wanted"]
