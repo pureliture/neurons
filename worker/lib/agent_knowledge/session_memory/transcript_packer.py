@@ -130,6 +130,7 @@ def pack_conversation_chunk_document(
             parser_version=_parser_version_for_provider(session.provider),
             source_status=session.source_status,
             capture_request_id=capture_request_id,
+            project_provenance=session.project_provenance,
             part_index=part_index,
             part_count=part_count,
             char_start=char_start,
