@@ -33,7 +33,7 @@ from ..session_chunk_storage import (
 from .pg_embedding_privacy import assert_pg_embedding_egress_safe
 from .pg_embedding_chunks import (
     CHUNK_BYTES, CHUNKED_PROFILE, INVALID_TEXT_NUL,
-    EmbeddingChunksPending, InvalidProjectionText, assert_pg_text_safe,
+    BoundedPgEmbedding, EmbeddingChunksPending, InvalidProjectionText, assert_pg_text_safe,
 )
 
 
@@ -273,8 +273,14 @@ class _CycleBudgetEmbedder:
         self.delegate = delegate
         self.remaining = budget
 
-    def embed(self, text: str, *, content_hash: str = "") -> list[float]:
-        del content_hash
+    def embed(
+        self,
+        text: str,
+        *,
+        content_hash: str = "",
+        session_usage: dict[str, int] | None = None,
+    ) -> list[float]:
+        del content_hash, session_usage
         if self.remaining <= 0:
             raise EmbeddingChunksPending()
         self.remaining -= 1
@@ -391,6 +397,11 @@ class PgSessionMemoryProjector:
                     source_hash=source_hash,
                     content_hash=content_hash,
                     observed_at=observed_at,
+                    requested_representation=(
+                        "session_v1"
+                        if oversized and self._representation == "session_v1"
+                        else ""
+                    ),
                 )
             return self._project_local_profile(
                 body=body,
@@ -589,12 +600,16 @@ class PgSessionMemoryProjector:
             )
 
         vectors: dict[str, list[float]] = {}
+        session_usage = {"requested": 0}
         initial_rows = {part_id: self._store.get_chunk(part_id) for part_id in part_ids}
         for part_id, piece, piece_hash in zip(part_ids, pieces, part_hashes):
             if reusable_piece(initial_rows[part_id], piece, piece_hash):
                 continue
             assert_pg_embedding_egress_safe(piece)
-            vector = self._chunk_embedder.embed(piece, content_hash=piece_hash)
+            embed_kwargs = {"content_hash": piece_hash}
+            if isinstance(self._chunk_embedder, BoundedPgEmbedding):
+                embed_kwargs["session_usage"] = session_usage
+            vector = self._chunk_embedder.embed(piece, **embed_kwargs)
             if len(vector) != embedding_size:
                 raise ValueError(
                     f"embedding returned {len(vector)} dims, expected {embedding_size}"
@@ -657,6 +672,7 @@ class PgSessionMemoryProjector:
         source_hash: str,
         content_hash: str,
         observed_at: Any,
+        requested_representation: str = "",
     ) -> str:
         import json
         from types import SimpleNamespace
@@ -811,6 +827,7 @@ class PgSessionMemoryProjector:
             segment_ids=segment_ids,
             segment_content_hashes=[segment.content_hash for segment in segments],
             segment_set_digest=digest,
+            requested_representation=requested_representation or None,
         )
         return segment_ids[0]
 

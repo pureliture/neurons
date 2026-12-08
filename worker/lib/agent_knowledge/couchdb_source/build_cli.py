@@ -142,6 +142,23 @@ def _pg_receipt_representation(state: dict, *, embedding_profile: str) -> str:
     return "segment_v1" if receipt.get("receipt_version") == 4 else "session_v1"
 
 
+def _pg_receipt_representation_matches(
+    state: dict,
+    *,
+    embedding_profile: str,
+    representation: str,
+) -> bool:
+    actual = _pg_receipt_representation(state, embedding_profile=embedding_profile)
+    if actual == representation:
+        return True
+    receipt = _pg_receipt(state, embedding_profile=embedding_profile)
+    return bool(
+        representation == "session_v1"
+        and actual == "segment_v1"
+        and receipt.get("requested_representation") == "session_v1"
+    )
+
+
 def _blocked_source_hash_from_state(
     state: dict,
     backend: str,
@@ -196,9 +213,11 @@ def _blocked_source_hash_from_state(
                 "local dead-letter lookup failed"
             ) from exc
         return str(attempt["source_hash"]) if still_blocked else ""
-    if _pg_receipt_representation(
-        state, embedding_profile=embedding_profile
-    ) != representation:
+    if not _pg_receipt_representation_matches(
+        state,
+        embedding_profile=embedding_profile,
+        representation=representation,
+    ):
         return ""
     if (
         attempt.get("policy_version") == PG_INPUT_POLICY_VERSION
@@ -304,15 +323,6 @@ def _select_sessions_needing_projection(
     }
     projected_source_hashes = {
         session_id_hash: str(state.get("projected_source_hash") or "")
-        for state in states
-        if (session_id_hash := str(state.get("session_id_hash") or ""))
-        and str(state.get("_id") or "") == projection_state_doc_id(session_id_hash)
-        and str(state.get("projection_status") or "") == ProjectionStatus.PROJECTED
-    }
-    projected_representations = {
-        session_id_hash: _pg_receipt_representation(
-            state, embedding_profile=embedding_profile
-        )
         for state in states
         if (session_id_hash := str(state.get("session_id_hash") or ""))
         and str(state.get("_id") or "") == projection_state_doc_id(session_id_hash)
@@ -427,8 +437,11 @@ def _select_sessions_needing_projection(
             or projected_source_hash != current_source_hash
             or (
                 backend == "postgres_pgvector"
-                and projected_representations.get(session_id_hash, "session_v1")
-                != representation
+                and not _pg_receipt_representation_matches(
+                    state_by_id.get(session_id_hash, {}),
+                    embedding_profile=embedding_profile,
+                    representation=representation,
+                )
             )
         ):
             if (
@@ -503,8 +516,11 @@ def _select_sessions_needing_projection(
             or projected_source_hash != resolved.source_hash
             or (
                 backend == "postgres_pgvector"
-                and projected_representations.get(session_id_hash, "session_v1")
-                != representation
+                and not _pg_receipt_representation_matches(
+                    state_by_id.get(session_id_hash, {}),
+                    embedding_profile=embedding_profile,
+                    representation=representation,
+                )
             )
         ):
             if (
@@ -923,9 +939,11 @@ def _evaluate_session_change(
         not projected_source_hash
         or not current_source_hash
         or projected_source_hash != current_source_hash
-        or _pg_receipt_representation(
-            merged, embedding_profile=embedding_profile
-        ) != representation
+        or not _pg_receipt_representation_matches(
+            merged,
+            embedding_profile=embedding_profile,
+            representation=representation,
+        )
     ):
         if (
             projected_source_hash

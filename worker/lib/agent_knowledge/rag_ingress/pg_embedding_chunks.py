@@ -109,7 +109,13 @@ class BoundedPgEmbedding:
             raise ValueError("PG chunk embedding has invalid dimensions or norm")
         return values
 
-    def embed(self, text: str, *, content_hash: str) -> list[float]:
+    def embed(
+        self,
+        text: str,
+        *,
+        content_hash: str,
+        session_usage: dict[str, int] | None = None,
+    ) -> list[float]:
         # Rolling deployments can briefly share this PVC. Serialize cache
         # progress and egress so an older writer cannot overwrite a later count.
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -119,14 +125,24 @@ class BoundedPgEmbedding:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise EmbeddingChunksPending() from None
-            return self._embed_locked(text, content_hash=content_hash)
+            return self._embed_locked(
+                text,
+                content_hash=content_hash,
+                session_usage=session_usage,
+            )
         finally:
             os.close(fd)
 
-    def _embed_locked(self, text: str, *, content_hash: str) -> list[float]:
+    def _embed_locked(
+        self,
+        text: str,
+        *,
+        content_hash: str,
+        session_usage: dict[str, int] | None = None,
+    ) -> list[float]:
         # Validate even cache hits; an invalid source must never be published.
         assert_pg_text_safe(text)
-        requested = 0
+        requested = int(session_usage.get("requested", 0)) if session_usage is not None else 0
         db = self._connect()
         progress_key = hashlib.sha256((self.scope + "\n" + content_hash).encode()).hexdigest()
         previous = db.execute("SELECT completed, total FROM progress WHERE digest=?",
@@ -144,6 +160,8 @@ class BoundedPgEmbedding:
                     raise EmbeddingChunksPending()
                 self.remaining -= 1
                 requested += 1
+                if session_usage is not None:
+                    session_usage["requested"] = requested
                 vector = self._validated(self.provider.embed(chunk))
                 # Fixed little-endian float32 receipts are portable and compact.
                 blob = struct.pack("<" + "f" * len(vector), *vector)

@@ -448,3 +448,45 @@ def test_insert_with_local_outbox_splits_and_enqueues_each_piece():
         conn.chunk_values[derived_chunk_id("local-root", index)][7] == _hash(piece)
         for index, piece in enumerate(pieces)
     )
+
+
+def test_bounded_embedding_session_budget_is_shared_across_storage_pieces(tmp_path):
+    import pytest
+
+    from agent_knowledge.rag_ingress.pg_embedding_chunks import (
+        BoundedPgEmbedding,
+        EmbeddingChunksPending,
+    )
+
+    class TinyProvider:
+        model = "tiny-embedding"
+        size = 2
+
+        def __init__(self):
+            self.calls = 0
+
+        def embed(self, text):
+            self.calls += 1
+            return [1.0, 1.0]
+
+    provider = TinyProvider()
+    bounded = BoundedPgEmbedding(
+        provider,
+        cache_path=str(tmp_path / "embedding-cache.sqlite3"),
+        endpoint_scope="test",
+        cycle_budget=10,
+        session_budget=3,
+    )
+    first = "x" * 8200
+    second = "y" * 8200
+    third = "z" * 8200
+
+    session_usage = {"requested": 0}
+    bounded.embed(first, content_hash=_hash(first), session_usage=session_usage)
+    assert provider.calls == 2
+    with pytest.raises(EmbeddingChunksPending):
+        bounded.embed(second, content_hash=_hash(second), session_usage=session_usage)
+    assert provider.calls == 3
+
+    bounded.embed(third, content_hash=_hash(third), session_usage={"requested": 0})
+    assert provider.calls == 5

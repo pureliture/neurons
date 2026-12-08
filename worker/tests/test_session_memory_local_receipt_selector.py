@@ -138,7 +138,12 @@ def _project_locally(
     )
 
 
-def _set_segment_receipt(store: InMemoryCouchDBSourceStore, session_id_hash: str) -> None:
+def _set_segment_receipt(
+    store: InMemoryCouchDBSourceStore,
+    session_id_hash: str,
+    *,
+    requested_representation: str | None = None,
+) -> None:
     materialized = materialize_session_memory(
         session_id_hash=session_id_hash, store=store
     )
@@ -157,6 +162,7 @@ def _set_segment_receipt(store: InMemoryCouchDBSourceStore, session_id_hash: str
         segment_set_digest=sha256_hash(
             json.dumps(segment_ids, ensure_ascii=False, separators=(",", ":"))
         ),
+        requested_representation=requested_representation,
     )
     receipt.update(
         projection_status=dm.ProjectionStatus.PROJECTED,
@@ -387,6 +393,56 @@ def test_representation_change_selects_in_full_incremental_and_pending_paths(
     assert needs is expected
     assert bool(incremental) is expected
     assert bool(pending) is expected
+
+
+def test_automatic_oversized_segment_fallback_completes_session_v1_selection() -> None:
+    store = InMemoryCouchDBSourceStore()
+    session_id_hash = _build_session(store, "automatic-oversized-segment-fallback")
+    _project_locally(store, session_id_hash)
+    _set_segment_receipt(
+        store,
+        session_id_hash,
+        requested_representation="session_v1",
+    )
+
+    full = _select_sessions_needing_projection(
+        store,
+        10,
+        project="neurons",
+        provider="claude",
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+        representation="session_v1",
+    )
+    needs, _ = _evaluate_session_change(
+        store,
+        session_id_hash,
+        project="neurons",
+        provider="claude",
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+        representation="session_v1",
+    )
+    incremental, _, _ = build_cli._select_sessions_incremental(
+        store,
+        checkpoint={"last_seq": "0"},
+        limit=10,
+        project="neurons",
+        provider="claude",
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+        representation="session_v1",
+    )
+    pending = build_cli._resolve_pending_sessions(
+        store,
+        [session_id_hash],
+        project="neurons",
+        provider="claude",
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+        representation="session_v1",
+    )
+
+    assert full == []
+    assert needs is False
+    assert incremental == []
+    assert pending == []
 
 
 def test_representation_change_bypasses_terminal_failure_block() -> None:
