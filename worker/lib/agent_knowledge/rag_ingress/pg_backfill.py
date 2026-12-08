@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import sys
 import os
@@ -260,6 +261,28 @@ def _defer_local_embedding_enabled() -> bool:
     return str(os.environ.get("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "")).strip().lower() in {
         "1", "true", "yes", "on",
     }
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.name == name or param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in params
+    )
+
+
+def _call_with_conn_if_supported(fn: Any, *args: Any, conn: Any, **kwargs: Any) -> Any:
+    if conn is not None and _accepts_kwarg(fn, "conn"):
+        kwargs["conn"] = conn
+    return fn(*args, **kwargs)
+
+
+def _batched(values: list[Any], batch_size: int):
+    for offset in range(0, len(values), batch_size):
+        yield values[offset : offset + batch_size]
 
 
 def _local_cycle_embedding_budget() -> int:
@@ -729,12 +752,54 @@ class PgSessionMemoryProjector:
             max_bytes=min(self._segment_max_bytes, SESSION_CHUNK_STORAGE_MAX_BYTES),
         )
         self.last_segments_total = len(segments)
-        segment_ids: list[str] = []
-        pending_ids: list[str] = []
+        segment_ids: list[str] = [segment.segment_id for segment in segments]
+        input_hash_by_id: dict[str, str] = {}
+
+        def _input_hash_for(segment: Any) -> str:
+            cached = input_hash_by_id.get(segment.segment_id)
+            if cached is None:
+                cached = compute_input_hash(segment.text)
+                input_hash_by_id[segment.segment_id] = cached
+            return cached
+
+        def _load_rows_and_local_rows(ids: list[str]) -> tuple[dict[str, Any], dict[str, dict]]:
+            chunk_bulk = getattr(self._store, "get_chunks_by_ids", None)
+            if callable(chunk_bulk):
+                rows = dict(chunk_bulk(ids))
+            else:
+                rows = {}
+                for chunk_id in ids:
+                    row = self._store.get_chunk(chunk_id)
+                    if row is not None:
+                        rows[chunk_id] = row
+            existing_ids = [chunk_id for chunk_id in ids if chunk_id in rows]
+            local_bulk = getattr(self._store, "get_local_embedding_rows", None)
+            if callable(local_bulk):
+                local_rows = dict(
+                    local_bulk(
+                        target_type="session_chunk",
+                        target_ids=existing_ids,
+                        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+                    )
+                )
+            else:
+                local_rows = {}
+                for chunk_id in existing_ids:
+                    local_row = self._store.get_local_embedding_row(
+                        target_type="session_chunk",
+                        target_id=chunk_id,
+                        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+                    )
+                    if local_row is not None:
+                        local_rows[chunk_id] = local_row
+            return rows, local_rows
+
+        initial_rows, initial_local_rows = _load_rows_and_local_rows(segment_ids)
+        pending_work: list[tuple[Any, SessionChunk, bool]] = []
         for segment in segments:
             assert_pg_text_safe(segment.text, session_id_hash, project, provider, source_hash)
             assert_pg_embedding_egress_safe(segment.text)
-            row = self._store.get_chunk(segment.segment_id)
+            row = initial_rows.get(segment.segment_id)
             if row is not None and (
                 row.session_id_hash != session_id_hash
                 or row.project != project
@@ -743,16 +808,8 @@ class PgSessionMemoryProjector:
                 or row.content_hash != segment.content_hash
             ):
                 raise ValueError("PG segment identity conflict: row scope or body mismatch")
-            local_row = (
-                self._store.get_local_embedding_row(
-                    target_type="session_chunk",
-                    target_id=segment.segment_id,
-                    embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
-                )
-                if row is not None
-                else None
-            )
-            expected_input_hash = compute_input_hash(segment.text)
+            local_row = initial_local_rows.get(segment.segment_id) if row is not None else None
+            expected_input_hash = _input_hash_for(segment)
             ready = bool(
                 row is not None
                 and local_row is not None
@@ -778,17 +835,57 @@ class PgSessionMemoryProjector:
                     embedding_revision=1,
                     observed_at=observed_at,
                 )
-                self._store.insert_chunk_with_local_outbox(
-                    chunk,
-                    profile_id=LOCAL_EMBEDDING_PROFILE_ID,
-                    insert_only=row is None,
-                )
-                pending_ids.append(segment.segment_id)
-            segment_ids.append(segment.segment_id)
+                pending_work.append((segment, chunk, row is None))
+
+        pending_ids: list[str] = []
+        transaction_factory = getattr(self._store, "transaction", None)
+        for batch in _batched(pending_work, 200):
+            if callable(transaction_factory):
+                with transaction_factory() as conn:
+                    for segment, chunk, insert_only in batch:
+                        _call_with_conn_if_supported(
+                            self._store.insert_chunk_with_local_outbox,
+                            chunk,
+                            conn=conn,
+                            profile_id=LOCAL_EMBEDDING_PROFILE_ID,
+                            insert_only=insert_only,
+                        )
+                        pending_ids.append(segment.segment_id)
+            else:
+                for segment, chunk, insert_only in batch:
+                    self._store.insert_chunk_with_local_outbox(
+                        chunk,
+                        profile_id=LOCAL_EMBEDDING_PROFILE_ID,
+                        insert_only=insert_only,
+                    )
+                    pending_ids.append(segment.segment_id)
 
         if pending_ids and _defer_local_embedding_enabled():
-            deferred_error = None
             pending_set = set(pending_ids)
+            bulk_dead_letters = getattr(self._store, "get_dead_letter_local_outbox_target_ids", None)
+            if callable(bulk_dead_letters):
+                from .pg_embedding_chunks import LocalEmbeddingTerminalFailure
+
+                dead_ids = bulk_dead_letters(
+                    target_type="session_chunk",
+                    targets=[
+                        {
+                            "target_id": segment.segment_id,
+                            "source_content_hash": segment.content_hash,
+                            "input_hash": input_hash_by_id[segment.segment_id],
+                        }
+                        for segment in segments
+                        if segment.segment_id in pending_set
+                    ],
+                    profile_id=LOCAL_EMBEDDING_PROFILE_ID,
+                )
+                self.last_local_representation_receipt = None
+                for segment in segments:
+                    if segment.segment_id in pending_set and segment.segment_id in dead_ids:
+                        raise LocalEmbeddingTerminalFailure()
+                raise EmbeddingChunksPending()
+
+            deferred_error = None
             for segment in segments:
                 if segment.segment_id not in pending_set:
                     continue
@@ -796,7 +893,7 @@ class PgSessionMemoryProjector:
                     self._raise_local_pending_or_terminal(
                         target_id=segment.segment_id,
                         content_hash=segment.content_hash,
-                        input_hash=compute_input_hash(segment.text),
+                        input_hash=input_hash_by_id[segment.segment_id],
                     )
                 except EmbeddingChunksPending as exc:
                     deferred_error = deferred_error or exc
@@ -839,13 +936,10 @@ class PgSessionMemoryProjector:
                 if worker.last_batch_failed and not self._allow_deferred:
                     raise RuntimeError("local embedding model call failed during projection")
 
+        stored_rows, stored_local_rows = _load_rows_and_local_rows(segment_ids)
         for segment in segments:
-            stored = self._store.get_chunk(segment.segment_id)
-            local_row = self._store.get_local_embedding_row(
-                target_type="session_chunk",
-                target_id=segment.segment_id,
-                embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
-            )
+            stored = stored_rows.get(segment.segment_id)
+            local_row = stored_local_rows.get(segment.segment_id)
             if (
                 stored is None
                 or stored.session_id_hash != session_id_hash
@@ -856,14 +950,14 @@ class PgSessionMemoryProjector:
                 or local_row is None
                 or local_row.get("state") != "ready"
                 or local_row.get("source_content_hash") != segment.content_hash
-                or local_row.get("input_hash") != compute_input_hash(segment.text)
+                or local_row.get("input_hash") != input_hash_by_id[segment.segment_id]
                 or local_row.get("vector") is None
                 or len(local_row["vector"]) != LOCAL_EMBEDDING_DIM
             ):
                 self._raise_local_pending_or_terminal(
                     target_id=segment.segment_id,
                     content_hash=segment.content_hash,
-                    input_hash=compute_input_hash(segment.text),
+                    input_hash=input_hash_by_id[segment.segment_id],
                 )
 
         self.last_segments_embedded = len(pending_ids)
@@ -1112,6 +1206,7 @@ class PgSessionMemoryProjector:
         # the parent row and durable local_embedding_outbox job remain committed.
         if (
             outbox_id is not None
+            and not _defer_local_embedding_enabled()
             and (not self._cycle_cap_enabled or self._local_egress_remaining > 0)
             and callable(getattr(self._embed, "embed", None))
         ):

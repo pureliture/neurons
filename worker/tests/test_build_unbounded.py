@@ -411,6 +411,30 @@ def test_terminal_skipped_outcome_is_preserved_and_watch_acks(tmp_path):
     assert (decision, error_class) == ("ack", "")
 
 
+def test_terminal_skipped_outcome_survives_outcomes_file_round_trip(tmp_path):
+    module = _load_stream_report()
+    sid = "sha256:" + "6" * 64
+    outcomes = module.extract_outcomes(json.dumps({
+        "selected": 1,
+        "projected": 0,
+        "failed": 0,
+        "terminal_skipped": 1,
+        "sessions": [{"session_id_hash": sid, "status": "terminal_skipped", "error_class": "terminal_input_reason"}],
+    }).encode())
+    outcome_path = tmp_path / "build-outcomes.json"
+    module.write_outcomes(str(outcome_path), outcomes)
+
+    from agent_knowledge.couchdb_source import watch_cli
+    from agent_knowledge.session_memory import change_events as ce
+
+    loaded = watch_cli._load_build_outcomes(str(outcome_path))
+    assert loaded[sid]["status"] == "terminal_skipped"
+    decision, error_class = watch_cli.classify_message(
+        ce.SessionChangedEvent(session_id_hash=sid), rc=0, outcomes=loaded
+    )
+    assert (decision, error_class) == ("ack", "")
+
+
 def test_pipeline_progress_v1_is_forwarded():
     import io
     import json

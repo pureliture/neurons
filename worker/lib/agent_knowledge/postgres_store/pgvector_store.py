@@ -1207,6 +1207,42 @@ class PgVectorStore(PiCheckpointStore):
                 row = cur.fetchone()
         return _chunk_from_row(row) if row is not None else None
 
+    def get_chunks_by_ids(
+        self,
+        chunk_ids,
+        *,
+        conn: Any | None = None,
+        batch_size: int = 500,
+    ) -> dict[str, SessionChunk]:
+        """Read multiple session chunks with bounded ANY() batches."""
+
+        ids = list(dict.fromkeys(str(value) for value in chunk_ids if str(value or "")))
+        if not ids:
+            return {}
+        batch_size = max(1, int(batch_size or 500))
+        result: dict[str, SessionChunk] = {}
+        for offset in range(0, len(ids), batch_size):
+            batch = ids[offset : offset + batch_size]
+            with self._scope(conn=conn) as db:
+                with db.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT chunk_id, session_id_hash, project, provider, chunk_index,
+                               content_markdown, token_count, content_hash, embedding_model,
+                               embedding_state, embedding_revision, embedding,
+                               created_at, updated_at, observed_at
+                          FROM session_memory_chunks
+                         WHERE chunk_id = ANY(%s)
+                        """,
+                        (batch,),
+                    )
+                    rows = cur.fetchall()
+            for row in rows:
+                chunk = _chunk_from_row(row)
+                if chunk is not None:
+                    result[chunk.chunk_id] = chunk
+        return result
+
     def get_session_chunk_by_id_prefix(
         self,
         *,
@@ -4896,6 +4932,66 @@ class PgVectorStore(PiCheckpointStore):
             "updated_at": _as_aware_datetime(_row_value(row, "updated_at", 6)),
         }
 
+    def get_local_embedding_rows(
+        self,
+        *,
+        target_type: str,
+        target_ids,
+        profile_id: str = LOCAL_EMBEDDING_PROFILE_ID,
+        embedding_profile: str | None = None,
+        conn: Any | None = None,
+        batch_size: int = 500,
+    ) -> dict[str, dict[str, Any]]:
+        """Read multiple local embedding rows with bounded ANY() batches."""
+
+        resolved_profile = str(embedding_profile or profile_id or LOCAL_EMBEDDING_PROFILE_ID)
+        if target_type in ("memory_card", "card"):
+            table, id_col = "card_local_embeddings", "memory_id"
+        elif target_type in ("session_chunk", "session"):
+            table, id_col = "session_local_embeddings", "chunk_id"
+        else:
+            raise ValueError(f"unsupported target_type: {target_type}")
+        ids = list(dict.fromkeys(str(value) for value in target_ids if str(value or "")))
+        if not ids:
+            return {}
+        batch_size = max(1, int(batch_size or 500))
+        result: dict[str, dict[str, Any]] = {}
+        for offset in range(0, len(ids), batch_size):
+            batch = ids[offset : offset + batch_size]
+            with self._scope(conn=conn) as db:
+                with db.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        SELECT {id_col} AS target_id, profile_id, source_content_hash,
+                               input_hash, vector, state, updated_at
+                          FROM {table}
+                         WHERE {id_col} = ANY(%s) AND profile_id = %s
+                        """,
+                        (batch, resolved_profile),
+                    )
+                    rows = cur.fetchall()
+            for row in rows:
+                parsed_vec = _parse_vector(_row_value(row, "vector", 4))
+                src_hash = str(_row_value(row, "source_content_hash", 2))
+                state_val = str(_row_value(row, "state", 5))
+                prof_val = str(_row_value(row, "profile_id", 1))
+                target_id = str(_row_value(row, "target_id", 0))
+                result[target_id] = {
+                    "target_id": target_id,
+                    "profile_id": prof_val,
+                    "embedding_profile": prof_val,
+                    "embedding_model": LOCAL_EMBEDDING_MODEL,
+                    "source_content_hash": src_hash,
+                    "content_hash": src_hash,
+                    "input_hash": str(_row_value(row, "input_hash", 3)),
+                    "vector": parsed_vec,
+                    "embedding": parsed_vec,
+                    "state": state_val,
+                    "embedding_state": state_val,
+                    "updated_at": _as_aware_datetime(_row_value(row, "updated_at", 6)),
+                }
+        return result
+
     def get_local_outbox_profile_id(
         self,
         *,
@@ -4998,6 +5094,68 @@ class PgVectorStore(PiCheckpointStore):
                 )
                 row = cur.fetchone()
         return bool(_row_value(row, "exists", 0)) if row is not None else False
+
+    def get_dead_letter_local_outbox_target_ids(
+        self,
+        *,
+        target_type: str,
+        targets,
+        profile_id: str = LOCAL_EMBEDDING_PROFILE_ID,
+        conn: Any | None = None,
+        batch_size: int = 500,
+    ) -> set[str]:
+        """Return targets whose latest outbox row is a matching dead letter.
+
+        ``targets`` is an iterable of mappings with ``target_id`` and optional
+        ``source_content_hash``/``input_hash``. This is the batched equivalent
+        of ``has_dead_letter_local_outbox`` for one target_type/profile pair.
+        """
+
+        if target_type not in {"session_chunk", "memory_card"}:
+            raise ValueError(f"unsupported target_type: {target_type}")
+        entries: dict[str, tuple[str, str]] = {}
+        for item in targets or ():
+            if not isinstance(item, Mapping):
+                continue
+            target_id = str(item.get("target_id") or "")
+            if not target_id:
+                continue
+            entries[target_id] = (
+                str(item.get("source_content_hash") or ""),
+                str(item.get("input_hash") or ""),
+            )
+        ids = list(entries)
+        if not ids:
+            return set()
+        batch_size = max(1, int(batch_size or 500))
+        dead: set[str] = set()
+        for offset in range(0, len(ids), batch_size):
+            batch = ids[offset : offset + batch_size]
+            with self._scope(conn=conn) as db:
+                with db.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT DISTINCT ON (target_id)
+                               target_id, status, source_content_hash, input_hash
+                          FROM local_embedding_outbox
+                         WHERE target_type = %s
+                           AND profile_id = %s
+                           AND target_id = ANY(%s)
+                         ORDER BY target_id, outbox_id DESC
+                        """,
+                        (target_type, profile_id, batch),
+                    )
+                    rows = cur.fetchall()
+            for row in rows:
+                target_id = str(_row_value(row, "target_id", 0))
+                expected_source, expected_input = entries.get(target_id, ("", ""))
+                if (
+                    str(_row_value(row, "status", 1)) == "dead_letter"
+                    and (not expected_source or str(_row_value(row, "source_content_hash", 2)) == expected_source)
+                    and (not expected_input or str(_row_value(row, "input_hash", 3)) == expected_input)
+                ):
+                    dead.add(target_id)
+        return dead
 
     def has_dead_letter_local_outbox_for_session(
         self,

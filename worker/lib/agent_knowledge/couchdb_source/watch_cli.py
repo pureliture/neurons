@@ -239,7 +239,7 @@ async def _run_with_in_progress(messages, ack_wait_seconds: int, awaitable_facto
 
 
 _OUTCOMES_SCHEMA = "build_outcomes.v1"
-_OUTCOME_STATUSES = frozenset({"projected", "pending", "skipped", "failed"})
+_OUTCOME_STATUSES = frozenset({"projected", "pending", "skipped", "terminal_skipped", "failed"})
 _SESSION_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ERROR_CLASS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$")
 _OUTCOMES_MAX_BYTES = 1048576
