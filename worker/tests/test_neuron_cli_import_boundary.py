@@ -33,6 +33,7 @@ def test_lazy_command_handlers_import_their_targets_only_when_dispatched(monkeyp
         "pg-memory-propose": (".session_memory.candidate_intake_cli", "main"),
         "steward-auto-review": (".session_memory.auto_review_cli", "main"),
         "pg-schema-apply": (".postgres_store.schema_apply_cli", "main"),
+        "pg-graph-replay-missing": (".postgres_store.graph_replay_cli", "main"),
         "object-query": (".llm_brain_core.objects.object_cli", "object_query_main"),
         "agent-context-startup": (".llm_brain_core.objects.object_cli", "agent_context_startup_main"),
         "artifact-preference-evaluate": (".llm_brain_core.objects.object_cli", "artifact_preference_evaluate_main"),
