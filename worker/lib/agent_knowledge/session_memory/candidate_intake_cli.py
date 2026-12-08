@@ -55,6 +55,11 @@ _GENERIC_PROJECT_NAMES = {
     "new project",
     "cli project",
     "[redacted_path]",
+    "unknown",
+    "unscoped",
+    "none",
+    "null",
+    "lbrain-temporal-canary",
 }
 
 
@@ -134,6 +139,7 @@ def select_discovery_projects(
     projects: Sequence[str],
     *,
     allowlist: Sequence[str] = (),
+    excluded: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Select writable dynamic-discovery projects and return a public-safe report.
 
@@ -143,12 +149,17 @@ def select_discovery_projects(
     """
 
     allowset = set(allowlist or ())
+    operator_excluded = {
+        str(item or "").strip().lower() for item in (excluded or ()) if str(item or "").strip()
+    }
     selected: list[str] = []
     excluded_reason_counts: dict[str, int] = {}
     excluded_digests: set[str] = set()
     for raw in projects:
         project = str(raw or "").strip()
         reason = project_exclusion_reason(project)
+        if not reason and project.lower() in operator_excluded:
+            reason = "operator_excluded"
         if reason:
             excluded_reason_counts[reason] = excluded_reason_counts.get(reason, 0) + 1
             excluded_digests.add(_project_digest(project))
@@ -692,6 +703,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="unprocessed unique chunks per run (1..1000); repeats advance to remaining input",
     )
     parser.add_argument(
+        "--max-projects",
+        type=int,
+        default=20,
+        help="dynamic discovery: maximum active projects per run (1..100)",
+    )
+    parser.add_argument(
+        "--exclude-project",
+        action="append",
+        default=[],
+        help="dynamic discovery: project to exclude; repeatable or comma-separated",
+    )
+    parser.add_argument(
+        "--max-total-chunks-per-run",
+        type=int,
+        default=0,
+        help="multi-project runs: total fresh-chunk model budget across projects; 0 keeps per-project bounds only",
+    )
+    parser.add_argument(
         "--max-call-chars",
         type=int,
         default=DEFAULT_MAX_CALL_CHARS,
@@ -760,6 +789,7 @@ def load_chunks_from_pg(dsn: str, *, project: str, limit: int) -> list[Mapping[s
         rows = conn.execute(
             "SELECT chunk_id, content_markdown, content_hash, provider "
             "FROM session_memory_chunks WHERE project = %s "
+            "AND coalesce(provider, '') <> 'lbrain-temporal-canary' "
             "ORDER BY updated_at DESC LIMIT %s",
             (project, bounded),
         ).fetchall()
@@ -815,6 +845,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({"error_code": "invalid_settings", "message": str(exc)}, sort_keys=True))
         return 2
 
+    if not 1 <= int(args.max_projects) <= 100:
+        print(json.dumps({"error_code": "invalid_settings", "message": "max_projects must be within 1..100"}, sort_keys=True))
+        return 2
+    if int(args.max_total_chunks_per_run) < 0:
+        print(json.dumps({"error_code": "invalid_settings", "message": "max_total_chunks_per_run must be non-negative"}, sort_keys=True))
+        return 2
+    exclude_projects = normalize_project_allowlist(args.exclude_project)
+
     dry_run = args.mode == "dry-run"
     if args.mode == "continuous":
         # A continuous scheduler is a future gate; it is not enabled here.
@@ -833,9 +871,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     dsn = ""
     project_chunks: list[tuple[str, list[Mapping[str, Any]]]] = []
     discovery_report: dict[str, Any] | None = None
+    dry_run_discovery_projects: list[str] = []
     try:
         if dry_run:
             chunks = []
+            if args.source_mode == "pg" and settings.project in ("all", "*"):
+                dsn = (
+                    os.environ.get("NEURON_LBRAIN_PGVECTOR_DSN")
+                    or os.environ.get("LLM_BRAIN_PGVECTOR_DSN")
+                    or ""
+                ).strip()
+                if dsn:
+                    discovered = list_active_projects_from_pg(dsn, limit=int(args.max_projects))
+                    selection = select_discovery_projects(
+                        discovered, allowlist=allowlist_projects, excluded=exclude_projects
+                    )
+                    dry_run_discovery_projects = list(selection["projects"])
+                    discovery_report = {key: value for key, value in selection.items() if key != "projects"}
         elif args.source_mode == "pg":
             dsn = (
                 os.environ.get("NEURON_LBRAIN_PGVECTOR_DSN")
@@ -847,8 +899,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "NEURON_LBRAIN_PGVECTOR_DSN is required for --source-mode pg"
                 )
             if settings.project in ("all", "*"):
-                discovered_projects = list_active_projects_from_pg(dsn)
-                selection = select_discovery_projects(discovered_projects, allowlist=allowlist_projects)
+                discovered_projects = list_active_projects_from_pg(dsn, limit=int(args.max_projects))
+                selection = select_discovery_projects(
+                    discovered_projects, allowlist=allowlist_projects, excluded=exclude_projects
+                )
                 target_projects = list(selection["projects"])
                 discovery_report = {key: value for key, value in selection.items() if key != "projects"}
             elif "," in settings.project:
@@ -877,7 +931,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=True,
             enabled=settings.enable_proposals,
         )
-        print(json.dumps(report.to_dict(), sort_keys=True))
+        payload = report.to_dict()
+        if dry_run_discovery_projects or discovery_report is not None:
+            payload["discovered_projects"] = dry_run_discovery_projects
+            payload["discovered_project_count"] = len(dry_run_discovery_projects)
+            if discovery_report is not None:
+                payload["project_discovery"] = discovery_report
+        print(json.dumps(payload, sort_keys=True))
         return 0
 
     # Writing requires an injected steward and model function. They are built by
@@ -933,11 +993,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if len(project_chunks) > 1 or settings.project in ("all", "*"):
         reports = []
         overall_ok = True
+        budget: int | None = int(args.max_total_chunks_per_run) or None
+        budget_exhausted = 0
         for proj, proj_chunks in project_chunks:
+            if budget is not None and budget <= 0:
+                budget_exhausted += 1
+                continue
+            per_project_cap = int(settings.max_chunks_per_run)
+            if budget is not None:
+                per_project_cap = max(1, min(per_project_cap, budget))
             proj_settings = CandidateIntakeSettings(
                 project=proj,
                 batch_candidates=settings.batch_candidates,
-                max_chunks_per_run=settings.max_chunks_per_run,
+                max_chunks_per_run=max(1, per_project_cap),
                 max_candidates_per_chunk=settings.max_candidates_per_chunk,
                 max_call_chars=settings.max_call_chars,
                 enable_proposals=settings.enable_proposals,
@@ -954,6 +1022,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     dry_run=False,
                 )
                 reports.append(rep.to_dict())
+                if budget is not None:
+                    budget -= int(rep.examined_chunks)
                 if rep.status not in ("completed", "no_source"):
                     overall_ok = False
             except (CandidateIntakeConfigError, OSError):
@@ -966,6 +1036,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         if discovery_report is not None:
             result["project_discovery"] = discovery_report
+        if int(args.max_total_chunks_per_run):
+            result["max_total_chunks_per_run"] = int(args.max_total_chunks_per_run)
+            if budget_exhausted:
+                result["budget_exhausted_project_count"] = budget_exhausted
         print(json.dumps(result, sort_keys=True))
         return 0 if overall_ok else 1
 

@@ -647,3 +647,286 @@ def test_auto_accept_failure_is_counted_with_public_error_class_only():
     assert payload["auto_accept_failed_count"] == 1
     assert payload["auto_accept_error_classes"] == ["RuntimeError"]
     assert "sensitive implementation detail" not in json.dumps(payload)
+
+
+# ------------------------------------------------------ dynamic intake hardening
+
+
+@pytest.mark.parametrize(
+    "project",
+    ["unknown", "unscoped", "none", "null", "lbrain-temporal-canary", " Unknown ", "NONE", "LBrain-Temporal-Canary"],
+)
+def test_nonauthoritative_project_names_are_generic_excluded(project):
+    assert project_exclusion_reason(project) == "generic"
+
+
+def test_operator_excluded_projects_are_not_selected():
+    selection = select_discovery_projects(
+        ["neurons", "atlas", "stocks"],
+        excluded=["ATLAS ", "missing"],
+    )
+
+    assert selection["projects"] == ["neurons", "stocks"]
+    assert selection["excluded_reason_counts"] == {"operator_excluded": 1}
+    assert len(selection["excluded_project_digests"]) == 1
+    assert "atlas" not in json.dumps({k: v for k, v in selection.items() if k != "projects"})
+
+
+def test_list_active_projects_filters_canary_and_clamps_limit(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    captured = {}
+
+    class _FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def execute(self, sql, params):
+            captured["sql"] = " ".join(str(sql).split())
+            captured["params"] = params
+            return _FakeResult([("neurons",), ("atlas",)])
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake = SimpleNamespace(connect=lambda dsn, **kwargs: _FakeConn())
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+
+    from agent_knowledge.session_memory.candidate_intake_cli import list_active_projects_from_pg
+
+    projects = list_active_projects_from_pg("postgresql://x/db", limit=500)
+
+    assert projects == ["neurons", "atlas"]
+    assert "lbrain-temporal-canary" in captured["sql"]
+    assert captured["params"] == (100,)
+
+
+def test_load_chunks_from_pg_filters_canary_provider(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    captured = {}
+
+    class _FakeResult:
+        def fetchall(self):
+            return []
+
+    class _FakeConn:
+        def execute(self, sql, params):
+            captured["sql"] = " ".join(str(sql).split())
+            return _FakeResult()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake = SimpleNamespace(connect=lambda dsn, **kwargs: _FakeConn())
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+
+    from agent_knowledge.session_memory.candidate_intake_cli import load_chunks_from_pg
+
+    load_chunks_from_pg("postgresql://x/db", project=PROJECT, limit=5)
+
+    assert "coalesce(provider, '') <> 'lbrain-temporal-canary'" in captured["sql"]
+
+
+@pytest.mark.parametrize("value", ["0", "101"])
+def test_cli_rejects_out_of_range_max_projects(value, capsys):
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    assert main(["--project", "neurons", "--max-projects", value]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error_code"] == "invalid_settings"
+
+
+def test_cli_rejects_negative_max_total_chunks(capsys):
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    assert main(["--project", "neurons", "--max-total-chunks-per-run", "-1"]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error_code"] == "invalid_settings"
+
+
+def _pg_fake_modules(monkeypatch, projects, chunks_by_project):
+    import sys
+    from types import SimpleNamespace
+
+    class _FakeResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def execute(self, sql, params):
+            normalized = " ".join(str(sql).split())
+            if "GROUP BY project" in normalized:
+                return _FakeResult([(name,) for name in projects])
+            project = params[0]
+            rows = [
+                (f"chunk-{project}-{index}", body, content_hash, "codex")
+                for index, (body, content_hash) in enumerate(chunks_by_project.get(project, []), start=1)
+            ]
+            return _FakeResult(rows)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake = SimpleNamespace(connect=lambda dsn, **kwargs: _FakeConn())
+    monkeypatch.setitem(sys.modules, "psycopg", fake)
+
+
+def _enable_pg_run_mocks(monkeypatch, completion):
+    import agent_knowledge.session_memory.candidate_intake_cli as intake_cli
+    import agent_knowledge.session_memory.extraction_llm as extraction_llm
+    import agent_knowledge.session_memory.brain_steward as brain_steward
+
+    monkeypatch.setattr(extraction_llm, "build_intake_completion_from_env", lambda: completion)
+    monkeypatch.setattr(intake_cli, "_build_store_from_env", lambda: object())
+    monkeypatch.setattr(brain_steward, "BrainStewardService", lambda *a, **kw: RecordingSteward())
+
+
+def test_dry_run_all_pg_reports_discovered_projects_without_writes(monkeypatch, capsys):
+    _pg_fake_modules(
+        monkeypatch,
+        ["neurons", "atlas", "unknown-session"],
+        {},
+    )
+    monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://tester@example.invalid/db")
+
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    assert main(["--project", "all", "--mode", "dry-run", "--source-mode", "pg"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+
+    assert payload["status"] == "dry_run"
+    assert payload["discovered_projects"] == ["neurons", "atlas"]
+    assert payload["discovered_project_count"] == 2
+    assert payload["project_discovery"]["excluded_reason_counts"] == {"unknown_or_unresolved": 1}
+    assert "entries" not in payload or payload.get("proposals_enabled") is False
+
+
+def test_multi_project_budget_caps_total_model_chunks(monkeypatch, capsys, tmp_path):
+    hashes = {name: _hash(index) for index, name in enumerate(("alpha", "beta"), start=1)}
+    _pg_fake_modules(
+        monkeypatch,
+        ["alpha", "beta"],
+        {
+            "alpha": [("body alpha one", hashes["alpha"]), ("body alpha two", _hash(11))],
+            "beta": [("body beta one", hashes["beta"]), ("body beta two", _hash(12))],
+        },
+    )
+    monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://tester@example.invalid/db")
+    completion = CountingCompletion()
+    _enable_pg_run_mocks(monkeypatch, completion)
+    checkpoint = tmp_path / "checkpoint.json"
+
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    exit_code = main([
+        "--project", "all", "--mode", "once", "--enable",
+        "--source-mode", "pg", "--checkpoint", str(checkpoint),
+        "--no-auto-accept-work-items", "--max-total-chunks-per-run", "3",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    reports = {report["project"]: report for report in payload["reports"]}
+    assert reports["alpha"]["examined_chunks"] == 2
+    assert reports["beta"]["examined_chunks"] == 1
+    assert payload["max_total_chunks_per_run"] == 3
+    assert sum(report["examined_chunks"] for report in payload["reports"]) <= 3
+
+
+def test_budget_exhaustion_skips_remaining_projects_safely(monkeypatch, capsys, tmp_path):
+    _pg_fake_modules(
+        monkeypatch,
+        ["alpha", "beta"],
+        {
+            "alpha": [("body alpha one", _hash(1)), ("body alpha two", _hash(2))],
+            "beta": [("body beta one", _hash(3))],
+        },
+    )
+    monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://tester@example.invalid/db")
+    _enable_pg_run_mocks(monkeypatch, CountingCompletion())
+    checkpoint = tmp_path / "checkpoint.json"
+
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    exit_code = main([
+        "--project", "all", "--mode", "once", "--enable",
+        "--source-mode", "pg", "--checkpoint", str(checkpoint),
+        "--no-auto-accept-work-items", "--max-total-chunks-per-run", "2",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    projects_in_reports = [report["project"] for report in payload["reports"]]
+    assert projects_in_reports == ["alpha"]
+    assert payload["budget_exhausted_project_count"] == 1
+
+
+def test_already_processed_project_does_not_consume_budget(monkeypatch, capsys, tmp_path):
+    from agent_knowledge.session_memory.batch_miner import _batch_source_key
+    from agent_knowledge.session_memory.candidate_intake_cli import (
+        load_checkpoint,
+        record_processed,
+        save_checkpoint,
+    )
+
+    alpha_hash = _hash(1)
+    alpha_chunk = {
+        "content": "body alpha one",
+        "content_hash": alpha_hash,
+        "metadata": {"knowledge_id": "chunk-alpha-1", "project": "alpha", "provider": "codex"},
+    }
+    checkpoint = tmp_path / "checkpoint.json"
+    state = load_checkpoint(str(checkpoint))
+    record_processed(
+        state,
+        project="alpha",
+        source_hash=alpha_hash,
+        watermark="alpha",
+        source_key=_batch_source_key(alpha_chunk, scope="project"),
+    )
+    save_checkpoint(str(checkpoint), state)
+
+    _pg_fake_modules(
+        monkeypatch,
+        ["alpha", "beta"],
+        {
+            "alpha": [("body alpha one", alpha_hash)],
+            "beta": [("body beta one", _hash(3)), ("body beta two", _hash(4))],
+        },
+    )
+    monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://tester@example.invalid/db")
+    _enable_pg_run_mocks(monkeypatch, CountingCompletion())
+
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    exit_code = main([
+        "--project", "all", "--mode", "once", "--enable",
+        "--source-mode", "pg", "--checkpoint", str(checkpoint),
+        "--no-auto-accept-work-items", "--max-total-chunks-per-run", "2",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    reports = {report["project"]: report for report in payload["reports"]}
+    assert reports["alpha"]["examined_chunks"] == 0
+    assert reports["beta"]["examined_chunks"] == 2
+    assert "budget_exhausted_project_count" not in payload
