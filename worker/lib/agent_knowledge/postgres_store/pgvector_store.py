@@ -68,6 +68,7 @@ _PG_CONNECT_BACKOFF_SECONDS = (0.1, 0.3)
 VECTOR_DIMENSION = DEFAULT_EMBEDDING_DIM
 LOCAL_VECTOR_DIMENSION = LOCAL_EMBEDDING_DIM
 OUTBOX_RETRY_LIMIT = 5
+LEASE_EXPIRED_RETRY_EXHAUSTED_ERROR = "lease expired and retry budget exhausted"
 _TRANSIENT_LOCAL_OUTBOX_ERRORS = frozenset(
     {
         "model_unavailable",
@@ -4101,6 +4102,144 @@ class PgVectorStore(PiCheckpointStore):
                         )
                         requeued += 1
         return requeued
+
+    def requeue_lease_exhausted_local_dead_letters(
+        self,
+        *,
+        dry_run: bool = True,
+        limit: int | None = None,
+        expected_count: int | None = None,
+        profile_id: str = LOCAL_EMBEDDING_PROFILE_ID,
+    ) -> dict[str, int | bool]:
+        """Selectively requeue lease-expiry dead-letters whose embeddings are still absent.
+
+        The method is fail-closed: structured terminal errors never match the exact
+        lease-exhaustion sentinel, rows with any ready derived vector are skipped,
+        and an expected-count mismatch prevents all writes.
+        """
+        if limit is not None and (isinstance(limit, bool) or int(limit) < 1):
+            raise ValueError("limit must be positive")
+        if expected_count is not None and (isinstance(expected_count, bool) or int(expected_count) < 0):
+            raise ValueError("expected_count must be non-negative")
+        if profile_id != LOCAL_EMBEDDING_PROFILE_ID:
+            raise ValueError("unsupported local embedding profile_id")
+
+        with self._scope(write=not dry_run) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT o.outbox_id, o.target_type, o.target_id, o.source_content_hash,
+                           o.input_hash,
+                           CASE
+                               WHEN o.target_type = 'memory_card' THEN mc.content_hash
+                               ELSE sc.content_hash
+                           END AS parent_hash,
+                           CASE
+                               WHEN o.target_type = 'memory_card' THEN ce.state
+                               ELSE se.state
+                           END AS derived_state,
+                           CASE
+                               WHEN o.target_type = 'memory_card' THEN ce.vector IS NOT NULL
+                               ELSE se.vector IS NOT NULL
+                           END AS derived_vector_present
+                      FROM local_embedding_outbox o
+                      LEFT JOIN memory_cards mc
+                        ON o.target_type = 'memory_card' AND mc.memory_id = o.target_id
+                      LEFT JOIN session_memory_chunks sc
+                        ON o.target_type = 'session_chunk' AND sc.chunk_id = o.target_id
+                      LEFT JOIN card_local_embeddings ce
+                        ON o.target_type = 'memory_card' AND ce.memory_id = o.target_id
+                       AND ce.profile_id = o.profile_id
+                      LEFT JOIN session_local_embeddings se
+                        ON o.target_type = 'session_chunk' AND se.chunk_id = o.target_id
+                       AND se.profile_id = o.profile_id
+                     WHERE o.profile_id = %s
+                       AND o.status = 'dead_letter'
+                       AND o.last_error = %s
+                     ORDER BY o.outbox_id ASC
+                    """,
+                    (profile_id, LEASE_EXPIRED_RETRY_EXHAUSTED_ERROR),
+                )
+                rows = cur.fetchall()
+
+            summary: dict[str, int | bool] = {
+                "candidates": len(rows),
+                "eligible": 0,
+                "selected": 0,
+                "requeued": 0,
+                "skipped_parent_missing_or_mismatch": 0,
+                "skipped_ready_embedding_present": 0,
+                "mutation_performed": False,
+            }
+            eligible_rows = []
+            for row in rows:
+                parent_hash = _row_value(row, "parent_hash", 5)
+                derived_state = str(_row_value(row, "derived_state", 6) or "")
+                derived_vector_present = bool(_row_value(row, "derived_vector_present", 7))
+                if derived_state == "ready" and derived_vector_present:
+                    summary["skipped_ready_embedding_present"] += 1
+                    continue
+                if not parent_hash or str(parent_hash) != str(_row_value(row, "source_content_hash", 3)):
+                    summary["skipped_parent_missing_or_mismatch"] += 1
+                    continue
+                eligible_rows.append(row)
+
+            summary["eligible"] = len(eligible_rows)
+            selected = eligible_rows[: int(limit)] if limit is not None else eligible_rows
+            summary["selected"] = len(selected)
+            if expected_count is not None and len(selected) != int(expected_count):
+                summary["expected_count_mismatch"] = True
+                return summary
+            summary["expected_count_mismatch"] = False
+            if dry_run or not selected:
+                return summary
+
+            requeued = 0
+            with db.cursor() as cur:
+                for row in selected:
+                    outbox_id = int(_row_value(row, "outbox_id", 0))
+                    target_type = str(_row_value(row, "target_type", 1))
+                    target_id = str(_row_value(row, "target_id", 2))
+                    source_hash = str(_row_value(row, "source_content_hash", 3))
+                    cur.execute(
+                        """
+                        UPDATE local_embedding_outbox
+                           SET status = 'queued',
+                               retry_count = 0,
+                               next_attempt_at = NULL,
+                               lease_until = NULL,
+                               worker_id = NULL,
+                               claimed_at = NULL,
+                               last_error = NULL,
+                               updated_at = NOW()
+                         WHERE outbox_id = %s
+                           AND profile_id = %s
+                           AND status = 'dead_letter'
+                           AND last_error = %s
+                        """,
+                        (outbox_id, profile_id, LEASE_EXPIRED_RETRY_EXHAUSTED_ERROR),
+                    )
+                    if cur.rowcount != 1:
+                        continue
+                    derived_table = (
+                        "card_local_embeddings" if target_type == "memory_card" else "session_local_embeddings"
+                    )
+                    parent_id_col = "memory_id" if target_type == "memory_card" else "chunk_id"
+                    cur.execute(
+                        f"""
+                        UPDATE {derived_table}
+                           SET state = 'pending', updated_at = NOW()
+                         WHERE {parent_id_col} = %s
+                           AND profile_id = %s
+                           AND source_content_hash = %s
+                           AND state <> 'ready'
+                        """,
+                        (target_id, profile_id, source_hash),
+                    )
+                    requeued += 1
+            summary["requeued"] = requeued
+            summary["mutation_performed"] = requeued > 0
+            return summary
 
     @staticmethod
     def _retire_satisfied_local_dead_letters_on(

@@ -29,7 +29,11 @@ from ..pipeline_progress import emit_progress
 from ..rag_ingress.pg_backfill import validated_pg_embedding_profile
 from ..rag_ingress.pg_embedding_privacy import assert_pg_embedding_egress_safe
 from ..rag_ingress.embedding_provider import build_openai_embedding_provider
-from .outbox_worker import LocalEmbeddingOutboxWorker, OutboxWorker
+from .outbox_worker import (
+    LOCAL_OUTBOX_MAX_CLAIM_BATCH_SIZE,
+    LocalEmbeddingOutboxWorker,
+    OutboxWorker,
+)
 from .pgvector_store import PgVectorStore
 
 LOCAL_EMBEDDING_INPUT_MAX_BYTES = 524288
@@ -133,11 +137,23 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
             raise ValueError("unsupported_embedding_profile")
         if args.profile.strip() and args.profile.strip() != resolved_profile:
             raise ValueError("embedding_profile_mismatch")
+        if (
+            resolved_profile == LOCAL_EMBEDDING_PROFILE_ID
+            and args.batch_size > LOCAL_OUTBOX_MAX_CLAIM_BATCH_SIZE
+        ):
+            raise ValueError("unsafe_local_embedding_batch_size")
         report["profile"] = resolved_profile
+        # Provider calls are serial. The local profile has a lease heartbeat that
+        # renews all claimed rows while earlier jobs are being embedded, so its
+        # floor is one provider-call window; multiplying by the whole claim batch
+        # would force operationally useless multi-hour leases. The legacy default
+        # profile keeps the historical all-serial-calls reservation.
         batch_bound = min(args.batch_size, args.max_jobs)
-        # Every job is leased together but provider calls are serial. Reserve
-        # the configured SDK attempts plus write/backoff margin for ALL jobs.
-        minimum_lease = (timeout * 3 + 15) * batch_bound
+        minimum_lease = (
+            timeout * 3 + 15
+            if resolved_profile == LOCAL_EMBEDDING_PROFILE_ID
+            else (timeout * 3 + 15) * batch_bound
+        )
         if not math.isfinite(timeout) or not 0 < timeout <= 30 or args.lease_seconds < minimum_lease:
             raise ValueError("unsafe_provider_timeout_or_lease")
     except (ValueError, TypeError):

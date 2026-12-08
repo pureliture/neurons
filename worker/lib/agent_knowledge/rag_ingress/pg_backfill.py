@@ -266,6 +266,27 @@ def _local_cycle_embedding_budget() -> int:
     return min(value, 1000)
 
 
+def _local_claim_batch_size() -> int:
+    """Bounded single-claim size for inline local embedding work."""
+    from ..postgres_store.outbox_worker import (
+        LOCAL_OUTBOX_DEFAULT_CLAIM_BATCH_SIZE,
+        LOCAL_OUTBOX_MAX_CLAIM_BATCH_SIZE,
+    )
+
+    try:
+        value = int(
+            os.environ.get(
+                "PG_EMBEDDING_CLAIM_BATCH_SIZE",
+                str(LOCAL_OUTBOX_DEFAULT_CLAIM_BATCH_SIZE),
+            )
+        )
+    except (TypeError, ValueError):
+        raise ValueError("invalid_pg_embedding_claim_batch_size") from None
+    if not 1 <= value <= LOCAL_OUTBOX_MAX_CLAIM_BATCH_SIZE:
+        raise ValueError("invalid_pg_embedding_claim_batch_size")
+    return value
+
+
 class _CycleBudgetEmbedder:
     """Fallback bounded egress for callers without BoundedPgEmbedding."""
 
@@ -760,21 +781,28 @@ class PgSessionMemoryProjector:
 
         if self._cycle_cap_enabled:
             if pending_ids and self._local_egress_remaining > 0:
-                worker = LocalEmbeddingOutboxWorker(
-                    store=self._store,
-                    embedding_fn=self._embed.embed,
-                    batch_size=1,
-                    lease_seconds=60,
-                    embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
-                )
                 budget = min(self._local_egress_remaining, len(pending_ids))
-                worker.batch_size = budget
-                worker.run_once()
-                self._local_egress_remaining -= min(
-                    int(getattr(worker, "last_batch_attempted", budget) or 0), budget
-                )
-                if worker.last_batch_failed and not self._allow_deferred:
-                    raise RuntimeError("local embedding model call failed during projection")
+                claim_batch_size = _local_claim_batch_size()
+                remaining = budget
+                while remaining > 0:
+                    worker = LocalEmbeddingOutboxWorker(
+                        store=self._store,
+                        embedding_fn=self._embed.embed,
+                        batch_size=min(claim_batch_size, remaining),
+                        lease_seconds=60,
+                        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+                    )
+                    worker.run_once()
+                    attempted = int(getattr(worker, "last_batch_attempted", 0) or 0)
+                    if attempted < 1:
+                        break
+                    consumed = min(attempted, remaining)
+                    self._local_egress_remaining = max(0, self._local_egress_remaining - consumed)
+                    remaining -= consumed
+                    if worker.last_batch_failed and not self._allow_deferred:
+                        raise RuntimeError("local embedding model call failed during projection")
+                    if attempted < worker.batch_size:
+                        break
         else:
             for _ in pending_ids:
                 worker = LocalEmbeddingOutboxWorker(
