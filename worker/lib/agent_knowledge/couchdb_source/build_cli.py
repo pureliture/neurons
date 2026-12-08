@@ -1930,8 +1930,8 @@ def main(argv: list[str] | None = None) -> int:
                         skipped_inconsistent += 1
                     if _record_terminal_input_skip(
                         session_id_hash=session_id_hash,
-                        provider=str(session.get("provider") or ""),
-                        project=str(session.get("project") or ""),
+                        provider=str(projection.get("provider") or session.get("provider") or ""),
+                        project=str(projection.get("project") or session.get("project") or ""),
                         reason=reason,
                         source_hash_present=bool(projection.get("source_hash")),
                     ):

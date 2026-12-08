@@ -1020,8 +1020,13 @@ def _projection_state_for_materialization(
             # A successful local projection must not leave a stale terminal
             # failure summary behind; the attempt map above is the authority.
             doc.pop("failure_source_hash", None)
-        elif failure_source_hash:
-            doc["failure_source_hash"] = failure_source_hash
+            if str(doc.get("projection_status") or "") != ProjectionStatus.PROJECTED:
+                doc["failure_reason"] = ""
+        else:
+            if failure_source_hash:
+                doc["failure_source_hash"] = failure_source_hash
+            if failure_reason and str(doc.get("projection_status") or "") != ProjectionStatus.PROJECTED:
+                doc["failure_reason"] = failure_reason
         return doc
     if backend == "postgres_pgvector":
         doc = dict(existing) if existing else build_projection_state_document(
@@ -1044,8 +1049,13 @@ def _projection_state_for_materialization(
         doc["backend_receipts"] = receipts
         if projection_status == ProjectionStatus.PROJECTED:
             doc.pop("failure_source_hash", None)
-        elif failure_source_hash:
-            doc["failure_source_hash"] = failure_source_hash
+            if str(doc.get("projection_status") or "") != ProjectionStatus.PROJECTED:
+                doc["failure_reason"] = ""
+        else:
+            if failure_source_hash:
+                doc["failure_source_hash"] = failure_source_hash
+            if failure_reason and str(doc.get("projection_status") or "") != ProjectionStatus.PROJECTED:
+                doc["failure_reason"] = failure_reason
         return doc
     hash_field = "projected_source_hash"
 
@@ -1091,6 +1101,7 @@ _TERMINAL_FAILURE_FIELDS = (
     "terminal_failure_policy_version",
     "terminal_failure_source_hash",
     "terminal_failure_reason",
+    "terminal_failure_backend",
 )
 
 
@@ -1120,16 +1131,55 @@ def _with_projection_attempt(
         "policy_version": PG_INPUT_POLICY_VERSION,
     }
     updated[PROJECTION_ATTEMPT_FIELD] = attempts
-    if backend == "postgres_pgvector":
-        if status == ProjectionStatus.FAILED and reason in TERMINAL_INPUT_REASONS:
-            # Top-level summary for the one-time policy-version recovery query. The
-            # full attempt remains the per-backend source of truth.
-            updated["terminal_failure_policy_version"] = PG_INPUT_POLICY_VERSION
-            updated["terminal_failure_source_hash"] = source_hash
-            updated["terminal_failure_reason"] = reason
-        elif status == ProjectionStatus.PROJECTED:
-            for key in _TERMINAL_FAILURE_FIELDS:
-                updated.pop(key, None)
+    if status == ProjectionStatus.FAILED and reason in TERMINAL_INPUT_REASONS:
+        # Top-level summary for the one-time policy-version recovery query. The
+        # full attempt remains the per-backend source of truth.
+        updated["terminal_failure_policy_version"] = PG_INPUT_POLICY_VERSION
+        updated["terminal_failure_source_hash"] = source_hash
+        updated["terminal_failure_reason"] = reason
+        updated["terminal_failure_backend"] = backend
+        if str(updated.get("projection_status") or "") != ProjectionStatus.PROJECTED:
+            updated["failure_reason"] = reason
+            updated["failure_source_hash"] = source_hash
+    elif status == ProjectionStatus.PROJECTED:
+        # States written before the backend discriminator existed used the
+        # postgres_pgvector lane. A success in one lane must not erase the
+        # other lane's still-terminal summary.
+        summary_backend = str(updated.get("terminal_failure_backend") or "postgres_pgvector")
+        if summary_backend == backend:
+            remaining_terminal: list[tuple[str, str, dict]] = []
+            for attempt_backend, attempt in attempts.items():
+                if attempt_backend == backend or not isinstance(attempt, dict):
+                    continue
+                if (
+                    attempt.get("status") == ProjectionStatus.FAILED
+                    and attempt.get("reason") in TERMINAL_INPUT_REASONS
+                ):
+                    remaining_terminal.append((
+                        str(attempt.get("recorded_at") or ""),
+                        str(attempt_backend),
+                        attempt,
+                    ))
+            if str(updated.get("projection_status") or "") != ProjectionStatus.PROJECTED:
+                updated["failure_reason"] = ""
+                updated.pop("failure_source_hash", None)
+            if remaining_terminal:
+                _recorded_at, terminal_backend, terminal_attempt = max(
+                    remaining_terminal,
+                    key=lambda item: (item[0], item[1]),
+                )
+                updated["terminal_failure_policy_version"] = (
+                    terminal_attempt.get("policy_version") or PG_INPUT_POLICY_VERSION
+                )
+                updated["terminal_failure_source_hash"] = str(terminal_attempt.get("source_hash") or "")
+                updated["terminal_failure_reason"] = str(terminal_attempt.get("reason") or "")
+                updated["terminal_failure_backend"] = terminal_backend
+                if str(updated.get("projection_status") or "") != ProjectionStatus.PROJECTED:
+                    updated["failure_reason"] = str(terminal_attempt.get("reason") or "")
+                    updated["failure_source_hash"] = str(terminal_attempt.get("source_hash") or "")
+            else:
+                for key in _TERMINAL_FAILURE_FIELDS:
+                    updated.pop(key, None)
     return updated
 
 
@@ -1474,6 +1524,9 @@ def project_session_memory(
             "status": ProjectionStatus.FAILED,
             "reason": INCONSISTENT_HERMES_PROJECT_SCOPE,
             "ref": "",
+            "source_hash": materialized.source_hash,
+            "provider": materialized.provider,
+            "project": materialized.project,
         }
         if commit_status == "source_revision_changed":
             result["state_write_skipped"] = commit_status
