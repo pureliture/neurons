@@ -364,13 +364,16 @@ class BrainStewardService:
         return read_bundle(self, project=project, brain_id=brain_id, scope=scope, member_ids=member_ids)
 
     def review_bundle_commit(self, *, project: str, brain_id: str, scope: str, member_ids: list[str],
-                             snapshot_token: str, action: str, actor: str, decision_id: str, reason: str = "") -> dict:
-        """사람이 확인한 정확한 묶음만 결정한다. 기본 거부·자동 수락은 열지 않는다."""
+                             snapshot_token: str, action: str, actor: str, decision_id: str, reason: str = "",
+                             reviewer: str = "", decision_rationale: str = "", gate_results: dict | None = None) -> dict:
+        """정확한 묶음만 결정한다. 기본 거부이며 auto metadata는 감사용 부가정보다."""
         self._guard_restricted("memory_review_bundle_commit")
         self._guard_writable()
         from .review_bundle import commit_bundle
         return commit_bundle(self, project=project, brain_id=brain_id, scope=scope, member_ids=member_ids,
-                             snapshot_token=snapshot_token, action=action, actor=actor, decision_id=decision_id, reason=reason)
+                             snapshot_token=snapshot_token, action=action, actor=actor, decision_id=decision_id,
+                             reason=reason, reviewer=reviewer, decision_rationale=decision_rationale,
+                             gate_results=gate_results)
 
     # -------------------------------------------------------------- proposal
 

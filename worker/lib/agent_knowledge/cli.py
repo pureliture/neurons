@@ -191,6 +191,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "pi-version-migrate": _lazy_handler(".postgres_store.pi_version_migration_cli"),
     "pg-freshness-revalidate": _lazy_handler(".postgres_store.freshness_revalidate_cli"),
     "pg-memory-propose": _lazy_handler(".session_memory.candidate_intake_cli"),
+    "steward-auto-review": _lazy_handler(".session_memory.auto_review_cli"),
     "local-embedding": _lazy_handler(".local_embedding.cli"),
     "transcript-quality": _pending_server_command("transcript-quality"),
     "transcript-resources": _pending_server_command("transcript-resources"),
@@ -241,6 +242,11 @@ COMMAND_METADATA: dict[str, dict[str, object]] = {
     },
     "pg-freshness-revalidate": {
         "runtime_category": "human_gated_metadata_repair",
+        "deletion_candidate": False,
+        "live_mutation_requires_approval": True,
+    },
+    "steward-auto-review": {
+        "runtime_category": "human_gated_auto_review",
         "deletion_candidate": False,
         "live_mutation_requires_approval": True,
     },
