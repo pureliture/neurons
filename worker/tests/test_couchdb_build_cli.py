@@ -1695,6 +1695,9 @@ class TestProjectionAttemptAudit:
         assert attempt["reason"] == "secret_egress_policy"
         assert attempt["source_hash"] == materialized.source_hash
         assert attempt["policy_version"] == PG_INPUT_POLICY_VERSION
+        assert persisted["failure_reason"] == "secret_egress_policy"
+        assert persisted["terminal_failure_reason"] == "secret_egress_policy"
+        assert persisted["terminal_failure_source_hash"] == materialized.source_hash
 
         assert (
             _select_sessions_needing_projection(

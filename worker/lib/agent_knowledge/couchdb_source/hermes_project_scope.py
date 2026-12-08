@@ -78,9 +78,28 @@ def is_profile_value(value: str, profile_names: Iterable[str] | None = None) -> 
     return value in names
 
 
+_WORKSPACE_FILE_SUFFIXES = (
+    ".json",
+    ".jsonl",
+    ".jsonl.zst",
+    ".sqlite",
+    ".sqlite3",
+    ".db",
+)
+_WORKSPACE_SYNTHETIC_PREFIXES = ("unresolved-", "unknown-")
+_WORKSPACE_SYNTHETIC_VALUES = frozenset({"unresolved", "unknown"})
+
+
 def is_workspace_value(value: str, profile_names: Iterable[str] | None = None) -> bool:
     """A plain slug that is not a configured profile name -> workspace name."""
     if not value or "/" in value or "\\" in value:
+        return False
+    lowered = value.strip().lower()
+    if not lowered or "sha256:" in lowered:
+        return False
+    if lowered in _WORKSPACE_SYNTHETIC_VALUES or lowered.startswith(_WORKSPACE_SYNTHETIC_PREFIXES):
+        return False
+    if lowered.endswith(_WORKSPACE_FILE_SUFFIXES):
         return False
     return not is_profile_value(value, profile_names)
 

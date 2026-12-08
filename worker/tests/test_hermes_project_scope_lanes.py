@@ -17,6 +17,7 @@ from agent_knowledge.couchdb_source.hermes_project_scope import (
     INCONSISTENT_HERMES_PROJECT_SCOPE,
     configured_profile_names,
     decide_hermes_project_scope,
+    is_workspace_value,
     parse_profile_names,
 )
 from agent_knowledge.couchdb_source.session_memory_materializer import (
@@ -194,6 +195,108 @@ def test_workspace_vs_profile_both_lanes_normalize_to_workspace():
     assert "hermes_profile_normalized_to_workspace" in materialized.notes
     assert len(artifact.chunk_refs) == 2
     assert materialized.conversation_chunk_count == 2
+
+
+# --- synthetic/file labels are never workspaces -------------------------------
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "hermes-sha256:" + "a" * 64 + ".json",
+        "sha256:" + "b" * 64,
+        "transcript.json",
+        "transcript.jsonl",
+        "transcript.jsonl.zst",
+        "state.sqlite",
+        "state.sqlite3",
+        "state.db",
+        "unresolved-workspace",
+        "unknown-workspace",
+        "unresolved",
+        "unknown",
+    ],
+)
+def test_workspace_value_rejects_file_names_and_synthetic_fallbacks(value):
+    assert is_workspace_value(value, profile_names={PROFILE_A, PROFILE_B}) is False
+
+
+@pytest.mark.parametrize("value", ["synthetic-workspace", "neurons", "atlas.ops"])
+def test_workspace_value_accepts_plain_workspace_slugs(value):
+    assert is_workspace_value(value, profile_names={PROFILE_A, PROFILE_B}) is True
+
+
+def test_file_name_session_label_is_inconsistent_not_normalized_to_workspace():
+    file_label = "hermes-sha256:" + "c" * 64 + ".json"
+    decision = decide_hermes_project_scope(
+        [{"_id": "s", "project": file_label}, {"_id": "c", "project": PROFILE_A}],
+        provider=PROVIDER,
+        session_project=file_label,
+        session_doc_ids={"s"},
+        profile_names={PROFILE_A, PROFILE_B},
+    )
+
+    assert decision.inconsistent is True
+    assert decision.reason == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert decision.canonical_project == file_label
+    assert decision.normalized_projects == ()
+
+
+def test_inconsistent_scope_terminal_reason_is_visible_in_state_and_attempt():
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed_mixed_session(
+        store, raw_id="terminal-visible", session_project=PROFILE_A, chunk_projects=(PROFILE_A, PROFILE_B)
+    )
+
+    result = materialize_and_project(
+        session_id_hash=sid,
+        store=store,
+        projector=RecordingSessionMemoryProjector(),
+        backend="postgres_pgvector",
+    )
+
+    state = store.get(dm.projection_state_doc_id(sid))
+    receipt = state["backend_receipts"]["postgres_pgvector"]
+    attempt = state["projection_attempt"]["postgres_pgvector"]
+    assert result["projection"]["source_hash"] == result["source_hash"]
+    assert receipt["failure_reason"] == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert attempt["reason"] == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert state["failure_reason"] == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert state["terminal_failure_reason"] == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert state["terminal_failure_backend"] == "postgres_pgvector"
+    assert state["terminal_failure_source_hash"] == result["source_hash"]
+
+
+def test_inconsistent_scope_terminal_reason_is_visible_for_local_pg_lane():
+    from agent_knowledge.model_connectors import LOCAL_EMBEDDING_PROFILE_ID
+
+    class _LocalProjector:
+        embedding_profile = LOCAL_EMBEDDING_PROFILE_ID
+
+        def project(self, *, target_profile: str, document: dict) -> str:
+            raise AssertionError("inconsistent sessions must not reach the projector")
+
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed_mixed_session(
+        store, raw_id="terminal-local", session_project=PROFILE_A, chunk_projects=(PROFILE_A, PROFILE_B)
+    )
+
+    result = materialize_and_project(
+        session_id_hash=sid,
+        store=store,
+        projector=_LocalProjector(),
+        backend="postgres_pgvector",
+    )
+
+    state = store.get(dm.projection_state_doc_id(sid))
+    local_receipt = state["backend_receipts"]["postgres_pgvector_local"][LOCAL_EMBEDDING_PROFILE_ID]
+    attempt = state["projection_attempt"]["postgres_pgvector_local"]
+    assert result["projection"]["reason"] == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert local_receipt["failure_reason"] == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert attempt["reason"] == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert state["failure_reason"] == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert state["terminal_failure_reason"] == INCONSISTENT_HERMES_PROJECT_SCOPE
+    assert state["terminal_failure_backend"] == "postgres_pgvector_local"
 
 
 # --- configuration ------------------------------------------------------------

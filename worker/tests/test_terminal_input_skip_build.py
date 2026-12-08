@@ -8,9 +8,10 @@ import sqlite3
 from unittest.mock import patch
 from pathlib import Path
 
-from agent_knowledge.couchdb_source import build_cli
+from agent_knowledge.couchdb_source import build_cli, document_model as dm
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.rag_ingress.pg_embedding_privacy import EGRESS_POLICY_ERROR
+from test_hermes_project_scope_lanes import PROFILE_A, PROFILE_B, _seed_mixed_session
 from test_pending_state_sweep import PROJECT, _PgStore, _seed, _write_checkpoint
 
 
@@ -35,8 +36,8 @@ class _Projector:
         return None
 
 
-def _run(store, pg, path: Path, audit_path: Path, mode: str):
-    argv = ["--limit", "2", "--approval", str(path.parent / "approval.json")]
+def _run(store, pg, path: Path, audit_path: Path, mode: str, extra_env: dict | None = None, extra_argv: list[str] | None = None):
+    argv = [*(extra_argv or []), "--limit", "2", "--approval", str(path.parent / "approval.json")]
     (path.parent / "approval.json").write_text(json.dumps({
         "schema_version": "agent_knowledge_live_approval.v1",
         "operation": "couchdb_session_memory_build",
@@ -56,6 +57,7 @@ def _run(store, pg, path: Path, audit_path: Path, mode: str):
         "SESSION_MEMORY_SELECTION_CHECKPOINT": str(path),
         "LLM_BRAIN_LEDGER_PATH": str(audit_path),
     }
+    env.update(extra_env or {})
     stdout = io.StringIO()
     stderr = io.StringIO()
     projector = _Projector(mode)
@@ -94,6 +96,25 @@ def _audit_count(path: Path) -> int:
         ).fetchone()[0])
 
 
+def _audit_rows(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    with sqlite3.connect(path) as connection:
+        connection.row_factory = sqlite3.Row
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_memory_terminal_skipped_audit'"
+        ).fetchone()
+        if not exists:
+            return []
+        return [
+            dict(row)
+            for row in connection.execute(
+                "SELECT session_id_hash, provider, project, reason, details_json "
+                "FROM session_memory_terminal_skipped_audit"
+            ).fetchall()
+        ]
+
+
 def test_terminal_reason_is_skipped_audited_and_not_reselected(tmp_path: Path) -> None:
     store = InMemoryCouchDBSourceStore()
     _seed(store, "terminal-session")
@@ -117,6 +138,56 @@ def test_terminal_reason_is_skipped_audited_and_not_reselected(tmp_path: Path) -
     assert report2["selected"] == 0
     assert code2 == 0
     assert _audit_count(audit) == 1
+
+
+def test_inconsistent_scope_event_build_persists_terminal_state_and_audit(tmp_path: Path) -> None:
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed_mixed_session(
+        store,
+        raw_id="event-inconsistent",
+        session_project=PROFILE_A,
+        chunk_projects=(PROFILE_A, PROFILE_B),
+    )
+    pg = _PgStore(ready_ids=set())
+    path = tmp_path / "checkpoint.json"
+    audit = tmp_path / "ledger.sqlite3"
+    _write_checkpoint(path)
+
+    code, report, _stderr = _run(
+        store,
+        pg,
+        path,
+        audit,
+        "success",
+        extra_env={"HERMES_PROFILE_NAMES": f"{PROFILE_A},{PROFILE_B}"},
+        extra_argv=["--session-id-hash", sid],
+    )
+
+    assert code == 0
+    assert report["terminal_skipped"] == 1
+    assert report["skipped_inconsistent"] == 1
+    assert report["terminal_audit_written"] == 1
+    state = store.get(dm.projection_state_doc_id(sid))
+    assert state is not None
+    assert state["failure_reason"] == "inconsistent_hermes_project_scope"
+    assert state["terminal_failure_reason"] == "inconsistent_hermes_project_scope"
+    assert state["terminal_failure_source_hash"]
+    receipt = state["backend_receipts"]["postgres_pgvector"]
+    assert receipt["projection_status"] == dm.ProjectionStatus.FAILED
+    assert receipt["failure_reason"] == "inconsistent_hermes_project_scope"
+    attempt = state["projection_attempt"]["postgres_pgvector"]
+    assert attempt["status"] == dm.ProjectionStatus.FAILED
+    assert attempt["reason"] == "inconsistent_hermes_project_scope"
+
+    rows = _audit_rows(audit)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["session_id_hash"] == sid
+    assert row["provider"] == "hermes"
+    assert row["project"] == PROFILE_A
+    assert row["reason"] == "inconsistent_hermes_project_scope"
+    details = json.loads(row["details_json"])
+    assert details["source_hash_present"] is True
 
 
 def test_real_error_still_fails_job(tmp_path: Path) -> None:
