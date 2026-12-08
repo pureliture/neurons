@@ -198,6 +198,18 @@ def test_query_is_graph_first_then_authority_join_and_preserves_graph_order():
     assert all(item["source"] == "graph_card" for item in result["items"])
 
 
+def test_authority_join_uses_payload_card_hash_not_episode_hash():
+    episode = SimpleNamespace(
+        payload={"authority_memory_id": "mem_a", "content_hash": HASH_A},
+        content_hash=HASH_B,
+    )
+
+    result = GraphFirstResolver(Store(), Graph([episode])).resolve(project="neurons", query="authority")
+
+    assert [item["id"] for item in result["items"]] == ["mem_a"]
+    assert result["metadata"]["authority_join_status"] == "verified"
+
+
 def test_unprojected_graph_keeps_verified_graph_order_and_supplements_from_pgvector():
     calls = []
     store = Store(cards=[_card("mem_a", HASH_A), _card("mem_b", HASH_B)], unprojected=True, calls=calls)
@@ -234,6 +246,61 @@ def test_missing_and_mismatched_graph_keys_are_excluded_without_false_fallback()
 
     assert [item["id"] for item in result["items"]] == ["mem_a"]
     assert result["metadata"]["authority_join_status"] == "mismatch"
+    assert result["metadata"]["fallback_used"] is False
+
+
+@pytest.mark.parametrize("expires_at", ["2020-01-01T00:00:00Z", "not-a-timestamp"])
+def test_expired_or_invalid_status_graph_hit_is_filtered_before_authority_join(expires_at):
+    card = _card("mem_expired_status", HASH_A, card_type="status")
+    card["typed_payload"] = {"expires_at": expires_at}
+    episode = SimpleNamespace(payload={
+        "authority_memory_id": "mem_expired_status",
+        "content_hash": HASH_A,
+        "card_type": "status",
+        "typed_payload": {"expires_at": expires_at},
+    })
+
+    result = GraphFirstResolver(Store(cards=[card]), Graph([episode])).resolve(project="neurons", query="x")
+
+    assert result["items"] == []
+    assert result["metadata"]["retrieval_path"] == "graph_neo4j"
+    assert result["metadata"]["authority_join_status"] == "verified"
+    assert result["metadata"]["fallback_used"] is False
+
+
+def test_unexpired_status_graph_hit_still_joins_authority_card():
+    card = _card("mem_live_status", HASH_A, card_type="status")
+    card["typed_payload"] = {"expires_at": "2999-01-01T00:00:00Z"}
+    episode = SimpleNamespace(payload={
+        "authority_memory_id": "mem_live_status",
+        "content_hash": HASH_A,
+        "card_type": "status",
+        "typed_payload": {"expires_at": "2999-01-01T00:00:00Z"},
+    })
+
+    result = GraphFirstResolver(Store(cards=[card]), Graph([episode])).resolve(project="neurons", query="x")
+
+    assert [item["id"] for item in result["items"]] == ["mem_live_status"]
+    assert result["metadata"]["authority_join_status"] == "verified"
+
+
+def test_expired_legacy_status_does_not_degrade_mixed_authority_join():
+    valid = _card("mem_valid_decision", HASH_B, card_type="decision")
+    expired_status = _card("mem_expired_status", HASH_A, card_type="status")
+    episodes = [
+        _episode("mem_valid_decision", HASH_B),
+        SimpleNamespace(payload={
+            "authority_memory_id": "mem_expired_status",
+            "content_hash": HASH_A,
+            "card_type": "status",
+            "typed_payload": {"expires_at": "2020-01-01T00:00:00Z"},
+        }),
+    ]
+
+    result = GraphFirstResolver(Store(cards=[valid, expired_status]), Graph(episodes)).resolve(project="neurons", query="x")
+
+    assert [item["id"] for item in result["items"]] == ["mem_valid_decision"]
+    assert result["metadata"]["authority_join_status"] == "verified"
     assert result["metadata"]["fallback_used"] is False
 
 
