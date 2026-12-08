@@ -16,9 +16,9 @@ writes the four freshness columns for resolvable cards.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -35,20 +35,22 @@ _DSN_ENV_NAMES = (
     "NEURON_LEDGER_PG_DSN",
 )
 _DEFAULT_INTERVAL_DAYS = 30
+_DEFAULT_BATCH_SIZE = 250
+_MAX_BATCH_SIZE = 5000
+_SOURCE_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 _RESOLVABLE_SQL = """
 SELECT c.memory_id,
        c.source_hash,
-       c.freshness_state,
        s.chunk_id,
-       s.content_hash,
-       s.content_markdown
+       s.content_hash
   FROM memory_cards c
   JOIN session_memory_chunks s
     ON s.chunk_id = c.source_ref->0->>'source_id'
  WHERE c.authorization_status = 'active'
+   AND c.memory_id > %s
  ORDER BY c.memory_id
- LIMIT %s OFFSET %s
+ LIMIT %s
 """
 
 _UNRESOLVED_SQL = """
@@ -90,10 +92,14 @@ def _explicit_target(dsn: str) -> bool:
     return bool(config.get("dbname") and config.get("user")) and not config.get("service")
 
 
-def content_sha256(markdown: str | None) -> str:
-    """Hash exactly the bytes the canonical chunk store hashes."""
+def _valid_source_hash(value: Any) -> bool:
+    return isinstance(value, str) and bool(_SOURCE_HASH_RE.fullmatch(value))
 
-    return "sha256:" + hashlib.sha256((markdown or "").encode("utf-8")).hexdigest()
+
+def _row_value(row: Any, name: str, index: int) -> Any:
+    if isinstance(row, Mapping):
+        return row.get(name)
+    return row[index]
 
 
 def classify(baseline: str | None, current: str) -> tuple[str, str]:
@@ -112,23 +118,60 @@ def classify(baseline: str | None, current: str) -> tuple[str, str]:
     return "verified_changed", baseline
 
 
-def plan(
+def _planned_entry(
+    row: Any,
+    *,
+    checked_at: str,
+    next_check: str,
+) -> tuple[tuple[str, str, str, str, str] | None, str, str, str]:
+    memory_id = str(_row_value(row, "memory_id", 0))
+    baseline = _row_value(row, "source_hash", 1)
+    chunk_id = str(_row_value(row, "chunk_id", 2))
+    current = _row_value(row, "content_hash", 3)
+    if not _valid_source_hash(current):
+        return None, memory_id, chunk_id, "invalid_source_hash"
+    state, stored_hash = classify(baseline, current)
+    return (
+        (memory_id, state, stored_hash, checked_at, next_check),
+        memory_id,
+        chunk_id,
+        state,
+    )
+
+
+def _execute_entries(conn: Any, entries: list[tuple[str, str, str, str, str]]) -> int:
+    for memory_id, state, source_hash, checked_at, next_check in entries:
+        conn.execute(
+            _UPDATE_SQL,
+            (state, checked_at, next_check, source_hash, memory_id),
+        )
+    return len(entries)
+
+
+def revalidate(
     store: PgVectorStore,
     *,
     interval_days: int,
     limit: int,
+    batch_size: int = _DEFAULT_BATCH_SIZE,
+    execute: bool = False,
 ) -> dict[str, Any]:
+    if batch_size < 1 or batch_size > _MAX_BATCH_SIZE:
+        raise ValueError(f"batch_size must be between 1 and {_MAX_BATCH_SIZE}")
+
     now = datetime.now(timezone.utc)
     next_check = now + timedelta(days=interval_days)
+    checked_at = now.isoformat()
+    next_check_text = next_check.isoformat()
     counts: dict[str, int] = {}
     changes: list[dict[str, str]] = []
-    entries: list[tuple[str, str, str, str | None, str]] = []
+    entries: list[tuple[str, str, str, str, str]] = []
+    scanned = 0
+    written = 0
+    batches = 0
+    last_memory_id = ""
 
     with store.transaction() as conn:
-        cursor = conn.cursor()
-        cursor.execute(_RESOLVABLE_SQL, (limit, 0))
-        rows = cursor.fetchall()
-        names = [column.name for column in cursor.description]
         unresolved_row = conn.execute(_UNRESOLVED_SQL).fetchone()
         unresolved = (
             list(unresolved_row.values())[0]
@@ -136,42 +179,75 @@ def plan(
             else unresolved_row[0]
         )
 
-    def value(row: Any, name: str, index: int) -> Any:
-        if isinstance(row, Mapping):
-            return row.get(name)
-        return row[index]
+    while scanned < limit:
+        batch_limit = min(batch_size, limit - scanned)
+        with store.transaction() as conn:
+            cursor = conn.cursor()
+            cursor.execute(_RESOLVABLE_SQL, (last_memory_id, batch_limit))
+            rows = cursor.fetchall()
+            batch_entries: list[tuple[str, str, str, str, str]] = []
 
-    for row in rows:
-        memory_id = str(value(row, "memory_id", 0))
-        baseline = value(row, "source_hash", 1)
-        current = content_sha256(value(row, "content_markdown", 5))
-        state, stored_hash = classify(baseline, current)
-        counts[state] = counts.get(state, 0) + 1
-        if state == "verified_changed" and len(changes) < 5:
-            changes.append({"memory_id": memory_id, "chunk_id": str(value(row, "chunk_id", 3))})
-        entries.append((memory_id, state, stored_hash, now.isoformat(), next_check.isoformat()))
+            for row in rows:
+                entry, memory_id, chunk_id, state = _planned_entry(
+                    row,
+                    checked_at=checked_at,
+                    next_check=next_check_text,
+                )
+                counts[state] = counts.get(state, 0) + 1
+                if state == "verified_changed" and len(changes) < 5:
+                    changes.append({"memory_id": memory_id, "chunk_id": chunk_id})
+                if entry is not None:
+                    batch_entries.append(entry)
+
+            if execute and batch_entries:
+                written += _execute_entries(conn, batch_entries)
+
+        batches += 1
+        if not rows:
+            break
+        scanned += len(rows)
+        entries.extend(batch_entries)
+        last_memory_id = str(_row_value(rows[-1], "memory_id", 0))
+        if len(rows) < batch_limit:
+            break
 
     return {
         "schema_version": _REPORT_SCHEMA,
         "interval_days": interval_days,
-        "checked_at": now.isoformat(),
-        "resolvable_cards": len(rows),
+        "checked_at": checked_at,
+        "resolvable_cards": scanned,
         "unresolved_active_cards": int(unresolved),
         "counts": counts,
+        "invalid_source_hash": counts.get("invalid_source_hash", 0),
         "verified_changed_sample": changes,
         "entries": entries,
-        "column_names": names,
+        "written": written,
+        "batch_size": batch_size,
+        "batches": batches,
+        "column_names": ["memory_id", "source_hash", "chunk_id", "content_hash"],
     }
+
+
+def plan(
+    store: PgVectorStore,
+    *,
+    interval_days: int,
+    limit: int,
+    batch_size: int = _DEFAULT_BATCH_SIZE,
+) -> dict[str, Any]:
+    return revalidate(
+        store,
+        interval_days=interval_days,
+        limit=limit,
+        batch_size=batch_size,
+        execute=False,
+    )
 
 
 def apply(store: PgVectorStore, entries: list[tuple[str, str, str, str, str]]) -> int:
     with store.transaction() as conn:
-        for memory_id, state, source_hash, checked_at, next_check in entries:
-            conn.execute(
-                _UPDATE_SQL,
-                (state, checked_at, next_check, source_hash, memory_id),
-            )
-    return len(entries)
+        written = _execute_entries(conn, entries)
+    return written
 
 
 def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = None) -> int:
@@ -180,11 +256,14 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
     parser.add_argument("--execute", action="store_true", help="write freshness history")
     parser.add_argument("--interval-days", type=int, default=_DEFAULT_INTERVAL_DAYS)
     parser.add_argument("--limit", type=int, default=5000)
+    parser.add_argument("--batch-size", type=int, default=_DEFAULT_BATCH_SIZE)
     args = parser.parse_args(argv)
     if args.interval_days < 1 or args.interval_days > 3650:
         parser.error("--interval-days must be between 1 and 3650")
     if args.limit < 1 or args.limit > 100000:
         parser.error("--limit must be between 1 and 100000")
+    if args.batch_size < 1 or args.batch_size > _MAX_BATCH_SIZE:
+        parser.error(f"--batch-size must be between 1 and {_MAX_BATCH_SIZE}")
     if args.check and args.execute:
         parser.error("choose either --check or --execute")
 
@@ -212,12 +291,17 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
     store = PgVectorStore(dsn=dsn)
     report["network_used"] = True
     try:
-        result = plan(store, interval_days=args.interval_days, limit=args.limit)
-        report.update({k: v for k, v in result.items() if k != "entries"})
+        result = revalidate(
+            store,
+            interval_days=args.interval_days,
+            limit=args.limit,
+            batch_size=args.batch_size,
+            execute=args.execute,
+        )
+        report.update({k: v for k, v in result.items() if k not in {"entries", "written"}})
         report["entries"] = len(result["entries"])
         if args.execute:
-            written = apply(store, result["entries"])
-            report.update(status="applied", mutation_performed=True, written=written)
+            report.update(status="applied", mutation_performed=True, written=result["written"])
         else:
             report["status"] = "checked"
         _emit(report)
