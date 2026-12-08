@@ -8,6 +8,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sys
 import threading
 from bisect import bisect_left, bisect_right
@@ -61,6 +62,9 @@ _DERIVED_AUTHORITY_SOURCE = "derived_session_graph"
 # Reciprocal rank fusion 상수. 두 lane의 1위가 동점이면 graph/권위 card가 먼저 온다.
 _RRF_K = 60
 _SESSION_CHUNK_MIN_SIMILARITY = 0.45
+_STATUS_EXPIRY_ISO_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$"
+)
 
 
 _ITEM_FIELDS = frozenset(
@@ -650,6 +654,8 @@ class GraphFirstResolver:
                 sources = [payload]
             for source in sources[:_CARD_LIMIT]:
                 source = source if isinstance(source, Mapping) else {}
+                if _expired_status_source(source, instant):
+                    continue
                 memory_id = source.get("authority_memory_id")
                 content_hash = source.get("content_hash")
                 if not isinstance(memory_id, str) or not memory_id or not isinstance(content_hash, str) or not content_hash:
@@ -1973,6 +1979,21 @@ def session_graph_timeline_card(episode: Any, *, as_of: str = "") -> dict[str, A
     }
     ensure_public_safe(card, "PiTimelineEvent derived item")
     return card
+
+def _expired_status_source(source: Mapping[str, Any], instant: datetime) -> bool:
+    """Mirror the PostgreSQL authority filter for status-card expiry."""
+    if str(source.get("card_type") or "") != "status":
+        return False
+    typed = source.get("typed_payload")
+    typed = typed if isinstance(typed, Mapping) else {}
+    expires_at = typed.get("expires_at")
+    if expires_at in (None, ""):
+        return False
+    if not isinstance(expires_at, str) or not _STATUS_EXPIRY_ISO_RE.fullmatch(expires_at):
+        return True
+    expiry = _parse_temporal_instant(expires_at)
+    return expiry is None or expiry <= instant
+
 
 def _parse_temporal_instant(value: Any) -> datetime | None:
     if value is None:
