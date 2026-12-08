@@ -416,7 +416,7 @@ def backfill_pg_local_embeddings(
     """Bounded, idempotent, resumable PostgreSQL backfill for cards and session chunks."""
     from ..postgres_store.outbox_worker import LocalEmbeddingOutboxWorker
 
-    bounded_batch = max(1, min(int(batch_size), 64))
+    bounded_batch = max(1, min(int(batch_size), 32))
     bounded_max_batches = max(1, int(max_batches))
     enq_cards, enq_sessions = enqueue_missing_pg_local_embeddings(
         store,

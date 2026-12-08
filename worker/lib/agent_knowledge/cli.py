@@ -186,6 +186,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "transcript-migration": migration_cli.main,
     "pg-graph-project": _lazy_handler(".postgres_store.graph_projection_cli"),
     "pg-embedding-outbox": _lazy_handler(".postgres_store.embedding_outbox_cli"),
+    "pg-local-embedding-requeue": _lazy_handler(".postgres_store.local_embedding_requeue_cli"),
     "pg-schema-apply": _lazy_handler(".postgres_store.schema_apply_cli"),
     "pi-version-migrate": _lazy_handler(".postgres_store.pi_version_migration_cli"),
     "pg-freshness-revalidate": _lazy_handler(".postgres_store.freshness_revalidate_cli"),

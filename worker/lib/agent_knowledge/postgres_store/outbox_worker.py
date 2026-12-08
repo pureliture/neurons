@@ -12,6 +12,7 @@ from contextlib import nullcontext
 import math
 import threading
 import time
+import uuid
 from typing import Callable, Any
 
 from ..model_connectors import (
@@ -22,6 +23,26 @@ from ..model_connectors import (
 from .pgvector_store import PgVectorStore, OutboxJob, LocalOutboxJob, make_dummy_vector
 
 logger = logging.getLogger(__name__)
+
+LOCAL_OUTBOX_DEFAULT_CLAIM_BATCH_SIZE = 16
+LOCAL_OUTBOX_MAX_CLAIM_BATCH_SIZE = 32
+
+
+def validate_local_outbox_claim_batch_size(batch_size: int) -> int:
+    """Return a bounded single-claim size for the local outbox.
+
+    Large claims are unsafe even with heartbeat renewal: per-row claim work can
+    consume the original lease before the heartbeat thread starts.
+    """
+    if isinstance(batch_size, bool):
+        raise ValueError("local outbox batch_size must be an integer")
+    value = int(batch_size)
+    if not 1 <= value <= LOCAL_OUTBOX_MAX_CLAIM_BATCH_SIZE:
+        raise ValueError(
+            f"local outbox batch_size must be between 1 and {LOCAL_OUTBOX_MAX_CLAIM_BATCH_SIZE}"
+        )
+    return value
+
 
 _LOCAL_OUTBOX_ERROR_PARAMS = frozenset(
     {
@@ -566,7 +587,7 @@ class _LocalOutboxLeaseHeartbeat:
         return False
 
     def _run(self) -> None:
-        while not self._stop.wait(self._interval):
+        while not self._stop.is_set():
             with self._lock:
                 active = list(self._active.items())
             for outbox_id, fencing_token in active:
@@ -585,6 +606,8 @@ class _LocalOutboxLeaseHeartbeat:
                     with self._lock:
                         self._lost.add(outbox_id)
                 # renewed is None: transient lock contention, retry next tick.
+            if self._stop.wait(self._interval):
+                break
 
     def mark_done(self, outbox_id: int) -> None:
         with self._lock:
@@ -610,8 +633,8 @@ class LocalEmbeddingOutboxWorker:
         embedding_profile: str = LOCAL_EMBEDDING_PROFILE_ID,
     ):
         self.store = store
-        self.worker_id = worker_id or f"local_worker_{int(time.time() * 1000)}"
-        self.batch_size = batch_size
+        self.worker_id = worker_id or f"local_worker_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+        self.batch_size = validate_local_outbox_claim_batch_size(batch_size)
         self.lease_seconds = lease_seconds
         self.poll_interval = poll_interval_seconds
         if embedding_fn is None:
@@ -636,7 +659,11 @@ class LocalEmbeddingOutboxWorker:
         self.last_batch_attempted = 0
         jobs = self.store.claim_local_outbox_leases(
             worker_id=self.worker_id,
-            batch_size=int(batch_size) if batch_size is not None else self.batch_size,
+            batch_size=(
+                validate_local_outbox_claim_batch_size(batch_size)
+                if batch_size is not None
+                else self.batch_size
+            ),
             lease_seconds=self.lease_seconds,
             profile_id=self.embedding_profile,
             max_retries=self.max_retries,
@@ -701,6 +728,9 @@ class LocalEmbeddingOutboxWorker:
 
     def process_job(self, job: LocalOutboxJob) -> bool:
         """Compute 256-dim vector outside DB transaction, then complete via lock-ordered CAS."""
+        heartbeat = getattr(self, "_lease_heartbeat", None)
+        if heartbeat is not None and heartbeat.lease_lost(job.outbox_id):
+            return False
         try:
             vector = self.embedding_fn(job.payload_text)
         except Exception as exc:
@@ -712,7 +742,6 @@ class LocalEmbeddingOutboxWorker:
             )
             _tag_local_outbox_stage(exc, "vector_shape")
             raise exc
-        heartbeat = getattr(self, "_lease_heartbeat", None)
         if heartbeat is not None and heartbeat.lease_lost(job.outbox_id):
             # Another worker reclaimed this job while the model call was in
             # flight; its fencing token is newer, so do not attempt a stale CAS.
