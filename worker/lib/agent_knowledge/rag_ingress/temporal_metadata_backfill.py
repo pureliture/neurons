@@ -210,19 +210,25 @@ def _required_state_schema_preflight(
                 """
                 SELECT COUNT(*) AS count
                 FROM delivery_payloads
-                WHERE json_valid(payload_json)
-                  AND COALESCE(
-                        NULLIF(json_extract(payload_json, '$.payload.document.metadata.project'), ''),
-                        json_extract(payload_json, '$.source.project'),
-                        ''
-                      ) = ?
-                  AND COALESCE(
-                        NULLIF(json_extract(payload_json, '$.payload.document.metadata.type'), ''),
-                        json_extract(payload_json, '$.kind'),
-                        ''
-                      ) = 'conversation_chunk'
+                WHERE (
+                    json_valid(payload_json)
+                    AND COALESCE(
+                          NULLIF(json_extract(payload_json, '$.payload.document.metadata.project'), ''),
+                          json_extract(payload_json, '$.source.project'),
+                          ''
+                        ) = ?
+                    AND COALESCE(
+                          NULLIF(json_extract(payload_json, '$.payload.document.metadata.type'), ''),
+                          json_extract(payload_json, '$.kind'),
+                          ''
+                        ) = 'conversation_chunk'
+                ) OR (
+                    storage_kind = 'archive_zstd'
+                    AND payload_project = ?
+                    AND payload_document_type = 'conversation_chunk'
+                )
                 """,
-                (project,),
+                (project, project),
             ).fetchone()
     except Exception:
         return {"error": "state_db_schema_preflight_failed"}
@@ -282,20 +288,26 @@ def _payload_rows(
             FROM delivery_payloads AS payload
             LEFT JOIN delivery_jobs AS job
               ON job.idempotency_key = payload.idempotency_key
-            WHERE json_valid(payload.payload_json)
-              AND COALESCE(
-                    NULLIF(json_extract(payload.payload_json, '$.payload.document.metadata.project'), ''),
-                    json_extract(payload.payload_json, '$.source.project'),
-                    ''
-                  ) = ?
-              AND COALESCE(
-                    NULLIF(json_extract(payload.payload_json, '$.payload.document.metadata.type'), ''),
-                    json_extract(payload.payload_json, '$.kind'),
-                    ''
-                  ) = 'conversation_chunk'
+            WHERE (
+                json_valid(payload.payload_json)
+                AND COALESCE(
+                      NULLIF(json_extract(payload.payload_json, '$.payload.document.metadata.project'), ''),
+                      json_extract(payload.payload_json, '$.source.project'),
+                      ''
+                    ) = ?
+                AND COALESCE(
+                      NULLIF(json_extract(payload.payload_json, '$.payload.document.metadata.type'), ''),
+                      json_extract(payload.payload_json, '$.kind'),
+                      ''
+                    ) = 'conversation_chunk'
+            ) OR (
+                payload.storage_kind = 'archive_zstd'
+                AND payload.payload_project = ?
+                AND payload.payload_document_type = 'conversation_chunk'
+            )
             ORDER BY payload.recorded_at ASC, payload.idempotency_key ASC
             """,
-            (project,),
+            (project, project),
         )
         while True:
             rows = cursor.fetchmany(max(1, int(page_size)))

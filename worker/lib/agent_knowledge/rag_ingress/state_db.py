@@ -321,7 +321,9 @@ class RAGIngressStateDB:
                     payload_ref TEXT NOT NULL DEFAULT '',
                     payload_bytes INTEGER NOT NULL DEFAULT 0,
                     payload_compressed_bytes INTEGER NOT NULL DEFAULT 0,
-                    payload_codec TEXT NOT NULL DEFAULT ''
+                    payload_codec TEXT NOT NULL DEFAULT '',
+                    payload_project TEXT NOT NULL DEFAULT '',
+                    payload_document_type TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -1024,15 +1026,17 @@ class RAGIngressStateDB:
                 payload_bytes = archive_result.payload_bytes
                 payload_compressed_bytes = archive_result.payload_compressed_bytes
                 payload_codec = archive_result.payload_codec
+            scan_project, scan_document_type = payload_scan_metadata(payload)
             try:
                 connection.execute(
                     """
                     INSERT INTO delivery_payloads (
                         idempotency_key, payload_hash, envelope_fingerprint,
                         payload_json, recorded_at, storage_kind, payload_ref,
-                        payload_bytes, payload_compressed_bytes, payload_codec
+                        payload_bytes, payload_compressed_bytes, payload_codec,
+                        payload_project, payload_document_type
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         idempotency_key,
@@ -1045,6 +1049,8 @@ class RAGIngressStateDB:
                         payload_bytes,
                         payload_compressed_bytes,
                         payload_codec,
+                        scan_project,
+                        scan_document_type,
                     ),
                 )
             except sqlite3.IntegrityError:
@@ -1806,3 +1812,35 @@ def _migrate_payload_archive_schema(connection: sqlite3.Connection) -> None:
         "INTEGER NOT NULL DEFAULT 0",
     )
     _ensure_column(connection, "delivery_payloads", "payload_codec", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(connection, "delivery_payloads", "payload_project", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(connection, "delivery_payloads", "payload_document_type", "TEXT NOT NULL DEFAULT ''")
+
+
+def payload_scan_metadata(payload: Mapping[str, object]) -> tuple[str, str]:
+    """Extract the project/document-type scan metadata for a wire envelope.
+
+    The fallback chain mirrors the json_extract expressions recovery consumers
+    historically applied to inline payload_json: document metadata first, then
+    envelope-level source/kind. Empty values fall through exactly like the
+    NULLIF chain in SQL. The extracted pair lets direct-SQL consumers match
+    archive rows whose payload_json is intentionally empty.
+    """
+
+    nested = payload.get("payload")
+    document = nested.get("document") if isinstance(nested, Mapping) else {}
+    metadata = document.get("metadata") if isinstance(document, Mapping) else {}
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+
+    project = metadata.get("project")
+    if not (isinstance(project, str) and project):
+        source = payload.get("source")
+        source = source if isinstance(source, Mapping) else {}
+        source_project = source.get("project")
+        project = source_project if isinstance(source_project, str) else ""
+
+    document_type = metadata.get("type")
+    if not (isinstance(document_type, str) and document_type):
+        kind = payload.get("kind")
+        document_type = kind if isinstance(kind, str) else ""
+
+    return str(project or ""), str(document_type or "")

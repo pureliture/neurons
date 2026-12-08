@@ -126,6 +126,9 @@ class PayloadArchive:
         except FileExistsError:
             pass
         _validate_private_directory(self.root)
+        # A committed payload_ref must survive a power loss, so the directory
+        # entry itself has to be durable in the parent before any write uses it.
+        _fsync_directory(self.root.parent)
 
     def _validate_root(self) -> None:
         _validate_private_directory(self.root)
@@ -148,6 +151,7 @@ class PayloadArchive:
             except FileExistsError:
                 pass
             _validate_private_directory(current)
+            _fsync_directory(current.parent)
         return current
 
     def _object_path_for_write(self, payload_ref: str) -> Path:

@@ -103,58 +103,92 @@ def iter_delivery_source_snapshots(
         cursor = connection.execute(
             """
             SELECT
+                payload.idempotency_key AS idempotency_key,
+                payload.storage_kind AS storage_kind,
                 payload.payload_json AS payload_json,
-                COALESCE(
-                    NULLIF(
-                      json_extract(
-                        payload.payload_json,
-                        '$.payload.document.metadata.project'
-                      ),
-                      ''
-                    ),
-                    json_extract(payload.payload_json, '$.source.project'),
-                    ''
-                  ) AS delivery_project
+                CASE WHEN payload.storage_kind = 'archive_zstd'
+                     THEN payload.payload_project
+                     ELSE COALESCE(
+                            NULLIF(
+                              json_extract(
+                                payload.payload_json,
+                                '$.payload.document.metadata.project'
+                              ),
+                              ''
+                            ),
+                            json_extract(payload.payload_json, '$.source.project'),
+                            ''
+                          ) END AS delivery_project
             FROM delivery_payloads AS payload
             JOIN delivery_jobs AS job
               ON job.idempotency_key = payload.idempotency_key
-            WHERE json_valid(payload.payload_json)
-              AND json_type(
-                    CASE WHEN json_valid(payload.payload_json)
-                         THEN payload.payload_json ELSE '{}' END,
-                    '$.piSourceStream'
-                  ) IS NOT NULL
-              AND job.status = 'succeeded'
+            WHERE job.status = 'succeeded'
               AND job.payload_hash = payload.payload_hash
-              AND (? = '' OR COALESCE(
-                    NULLIF(
-                      json_extract(
-                        payload.payload_json,
-                        '$.payload.document.metadata.project'
-                      ),
-                      ''
-                    ),
-                    json_extract(payload.payload_json, '$.source.project'),
-                    ''
-                  ) = ?)
+              AND (
+                (
+                  json_valid(payload.payload_json)
+                  AND json_type(
+                        CASE WHEN json_valid(payload.payload_json)
+                             THEN payload.payload_json ELSE '{}' END,
+                        '$.piSourceStream'
+                      ) IS NOT NULL
+                  AND (? = '' OR COALESCE(
+                        NULLIF(
+                          json_extract(
+                            payload.payload_json,
+                            '$.payload.document.metadata.project'
+                          ),
+                          ''
+                        ),
+                        json_extract(payload.payload_json, '$.source.project'),
+                        ''
+                      ) = ?)
+                ) OR (
+                  payload.storage_kind = 'archive_zstd'
+                  AND (? = '' OR payload.payload_project = ?)
+                )
+              )
             ORDER BY payload.recorded_at ASC, payload.idempotency_key ASC
             """,
-            (scope, scope),
+            (scope, scope, scope, scope),
         )
         while True:
             rows = cursor.fetchmany(page)
             if not rows:
                 break
             for row in rows:
-                try:
-                    envelope = json.loads(str(row["payload_json"]))
-                except (TypeError, ValueError):
+                storage_kind = str(row["storage_kind"] or "sqlite_inline")
+                if storage_kind == "archive_zstd":
+                    # Archive rows intentionally store no inline payload_json;
+                    # the body is resolved through the archive-aware reader.
+                    resolver = getattr(state_db, "get_delivery_payload", None)
+                    envelope = None
+                    if callable(resolver):
+                        try:
+                            envelope = resolver(str(row["idempotency_key"] or ""))
+                        except Exception:
+                            envelope = None
+                    if not isinstance(envelope, Mapping):
+                        gaps.append("pi_delivery_payload_invalid")
+                        continue
+                elif storage_kind != "sqlite_inline":
                     gaps.append("pi_delivery_payload_invalid")
                     continue
-                if not isinstance(envelope, Mapping):
-                    gaps.append("pi_delivery_payload_invalid")
-                    continue
+                else:
+                    try:
+                        envelope = json.loads(str(row["payload_json"]))
+                    except (TypeError, ValueError):
+                        gaps.append("pi_delivery_payload_invalid")
+                        continue
+                    if not isinstance(envelope, Mapping):
+                        gaps.append("pi_delivery_payload_invalid")
+                        continue
                 wire = envelope.get(_PI_DELIVERY_WIRE_FIELD)
+                if wire is None and storage_kind == "archive_zstd":
+                    # Inline rows are pre-filtered on wire presence in SQL.
+                    # Archive rows cannot be, so a missing wire is out of scope
+                    # rather than a gap.
+                    continue
                 if not isinstance(wire, Mapping):
                     gaps.append("pi_delivery_wire_missing")
                     continue
