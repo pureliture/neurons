@@ -224,6 +224,29 @@ def write_outcomes(path: str, outcomes: list[dict]) -> None:
         os.close(fd)
 
 
+def count_pending_outcomes(report: dict) -> int:
+    """Count strictly-validated ``pending`` outcome rows in a parsed report.
+
+    ``pending`` means the session's segments were durably enqueued for deferred
+    embedding, so it is real progress even though nothing was projected locally.
+    Rows are validated with the same allowlist rules as ``extract_outcomes`` so a
+    malformed or redacted row can never mask a genuine no-progress cycle.
+    """
+    rows = report.get("sessions")
+    if not isinstance(rows, list):
+        return 0
+    count = 0
+    for row in rows[:MAX_OUTCOME_ROWS]:
+        if not isinstance(row, dict):
+            continue
+        session_id_hash = row.get("session_id_hash")
+        if not isinstance(session_id_hash, str) or not _SESSION_HASH.fullmatch(session_id_hash):
+            continue
+        if row.get("status") == "pending":
+            count += 1
+    return count
+
+
 def summarize(raw: bytes | None) -> dict:
     if raw is None:
         return {"schema_version": SCHEMA_VERSION, "error": "missing_report"}
@@ -243,9 +266,17 @@ def summarize(raw: bytes | None) -> dict:
         terminal_skipped = int(report.get("terminal_skipped") or 0)
     except (TypeError, ValueError):
         return {"schema_version": SCHEMA_VERSION, "error": "invalid_report_counters"}
-    status = "completed_with_failures" if failed > 0 else (
-        "no_progress" if selected > 0 and projected == 0 and terminal_skipped == 0 else "ok"
-    )
+    pending = count_pending_outcomes(report)
+    if failed > 0:
+        status = "completed_with_failures"
+    elif pending > 0:
+        # Durable deferred-embedding progress: the segments are enqueued and the
+        # remaining work belongs to the embedding consumer, not this build cycle.
+        status = "ok"
+    elif selected > 0 and projected == 0 and terminal_skipped == 0:
+        status = "no_progress"
+    else:
+        status = "ok"
     return {
         "schema_version": SCHEMA_VERSION,
         "status": status,
