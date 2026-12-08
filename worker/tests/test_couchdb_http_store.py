@@ -898,6 +898,68 @@ def test_session_aggregate_conflict_rereads_and_remerges_projector_currentness()
     assert current["source_status"] == "materialized"
 
 
+def test_session_aggregate_merge_adds_project_provenance_to_legacy_document():
+    fake = FakeCouch()
+    store = _store(fake)
+    store.ensure_database()
+    existing = _session_doc()
+    assert "project_provenance" not in existing
+    store.put(existing)
+    incoming = _session_doc()
+    incoming["project_provenance"] = "provider_metadata"
+    incoming["observed_at_end"] = "2026-07-09T13:00:00Z"
+
+    revision = upsert_transcript_session_aggregate(store=store, incoming=incoming)
+
+    current = store.get(existing["_id"])
+    assert current is not None
+    assert revision.outcome == "conflict_resolved"
+    assert current["project_provenance"] == "provider_metadata"
+    assert current["observed_at_end"] == "2026-07-09T13:00:00Z"
+
+
+def test_session_aggregate_merge_does_not_erase_provenance_for_legacy_incoming():
+    fake = FakeCouch()
+    store = _store(fake)
+    store.ensure_database()
+    existing = _session_doc()
+    existing["project_provenance"] = "payload_workspace"
+    existing["materialized_at"] = "2026-07-16T02:00:00Z"
+    store.put(existing)
+    incoming = _session_doc()
+    incoming["observed_at_end"] = "2026-07-09T13:00:00Z"
+
+    upsert_transcript_session_aggregate(store=store, incoming=incoming)
+
+    current = store.get(existing["_id"])
+    assert current is not None
+    assert current["project_provenance"] == "payload_workspace"
+    assert current["materialized_at"] == "2026-07-16T02:00:00Z"
+
+
+def test_session_aggregate_merge_prefers_stronger_project_provenance_evidence():
+    fake = FakeCouch()
+    store = _store(fake)
+    store.ensure_database()
+    existing = _session_doc()
+    existing["project_provenance"] = "cli_fallback"
+    store.put(existing)
+    incoming = _session_doc()
+    incoming["project_provenance"] = "payload_workspace"
+
+    upsert_transcript_session_aggregate(store=store, incoming=incoming)
+    current = store.get(existing["_id"])
+    assert current is not None
+    assert current["project_provenance"] == "payload_workspace"
+
+    weaker = _session_doc()
+    weaker["project_provenance"] = "cli_fallback"
+    upsert_transcript_session_aggregate(store=store, incoming=weaker)
+    current = store.get(existing["_id"])
+    assert current is not None
+    assert current["project_provenance"] == "payload_workspace"
+
+
 def test_session_aggregate_conflict_retry_is_bounded_and_fail_closed():
     fake = FakeCouch()
     store = _store(fake)

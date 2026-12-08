@@ -163,6 +163,7 @@ def _payload(
     chunk_id: str = CHUNK_ID,
     provider: str = PROVIDER,
     project: str = PROJECT,
+    project_provenance: str = "",
     target_profile: str = "couchdb-transcript-source",
 ) -> dict:
     """표준 ingress payload를 구성합니다.
@@ -202,6 +203,7 @@ def _payload(
                     "part_count": 1,
                     "char_start": 0,
                     "char_end": len(body),
+                    **({"project_provenance": project_provenance} if project_provenance else {}),
                 },
             },
         },
@@ -299,6 +301,24 @@ def test_submit_writes_session_chunk_coverage_projection_to_couchdb(tmp_path):
     assert proj_doc is not None
     assert proj_doc["doc_type"] == SourceDocType.PROJECTION_STATE
     assert proj_doc["projection_status"] == ProjectionStatus.PENDING
+
+
+def test_submit_preserves_project_provenance_in_session_and_chunk(tmp_path):
+    state_db = _state_db(tmp_path)
+    payload = _payload(project_provenance="provider_metadata")
+    _seed(state_db, payload)
+    store = InMemoryCouchDBSourceStore()
+    backend = _backend(state_db, store)
+
+    evidence = backend.submit(_job_view(state_db, "idem_key_1"))
+
+    assert evidence.status == "succeeded"
+    session_doc = store.get(session_doc_id(SESSION_ID_HASH))
+    chunk_doc = store.get(conversation_chunk_doc_id(SESSION_ID_HASH, CHUNK_ID))
+    assert session_doc is not None
+    assert chunk_doc is not None
+    assert session_doc["project_provenance"] == "provider_metadata"
+    assert chunk_doc["project_provenance"] == "provider_metadata"
 
 
 def test_submit_assigns_deterministic_doc_ids(tmp_path):

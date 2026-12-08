@@ -77,6 +77,17 @@ def test_transcript_session_document_carries_owner_schema_and_canonical_project(
     assert doc["_id"] == dm.session_doc_id(doc["session_id_hash"])
 
 
+def test_transcript_session_document_preserves_project_provenance_additively() -> None:
+    legacy_doc = dm.build_transcript_session_document(session=_session())
+    provenance_doc = dm.build_transcript_session_document(
+        session=_session(project_provenance="payload_workspace")
+    )
+
+    assert "project_provenance" not in legacy_doc
+    assert provenance_doc["project_provenance"] == "payload_workspace"
+    assert not public_ingress_leak_violations(json.dumps(provenance_doc, ensure_ascii=False))
+
+
 def test_conversation_chunk_document_has_content_hash_and_body() -> None:
     chunk = _chunk()
     doc = dm.build_conversation_chunk_document(chunk=chunk)
@@ -85,6 +96,28 @@ def test_conversation_chunk_document_has_content_hash_and_body() -> None:
     assert doc["body"] == chunk.redacted_text
     assert doc["redaction_version"] == REDACTION_VERSION
     assert doc["_id"] == dm.conversation_chunk_doc_id(chunk.session_id_hash, chunk.chunk_id)
+
+
+def test_conversation_chunk_provenance_does_not_change_legacy_payload_identity() -> None:
+    legacy_chunk = _chunk()
+    provenance_chunk = TranscriptChunk.from_text(
+        chunk_id="conv_001",
+        session_id_hash=dm.build_session_id_hash("codex", "sess-001"),
+        provider="codex",
+        project="neurons",
+        turn_start_index=0,
+        turn_end_index=4,
+        text="user asked about the migration plan",
+        project_provenance="provider_metadata",
+    )
+    legacy_doc = dm.build_conversation_chunk_document(chunk=legacy_chunk)
+    provenance_doc = dm.build_conversation_chunk_document(chunk=provenance_chunk)
+
+    from agent_knowledge.couchdb_source.source_store import payload_hash
+
+    assert "project_provenance" not in legacy_doc
+    assert provenance_doc["project_provenance"] == "provider_metadata"
+    assert payload_hash(legacy_doc) == payload_hash(provenance_doc)
 
 
 def test_tool_evidence_bundle_records_index_range_and_coverage_hash() -> None:

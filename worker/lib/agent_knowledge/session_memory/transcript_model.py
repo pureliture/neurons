@@ -60,6 +60,21 @@ def canonicalize_project(project: str) -> str:
     return value
 
 
+def canonicalize_project_provenance(value: object) -> str:
+    """Return a public-safe provenance token, or empty when malformed.
+
+    Provenance is additive evidence rather than session identity. Unknown future
+    tokens are preserved when they keep the lowercase token shape; malformed or
+    oversized values are treated as absent instead of failing ingestion.
+    """
+    text = str(value or "").strip()
+    if not text or len(text) > 64:
+        return ""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", text):
+        return ""
+    return text
+
+
 def _canonicalize_project_path(value: str) -> str | None:
     if "/" not in value and "\\" not in value:
         return None
@@ -155,15 +170,20 @@ class TranscriptSession:
     observed_at_end: str = ""
     source_hash: str = ""
     materialized_at: str = ""
+    project_provenance: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider", canonicalize_provider(self.provider))
         object.__setattr__(self, "project", canonicalize_project(self.project))
+        object.__setattr__(self, "project_provenance", canonicalize_project_provenance(self.project_provenance))
         object.__setattr__(self, "observed_at_start", self.observed_at_start or self.started_at)
         object.__setattr__(self, "observed_at_end", self.observed_at_end or self.ended_at)
 
     def to_record(self) -> dict:
-        return asdict(self)
+        record = asdict(self)
+        if not record.get("project_provenance"):
+            record.pop("project_provenance", None)
+        return record
 
 
 @dataclass(frozen=True)
@@ -220,11 +240,13 @@ class TranscriptChunk:
     char_end: int = 0
     observed_at_start: str = ""
     observed_at_end: str = ""
+    project_provenance: str = ""
 
     def __post_init__(self) -> None:
         redacted_text = redact_text_v2(self.redacted_text)
         object.__setattr__(self, "provider", canonicalize_provider(self.provider))
         object.__setattr__(self, "project", canonicalize_project(self.project))
+        object.__setattr__(self, "project_provenance", canonicalize_project_provenance(self.project_provenance))
         object.__setattr__(self, "redacted_text", redacted_text)
         object.__setattr__(self, "content_hash", _sha256(redacted_text))
 
@@ -242,6 +264,7 @@ class TranscriptChunk:
         source_status: str = "source_locator_private_spool_only",
         observed_at_start: str = "",
         observed_at_end: str = "",
+        project_provenance: str = "",
     ) -> "TranscriptChunk":
         redacted_text = redact_text_v2(text)
         return cls(
@@ -256,6 +279,7 @@ class TranscriptChunk:
             source_status=source_status,
             observed_at_start=observed_at_start,
             observed_at_end=observed_at_end,
+            project_provenance=project_provenance,
         )
 
     def title(self) -> str:
@@ -265,7 +289,10 @@ class TranscriptChunk:
         return self.redacted_text[:500]
 
     def to_record(self) -> dict:
-        return asdict(self)
+        record = asdict(self)
+        if not record.get("project_provenance"):
+            record.pop("project_provenance", None)
+        return record
 
 
 @dataclass(frozen=True)

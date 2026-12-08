@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Protocol, runtime_checkable
 
 from ..rag_ingress.idempotency import IdempotencyOutcome, classify_idempotency, envelope_fingerprint
+from ..session_memory.transcript_model import canonicalize_project_provenance
 from .document_model import (
     SourceDocType,
     active_source_revision_pointer_doc_id,
@@ -629,6 +630,38 @@ def assert_transcript_session_identity(*, existing: dict | None, incoming: dict)
             )
 
 
+_PROJECT_PROVENANCE_EVIDENCE_RANK = {
+    "payload_workspace": 80,
+    "payload_cwd": 70,
+    "derived_worktree": 60,
+    "provider_metadata": 50,
+    "session_sticky": 40,
+    "cli_fallback": 30,
+    "migration_fallback": 20,
+    "unknown_fallback": 10,
+}
+
+
+def _merge_project_provenance(existing_value: object, incoming_value: object) -> str:
+    """Choose the stronger additive provenance token without making it identity.
+
+    Legacy documents may omit the field and future clients may emit a new
+    lowercase token. Keep the existing token when evidence strength is equal so
+    aggregate merges do not flap; a strictly stronger incoming token wins.
+    """
+    existing = canonicalize_project_provenance(existing_value)
+    incoming = canonicalize_project_provenance(incoming_value)
+    if not existing:
+        return incoming
+    if not incoming or existing == incoming:
+        return existing
+    existing_rank = _PROJECT_PROVENANCE_EVIDENCE_RANK.get(existing, 0)
+    incoming_rank = _PROJECT_PROVENANCE_EVIDENCE_RANK.get(incoming, 0)
+    if incoming_rank > existing_rank:
+        return incoming
+    return existing
+
+
 def merge_transcript_session_documents(
     *,
     existing: dict | None,
@@ -689,6 +722,13 @@ def merge_transcript_session_documents(
         )
     for field in ("materialized_at", "source_status"):
         merged[field] = copy.deepcopy(existing.get(field) or incoming.get(field) or "")
+    project_provenance = _merge_project_provenance(
+        existing.get("project_provenance"), incoming.get("project_provenance")
+    )
+    if project_provenance:
+        merged["project_provenance"] = project_provenance
+    else:
+        merged.pop("project_provenance", None)
     validate_for_write(merged)
     return merged
 

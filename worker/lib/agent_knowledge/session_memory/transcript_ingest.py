@@ -82,6 +82,14 @@ class TranscriptIngestWorker:
             )
 
     def index_parsed_transcript(self, *, request: dict, parsed: ParsedTranscript) -> TranscriptIngestResult:
+        if request.get("project_provenance"):
+            parsed = replace(
+                parsed,
+                session=replace(
+                    parsed.session,
+                    project_provenance=str(request.get("project_provenance") or ""),
+                ),
+            )
         self.ledger.upsert_transcript_session(parsed.session)
         for turn in parsed.turns:
             self.ledger.upsert_transcript_turn(turn)
