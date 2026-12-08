@@ -198,6 +198,18 @@ def test_query_is_graph_first_then_authority_join_and_preserves_graph_order():
     assert all(item["source"] == "graph_card" for item in result["items"])
 
 
+def test_authority_join_uses_payload_card_hash_not_episode_hash():
+    episode = SimpleNamespace(
+        payload={"authority_memory_id": "mem_a", "content_hash": HASH_A},
+        content_hash=HASH_B,
+    )
+
+    result = GraphFirstResolver(Store(), Graph([episode])).resolve(project="neurons", query="authority")
+
+    assert [item["id"] for item in result["items"]] == ["mem_a"]
+    assert result["metadata"]["authority_join_status"] == "verified"
+
+
 def test_unprojected_graph_keeps_verified_graph_order_and_supplements_from_pgvector():
     calls = []
     store = Store(cards=[_card("mem_a", HASH_A), _card("mem_b", HASH_B)], unprojected=True, calls=calls)
