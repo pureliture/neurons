@@ -2266,7 +2266,10 @@ def _explicit_target_preflight(store, session_ids: list[str]) -> dict:
         "source_ready_count": 0,
     }
     for session_id_hash in session_ids:
-        documents = store.find_by_session(session_id_hash=session_id_hash)
+        documents = store.find_by_session(
+            session_id_hash=session_id_hash,
+            fields=["doc_type"],
+        )
         has_session = any(
             str(doc.get("doc_type") or "") == SourceDocType.TRANSCRIPT_SESSION
             for doc in documents

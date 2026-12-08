@@ -2131,6 +2131,26 @@ class TestExplicitSessionSelection:
         assert sid1 not in json.dumps(report)
         assert missing not in json.dumps(report)
 
+    def test_explicit_preflight_reads_only_document_types(self) -> None:
+        class FieldsRecordingStore(InMemoryCouchDBSourceStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fields_seen: list[list[str] | None] = []
+
+            def find_by_session(self, *args, **kwargs):
+                self.fields_seen.append(kwargs.get("fields"))
+                return super().find_by_session(*args, **kwargs)
+
+        store = FieldsRecordingStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        argv = ["--dry-run", "--session-id-hash", sid1]
+
+        rc, report = _run(argv, store)
+
+        assert rc == 0
+        assert report["explicit_target_preflight"]["source_ready"] is True
+        assert store.fields_seen == [["doc_type"]]
+
     def test_explicit_dry_run_reports_preflight_counts_without_writes_or_approval(self, tmp_path) -> None:
         store = InMemoryCouchDBSourceStore()
         sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
