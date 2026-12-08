@@ -490,3 +490,32 @@ def test_bounded_embedding_session_budget_is_shared_across_storage_pieces(tmp_pa
 
     bounded.embed(third, content_hash=_hash(third), session_usage={"requested": 0})
     assert provider.calls == 5
+
+
+def test_oversized_gemini_projection_checks_egress_policy_before_boundary_split():
+    import pytest
+    from agent_knowledge.rag_ingress.pg_backfill import PgSessionMemoryProjector
+
+    suffix = "_key=synthetic-value\n"
+    prefix_len = DEFAULT_MAX_BYTES - len("\napi".encode("utf-8"))
+    body = ("x" * prefix_len) + "\napi" + suffix
+    pieces = split_oversized_utf8(body, max_bytes=DEFAULT_MAX_BYTES)
+    assert len(pieces) == 2
+    assert pieces[0].endswith("\napi")
+    assert pieces[1].startswith("_key=")
+    document = {
+        "body": body,
+        "content_hash": _hash(body),
+        "session_id_hash": "sha256:" + "7" * 64,
+        "source_hash": "sha256:" + "6" * 64,
+        "project": "canonical-split-test",
+        "provider": "test-provider",
+    }
+    store = ProjectorFakeStore()
+    embedder = BoundedEmbedder()
+    projector = PgSessionMemoryProjector(store, GeminiProvider(), chunk_embedder=embedder)
+
+    with pytest.raises(ValueError, match="secret egress policy"):
+        projector.project(target_profile="session-memory", document=document)
+    assert embedder.inputs == []
+    assert store.rows == {}

@@ -571,6 +571,7 @@ class PgSessionMemoryProjector:
     ) -> str:
         if self._chunk_embedder is None:
             raise ValueError("bounded PG chunk embedder is required for oversized input")
+        assert_pg_embedding_egress_safe(body)
         pieces = split_oversized_utf8(body, max_bytes=SESSION_CHUNK_STORAGE_MAX_BYTES)
         if len(pieces) <= 1:
             raise ValueError("oversized PG input did not produce storage splits")
