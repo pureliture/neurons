@@ -29,6 +29,7 @@ from agent_knowledge.couchdb_source.build_cli import (
 )
 from agent_knowledge.couchdb_source.session_memory_materializer import (
     RecordingSessionMemoryProjector,
+    _with_projection_attempt,
     materialize_and_project,
     materialize_session_memory,
     project_session_memory,
@@ -1650,6 +1651,43 @@ class _EgressBlockedProjector:
 
 
 class TestProjectionAttemptAudit:
+    def test_lane_success_restores_remaining_terminal_summary(self) -> None:
+        remote_hash = "sha256:" + "1" * 64
+        local_hash = "sha256:" + "2" * 64
+        state = {"projection_status": dm.ProjectionStatus.PENDING}
+        state = _with_projection_attempt(
+            state,
+            backend="postgres_pgvector",
+            status=dm.ProjectionStatus.FAILED,
+            reason="secret_egress_policy",
+            source_hash=remote_hash,
+        )
+        state = _with_projection_attempt(
+            state,
+            backend="postgres_pgvector_local",
+            status=dm.ProjectionStatus.FAILED,
+            reason="inconsistent_hermes_project_scope",
+            source_hash=local_hash,
+        )
+        assert state["terminal_failure_backend"] == "postgres_pgvector_local"
+        assert state["terminal_failure_reason"] == "inconsistent_hermes_project_scope"
+
+        state = _with_projection_attempt(
+            state,
+            backend="postgres_pgvector_local",
+            status=dm.ProjectionStatus.PROJECTED,
+            reason="",
+            source_hash=local_hash,
+        )
+
+        assert state["projection_attempt"]["postgres_pgvector"]["reason"] == "secret_egress_policy"
+        assert state["terminal_failure_backend"] == "postgres_pgvector"
+        assert state["terminal_failure_reason"] == "secret_egress_policy"
+        assert state["terminal_failure_source_hash"] == remote_hash
+        assert state["terminal_failure_policy_version"] == PG_INPUT_POLICY_VERSION
+        assert state["failure_reason"] == "secret_egress_policy"
+        assert state["failure_source_hash"] == remote_hash
+
     def test_terminal_failure_on_projected_session_is_audited_and_blocked(self) -> None:
         store = InMemoryCouchDBSourceStore()
         sid = _build_synthetic_session(

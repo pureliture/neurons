@@ -1147,8 +1147,39 @@ def _with_projection_attempt(
         # other lane's still-terminal summary.
         summary_backend = str(updated.get("terminal_failure_backend") or "postgres_pgvector")
         if summary_backend == backend:
-            for key in _TERMINAL_FAILURE_FIELDS:
-                updated.pop(key, None)
+            remaining_terminal: list[tuple[str, str, dict]] = []
+            for attempt_backend, attempt in attempts.items():
+                if attempt_backend == backend or not isinstance(attempt, dict):
+                    continue
+                if (
+                    attempt.get("status") == ProjectionStatus.FAILED
+                    and attempt.get("reason") in TERMINAL_INPUT_REASONS
+                ):
+                    remaining_terminal.append((
+                        str(attempt.get("recorded_at") or ""),
+                        str(attempt_backend),
+                        attempt,
+                    ))
+            if str(updated.get("projection_status") or "") != ProjectionStatus.PROJECTED:
+                updated["failure_reason"] = ""
+                updated.pop("failure_source_hash", None)
+            if remaining_terminal:
+                _recorded_at, terminal_backend, terminal_attempt = max(
+                    remaining_terminal,
+                    key=lambda item: (item[0], item[1]),
+                )
+                updated["terminal_failure_policy_version"] = (
+                    terminal_attempt.get("policy_version") or PG_INPUT_POLICY_VERSION
+                )
+                updated["terminal_failure_source_hash"] = str(terminal_attempt.get("source_hash") or "")
+                updated["terminal_failure_reason"] = str(terminal_attempt.get("reason") or "")
+                updated["terminal_failure_backend"] = terminal_backend
+                if str(updated.get("projection_status") or "") != ProjectionStatus.PROJECTED:
+                    updated["failure_reason"] = str(terminal_attempt.get("reason") or "")
+                    updated["failure_source_hash"] = str(terminal_attempt.get("source_hash") or "")
+            else:
+                for key in _TERMINAL_FAILURE_FIELDS:
+                    updated.pop(key, None)
     return updated
 
 
