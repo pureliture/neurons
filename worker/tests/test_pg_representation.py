@@ -208,8 +208,23 @@ def test_writer_rejects_arbitrary_transformed_body(representation_lane):
     assert lane["query"]() == []
 
 
+def test_wrong_sql_content_hash_is_canonically_repaired(representation_lane):
+    lane = representation_lane
+    result = publish(lane)
+    row = lane["sql"].get_chunk(result["ref"])
+    row.content_hash = dm.sha256_hash("wrong")
+    lane["sql"].insert_chunk(row)
+
+    repaired = lane["sql"].get_chunk(row.chunk_id)
+
+    assert repaired.content_hash == dm.sha256_hash(repaired.content_markdown)
+    assert len(lane["query"]()) == 1
+    assert publish(lane) == result
+    assert lane["embed"].calls == 1
+
+
 @pytest.mark.parametrize("field,value", [
-    ("content_hash", dm.sha256_hash("wrong")), ("content_markdown", "tampered body"),
+    ("content_markdown", "tampered body"),
     ("session_id_hash", dm.sha256_hash("wrong")), ("provider", "wrong"),
     ("project", "other-project"), ("embedding_model", "wrong"),
     ("embedding_state", "failed"), ("embedding", None),
