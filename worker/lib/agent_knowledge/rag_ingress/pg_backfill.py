@@ -688,6 +688,7 @@ class PgSessionMemoryProjector:
 
         if getattr(self._embed, "size", 0) != LOCAL_EMBEDDING_DIM:
             raise ValueError("local embedding provider has invalid size")
+        assert_pg_embedding_egress_safe(str(document.get("body") or ""))
         materialized = SimpleNamespace(
             session_id_hash=session_id_hash,
             project=project,

@@ -519,3 +519,34 @@ def test_oversized_gemini_projection_checks_egress_policy_before_boundary_split(
         projector.project(target_profile="session-memory", document=document)
     assert embedder.inputs == []
     assert store.rows == {}
+
+
+def test_oversized_local_fallback_checks_egress_policy_before_segment_split():
+    import pytest
+    from agent_knowledge.model_connectors import LOCAL_EMBEDDING_DIM, LOCAL_EMBEDDING_MODEL
+    from agent_knowledge.rag_ingress.pg_backfill import PgSessionMemoryProjector
+
+    class LocalProvider:
+        size = LOCAL_EMBEDDING_DIM
+        model = LOCAL_EMBEDDING_MODEL
+
+        def embed(self, text):
+            return [0.5] * LOCAL_EMBEDDING_DIM
+
+    suffix = "_key=synthetic-value\n"
+    prefix_len = DEFAULT_MAX_BYTES - len("\napi".encode("utf-8"))
+    body = ("x" * prefix_len) + "\napi" + suffix
+    document = {
+        "body": body,
+        "content_hash": _hash(body),
+        "session_id_hash": "sha256:" + "5" * 64,
+        "source_hash": "sha256:" + "4" * 64,
+        "project": "canonical-split-test",
+        "provider": "test-provider",
+    }
+    store = ProjectorFakeStore()
+    projector = PgSessionMemoryProjector(store, LocalProvider())
+
+    with pytest.raises(ValueError, match="secret egress policy"):
+        projector.project(target_profile="session-memory", document=document)
+    assert store.rows == {}
