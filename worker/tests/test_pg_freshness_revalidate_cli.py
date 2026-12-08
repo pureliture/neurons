@@ -103,11 +103,14 @@ class _FakeConnection:
                 raise RuntimeError("injected select failure")
             last_memory_id, batch_limit = params
             self.store.select_params.append((last_memory_id, batch_limit))
-            cursor.rows = [
-                dict(row)
-                for row in self.store.rows
-                if row["memory_id"] > last_memory_id
-            ][:batch_limit]
+            selected = []
+            for row in self.store.rows:
+                if row["memory_id"] <= last_memory_id:
+                    continue
+                selected.append(dict(row))
+                if len(selected) >= batch_limit:
+                    break
+            cursor.rows = selected
             return
         if query == _UNRESOLVED_SQL:
             cursor.rows = [{"count": self.store.unresolved}]
@@ -258,6 +261,78 @@ def test_execute_batches_commit_and_skip_invalid_hashes_idempotently():
     assert second["counts"] == result["counts"]
     assert second["written"] == 3
     assert second_logical_state == logical_state
+
+
+def test_entries_count_matches_collected_entries_in_default_mode():
+    rows = [_fake_row("card-%03d" % index, _hash("a")) for index in range(7)]
+    store = _FakeFreshnessStore(rows)
+
+    result = revalidate(store, interval_days=30, limit=10, batch_size=3)
+
+    assert result["entries_count"] == len(result["entries"]) == 7
+
+
+def test_non_collecting_mode_preserves_classification_and_writes():
+    valid_hash = _hash("a")
+    changed_baseline = _hash("f")
+    rows = [
+        _fake_row("card-001", valid_hash),
+        _fake_row("card-002", valid_hash, baseline=valid_hash),
+        _fake_row("card-003", valid_hash, baseline=changed_baseline),
+        _fake_row("card-004", "not-a-hash"),
+    ]
+    collecting_store = _FakeFreshnessStore([dict(row) for row in rows])
+    streaming_store = _FakeFreshnessStore([dict(row) for row in rows])
+
+    collected = revalidate(collecting_store, interval_days=30, limit=10, batch_size=2, execute=True)
+    streamed = revalidate(
+        streaming_store, interval_days=30, limit=10, batch_size=2, execute=True, collect_entries=False
+    )
+
+    assert streamed["entries"] == []
+    assert streamed["entries_count"] == len(collected["entries"]) == 3
+    for key in ("resolvable_cards", "counts", "written", "batches", "invalid_source_hash", "verified_changed_sample"):
+        assert streamed[key] == collected[key], key
+    streamed_state = {row["memory_id"]: (row.get("freshness_state"), row.get("source_hash")) for row in streaming_store.rows}
+    collected_state = {row["memory_id"]: (row.get("freshness_state"), row.get("source_hash")) for row in collecting_store.rows}
+    assert streamed_state == collected_state
+
+
+def test_cli_report_schema_is_unchanged_with_streaming_entries(monkeypatch, capsys):
+    rows = [_fake_row("card-001", _hash("a")), _fake_row("card-002", _hash("b"))]
+    store = _FakeFreshnessStore(rows)
+    env = {"NEURON_LBRAIN_PGVECTOR_DSN": "postgresql://tester@example.invalid/neurons_test"}
+    monkeypatch.setattr(freshness_cli, "PgVectorStore", lambda dsn: store)
+
+    assert main(["--check", "--batch-size", "1"], environ=env) == 0
+    report = _payload(capsys)
+
+    assert report["status"] == "checked"
+    assert report["entries"] == 2
+    assert "entries_count" not in report
+    assert report["resolvable_cards"] == 2
+
+
+def test_streaming_memory_stays_batch_bounded_across_large_corpus():
+    import tracemalloc
+
+    row_count = 20000
+    rows = [_fake_row("card-%05d" % index, _hash("a")) for index in range(row_count)]
+
+    collecting_store = _FakeFreshnessStore([dict(row) for row in rows])
+    tracemalloc.start()
+    revalidate(collecting_store, interval_days=30, limit=row_count, batch_size=250)
+    _, collecting_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    streaming_store = _FakeFreshnessStore([dict(row) for row in rows])
+    tracemalloc.start()
+    revalidate(streaming_store, interval_days=30, limit=row_count, batch_size=250, collect_entries=False)
+    _, streaming_peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert collecting_peak > 1_000_000
+    assert streaming_peak < collecting_peak // 4
 
 
 def _cli_failure_rows():
