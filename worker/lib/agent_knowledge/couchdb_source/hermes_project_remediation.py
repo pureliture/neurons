@@ -78,6 +78,44 @@ CORRECTABLE_SOURCE_TYPES = frozenset(
     {dm.SourceDocType.CONVERSATION_CHUNK, dm.SourceDocType.TOOL_EVIDENCE_BUNDLE}
 )
 
+EVIDENCE_CORRECTABLE_SOURCE_TYPES = frozenset(
+    {
+        dm.SourceDocType.CONVERSATION_CHUNK,
+        dm.SourceDocType.TOOL_EVIDENCE_BUNDLE,
+        dm.SourceDocType.TRANSCRIPT_SESSION,
+    }
+)
+EVIDENCE_SCHEMA_VERSION = "hermes_project_remediation_evidence.v1"
+
+
+def normalize_evidence_project(cwd: str) -> str:
+    """Normalize a capture-time evidence path into a project label, string rules only.
+
+    The Hermes sqlite evidence is a frozen historical string: the path may not
+    exist anymore, so no filesystem or Git lookup is ever performed here. The
+    one structural rule beyond the generic canonicalization is the worktree
+    convention: ``.../<repo>/.worktrees/<slug>`` belongs to ``<repo>`` -- the
+    worktree slug is a scratch checkout, never a project label. Bare labels
+    without path separators pass through unchanged, so already-normalized
+    evidence stays stable.
+    """
+
+    from ..session_memory.transcript_model import canonicalize_project
+
+    value = str(cwd or "").strip()
+    if not value:
+        return ""
+    parts = [part for part in value.replace("\\", "/").split("/") if part]
+    lowered = [part.lower() for part in parts]
+    if ".worktrees" in lowered:
+        index = lowered.index(".worktrees")
+        if index == 0:
+            return ""
+        parts = parts[:index]
+    if not parts:
+        return ""
+    return canonicalize_project("/".join(parts))
+
 
 def _canonical_json(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
@@ -209,11 +247,24 @@ def _membership_digest(documents: Iterable[Mapping[str, object]]) -> str:
     return _digest(sorted(rows, key=lambda row: str(row["doc_id"])))
 
 
-def _correction_preimage(document: Mapping[str, object], canonical_project: str) -> tuple[dict, str]:
-    """Return a safe exact preimage or ``({}, reason)``."""
+def _correction_preimage(
+    document: Mapping[str, object], canonical_project: str, *, evidence_source: str = ""
+) -> tuple[dict, str]:
+    """Return a safe exact preimage or ``({}, reason)``.
+
+    ``transcript_session`` documents are the canonical identity anchor in the
+    base contract and are never corrected from internal labels alone. An
+    explicit external evidence provenance token (for example the frozen Hermes
+    sqlite capture-time working directory) is the only way a session document
+    may enter the correction set.
+    """
 
     doc_type = str(document.get("doc_type") or "")
-    if doc_type not in CORRECTABLE_SOURCE_TYPES:
+    evidence = str(evidence_source or "").strip()
+    correctable = doc_type in CORRECTABLE_SOURCE_TYPES or (
+        evidence and doc_type == dm.SourceDocType.TRANSCRIPT_SESSION
+    )
+    if not correctable:
         return {}, "uncorrectable_doc_type"
     if document.get("source_snapshot_schema_version") or document.get("current_source_scope"):
         return {}, "revision_scoped_immutable_copy"
@@ -223,10 +274,18 @@ def _correction_preimage(document: Mapping[str, object], canonical_project: str)
         return {}, "missing_content_hash"
     if doc_type == dm.SourceDocType.TOOL_EVIDENCE_BUNDLE and not str(document.get("coverage_hash") or ""):
         return {}, "missing_coverage_hash"
-    recomputed_payload_hash = payload_hash(dict(document))
+    recomputed_payload_hash = payload_hash({key: value for key, value in dict(document).items() if key != "project"})
     stored_payload_hash = str(document.get("payload_hash") or "")
-    if stored_payload_hash and stored_payload_hash != recomputed_payload_hash:
-        return {}, "payload_hash_bookkeeping_mismatch"
+    if stored_payload_hash and doc_type in CORRECTABLE_SOURCE_TYPES:
+        # Chunks and bundles never fold the project label into their payload
+        # identity, so the stored bookkeeping hash must recompute exactly. For
+        # transcript_session documents the store's fallback payload identity
+        # historically includes the mutable label field; the correction
+        # contract therefore pins the project-excluding recomputation and the
+        # project value itself is pinned separately through expected_project.
+        unstripped = payload_hash(dict(document))
+        if stored_payload_hash != unstripped:
+            return {}, "payload_hash_bookkeeping_mismatch"
     envelope_fingerprint = str(document.get("envelope_fingerprint") or "")
     preimage = {
         "doc_id": str(document.get("_id") or ""),
@@ -242,6 +301,8 @@ def _correction_preimage(document: Mapping[str, object], canonical_project: str)
         "expected_envelope_fingerprint": envelope_fingerprint,
         "envelope_fingerprint_source": "stored_bookkeeping" if envelope_fingerprint else "unavailable_metadata_only",
     }
+    if evidence:
+        preimage["evidence_source"] = evidence
     return preimage, ""
 
 
@@ -533,6 +594,217 @@ def build_hermes_project_remediation_plan(
     }
     return full_report
 
+
+def build_evidence_backed_plan(
+    *,
+    store: Any,
+    evidence_entries: Iterable[Mapping[str, object]],
+    expected_target_count: int | None = None,
+) -> dict[str, Any]:
+    """Build a remediation plan whose correction authority is external evidence.
+
+    Unlike the internal-label planner above, every correction here is justified
+    by an explicit frozen capture-time provenance record (for example the
+    Hermes sqlite working directory at capture time). Each entry carries:
+
+    - ``session_id_hash``: the hash-addressed session identity;
+    - ``cwd``: the frozen evidence string. Bare already-normalized labels pass
+      through unchanged; ``.../<repo>/.worktrees/<slug>`` collapses to
+      ``<repo>`` by pure string rules -- no filesystem or Git lookup;
+    - ``evidence_source``: a non-empty provenance token recorded on every
+      preimage so the executor can tell evidence-backed session corrections
+      apart from the base internal-label contract.
+
+    Only sessions whose stored labels disagree with the evidence become
+    targets. Protected sessions (active or staged source revisions) stay
+    blocked exactly like the base planner, and blocked entries never reach the
+    plan document.
+    """
+
+    entries = list(evidence_entries or ())
+    seen: set[str] = set()
+    normalized_evidence: dict[str, dict[str, str]] = {}
+    invalid_evidence_reasons: Counter[str] = Counter()
+    for raw in entries:
+        if not isinstance(raw, Mapping):
+            raise ValueError("evidence entries must be mappings")
+        sid = str(raw.get("session_id_hash") or "")
+        source = str(raw.get("evidence_source") or "").strip()
+        if not sid or not source:
+            raise ValueError("evidence entries require session_id_hash and evidence_source")
+        if sid in seen:
+            raise ValueError("duplicate evidence session")
+        seen.add(sid)
+        correct = normalize_evidence_project(str(raw.get("cwd") or raw.get("correct_project") or ""))
+        normalized_evidence[sid] = {"correct_project": correct, "evidence_source": source}
+
+    # Session documents are small metadata-only documents, and their store
+    # fallback payload identity covers every non-bookkeeping field. Iterating
+    # them in full keeps the preimage recomputation byte-exact; chunk/bundle
+    # identity is metadata-defined and stays projected.
+    session_docs = _iter_type(store, dm.SourceDocType.TRANSCRIPT_SESSION, provider="hermes", fields=None)
+    chunk_docs = _iter_type(store, dm.SourceDocType.CONVERSATION_CHUNK, provider="hermes", fields=SOURCE_METADATA_FIELDS)
+    bundle_docs = _iter_type(store, dm.SourceDocType.TOOL_EVIDENCE_BUNDLE, provider="hermes", fields=SOURCE_METADATA_FIELDS)
+    control_docs = {
+        doc_type: _iter_type(store, doc_type, fields=CONTROL_METADATA_FIELDS)
+        for doc_type in (
+            dm.SourceDocType.ACTIVE_SOURCE_REVISION,
+            dm.SourceDocType.COVERAGE_MANIFEST,
+            dm.SourceDocType.PROJECTION_STATE,
+            dm.SourceDocType.RETENTION_MANIFEST,
+            dm.SourceDocType.SOURCE_REVISION_MEMBER,
+            dm.SourceDocType.SOURCE_REVISION_MANIFEST,
+        )
+    }
+    sessions_by_sid: dict[str, list[dict]] = defaultdict(list)
+    source_by_sid: dict[str, list[dict]] = defaultdict(list)
+    for doc in session_docs:
+        sessions_by_sid[str(doc.get("session_id_hash") or "")].append(doc)
+    for doc in (*chunk_docs, *bundle_docs):
+        source_by_sid[str(doc.get("session_id_hash") or "")].append(doc)
+    control_sids = {
+        doc_type: {str(doc.get("session_id_hash") or "") for doc in docs if str(doc.get("session_id_hash") or "")}
+        for doc_type, docs in control_docs.items()
+    }
+
+    classification_counts: Counter[str] = Counter()
+    invalid_preimage_reasons: Counter[str] = Counter()
+    eligible_entries: list[dict[str, Any]] = []
+    unknown_sids: set[str] = set()
+
+    for sid in sorted(normalized_evidence):
+        evidence = normalized_evidence[sid]
+        correct = evidence["correct_project"]
+        source = evidence["evidence_source"]
+        session_members = sessions_by_sid.get(sid, [])
+        source_members = source_by_sid.get(sid, [])
+        if not session_members and not source_members:
+            unknown_sids.add(sid)
+            classification_counts["evidence_unknown_session"] += 1
+            continue
+        if not correct:
+            classification_counts[CLASS_BLOCKED_INVALID_PREIMAGE] += 1
+            invalid_preimage_reasons["empty_evidence_project"] += 1
+            invalid_evidence_reasons["empty_evidence_project"] += 1
+            continue
+        if len(session_members) != 1:
+            classification_counts[CLASS_BLOCKED_MISSING_SESSION] += 1
+            continue
+        if sid in control_sids[dm.SourceDocType.ACTIVE_SOURCE_REVISION]:
+            classification_counts[CLASS_REQUIRES_SUCCESSOR] += 1
+            continue
+        if sid in control_sids[dm.SourceDocType.SOURCE_REVISION_MEMBER] or sid in control_sids[dm.SourceDocType.SOURCE_REVISION_MANIFEST]:
+            classification_counts[CLASS_BLOCKED_STAGED_REVISION] += 1
+            continue
+
+        session_full = session_members[0]
+        session_guard, session_guard_reason = _session_guard_preimage(session_full)
+        if session_guard_reason:
+            classification_counts[CLASS_BLOCKED_INVALID_PREIMAGE] += 1
+            invalid_preimage_reasons[session_guard_reason] += 1
+            continue
+
+        docs = [session_full, *source_members]
+        correction_candidates = [
+            doc
+            for doc in docs
+            if str(doc.get("project") or "") != correct
+            and str(doc.get("doc_type") or "") in EVIDENCE_CORRECTABLE_SOURCE_TYPES
+        ]
+        if not correction_candidates:
+            classification_counts[CLASS_SINGLE_LABEL] += 1
+            continue
+        preimages: list[dict[str, object]] = []
+        invalid: list[str] = []
+        for document in correction_candidates:
+            preimage, reason = _correction_preimage(document, correct, evidence_source=source)
+            if reason:
+                invalid.append(reason)
+                continue
+            preimages.append(preimage)
+        if invalid or len(preimages) != len(correction_candidates):
+            classification_counts[CLASS_BLOCKED_INVALID_PREIMAGE] += 1
+            for reason in invalid or ["empty_correction_set"]:
+                invalid_preimage_reasons[reason] += 1
+            continue
+
+        protection = {
+            "active_source_revision": False,
+            "coverage_manifest": sid in control_sids[dm.SourceDocType.COVERAGE_MANIFEST],
+            "projection_state": sid in control_sids[dm.SourceDocType.PROJECTION_STATE],
+            "retention_manifest": sid in control_sids[dm.SourceDocType.RETENTION_MANIFEST],
+            "tool_evidence_bundle": any(doc.get("doc_type") == dm.SourceDocType.TOOL_EVIDENCE_BUNDLE for doc in source_members),
+            "source_revision_member": False,
+            "source_revision_manifest": False,
+        }
+        classification_counts[CLASS_ELIGIBLE] += 1
+        eligible_entries.append(
+            {
+                "session_id_hash": sid,
+                "original_project": str(session_full.get("project") or ""),
+                "canonical_project": correct,
+                "evidence_source": source,
+                "normalized_project_label_count": len({str(doc.get("project") or "") for doc in docs}),
+                "policy_notes": ["evidence_backed_sqlite_cwd"],
+                "protection": protection,
+                "session_document_guard": session_guard,
+                "source_membership_digest": _membership_digest(docs),
+                "correction_documents": sorted(preimages, key=lambda item: str(item["doc_id"])),
+            }
+        )
+
+    eligible_entries.sort(key=lambda item: str(item["session_id_hash"]))
+    selected_sids = {str(entry["session_id_hash"]) for entry in eligible_entries}
+    correction_total = sum(len(entry["correction_documents"]) for entry in eligible_entries)
+
+    invariant_failures: list[str] = []
+    if unknown_sids:
+        invariant_failures.append("evidence_contains_unknown_sessions")
+    if invalid_evidence_reasons:
+        invariant_failures.append("evidence_contains_invalid_entries")
+    if expected_target_count is not None and len(eligible_entries) != int(expected_target_count):
+        invariant_failures.append("target_count_mismatch")
+
+    try:
+        database_identity = store.get_db_identity()
+    except Exception:
+        database_identity = {"unavailable": True}
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "status": "invariant_failed" if invariant_failures else "dry_run",
+        "mode": "read_only_dry_run",
+        "strict_fail_closed": True,
+        "compatibility": {
+            "project_metadata_not_in_payload_hash": True,
+            "ordinary_reingress_would_conflict_on_envelope_fingerprint": True,
+            "unpinned_correction_requires_exact_cas_preimage": True,
+            "pinned_correction_requires_immutable_successor_source_revision": True,
+            "planner_reads_source_bodies": False,
+            "evidence_backed_session_document_correction": True,
+        },
+        "provider": "hermes",
+        "database_identity_digest": _digest(database_identity),
+        "counts": {
+            "evidence_entries": len(entries),
+            "eligible_target_sessions": classification_counts[CLASS_ELIGIBLE],
+            "selected_target_sessions": len(eligible_entries),
+            "selected_correction_documents": correction_total,
+            "already_correct_sessions": classification_counts[CLASS_SINGLE_LABEL],
+            "blocked_missing_session_document": classification_counts[CLASS_BLOCKED_MISSING_SESSION],
+            "blocked_invalid_correction_preimage": classification_counts[CLASS_BLOCKED_INVALID_PREIMAGE],
+            "requires_successor_source_revision": classification_counts[CLASS_REQUIRES_SUCCESSOR],
+            "blocked_staged_source_revision_control_plane": classification_counts[CLASS_BLOCKED_STAGED_REVISION],
+            "evidence_unknown_sessions": classification_counts["evidence_unknown_session"],
+        },
+        "invalid_preimage_reason_counts": dict(sorted(invalid_preimage_reasons.items())),
+        "invariant_failures": invariant_failures,
+        "expected_target_count": expected_target_count,
+        "eligible_plan_digest": _digest(eligible_entries),
+        "selected_plan_digest": _digest(eligible_entries),
+        "target_sessions": eligible_entries,
+        "selected_session_id_hashes": sorted(selected_sids),
+    }
 
 def public_report(report: Mapping[str, Any]) -> dict[str, Any]:
     """Strip hash-addressed session entries from operator-facing output."""

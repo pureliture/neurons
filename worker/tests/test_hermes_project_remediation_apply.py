@@ -155,3 +155,160 @@ def test_empty_max_sessions_zero_means_no_selection(tmp_path):
     store, _sid, plan = one_store()
     result = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=False, max_sessions=0)
     assert result["counts"]["planned_sessions"] == 1
+
+
+# ------------------------------------------- evidence-backed session corrections
+
+from agent_knowledge.couchdb_source.hermes_project_remediation import (
+    build_evidence_backed_plan,
+    normalize_evidence_project,
+)
+
+EVIDENCE_SOURCE = "hermes_sqlite_cwd"
+CORRECT = "correct-workspace"
+
+
+def seed_mislabeled(store: InMemoryCouchDBSourceStore, raw_id: str) -> str:
+    """One session whose session document AND chunks all carry the wrong label."""
+    sid = dm.build_session_id_hash(PROVIDER, raw_id)
+    store.put(dm.build_transcript_session_document(session=TranscriptSession(session_id_hash=sid, provider=PROVIDER, project=PROFILE, started_at="2026-06-21T00:00:00Z")))
+    for index in range(2):
+        store.put(dm.build_conversation_chunk_document(chunk=TranscriptChunk.from_text(chunk_id=f"chunk_{raw_id}_{index}", session_id_hash=sid, provider=PROVIDER, project=PROFILE, turn_start_index=index, turn_end_index=index, text=f"synthetic turn {index}")))
+    return sid
+
+
+def evidence_plan(store: InMemoryCouchDBSourceStore, sids: list[str], cwd: str = CORRECT) -> dict:
+    entries = [{"session_id_hash": sid, "cwd": cwd, "evidence_source": EVIDENCE_SOURCE} for sid in sids]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries, expected_target_count=len(sids))
+    assert report["status"] == "dry_run", report.get("invariant_failures")
+    return selected_plan_document(report)
+
+
+def test_normalize_evidence_project_uses_pure_string_rules():
+    assert normalize_evidence_project("/x/y/neurons/.worktrees/some-slug") == "neurons"
+    assert normalize_evidence_project("/x/y/neurons/.worktrees") == "neurons"
+    assert normalize_evidence_project("/x/y/search-files-summary-evidence") == "search-files-summary-evidence"
+    assert normalize_evidence_project("neurons") == "neurons"
+    assert normalize_evidence_project("") == ""
+    assert normalize_evidence_project("/.worktrees/foo") == ""
+
+
+def test_session_doc_correction_without_evidence_is_rejected(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "noev")
+    plan = evidence_plan(store, [sid])
+    # Strip evidence provenance from every preimage: the base contract must reject session docs again.
+    stripped = json.loads(json.dumps(plan))
+    session_doc_ids = set()
+    for entry in stripped["target_sessions"]:
+        kept = []
+        for pre in entry["correction_documents"]:
+            pre.pop("evidence_source", None)
+            if pre["doc_type"] == dm.SourceDocType.TRANSCRIPT_SESSION:
+                session_doc_ids.add(pre["doc_id"])
+            kept.append(pre)
+        entry["correction_documents"] = kept
+    assert session_doc_ids, "expected at least one session preimage in the evidence plan"
+    result = execute_plan(store=store, plan=stripped, backup_dir=tmp_path, apply=True)
+    assert result["status"] == "conflict_aborted"
+    assert result["counts"]["written_documents"] == 0
+    assert result["conflict_reason_counts"].get("uncorrectable_doc_type", 0) >= 1
+    for doc_id in session_doc_ids:
+        assert store.get(doc_id)["project"] == PROFILE
+
+
+def test_evidence_backed_session_and_chunk_corrected_together(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "evone")
+    plan = evidence_plan(store, [sid])
+    preimages = plan["target_sessions"][0]["correction_documents"]
+    doc_types = {pre["doc_type"] for pre in preimages}
+    assert dm.SourceDocType.TRANSCRIPT_SESSION in doc_types
+    assert dm.SourceDocType.CONVERSATION_CHUNK in doc_types
+    assert all(pre.get("evidence_source") == EVIDENCE_SOURCE for pre in preimages)
+    before = {pre["doc_id"]: dict(store.get(pre["doc_id"])) for pre in preimages}
+    result = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=True)
+    assert result["status"] == "applied"
+    assert result["counts"]["written_documents"] == len(preimages)
+    for pre in preimages:
+        after = store.get(pre["doc_id"])
+        prior = before[pre["doc_id"]]
+        assert after["project"] == CORRECT
+        # Content identity is project-excluding: the label is the one field being corrected.
+        assert payload_hash({k: v for k, v in after.items() if k != "project"}) == payload_hash({k: v for k, v in prior.items() if k != "project"})
+        # The stored bookkeeping hash is never rewritten.
+        assert after["payload_hash"] == prior["payload_hash"]
+        assert after["envelope_fingerprint"] != prior["envelope_fingerprint"]
+        for key, value in prior.items():
+            if key not in {"project", "envelope_fingerprint", "_rev"}:
+                assert after[key] == value
+
+
+def test_evidence_backed_preimage_mismatch_fails_closed(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "evtwo")
+    plan = evidence_plan(store, [sid])
+    target = plan["target_sessions"][0]["correction_documents"][0]
+    changed = store.get(target["doc_id"])
+    changed["observed_at_end"] = "2026-06-21T00:00:01Z"
+    store.put(changed)
+    result = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=True)
+    assert result["status"] == "conflict_aborted"
+    assert result["counts"]["written_documents"] == 0
+    for pre in plan["target_sessions"][0]["correction_documents"]:
+        assert store.get(pre["doc_id"])["project"] == PROFILE
+
+
+def test_evidence_backed_dry_run_writes_nothing(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "evdry")
+    plan = evidence_plan(store, [sid])
+    preimages = plan["target_sessions"][0]["correction_documents"]
+    before = {pre["doc_id"]: dict(store.get(pre["doc_id"])) for pre in preimages}
+    result = execute_plan(store=store, plan=plan, backup_dir=tmp_path / "backup", apply=False)
+    assert result["status"] == "dry_run"
+    assert result["counts"]["written_documents"] == 0
+    assert not (tmp_path / "backup").exists()
+    for pre in preimages:
+        assert store.get(pre["doc_id"]) == before[pre["doc_id"]]
+
+
+def test_evidence_plan_excludes_already_correct_and_protected_sessions():
+    store = InMemoryCouchDBSourceStore()
+    correct_sid = dm.build_session_id_hash(PROVIDER, "already")
+    store.put(dm.build_transcript_session_document(session=TranscriptSession(session_id_hash=correct_sid, provider=PROVIDER, project=CORRECT, started_at="2026-06-21T00:00:00Z")))
+    store.put(dm.build_conversation_chunk_document(chunk=TranscriptChunk.from_text(chunk_id="chunk_already_0", session_id_hash=correct_sid, provider=PROVIDER, project=CORRECT, turn_start_index=0, turn_end_index=0, text="synthetic turn")))
+    protected_sid = seed_mislabeled(store, "protected")
+    store.put({"_id": dm.active_source_revision_pointer_doc_id(protected_sid), "doc_type": dm.SourceDocType.ACTIVE_SOURCE_REVISION, "session_id_hash": protected_sid})
+    entries = [
+        {"session_id_hash": correct_sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE},
+        {"session_id_hash": protected_sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE},
+    ]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries)
+    assert report["counts"]["already_correct_sessions"] == 1
+    assert report["counts"]["requires_successor_source_revision"] == 1
+    assert report["counts"]["selected_target_sessions"] == 0
+    assert report["target_sessions"] == []
+
+
+def test_evidence_entries_require_source_and_unique_sessions():
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "evdup")
+    import pytest
+    with pytest.raises(ValueError):
+        build_evidence_backed_plan(store=store, evidence_entries=[{"session_id_hash": sid, "cwd": CORRECT, "evidence_source": ""}])
+    with pytest.raises(ValueError):
+        build_evidence_backed_plan(store=store, evidence_entries=[
+            {"session_id_hash": sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE},
+            {"session_id_hash": sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE},
+        ])
+
+
+def test_evidence_plan_normalizes_worktree_cwd_to_repo_label():
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "evwt")
+    entries = [{"session_id_hash": sid, "cwd": "/x/y/neurons/.worktrees/feat-x", "evidence_source": EVIDENCE_SOURCE}]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries, expected_target_count=1)
+    assert report["status"] == "dry_run"
+    assert report["target_sessions"][0]["canonical_project"] == "neurons"
+    assert "feat-x" not in json.dumps(report["target_sessions"])
