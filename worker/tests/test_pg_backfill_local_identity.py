@@ -573,3 +573,373 @@ def test_defer_local_embedding_enqueues_without_inline_worker(monkeypatch):
     assert len(store.local_embeddings) == 1
     assert all(row["state"] == "pending" for row in store.local_embeddings.values())
     assert all(row["vector"] is None for row in store.local_embeddings.values())
+
+
+class PendingSessionProfileStore(InMemoryLocalPgStore):
+    def __init__(self, *, dead_letter: bool = False) -> None:
+        super().__init__()
+        self.dead_letter = dead_letter
+        self.outbox_enqueue_count = 0
+
+    def insert_chunk_with_local_outbox(self, chunk: SessionChunk, **_kwargs):
+        self.rows[chunk.chunk_id] = chunk
+        self.insert_count += 1
+        self.outbox_enqueue_count += 1
+        input_text = canonical_session_input_v1(chunk.content_markdown)
+        self.local_embeddings[chunk.chunk_id] = {
+            "state": "pending",
+            "source_content_hash": chunk.content_hash,
+            "input_hash": canonical_input_hash_v1(input_text),
+            "vector": None,
+        }
+        return chunk.chunk_id, self.insert_count
+
+    def has_dead_letter_local_outbox(self, **_kwargs) -> bool:
+        return self.dead_letter
+
+
+def test_defer_local_embedding_session_v1_enqueues_without_inline_worker(monkeypatch):
+    from agent_knowledge.rag_ingress.pg_embedding_chunks import EmbeddingChunksPending
+
+    class CountingWorker:
+        created = 0
+
+        def __init__(self, **_kwargs):
+            CountingWorker.created += 1
+
+        def run_once(self):
+            raise AssertionError("deferred session_v1 must not run inline worker")
+
+    monkeypatch.setattr(
+        "agent_knowledge.postgres_store.outbox_worker.LocalEmbeddingOutboxWorker",
+        CountingWorker,
+    )
+    monkeypatch.setenv("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "1")
+
+    body = "small deferred session body"
+    document = _document(body)
+    store = PendingSessionProfileStore()
+    provider = SegmentEmbedProvider()
+    projector = PgSessionMemoryProjector(store, provider, representation="session_v1")
+
+    with pytest.raises(EmbeddingChunksPending):
+        projector.project(target_profile=INDEX_RECALL_PROFILE, document=document)
+
+    assert CountingWorker.created == 0
+    assert provider.calls == 0
+    assert store.insert_count == 1
+    assert store.outbox_enqueue_count == 1
+    assert len(store.local_embeddings) == 1
+    assert all(row["state"] == "pending" for row in store.local_embeddings.values())
+    assert all(row["vector"] is None for row in store.local_embeddings.values())
+
+
+def test_defer_local_embedding_session_v1_preserves_dead_letter_terminal(monkeypatch):
+    from agent_knowledge.rag_ingress.pg_embedding_chunks import LocalEmbeddingTerminalFailure
+
+    class CountingWorker:
+        created = 0
+
+        def __init__(self, **_kwargs):
+            CountingWorker.created += 1
+
+    monkeypatch.setattr(
+        "agent_knowledge.postgres_store.outbox_worker.LocalEmbeddingOutboxWorker",
+        CountingWorker,
+    )
+    monkeypatch.setenv("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "1")
+
+    store = PendingSessionProfileStore(dead_letter=True)
+    provider = SegmentEmbedProvider()
+    projector = PgSessionMemoryProjector(store, provider, representation="session_v1")
+
+    with pytest.raises(LocalEmbeddingTerminalFailure):
+        projector.project(target_profile=INDEX_RECALL_PROFILE, document=_document("dead letter session body"))
+
+    assert CountingWorker.created == 0
+    assert provider.calls == 0
+    assert store.outbox_enqueue_count == 1
+
+
+def _batch_view(index: int) -> ChunkView:
+    text = f"turn-{index:03d}-" + "x" * 70
+    return ChunkView(
+        content_hash=sha256_hash(f"batch-view-{index}-{text}"),
+        turn_start_index=index,
+        turn_end_index=index,
+        part_index=1,
+        part_count=1,
+        char_start=0,
+        char_end=len(text),
+        redaction_version="test",
+        text=text,
+    )
+
+
+def _batch_document(count: int) -> dict:
+    body = "batch synthetic session body"
+    return {
+        **_document(body),
+        "conversation_views": tuple(_batch_view(index) for index in range(count)),
+        "tool_evidence_bodies": (),
+    }
+
+
+class _PendingSegmentStoreBase(InMemoryLocalPgStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.per_chunk_reads = 0
+        self.per_embedding_reads = 0
+        self.per_dead_letter_reads = 0
+
+    def insert_chunk_with_local_outbox(self, chunk: SessionChunk, **_kwargs):
+        self.rows[chunk.chunk_id] = chunk
+        self.insert_count += 1
+        self.local_embeddings[chunk.chunk_id] = {
+            "state": "pending",
+            "source_content_hash": chunk.content_hash,
+            "input_hash": compute_input_hash(chunk.content_markdown),
+            "vector": None,
+        }
+        return chunk.chunk_id, self.insert_count
+
+    def get_chunk(self, chunk_id: str, **_kwargs):
+        self.per_chunk_reads += 1
+        return super().get_chunk(chunk_id, **_kwargs)
+
+    def get_local_embedding_row(self, **kwargs):
+        self.per_embedding_reads += 1
+        return super().get_local_embedding_row(**kwargs)
+
+    def has_dead_letter_local_outbox(self, **kwargs) -> bool:
+        self.per_dead_letter_reads += 1
+        return False
+
+
+class BulkRecordingSegmentStore(_PendingSegmentStoreBase):
+    def __init__(self, *, dead_ids: set[str] | None = None) -> None:
+        super().__init__()
+        self.dead_ids = set(dead_ids or ())
+        self.bulk_chunk_reads = 0
+        self.bulk_embedding_reads = 0
+        self.bulk_dead_letter_reads = 0
+        self.transaction_calls = 0
+        self.insert_connections = []
+
+    @contextmanager
+    def transaction(self):
+        self.transaction_calls += 1
+        yield self
+
+    def get_chunks_by_ids(self, chunk_ids, **_kwargs):
+        self.bulk_chunk_reads += 1
+        return {chunk_id: self.rows[chunk_id] for chunk_id in chunk_ids if chunk_id in self.rows}
+
+    def get_local_embedding_rows(self, *, target_ids, **_kwargs):
+        self.bulk_embedding_reads += 1
+        return {target_id: self.local_embeddings[target_id] for target_id in target_ids if target_id in self.local_embeddings}
+
+    def get_dead_letter_local_outbox_target_ids(self, *, targets, **_kwargs):
+        self.bulk_dead_letter_reads += 1
+        return {
+            str(item["target_id"])
+            for item in targets
+            if str(item.get("target_id") or "") in self.dead_ids
+        }
+
+    def insert_chunk_with_local_outbox(self, chunk: SessionChunk, **kwargs):
+        self.insert_connections.append(kwargs.get("conn"))
+        return super().insert_chunk_with_local_outbox(chunk, **kwargs)
+
+
+def _run_deferred_segment_projection(store, document, monkeypatch):
+    from agent_knowledge.rag_ingress.pg_embedding_chunks import EmbeddingChunksPending
+
+    monkeypatch.setenv("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "1")
+    projector = PgSessionMemoryProjector(
+        store,
+        SegmentEmbedProvider(),
+        representation="segment_v1",
+        segment_max_bytes=300,
+    )
+    with pytest.raises(EmbeddingChunksPending):
+        projector.project(target_profile=INDEX_RECALL_PROFILE, document=document)
+    return projector
+
+
+def test_segment_defer_bulk_path_matches_fallback_and_uses_bounded_batches(monkeypatch):
+    document = _batch_document(205)
+    fallback_store = _PendingSegmentStoreBase()
+    bulk_store = BulkRecordingSegmentStore()
+
+    fallback_projector = _run_deferred_segment_projection(fallback_store, document, monkeypatch)
+    bulk_projector = _run_deferred_segment_projection(bulk_store, document, monkeypatch)
+
+    assert bulk_projector.last_segments_total == 205
+    assert bulk_projector.last_segments_total == fallback_projector.last_segments_total
+    assert bulk_projector.last_segments_reused == fallback_projector.last_segments_reused == 0
+    assert bulk_store.insert_count == fallback_store.insert_count == 205
+    assert set(bulk_store.rows) == set(fallback_store.rows)
+    assert {
+        chunk_id: (row.content_hash, row.content_markdown)
+        for chunk_id, row in bulk_store.rows.items()
+    } == {
+        chunk_id: (row.content_hash, row.content_markdown)
+        for chunk_id, row in fallback_store.rows.items()
+    }
+    assert {
+        chunk_id: (row["state"], row["source_content_hash"], row["input_hash"], row["vector"])
+        for chunk_id, row in bulk_store.local_embeddings.items()
+    } == {
+        chunk_id: (row["state"], row["source_content_hash"], row["input_hash"], row["vector"])
+        for chunk_id, row in fallback_store.local_embeddings.items()
+    }
+
+    assert fallback_store.per_chunk_reads == 205
+    assert fallback_store.per_embedding_reads == 0
+    assert fallback_store.per_dead_letter_reads == 205
+
+    assert bulk_store.bulk_chunk_reads == 1
+    assert bulk_store.bulk_embedding_reads == 1
+    assert bulk_store.bulk_dead_letter_reads == 1
+    assert bulk_store.per_chunk_reads == 0
+    assert bulk_store.per_embedding_reads == 0
+    assert bulk_store.per_dead_letter_reads == 0
+    assert bulk_store.transaction_calls == 2
+    assert len(bulk_store.insert_connections) == 205
+    assert all(conn is bulk_store for conn in bulk_store.insert_connections)
+
+
+def test_segment_defer_bulk_dead_letter_matches_fallback_terminal_order(monkeypatch):
+    from agent_knowledge.rag_ingress.pg_embedding_chunks import (
+        EmbeddingChunksPending,
+        LocalEmbeddingTerminalFailure,
+    )
+
+    document = _batch_document(3)
+    probe_store = _PendingSegmentStoreBase()
+    _run_deferred_segment_projection(probe_store, document, monkeypatch)
+    first_id = next(iter(probe_store.rows))
+
+    bulk_store = BulkRecordingSegmentStore(dead_ids={first_id})
+    monkeypatch.setenv("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "1")
+    projector = PgSessionMemoryProjector(
+        bulk_store,
+        SegmentEmbedProvider(),
+        representation="segment_v1",
+        segment_max_bytes=300,
+    )
+    with pytest.raises(LocalEmbeddingTerminalFailure):
+        projector.project(target_profile=INDEX_RECALL_PROFILE, document=document)
+    assert bulk_store.bulk_dead_letter_reads == 1
+    assert bulk_store.per_dead_letter_reads == 0
+
+    fallback_store = _PendingSegmentStoreBase()
+    fallback_store.has_dead_letter_local_outbox = lambda **kwargs: kwargs["target_id"] == first_id
+    monkeypatch.setenv("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "1")
+    fallback_projector = PgSessionMemoryProjector(
+        fallback_store,
+        SegmentEmbedProvider(),
+        representation="segment_v1",
+        segment_max_bytes=300,
+    )
+    with pytest.raises(LocalEmbeddingTerminalFailure):
+        fallback_projector.project(target_profile=INDEX_RECALL_PROFILE, document=document)
+    assert not isinstance(LocalEmbeddingTerminalFailure(), EmbeddingChunksPending)
+
+
+def test_segment_bulk_reused_rows_match_fallback_counts(monkeypatch):
+    class NoopWorker:
+        def __init__(self, **_kwargs):
+            self.last_batch_failed = False
+            self.last_batch_attempted = 0
+
+        def run_once(self):
+            return 0
+
+    monkeypatch.setattr(
+        "agent_knowledge.postgres_store.outbox_worker.LocalEmbeddingOutboxWorker",
+        NoopWorker,
+    )
+
+    class ReadySegmentStore(BulkRecordingSegmentStore):
+        def insert_chunk_with_local_outbox(self, chunk: SessionChunk, **kwargs):
+            self.rows[chunk.chunk_id] = chunk
+            self.insert_count += 1
+            self.insert_connections.append(kwargs.get("conn"))
+            self.local_embeddings[chunk.chunk_id] = {
+                "state": "ready",
+                "source_content_hash": chunk.content_hash,
+                "input_hash": compute_input_hash(chunk.content_markdown),
+                "vector": [0.0] * LOCAL_EMBEDDING_DIM,
+            }
+            return chunk.chunk_id, self.insert_count
+
+    document = _batch_document(3)
+    store = ReadySegmentStore()
+    projector = PgSessionMemoryProjector(
+        store,
+        SegmentEmbedProvider(),
+        representation="segment_v1",
+        segment_max_bytes=300,
+    )
+    projector.project(target_profile=INDEX_RECALL_PROFILE, document=document)
+    assert projector.last_segments_total == 3
+
+    store.bulk_chunk_reads = 0
+    store.bulk_embedding_reads = 0
+    store.per_chunk_reads = 0
+    store.per_embedding_reads = 0
+    store.transaction_calls = 0
+    insert_count_before = store.insert_count
+
+    monkeypatch.setenv("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "1")
+    projector.project(target_profile=INDEX_RECALL_PROFILE, document=document)
+
+    assert projector.last_segments_reused == 3
+    assert projector.last_segments_embedded == 0
+    assert store.insert_count == insert_count_before
+    assert store.transaction_calls == 0
+    assert store.bulk_chunk_reads == 2
+    assert store.bulk_embedding_reads == 2
+    assert store.per_chunk_reads == 0
+    assert store.per_embedding_reads == 0
+
+
+def test_segment_bulk_identity_conflict_matches_fallback(monkeypatch):
+    document = _batch_document(3)
+    probe_store = _PendingSegmentStoreBase()
+    _run_deferred_segment_projection(probe_store, document, monkeypatch)
+    conflict_id = next(iter(probe_store.rows))
+    conflict_template = probe_store.rows[conflict_id]
+
+    def seeded_conflict(store):
+        store.rows[conflict_id] = SessionChunk(
+            chunk_id=conflict_template.chunk_id,
+            session_id_hash=conflict_template.session_id_hash,
+            project=conflict_template.project,
+            provider=conflict_template.provider,
+            chunk_index=conflict_template.chunk_index,
+            content_markdown=conflict_template.content_markdown + "mutated",
+            content_hash=conflict_template.content_hash,
+            embedding_model=conflict_template.embedding_model,
+            embedding_state="pending",
+            embedding_revision=1,
+            observed_at=conflict_template.observed_at,
+        )
+
+    outcomes = []
+    for store in (_PendingSegmentStoreBase(), BulkRecordingSegmentStore()):
+        seeded_conflict(store)
+        monkeypatch.setenv("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "1")
+        projector = PgSessionMemoryProjector(
+            store,
+            SegmentEmbedProvider(),
+            representation="segment_v1",
+            segment_max_bytes=300,
+        )
+        with pytest.raises(ValueError, match="PG segment identity conflict"):
+            projector.project(target_profile=INDEX_RECALL_PROFILE, document=document)
+        outcomes.append((store.insert_count, projector.last_segments_reused))
+
+    assert outcomes[0] == outcomes[1] == (0, 0)
