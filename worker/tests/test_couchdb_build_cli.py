@@ -2070,12 +2070,14 @@ class TestExplicitSessionSelection:
         ]
         assert sid1 not in json.dumps(report)
 
-    def test_explicit_preflight_blocks_batch_when_any_target_source_is_missing(self, tmp_path) -> None:
+    def test_explicit_preflight_blocks_digest_bound_batch_when_any_target_source_is_missing(self, tmp_path) -> None:
         store = InMemoryCouchDBSourceStore()
         sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
         missing = "sha256:" + "f" * 64
+        digest = _explicit_target_set_digest([sid1, missing])
         argv = [
             "--session-id-hash", f"{sid1},{missing}",
+            "--expected-target-digest", digest,
             "--approval", str(tmp_path / "approval.json"),
         ]
         _write_approval(tmp_path, argv=argv)
@@ -2089,6 +2091,43 @@ class TestExplicitSessionSelection:
         assert report["explicit_target_preflight"]["source_ready_count"] == 1
         assert report["explicit_target_preflight"]["source_ready"] is False
         assert len(projector.calls) == 0
+        assert sid1 not in json.dumps(report)
+        assert missing not in json.dumps(report)
+
+    def test_missing_explicit_source_without_digest_preserves_event_driven_batch_behavior(self, tmp_path) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        missing = "sha256:" + "f" * 64
+        argv = [
+            "--session-id-hash", f"{sid1},{missing}",
+            "--approval", str(tmp_path / "approval.json"),
+        ]
+        _write_approval(tmp_path, argv=argv)
+        projector = RecordingSessionMemoryProjector()
+
+        rc, report = _run(argv, store, projector=projector)
+
+        assert rc == 0
+        assert len(projector.calls) == 1
+        assert [row["session_id_hash"] for row in report["sessions"]] == [sid1, missing]
+        assert [row["status"] for row in report["sessions"]] == ["projected", "pending"]
+        assert report["skipped"] == 1
+        assert "explicit_target_preflight" not in report
+        assert "execution_atomicity" not in report
+
+    def test_explicit_dry_run_preflight_blocks_missing_source_without_writes(self) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        missing = "sha256:" + "f" * 64
+        argv = ["--dry-run", "--session-id-hash", f"{sid1},{missing}"]
+
+        rc, report = _run(argv, store)
+
+        assert rc == 2
+        assert report["error"] == "explicit_target_preflight_failed"
+        assert report["explicit_target_preflight"]["target_count"] == 2
+        assert report["explicit_target_preflight"]["source_ready_count"] == 1
+        assert report["explicit_target_preflight"]["source_ready"] is False
         assert sid1 not in json.dumps(report)
         assert missing not in json.dumps(report)
 

@@ -1916,7 +1916,10 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         _close_if_supported(dead_letter_lookup)
 
-    if explicit_session_ids:
+    enforce_explicit_preflight = bool(explicit_session_ids) and (
+        bool(args.dry_run) or bool(args.expected_target_digest)
+    )
+    if enforce_explicit_preflight:
         try:
             explicit_preflight = _explicit_target_preflight(store, explicit_session_ids)
         except Exception:
@@ -1952,9 +1955,8 @@ def main(argv: list[str] | None = None) -> int:
                 "explicit_target_preflight": explicit_preflight,
                 "execution_atomicity": EXPLICIT_TARGET_ATOMICITY,
             }
-            if not args.dry_run:
-                failure["error"] = "explicit_target_preflight_failed"
-                failure["reason"] = "one or more explicit targets lack visible source documents"
+            failure["error"] = "explicit_target_preflight_failed"
+            failure["reason"] = "one or more explicit targets lack visible source documents"
             print(json.dumps(failure, sort_keys=True))
             return 2
 
@@ -1971,7 +1973,7 @@ def main(argv: list[str] | None = None) -> int:
             "failed": 0,
             "skipped": 0,
         }
-        if explicit_session_ids:
+        if enforce_explicit_preflight:
             report.update(
                 {
                     "target_set_digest": target_set_digest,
@@ -2202,7 +2204,7 @@ def main(argv: list[str] | None = None) -> int:
         "segments_embedded": segments_embedded,
         "sessions": output_session_reports,
     }
-    if explicit_session_ids:
+    if enforce_explicit_preflight:
         report.update(
             {
                 "target_set_digest": target_set_digest,
