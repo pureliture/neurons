@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from ..ledger import Ledger
 from ..session_memory.terminal_skipped_quarantine import record_terminal_skipped_audit
 from agent_knowledge.pipeline_progress import emit_progress
+from agent_knowledge.session_chunk_storage import derived_chunk_id
 from agent_knowledge.rag_ingress.pg_embedding_chunks import (
     INCONSISTENT_HERMES_PROJECT_SCOPE,
     LOCAL_EMBEDDING_DEAD_LETTER,
@@ -141,6 +142,23 @@ def _pg_receipt_representation(state: dict, *, embedding_profile: str) -> str:
     return "segment_v1" if receipt.get("receipt_version") == 4 else "session_v1"
 
 
+def _pg_receipt_representation_matches(
+    state: dict,
+    *,
+    embedding_profile: str,
+    representation: str,
+) -> bool:
+    actual = _pg_receipt_representation(state, embedding_profile=embedding_profile)
+    if actual == representation:
+        return True
+    receipt = _pg_receipt(state, embedding_profile=embedding_profile)
+    return bool(
+        representation == "session_v1"
+        and actual == "segment_v1"
+        and receipt.get("requested_representation") == "session_v1"
+    )
+
+
 def _blocked_source_hash_from_state(
     state: dict,
     backend: str,
@@ -195,9 +213,11 @@ def _blocked_source_hash_from_state(
                 "local dead-letter lookup failed"
             ) from exc
         return str(attempt["source_hash"]) if still_blocked else ""
-    if _pg_receipt_representation(
-        state, embedding_profile=embedding_profile
-    ) != representation:
+    if not _pg_receipt_representation_matches(
+        state,
+        embedding_profile=embedding_profile,
+        representation=representation,
+    ):
         return ""
     if (
         attempt.get("policy_version") == PG_INPUT_POLICY_VERSION
@@ -303,15 +323,6 @@ def _select_sessions_needing_projection(
     }
     projected_source_hashes = {
         session_id_hash: str(state.get("projected_source_hash") or "")
-        for state in states
-        if (session_id_hash := str(state.get("session_id_hash") or ""))
-        and str(state.get("_id") or "") == projection_state_doc_id(session_id_hash)
-        and str(state.get("projection_status") or "") == ProjectionStatus.PROJECTED
-    }
-    projected_representations = {
-        session_id_hash: _pg_receipt_representation(
-            state, embedding_profile=embedding_profile
-        )
         for state in states
         if (session_id_hash := str(state.get("session_id_hash") or ""))
         and str(state.get("_id") or "") == projection_state_doc_id(session_id_hash)
@@ -426,8 +437,11 @@ def _select_sessions_needing_projection(
             or projected_source_hash != current_source_hash
             or (
                 backend == "postgres_pgvector"
-                and projected_representations.get(session_id_hash, "session_v1")
-                != representation
+                and not _pg_receipt_representation_matches(
+                    state_by_id.get(session_id_hash, {}),
+                    embedding_profile=embedding_profile,
+                    representation=representation,
+                )
             )
         ):
             if (
@@ -502,8 +516,11 @@ def _select_sessions_needing_projection(
             or projected_source_hash != resolved.source_hash
             or (
                 backend == "postgres_pgvector"
-                and projected_representations.get(session_id_hash, "session_v1")
-                != representation
+                and not _pg_receipt_representation_matches(
+                    state_by_id.get(session_id_hash, {}),
+                    embedding_profile=embedding_profile,
+                    representation=representation,
+                )
             )
         ):
             if (
@@ -704,6 +721,51 @@ def _legacy_ready_projection_sessions(store, states: list[dict]) -> set[tuple[st
 
 
 
+def _ready_chunk_or_split_family_matches(
+    store,
+    *,
+    chunk_id: str,
+    content_hash: str,
+    session_id_hash: str,
+    project: str,
+    provider: str,
+) -> bool:
+    if not chunk_id or not content_hash:
+        return False
+    root = store.get_chunk(chunk_id)
+    if (
+        root is not None
+        and str(getattr(root, "content_hash", "") or "") == content_hash
+        and str(getattr(root, "embedding_state", "") or "") == "ready"
+    ):
+        return True
+
+    parts = []
+    for part_index in range(10_000):
+        row = store.get_chunk(derived_chunk_id(chunk_id, part_index))
+        if row is None:
+            break
+        parts.append(row)
+    if not parts:
+        return False
+    digest = hashlib.sha256()
+    for row in parts:
+        if (
+            str(getattr(row, "session_id_hash", "") or "") != session_id_hash
+            or str(getattr(row, "project", "") or "") != project
+            or str(getattr(row, "provider", "") or "") != provider
+            or str(getattr(row, "embedding_state", "") or "") != "ready"
+        ):
+            return False
+        body = str(getattr(row, "content_markdown", "") or "")
+        if "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest() != str(
+            getattr(row, "content_hash", "") or ""
+        ):
+            return False
+        digest.update(body.encode("utf-8"))
+    return "sha256:" + digest.hexdigest() == content_hash
+
+
 def _ready_content_matches(
     store,
     ready_content_lookup,
@@ -877,9 +939,11 @@ def _evaluate_session_change(
         not projected_source_hash
         or not current_source_hash
         or projected_source_hash != current_source_hash
-        or _pg_receipt_representation(
-            merged, embedding_profile=embedding_profile
-        ) != representation
+        or not _pg_receipt_representation_matches(
+            merged,
+            embedding_profile=embedding_profile,
+            representation=representation,
+        )
     ):
         if (
             projected_source_hash
@@ -1691,11 +1755,13 @@ def main(argv: list[str] | None = None) -> int:
                 return False
             try:
                 if chunk_id:
-                    row = lookup_store.get_chunk(chunk_id)
-                    return bool(
-                        row is not None
-                        and str(getattr(row, "content_hash", "") or "") == content_hash
-                        and str(getattr(row, "embedding_state", "") or "") == "ready"
+                    return _ready_chunk_or_split_family_matches(
+                        lookup_store,
+                        chunk_id=chunk_id,
+                        content_hash=content_hash,
+                        session_id_hash=session_id_hash,
+                        project=project,
+                        provider=provider,
                     )
                 return (
                     lookup_store.find_ready_chunk_by_identity(

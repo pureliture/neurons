@@ -79,6 +79,7 @@ class CouchDBProjectionStateAuthorityResolver:
             return None
         representation_hash = None
         representation_metadata: dict[str, Any] = {}
+        split_chunk_hit = False
         if self._backend == "postgres_pgvector_local":
             from ..model_connectors import LOCAL_EMBEDDING_PROFILE_ID
             from ..couchdb_source.session_memory_materializer import materialize_session_memory
@@ -173,8 +174,15 @@ class CouchDBProjectionStateAuthorityResolver:
                     or sha256_hash(public_safe_mask_body(current.body)) != state["representation_content_hash"]):
                     return None
                 representation_hash = state["representation_content_hash"]
-            if str(state.get("session_memory_knowledge_id") or "") != str(hit.get("memory_id") or ""):
-                return None
+            receipt_chunk_id = str(state.get("session_memory_knowledge_id") or "")
+            hit_chunk_id = str(hit.get("memory_id") or "")
+            if receipt_chunk_id != hit_chunk_id:
+                if type(state.get("receipt_version", 1)) is int and int(state.get("receipt_version", 1)) == 1:
+                    from ..session_chunk_storage import derived_split_part_index
+
+                    split_chunk_hit = derived_split_part_index(receipt_chunk_id, hit_chunk_id) is not None
+                if not split_chunk_hit:
+                    return None
             if any(str(state.get(key) or "") != str(hit.get(key) or "") for key in ("provider", "project")):
                 return None
         if str(state.get("projection_status") or "") != ProjectionStatus.PROJECTED:
@@ -186,7 +194,7 @@ class CouchDBProjectionStateAuthorityResolver:
         expected_content_hash = active if not require_segment_hit else content_hash
         if (
             not active
-            or (representation_hash or active) != expected_content_hash
+            or (not split_chunk_hit and (representation_hash or active) != expected_content_hash)
             or not projected_source_hash
         ):
             return None

@@ -10,13 +10,15 @@ visible to its caller rather than silently turning into data loss.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 import hashlib
 import json
+import logging
 import math
 import re
 from pathlib import Path
+import threading
 import time
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -52,6 +54,11 @@ from .pi_checkpoint_store import (
     _row_value,
     pi_support_id,
 )
+from ..session_chunk_storage import (
+    DEFAULT_MAX_BYTES as SESSION_CHUNK_STORAGE_MAX_BYTES,
+    derived_chunk_id,
+    split_oversized_utf8,
+)
 
 
 _PG_CONNECT_ATTEMPTS = 3
@@ -78,6 +85,19 @@ _TRANSIENT_LOCAL_OUTBOX_ERRORS = frozenset(
         "http_504",
     }
 )
+_LOGGER = logging.getLogger(__name__)
+SESSION_MEMORY_CHUNK_CONTENT_HASH_CORRECTED_EVENT = "session_memory_chunk_content_hash_corrected"
+_SESSION_HASH_CORRECTIONS_LOCK = threading.Lock()
+_SESSION_HASH_CORRECTIONS = 0
+
+
+def session_memory_chunk_content_hash_correction_count() -> int:
+    with _SESSION_HASH_CORRECTIONS_LOCK:
+        return _SESSION_HASH_CORRECTIONS
+
+
+def _session_content_hash(content_markdown: str) -> str:
+    return "sha256:" + hashlib.sha256(content_markdown.encode("utf-8")).hexdigest()
 
 
 def compute_identity_lock_id(identity_parts: Sequence[str]) -> int:
@@ -323,6 +343,7 @@ class PgVectorStore(PiCheckpointStore):
         self.embedding_profile = str(
             embedding_profile if embedding_profile is not None else resolve_embedding_profile_id()
         )
+        self.session_memory_chunk_content_hash_corrections = 0
 
     @classmethod
     def schema_sql(cls) -> str:
@@ -1081,6 +1102,9 @@ class PgVectorStore(PiCheckpointStore):
         """Insert/enqueue atomically; insert_only refuses any existing ID."""
 
         normalized = self._normalize_chunk(chunk)
+        if chunk.content_hash and chunk.content_hash != normalized.content_hash:
+            self.session_memory_chunk_content_hash_corrections += 1
+        storage_chunks = self._split_chunk_for_storage(normalized)
         conflict_clause = "" if insert_only else """
             ON CONFLICT (chunk_id) DO UPDATE SET
                 session_id_hash = EXCLUDED.session_id_hash,
@@ -1097,49 +1121,50 @@ class PgVectorStore(PiCheckpointStore):
                 updated_at = EXCLUDED.updated_at,
                 observed_at = COALESCE(EXCLUDED.observed_at, session_memory_chunks.observed_at)
         """
-        values = (
-            normalized.chunk_id,
-            normalized.session_id_hash,
-            normalized.project,
-            normalized.provider,
-            normalized.chunk_index,
-            normalized.content_markdown,
-            normalized.token_count,
-            normalized.content_hash,
-            normalized.embedding_model,
-            normalized.embedding_state,
-            normalized.embedding_revision,
-            _vector_literal(normalized.embedding),
-            normalized.created_at,
-            normalized.updated_at,
-            normalized.observed_at,
-        )
         with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
-            with db.cursor() as cur:
-                cur.execute(
-                    f"""
-                    INSERT INTO session_memory_chunks (
-                        chunk_id, session_id_hash, project, provider, chunk_index,
-                        content_markdown, token_count, content_hash, embedding_model,
-                        embedding_state, embedding_revision, embedding, created_at, updated_at,
-                        observed_at
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s::halfvec, %s, %s, %s
+            for stored_chunk in storage_chunks:
+                values = (
+                    stored_chunk.chunk_id,
+                    stored_chunk.session_id_hash,
+                    stored_chunk.project,
+                    stored_chunk.provider,
+                    stored_chunk.chunk_index,
+                    stored_chunk.content_markdown,
+                    stored_chunk.token_count,
+                    stored_chunk.content_hash,
+                    stored_chunk.embedding_model,
+                    stored_chunk.embedding_state,
+                    stored_chunk.embedding_revision,
+                    _vector_literal(stored_chunk.embedding),
+                    stored_chunk.created_at,
+                    stored_chunk.updated_at,
+                    stored_chunk.observed_at,
+                )
+                with db.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        INSERT INTO session_memory_chunks (
+                            chunk_id, session_id_hash, project, provider, chunk_index,
+                            content_markdown, token_count, content_hash, embedding_model,
+                            embedding_state, embedding_revision, embedding, created_at, updated_at,
+                            observed_at
+                        ) VALUES (
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s::halfvec, %s, %s, %s
+                        )
+                        {conflict_clause}
+                        """,
+                        values,
                     )
-                    {conflict_clause}
-                    """,
-                    values,
-                )
-            if normalized.embedding_state == "pending" or normalized.embedding is None:
-                self._enqueue_outbox_on(
-                    db,
-                    target_type="session_chunk",
-                    target_id=normalized.chunk_id,
-                    content_hash=normalized.content_hash,
-                    payload_text=normalized.content_markdown,
-                )
-        return normalized.chunk_id
+                if stored_chunk.embedding_state == "pending" or stored_chunk.embedding is None:
+                    self._enqueue_outbox_on(
+                        db,
+                        target_type="session_chunk",
+                        target_id=stored_chunk.chunk_id,
+                        content_hash=stored_chunk.content_hash,
+                        payload_text=stored_chunk.content_markdown,
+                    )
+        return storage_chunks[0].chunk_id
 
     def chunk_embedding_equals(
         self, chunk_id: str, source_vector: list[float] | tuple[float, ...], conn: Any | None = None
@@ -3193,12 +3218,18 @@ class PgVectorStore(PiCheckpointStore):
         """Atomically persist session_memory_chunks metadata/body (without mutating Gemini vector) and enqueue local outbox."""
 
         normalized = self._normalize_chunk(chunk)
-        identity_parts = [
-            "session",
-            normalized.project,
-            normalized.provider,
-            normalized.session_id_hash,
-            normalized.content_hash,
+        if chunk.content_hash and chunk.content_hash != normalized.content_hash:
+            self.session_memory_chunk_content_hash_corrections += 1
+        storage_chunks = self._split_chunk_for_storage(normalized)
+        identity_parts_list = [
+            [
+                "session",
+                stored_chunk.project,
+                stored_chunk.provider,
+                stored_chunk.session_id_hash,
+                stored_chunk.content_hash,
+            ]
+            for stored_chunk in storage_chunks
         ]
         conflict_clause = (
             ""
@@ -3216,63 +3247,71 @@ class PgVectorStore(PiCheckpointStore):
                 observed_at = COALESCE(EXCLUDED.observed_at, session_memory_chunks.observed_at)
             """
         )
-        values = (
-            normalized.chunk_id,
-            normalized.session_id_hash,
-            normalized.project,
-            normalized.provider,
-            normalized.chunk_index,
-            normalized.content_markdown,
-            normalized.token_count,
-            normalized.content_hash,
-            normalized.embedding_model,
-            normalized.embedding_state,
-            normalized.embedding_revision,
-            _vector_literal(normalized.embedding),
-            normalized.created_at,
-            normalized.updated_at,
-            normalized.observed_at,
-        )
         with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
-            if already_locked_identity:
+            if already_locked_identity and len(storage_chunks) == 1:
                 with db.cursor() as cur:
                     cur.execute(
                         "SELECT pg_advisory_xact_lock(%s)",
-                        (target_advisory_lock_id("session_chunk", normalized.chunk_id),),
+                        (target_advisory_lock_id("session_chunk", storage_chunks[0].chunk_id),),
                     )
             else:
                 self._acquire_local_locks_on(
                     db,
-                    identity_parts_list=[identity_parts],
-                    target_type="session_chunk",
-                    target_id=normalized.chunk_id,
+                    identity_parts_list=identity_parts_list,
                 )
-            with db.cursor() as cur:
-                cur.execute(
-                    f"""
-                    INSERT INTO session_memory_chunks (
-                        chunk_id, session_id_hash, project, provider, chunk_index,
-                        content_markdown, token_count, content_hash, embedding_model,
-                        embedding_state, embedding_revision, embedding, created_at, updated_at,
-                        observed_at
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s::halfvec, %s, %s, %s
+                with db.cursor() as cur:
+                    for target_id in sorted(stored_chunk.chunk_id for stored_chunk in storage_chunks):
+                        cur.execute(
+                            "SELECT pg_advisory_xact_lock(%s)",
+                            (target_advisory_lock_id("session_chunk", target_id),),
+                        )
+            first_outbox_id = 0
+            for stored_chunk in storage_chunks:
+                values = (
+                    stored_chunk.chunk_id,
+                    stored_chunk.session_id_hash,
+                    stored_chunk.project,
+                    stored_chunk.provider,
+                    stored_chunk.chunk_index,
+                    stored_chunk.content_markdown,
+                    stored_chunk.token_count,
+                    stored_chunk.content_hash,
+                    stored_chunk.embedding_model,
+                    stored_chunk.embedding_state,
+                    stored_chunk.embedding_revision,
+                    _vector_literal(stored_chunk.embedding),
+                    stored_chunk.created_at,
+                    stored_chunk.updated_at,
+                    stored_chunk.observed_at,
+                )
+                with db.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        INSERT INTO session_memory_chunks (
+                            chunk_id, session_id_hash, project, provider, chunk_index,
+                            content_markdown, token_count, content_hash, embedding_model,
+                            embedding_state, embedding_revision, embedding, created_at, updated_at,
+                            observed_at
+                        ) VALUES (
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s::halfvec, %s, %s, %s
+                        )
+                        {conflict_clause}
+                        """,
+                        values,
                     )
-                    {conflict_clause}
-                    """,
-                    values,
+                outbox_id = self._enqueue_local_outbox_on(
+                    db,
+                    target_type="session_chunk",
+                    target_id=stored_chunk.chunk_id,
+                    source_content_hash=stored_chunk.content_hash,
+                    payload_text=stored_chunk.content_markdown,
+                    profile_id=profile_id,
+                    acquire_locks=False,
                 )
-            outbox_id = self._enqueue_local_outbox_on(
-                db,
-                target_type="session_chunk",
-                target_id=normalized.chunk_id,
-                source_content_hash=normalized.content_hash,
-                payload_text=normalized.content_markdown,
-                profile_id=profile_id,
-                acquire_locks=False,
-            )
-        return normalized.chunk_id, outbox_id
+                if not first_outbox_id:
+                    first_outbox_id = outbox_id
+        return storage_chunks[0].chunk_id, first_outbox_id
 
     def claim_local_outbox_leases(
         self,
@@ -5311,16 +5350,37 @@ class PgVectorStore(PiCheckpointStore):
             _validate_vector(chunk.embedding)
         if chunk.embedding_state not in {"pending", "ready", "stale", "failed"}:
             raise ValueError(f"Invalid embedding_state: {chunk.embedding_state}")
-        content_hash = chunk.content_hash
-        if not content_hash:
-            content_hash = "sha256:" + hashlib.sha256(
-                chunk.content_markdown.encode("utf-8")
-            ).hexdigest()
+        content_hash = _session_content_hash(chunk.content_markdown)
+        if chunk.content_hash and chunk.content_hash != content_hash:
+            global _SESSION_HASH_CORRECTIONS
+            with _SESSION_HASH_CORRECTIONS_LOCK:
+                _SESSION_HASH_CORRECTIONS += 1
+            _LOGGER.warning(SESSION_MEMORY_CHUNK_CONTENT_HASH_CORRECTED_EVENT)
         if content_hash != chunk.content_hash:
             return SessionChunk(
                 **{**chunk.__dict__, "content_hash": content_hash}
             )
         return chunk
+
+    @staticmethod
+    def _split_chunk_for_storage(chunk: SessionChunk) -> tuple[SessionChunk, ...]:
+        pieces = split_oversized_utf8(
+            chunk.content_markdown,
+            max_bytes=SESSION_CHUNK_STORAGE_MAX_BYTES,
+        )
+        if len(pieces) == 1:
+            return (chunk,)
+        return tuple(
+            replace(
+                chunk,
+                chunk_id=derived_chunk_id(chunk.chunk_id, part_index),
+                content_markdown=piece,
+                content_hash=_session_content_hash(piece),
+                embedding_state="pending",
+                embedding=None,
+            )
+            for part_index, piece in enumerate(pieces)
+        )
 
 
 _STEWARD_BUNDLE_SQL_FIELDS = (

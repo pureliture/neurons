@@ -12,6 +12,8 @@ from itertools import chain
 from dataclasses import dataclass
 from typing import Any
 
+from ..session_chunk_storage import iter_utf8_chunks
+
 from .profile import (
     LOCAL_MODEL2VEC_DIMENSIONS,
     LOCAL_MODEL2VEC_MAX_BATCH_ITEMS,
@@ -84,47 +86,17 @@ def iter_utf8_chunks_v1(
         raise CanonicalEmbeddingInputError("empty_input", "embedding input must not be empty")
     if max_chunk_bytes < 4:
         raise CanonicalEmbeddingInputError("invalid_chunk_limit", "max_chunk_bytes must be >= 4")
-
-    total_chars = len(text)
-    char_offset = 0
-    carry = b""
-    while True:
-        more_source = char_offset < total_chars
-        if more_source:
-            # One extra character provides the look-ahead byte needed to detect
-            # a UTF-8 continuation at the cut, matching the byte-slice version.
-            window = text[char_offset:char_offset + max_chunk_bytes + 1]
-            char_offset += len(window)
-            try:
-                data = carry + window.encode("utf-8", errors="strict")
-            except UnicodeEncodeError as exc:
-                raise CanonicalEmbeddingInputError(
-                    "invalid_utf8", "embedding input is not valid UTF-8"
-                ) from exc
-            more_source = char_offset < total_chars
-        else:
-            data = carry
-
-        # Drain every complete chunk from this window so the carry cannot grow
-        # across iterations (bounded by one window plus one partial chunk).
-        while len(data) > max_chunk_bytes:
-            end = max_chunk_bytes
-            # Back up if the cut lands on a UTF-8 continuation byte (0b10xxxxxx).
-            while end > 0 and (data[end] & 0xC0) == 0x80:
-                end -= 1
-            if end <= 0:
-                raise CanonicalEmbeddingInputError(
-                    "utf8_boundary_error",
-                    "unable to advance UTF-8 chunk boundary",
-                )
-            yield data[:end].decode("utf-8", errors="strict")
-            data = data[end:]
-
-        if not more_source:
-            if data:
-                yield data.decode("utf-8", errors="strict")
-            return
-        carry = data
+    try:
+        yield from iter_utf8_chunks(text, max_chunk_bytes=max_chunk_bytes)
+    except UnicodeEncodeError as exc:
+        raise CanonicalEmbeddingInputError(
+            "invalid_utf8", "embedding input is not valid UTF-8"
+        ) from exc
+    except ValueError as exc:
+        raise CanonicalEmbeddingInputError(
+            "utf8_boundary_error",
+            "unable to advance UTF-8 chunk boundary",
+        ) from exc
 
 
 def split_utf8_chunks_v1(

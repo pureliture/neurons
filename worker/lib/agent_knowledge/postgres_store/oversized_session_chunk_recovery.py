@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -12,29 +11,11 @@ from ..local_embedding.canonical import split_utf8_chunks_v1
 from ..couchdb_source.document_model import sha256_hash
 from ..model_connectors import LOCAL_EMBEDDING_PROFILE_ID
 from .pgvector_store import PgVectorStore, SessionChunk
-
-DEFAULT_OVERSIZED_THRESHOLD_BYTES = 524288
-DEFAULT_MAX_BYTES = 524288
-
-
-def _derived_chunk_id(original_chunk_id: str, part_index: int) -> str:
-    original = str(original_chunk_id)
-    part = int(part_index)
-    suffix = f"__split_{part:04d}"
-    # Short original IDs keep the human-readable scheme.
-    if len(original) + len(suffix) <= 64:
-        return original + suffix
-    # Long (e.g. 64-char) IDs: keep a stable prefix plus a deterministic
-    # hash of the full original + part_index, so the result fits in varchar(64)
-    # while remaining unique per (original, part_index).
-    digest = hashlib.sha256(f"{original}\x00{part}".encode("utf-8")).hexdigest()
-    prefix_len = 16
-    part_str = str(part)
-    available = 64 - prefix_len - 2 - len(part_str)
-    hash_len = min(32, available)
-    if hash_len < 1:
-        return (digest + part_str)[:64]
-    return f"{original[:prefix_len]}_{digest[:hash_len]}_{part_str}"
+from ..session_chunk_storage import (
+    DEFAULT_MAX_BYTES,
+    DEFAULT_OVERSIZED_THRESHOLD_BYTES,
+    derived_chunk_id as _derived_chunk_id,
+)
 
 
 _PROFILE_METHOD_NAMES = (
@@ -211,6 +192,7 @@ def recover_oversized_session_memory_chunks(
         raise ValueError("max_bytes must be a positive integer")
     if isinstance(threshold_bytes, bool) or not isinstance(threshold_bytes, int) or threshold_bytes <= 0:
         raise ValueError("threshold_bytes must be a positive integer")
+    max_bytes = min(max_bytes, DEFAULT_MAX_BYTES)
 
     report: dict[str, Any] = {
         "dry_run": bool(dry_run),

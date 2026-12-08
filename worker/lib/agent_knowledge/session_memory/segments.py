@@ -63,16 +63,20 @@ def _segment_identity(
     session_id_hash: str,
     content_hash: str,
     max_bytes: int,
+    duplicate_occurrence: int = 0,
 ) -> str:
+    identity_parts: list[object] = [
+        "segment_v1",
+        project,
+        provider,
+        session_id_hash,
+        content_hash,
+        max_bytes,
+    ]
+    if duplicate_occurrence:
+        identity_parts.append(duplicate_occurrence)
     identity = json.dumps(
-        (
-            "segment_v1",
-            project,
-            provider,
-            session_id_hash,
-            content_hash,
-            max_bytes,
-        ),
+        tuple(identity_parts),
         ensure_ascii=False,
         separators=(",", ":"),
     )
@@ -133,6 +137,7 @@ def build_segments(
         raw_items.append((segment_index, members, segment_evidence, text))
 
     segments: list[SessionSegment] = []
+    content_occurrences: dict[str, int] = {}
     for segment_index, members, _segment_evidence, text in raw_items:
         turn_start = min(view.turn_start_index for view in members)
         turn_end = max(view.turn_end_index for view in members)
@@ -143,6 +148,8 @@ def build_segments(
             chunks = split_utf8_chunks_v1(text, max_chunk_bytes=max_bytes)
         for chunk in chunks:
             content_hash = sha256_hash(chunk)
+            duplicate_occurrence = content_occurrences.get(content_hash, 0)
+            content_occurrences[content_hash] = duplicate_occurrence + 1
             segments.append(
                 SessionSegment(
                     segment_index=segment_index,
@@ -157,6 +164,7 @@ def build_segments(
                         session_id_hash=materialized.session_id_hash,
                         content_hash=content_hash,
                         max_bytes=max_bytes,
+                        duplicate_occurrence=duplicate_occurrence,
                     ),
                 )
             )

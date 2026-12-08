@@ -193,3 +193,48 @@ def test_split_segment_ids_are_stable_across_rebuilds():
     assert [segment.content_hash for segment in first] == [
         segment.content_hash for segment in second
     ]
+
+
+def test_repeated_oversized_view_pieces_get_unique_deterministic_segment_ids() -> None:
+    repeated = "0123456789abcdef" * 2048
+    view = ChunkView(
+        content_hash=sha256_hash(repeated),
+        turn_start_index=0,
+        turn_end_index=0,
+        part_index=1,
+        part_count=1,
+        char_start=0,
+        char_end=len(repeated),
+        redaction_version="test",
+        text=repeated,
+    )
+    materialized = SimpleNamespace(
+        provider="test-provider",
+        project="test-project",
+        session_id_hash=sha256_hash("session"),
+        conversation_views=(view,),
+        tool_evidence_bodies=(),
+    )
+
+    first = build_segments(materialized, max_bytes=4096)
+    second = build_segments(materialized, max_bytes=4096)
+
+    assert len(first) > 1
+    assert len({segment.segment_id for segment in first}) == len(first)
+    assert [segment.segment_id for segment in first] == [segment.segment_id for segment in second]
+
+
+def test_repeated_content_across_disjoint_views_get_unique_segment_ids() -> None:
+    repeated = "0123456789abcdef" * 2048
+    first = build_segments(
+        _materialized((_view(1, repeated), _view(2, repeated))),
+        max_bytes=4096,
+    )
+    second = build_segments(
+        _materialized((_view(1, repeated), _view(2, repeated))),
+        max_bytes=4096,
+    )
+
+    assert len(first) > 2
+    assert len({segment.segment_id for segment in first}) == len(first)
+    assert [segment.segment_id for segment in first] == [segment.segment_id for segment in second]

@@ -25,10 +25,15 @@ from ..model_connectors import (
     LOCAL_EMBEDDING_PROFILE_ID,
 )
 from ..postgres_store.pgvector_store import PgVectorStore, SessionChunk, _as_optional_datetime
+from ..session_chunk_storage import (
+    DEFAULT_MAX_BYTES as SESSION_CHUNK_STORAGE_MAX_BYTES,
+    derived_chunk_id,
+    split_oversized_utf8,
+)
 from .pg_embedding_privacy import assert_pg_embedding_egress_safe
 from .pg_embedding_chunks import (
     CHUNK_BYTES, CHUNKED_PROFILE, INVALID_TEXT_NUL,
-    EmbeddingChunksPending, InvalidProjectionText, assert_pg_text_safe,
+    BoundedPgEmbedding, EmbeddingChunksPending, InvalidProjectionText, assert_pg_text_safe,
 )
 
 
@@ -268,8 +273,14 @@ class _CycleBudgetEmbedder:
         self.delegate = delegate
         self.remaining = budget
 
-    def embed(self, text: str, *, content_hash: str = "") -> list[float]:
-        del content_hash
+    def embed(
+        self,
+        text: str,
+        *,
+        content_hash: str = "",
+        session_usage: dict[str, int] | None = None,
+    ) -> list[float]:
+        del content_hash, session_usage
         if self.remaining <= 0:
             raise EmbeddingChunksPending()
         self.remaining -= 1
@@ -357,7 +368,27 @@ class PgSessionMemoryProjector:
         if self._representation == "segment_v1" and self._profile != LOCAL_EMBEDDING_PROFILE_ID:
             raise ValueError("segment_v1 requires the local embedding profile")
         if self._profile == LOCAL_EMBEDDING_PROFILE_ID:
-            if self._representation == "segment_v1":
+            oversized = len(body.encode("utf-8")) > SESSION_CHUNK_STORAGE_MAX_BYTES
+            if self._representation == "segment_v1" or oversized:
+                if oversized and not tuple(document.get("conversation_views") or ()):
+                    from ..session_memory.chunk_overlap import ChunkView
+
+                    document = {
+                        **document,
+                        "conversation_views": (
+                            ChunkView(
+                                content_hash=content_hash,
+                                turn_start_index=0,
+                                turn_end_index=0,
+                                part_index=1,
+                                part_count=1,
+                                char_start=0,
+                                char_end=len(body),
+                                redaction_version="",
+                                text=body,
+                            ),
+                        ),
+                    }
                 return self._project_local_segments(
                     document=document,
                     session_id_hash=session_id_hash,
@@ -366,6 +397,11 @@ class PgSessionMemoryProjector:
                     source_hash=source_hash,
                     content_hash=content_hash,
                     observed_at=observed_at,
+                    requested_representation=(
+                        "session_v1"
+                        if oversized and self._representation == "session_v1"
+                        else ""
+                    ),
                 )
             return self._project_local_profile(
                 body=body,
@@ -391,6 +427,20 @@ class PgSessionMemoryProjector:
             content_hash=content_hash,
             embedding_profile=embedding_profile,
         )
+        if len(body.encode("utf-8")) > SESSION_CHUNK_STORAGE_MAX_BYTES:
+            return self._project_oversized_gemini_chunks(
+                body=body,
+                content_hash=content_hash,
+                session_id_hash=session_id_hash,
+                project=project,
+                provider=provider,
+                source_hash=source_hash,
+                observed_at=observed_at,
+                base_chunk_id=chunk_id,
+                embedding_model=embedding_model,
+                embedding_size=embedding_size,
+                embedding_revision=embedding_revision,
+            )
         identity_lock = _pg_identity_lock(
             session_id_hash=session_id_hash, project=project, provider=provider,
             content_hash=content_hash, embedding_model=embedding_model,
@@ -504,6 +554,115 @@ class PgSessionMemoryProjector:
             raise ValueError("PG ready chunk vector mismatch")
         return chunk_id
 
+    def _project_oversized_gemini_chunks(
+        self,
+        *,
+        body: str,
+        content_hash: str,
+        session_id_hash: str,
+        project: str,
+        provider: str,
+        source_hash: str,
+        observed_at: Any,
+        base_chunk_id: str,
+        embedding_model: str,
+        embedding_size: int,
+        embedding_revision: int,
+    ) -> str:
+        if self._chunk_embedder is None:
+            raise ValueError("bounded PG chunk embedder is required for oversized input")
+        assert_pg_embedding_egress_safe(body)
+        pieces = split_oversized_utf8(body, max_bytes=SESSION_CHUNK_STORAGE_MAX_BYTES)
+        if len(pieces) <= 1:
+            raise ValueError("oversized PG input did not produce storage splits")
+        part_hashes = [sha256_hash(piece) for piece in pieces]
+        part_ids = [derived_chunk_id(base_chunk_id, index) for index in range(len(pieces))]
+
+        def validate_piece(row: SessionChunk, piece: str, piece_hash: str) -> None:
+            if (
+                row.session_id_hash,
+                row.project,
+                row.provider,
+                row.content_hash,
+                row.content_markdown,
+                row.embedding_model,
+            ) != (session_id_hash, project, provider, piece_hash, piece, embedding_model):
+                raise ValueError("PG split chunk identity mismatch")
+
+        def reusable_piece(row: SessionChunk | None, piece: str, piece_hash: str) -> bool:
+            if row is None:
+                return False
+            validate_piece(row, piece, piece_hash)
+            return bool(
+                row.embedding_state == "ready"
+                and row.embedding_revision == embedding_revision
+                and row.embedding is not None
+                and len(row.embedding) == embedding_size
+            )
+
+        vectors: dict[str, list[float]] = {}
+        session_usage = {"requested": 0}
+        initial_rows = {part_id: self._store.get_chunk(part_id) for part_id in part_ids}
+        for part_id, piece, piece_hash in zip(part_ids, pieces, part_hashes):
+            if reusable_piece(initial_rows[part_id], piece, piece_hash):
+                continue
+            assert_pg_embedding_egress_safe(piece)
+            embed_kwargs = {"content_hash": piece_hash}
+            if isinstance(self._chunk_embedder, BoundedPgEmbedding):
+                embed_kwargs["session_usage"] = session_usage
+            vector = self._chunk_embedder.embed(piece, **embed_kwargs)
+            if len(vector) != embedding_size:
+                raise ValueError(
+                    f"embedding returned {len(vector)} dims, expected {embedding_size}"
+                )
+            vectors[part_id] = vector
+
+        identity_lock = _pg_identity_lock(
+            session_id_hash=session_id_hash,
+            project=project,
+            provider=provider,
+            content_hash=content_hash,
+            embedding_model=embedding_model,
+        )
+        with self._store.transaction() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                    (identity_lock,),
+                )
+            for index, (part_id, piece, piece_hash) in enumerate(zip(part_ids, pieces, part_hashes)):
+                concurrent = self._store.get_chunk(part_id, conn=conn)
+                if concurrent is not None:
+                    validate_piece(concurrent, piece, piece_hash)
+                    if reusable_piece(concurrent, piece, piece_hash):
+                        continue
+                vector = vectors.get(part_id)
+                if vector is None:
+                    raise ValueError("PG split chunk vector unavailable after concurrent mutation")
+                self._store.insert_chunk(
+                    SessionChunk(
+                        chunk_id=part_id,
+                        session_id_hash=session_id_hash,
+                        project=project,
+                        provider=provider,
+                        chunk_index=0,
+                        content_markdown=piece,
+                        content_hash=piece_hash,
+                        embedding_state="ready",
+                        embedding=vector,
+                        embedding_model=embedding_model,
+                        embedding_revision=embedding_revision,
+                        observed_at=observed_at,
+                    ),
+                    conn=conn,
+                )
+
+        for part_id, piece, piece_hash in zip(part_ids, pieces, part_hashes):
+            stored = self._store.get_chunk(part_id)
+            if stored is None or not reusable_piece(stored, piece, piece_hash):
+                raise RuntimeError("PG split chunk missing or not ready after insert")
+        return base_chunk_id
+
     def _project_local_segments(
         self,
         *,
@@ -514,6 +673,7 @@ class PgSessionMemoryProjector:
         source_hash: str,
         content_hash: str,
         observed_at: Any,
+        requested_representation: str = "",
     ) -> str:
         import json
         from types import SimpleNamespace
@@ -528,6 +688,7 @@ class PgSessionMemoryProjector:
 
         if getattr(self._embed, "size", 0) != LOCAL_EMBEDDING_DIM:
             raise ValueError("local embedding provider has invalid size")
+        assert_pg_embedding_egress_safe(str(document.get("body") or ""))
         materialized = SimpleNamespace(
             session_id_hash=session_id_hash,
             project=project,
@@ -535,7 +696,10 @@ class PgSessionMemoryProjector:
             conversation_views=tuple(document.get("conversation_views") or ()),
             tool_evidence_bodies=tuple(document.get("tool_evidence_bodies") or ()),
         )
-        segments = build_segments(materialized, max_bytes=self._segment_max_bytes)
+        segments = build_segments(
+            materialized,
+            max_bytes=min(self._segment_max_bytes, SESSION_CHUNK_STORAGE_MAX_BYTES),
+        )
         self.last_segments_total = len(segments)
         segment_ids: list[str] = []
         pending_ids: list[str] = []
@@ -665,6 +829,7 @@ class PgSessionMemoryProjector:
             segment_ids=segment_ids,
             segment_content_hashes=[segment.content_hash for segment in segments],
             segment_set_digest=digest,
+            requested_representation=requested_representation or None,
         )
         return segment_ids[0]
 

@@ -224,6 +224,8 @@ def _segment_receipt_digest(receipt: dict) -> str:
         "segment_content_hashes",
         "segment_set_digest",
     )
+    if "requested_representation" in receipt:
+        fields = (*fields, "requested_representation")
     return sha256_hash(
         json.dumps(
             {key: receipt[key] for key in fields},
@@ -247,6 +249,7 @@ def build_local_segment_receipt_v4(
     segment_ids: list[str],
     segment_content_hashes: list[str],
     segment_set_digest: str,
+    requested_representation: str | None = None,
 ) -> dict[str, Any]:
     receipt: dict[str, Any] = {
         "receipt_version": 4,
@@ -263,6 +266,8 @@ def build_local_segment_receipt_v4(
         "segment_content_hashes": list(segment_content_hashes),
         "segment_set_digest": segment_set_digest,
     }
+    if requested_representation is not None:
+        receipt["requested_representation"] = requested_representation
     receipt["provenance_digest"] = _segment_receipt_digest(receipt)
     if not valid_local_segment_receipt_v4(receipt):
         raise ValueError("constructed local segment receipt v4 failed validation")
@@ -294,7 +299,12 @@ def valid_local_segment_receipt_v4(
         "segment_set_digest",
         "provenance_digest",
     }
-    if set(receipt) - (_BASE_FIELDS | required) or not required.issubset(receipt):
+    optional = {"requested_representation"}
+    if set(receipt) - (_BASE_FIELDS | required | optional) or not required.issubset(receipt):
+        return False
+    if "requested_representation" in receipt and receipt["requested_representation"] not in {
+        "session_v1", "segment_v1"
+    }:
         return False
     if (
         type(receipt.get("receipt_version")) is not int
