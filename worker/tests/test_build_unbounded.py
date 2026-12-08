@@ -65,6 +65,9 @@ if [ "${1:-}" = "-m" ] && [ "${2:-}" = "agent_knowledge.cli" ]; then
       sleep 0.5
       printf '{"selected":%s,"projected":%s,"failed":%s}\n' "${FAKE_SELECTED:-0}" "${FAKE_PROJECTED:-0}" "${FAKE_FAILED:-0}"
       exit "${FAKE_RC:-0}" ;;
+    outcome_row)
+      printf '{"selected":1,"projected":0,"failed":0,"skipped":1,"sessions":[{"session_id_hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status":"%s","error_class":""}]}\n' "${FAKE_OUTCOME_STATUS:-pending}"
+      exit "${FAKE_RC:-0}" ;;
     outcomes)
       echo '{"selected":3,"projected":1,"failed":1,"sessions":[{"session_id_hash":"sha256:1111111111111111111111111111111111111111111111111111111111111111","status":"projected","error_class":""},{"session_id_hash":"sha256:2222222222222222222222222222222222222222222222222222222222222222","status":"failed","error_class":"SyntheticError","secret":"NOPE"},{"session_id_hash":"sha256:3333333333333333333333333333333333333333333333333333333333333333","status":"pending","error_class":""},{"session_id_hash":"sha256:4444444444444444444444444444444444444444444444444444444444444444","status":"skipped","error_class":""},{"session_id_hash":"sha256:5555555555555555555555555555555555555555555555555555555555555555","status":"terminal_skipped","error_class":"terminal_input_reason"}]}'
       exit "${FAKE_RC:-0}" ;;
@@ -172,6 +175,87 @@ def test_no_progress_guard_still_exits_nonzero(tmp_path):
     result = _run(_env(tmp_path, FAKE_SELECTED="1", FAKE_PROJECTED="0"))
     assert result.returncode == 1
     assert '"status":"no_progress"' in result.stdout
+
+
+def test_deferred_pending_cycle_is_ok_and_exits_zero(tmp_path):
+    """Defer-enabled cycle: durable pending enqueue is progress, not no_progress."""
+    path = tmp_path / "outcomes.json"
+    env = _env(
+        tmp_path,
+        FAKE_REPORT_MODE="outcome_row",
+        SESSION_MEMORY_BUILD_OUTCOMES_FILE=str(path),
+    )
+    result = _run(env)
+    assert result.returncode == 0, result.stderr
+    summary = json.loads(result.stdout.strip().splitlines()[-1])
+    assert summary["status"] == "ok"
+    assert summary["selected"] == 1 and summary["projected"] == 0
+    payload = json.loads(path.read_text())
+    assert payload["schema_version"] == "build_outcomes.v1"
+    assert payload["sessions"] == [
+        {
+            "session_id_hash": "sha256:" + "a" * 64,
+            "status": "pending",
+            "error_class": "",
+        }
+    ]
+
+
+def test_non_pending_skipped_cycle_is_still_no_progress(tmp_path):
+    """A selected session that only skipped (no durable pending) keeps the guard."""
+    result = _run(_env(tmp_path, FAKE_REPORT_MODE="outcome_row", FAKE_OUTCOME_STATUS="skipped"))
+    assert result.returncode == 1
+    assert '"status":"no_progress"' in result.stdout
+
+
+def test_summarize_pending_decision_matrix():
+    module = _load_stream_report()
+    sid = "sha256:" + "b" * 64
+
+    def status_of(report: dict) -> str:
+        return module.summarize(json.dumps(report).encode())["status"]
+
+    pending_row = {"session_id_hash": sid, "status": "pending", "error_class": ""}
+    base = {"selected": 1, "projected": 0, "failed": 0, "skipped": 1}
+    assert status_of({**base, "sessions": [pending_row]}) == "ok"
+    assert status_of({**base, "sessions": [{"session_id_hash": sid, "status": "skipped", "error_class": ""}]}) == "no_progress"
+    assert status_of({**base, "sessions": []}) == "no_progress"
+    # Malformed/redacted rows must never mask a genuine no-progress cycle.
+    assert status_of({**base, "sessions": [{"session_id_hash": "not-a-hash", "status": "pending"}]}) == "no_progress"
+    assert status_of({**base, "sessions": [{"status": "pending"}]}) == "no_progress"
+    # Failures keep precedence over durable pending progress.
+    assert status_of({"selected": 2, "projected": 0, "failed": 1, "sessions": [pending_row]}) == "completed_with_failures"
+    # Idle and legacy no-session reports are unchanged.
+    assert status_of({"selected": 0, "projected": 0, "failed": 0}) == "ok"
+    assert status_of({"selected": 1, "projected": 0, "failed": 0}) == "no_progress"
+
+
+def test_pending_outcome_watch_acks_after_zero_rc(tmp_path):
+    """With the fixed rc=0 contract, a deferred pending outcome is acked."""
+    module = _load_stream_report()
+    sid = "sha256:" + "7" * 64
+    report = json.dumps({
+        "selected": 1,
+        "projected": 0,
+        "failed": 0,
+        "skipped": 1,
+        "sessions": [{"session_id_hash": sid, "status": "pending", "error_class": ""}],
+    }).encode()
+    assert module.summarize(report)["status"] == "ok"
+
+    outcomes = module.extract_outcomes(report)
+    outcome_path = tmp_path / "build-outcomes.json"
+    module.write_outcomes(str(outcome_path), outcomes)
+
+    from agent_knowledge.couchdb_source import watch_cli
+    from agent_knowledge.session_memory import change_events as ce
+
+    loaded = watch_cli._load_build_outcomes(str(outcome_path))
+    assert loaded[sid]["status"] == "pending"
+    decision, error_class = watch_cli.classify_message(
+        ce.SessionChangedEvent(session_id_hash=sid), rc=0, outcomes=loaded
+    )
+    assert (decision, error_class) == ("ack", "")
 
 
 def test_secret_like_output_is_not_emitted(tmp_path):
