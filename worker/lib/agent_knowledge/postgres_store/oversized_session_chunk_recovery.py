@@ -192,6 +192,7 @@ def recover_oversized_session_memory_chunks(
         raise ValueError("max_bytes must be a positive integer")
     if isinstance(threshold_bytes, bool) or not isinstance(threshold_bytes, int) or threshold_bytes <= 0:
         raise ValueError("threshold_bytes must be a positive integer")
+    max_bytes = min(max_bytes, DEFAULT_MAX_BYTES)
 
     report: dict[str, Any] = {
         "dry_run": bool(dry_run),

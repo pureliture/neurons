@@ -222,3 +222,19 @@ def test_repeated_oversized_view_pieces_get_unique_deterministic_segment_ids() -
     assert len(first) > 1
     assert len({segment.segment_id for segment in first}) == len(first)
     assert [segment.segment_id for segment in first] == [segment.segment_id for segment in second]
+
+
+def test_repeated_content_across_disjoint_views_get_unique_segment_ids() -> None:
+    repeated = "0123456789abcdef" * 2048
+    first = build_segments(
+        _materialized((_view(1, repeated), _view(2, repeated))),
+        max_bytes=4096,
+    )
+    second = build_segments(
+        _materialized((_view(1, repeated), _view(2, repeated))),
+        max_bytes=4096,
+    )
+
+    assert len(first) > 2
+    assert len({segment.segment_id for segment in first}) == len(first)
+    assert [segment.segment_id for segment in first] == [segment.segment_id for segment in second]

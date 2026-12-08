@@ -141,3 +141,32 @@ def test_derived_chunk_id_length_stability_uniqueness():
     assert _derived_chunk_id(original, 0) != _derived_chunk_id("b" * 64, 0)
     # short ids keep readable scheme
     assert _derived_chunk_id("orig", 0) == "orig__split_0000"
+
+
+def test_recovery_caps_piece_size_at_storage_limit_for_idempotent_ids():
+    store = FakeStore()
+    big = "q" * (1024 * 1024 + 1000)
+    store.add(FakeChunk(chunk_id="large-max", content_markdown=big, content_hash=sha256_hash(big)))
+
+    report = recover_oversized_session_memory_chunks(
+        store,
+        target_chunk_ids=["large-max"],
+        max_bytes=1024 * 1024,
+        dry_run=False,
+    )
+
+    expected = list(split_utf8_chunks_v1(big, max_chunk_bytes=524288))
+    assert report["max_bytes"] == 524288
+    assert report["inserted_chunks"] == len(expected)
+    assert all(
+        len(chunk.content_markdown.encode("utf-8")) <= 524288
+        for chunk, _profile in store.insert_calls
+    )
+    again = recover_oversized_session_memory_chunks(
+        store,
+        target_chunk_ids=["large-max"],
+        max_bytes=1024 * 1024,
+        dry_run=False,
+    )
+    assert again["inserted_chunks"] == 0
+    assert again["skipped_existing"] == len(expected)

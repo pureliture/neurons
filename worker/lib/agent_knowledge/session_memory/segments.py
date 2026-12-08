@@ -137,6 +137,7 @@ def build_segments(
         raw_items.append((segment_index, members, segment_evidence, text))
 
     segments: list[SessionSegment] = []
+    content_occurrences: dict[str, int] = {}
     for segment_index, members, _segment_evidence, text in raw_items:
         turn_start = min(view.turn_start_index for view in members)
         turn_end = max(view.turn_end_index for view in members)
@@ -145,7 +146,6 @@ def build_segments(
             chunks = (text,)
         else:
             chunks = split_utf8_chunks_v1(text, max_chunk_bytes=max_bytes)
-        content_occurrences: dict[str, int] = {}
         for chunk in chunks:
             content_hash = sha256_hash(chunk)
             duplicate_occurrence = content_occurrences.get(content_hash, 0)
