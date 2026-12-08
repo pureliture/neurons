@@ -22,6 +22,7 @@ from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.couchdb_source.build_cli import (
     BUILD_CLI_SCHEMA_VERSION,
     _close_if_supported,
+    _explicit_target_set_digest,
     _select_sessions_for_cycle,
     _select_sessions_incremental,
     _select_sessions_needing_projection,
@@ -2019,3 +2020,155 @@ class TestExplicitSessionSelection:
             _write_approval(tmp_path, argv=argv)
             rc, report = _run(argv, store)
             assert rc == 2 and report["error"] == "invalid_session_id_hash", bad
+
+    def test_expected_target_digest_mismatch_blocks_before_projection(self, tmp_path) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        wrong_digest = "sha256:" + "0" * 64
+        argv = [
+            "--session-id-hash", sid1,
+            "--expected-target-digest", wrong_digest,
+            "--approval", str(tmp_path / "approval.json"),
+        ]
+        _write_approval(tmp_path, argv=argv)
+        projector = RecordingSessionMemoryProjector()
+
+        rc, report = _run(argv, store, projector=projector)
+
+        assert rc == 2
+        assert report["error"] == "target_digest_mismatch"
+        assert report["expected_target_digest_match"] is False
+        assert len(projector.calls) == 0
+        assert sid1 not in json.dumps(report)
+
+    def test_matching_digest_and_redaction_are_reported_without_raw_ids(self, tmp_path) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        digest = _explicit_target_set_digest([sid1])
+        argv = [
+            "--session-id-hash", sid1,
+            "--expected-target-digest", digest,
+            "--redact-session-ids",
+            "--approval", str(tmp_path / "approval.json"),
+        ]
+        _write_approval(tmp_path, argv=argv)
+        projector = RecordingSessionMemoryProjector()
+
+        rc, report = _run(argv, store, projector=projector)
+
+        assert rc == 0
+        assert report["target_set_digest"] == digest
+        assert report["expected_target_digest_match"] is True
+        assert report["explicit_target_preflight"]["source_ready"] is True
+        assert report["execution_atomicity"] == "per_session_non_atomic"
+        assert report["sessions"] == [
+            {
+                "session_id_hash_prefix": sid1.split(":", 1)[1][:10],
+                "status": "projected",
+                "error_class": "",
+            }
+        ]
+        assert sid1 not in json.dumps(report)
+
+    def test_explicit_preflight_blocks_digest_bound_batch_when_any_target_source_is_missing(self, tmp_path) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        missing = "sha256:" + "f" * 64
+        digest = _explicit_target_set_digest([sid1, missing])
+        argv = [
+            "--session-id-hash", f"{sid1},{missing}",
+            "--expected-target-digest", digest,
+            "--approval", str(tmp_path / "approval.json"),
+        ]
+        _write_approval(tmp_path, argv=argv)
+        projector = RecordingSessionMemoryProjector()
+
+        rc, report = _run(argv, store, projector=projector)
+
+        assert rc == 2
+        assert report["error"] == "explicit_target_preflight_failed"
+        assert report["explicit_target_preflight"]["target_count"] == 2
+        assert report["explicit_target_preflight"]["source_ready_count"] == 1
+        assert report["explicit_target_preflight"]["source_ready"] is False
+        assert len(projector.calls) == 0
+        assert sid1 not in json.dumps(report)
+        assert missing not in json.dumps(report)
+
+    def test_missing_explicit_source_without_digest_preserves_event_driven_batch_behavior(self, tmp_path) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        missing = "sha256:" + "f" * 64
+        argv = [
+            "--session-id-hash", f"{sid1},{missing}",
+            "--approval", str(tmp_path / "approval.json"),
+        ]
+        _write_approval(tmp_path, argv=argv)
+        projector = RecordingSessionMemoryProjector()
+
+        rc, report = _run(argv, store, projector=projector)
+
+        assert rc == 0
+        assert len(projector.calls) == 1
+        assert [row["session_id_hash"] for row in report["sessions"]] == [sid1, missing]
+        assert [row["status"] for row in report["sessions"]] == ["projected", "pending"]
+        assert report["skipped"] == 1
+        assert "explicit_target_preflight" not in report
+        assert "execution_atomicity" not in report
+
+    def test_explicit_dry_run_preflight_blocks_missing_source_without_writes(self) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        missing = "sha256:" + "f" * 64
+        argv = ["--dry-run", "--session-id-hash", f"{sid1},{missing}"]
+
+        rc, report = _run(argv, store)
+
+        assert rc == 2
+        assert report["error"] == "explicit_target_preflight_failed"
+        assert report["explicit_target_preflight"]["target_count"] == 2
+        assert report["explicit_target_preflight"]["source_ready_count"] == 1
+        assert report["explicit_target_preflight"]["source_ready"] is False
+        assert sid1 not in json.dumps(report)
+        assert missing not in json.dumps(report)
+
+    def test_explicit_preflight_reads_only_document_types(self) -> None:
+        class FieldsRecordingStore(InMemoryCouchDBSourceStore):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fields_seen: list[list[str] | None] = []
+
+            def find_by_session(self, *args, **kwargs):
+                self.fields_seen.append(kwargs.get("fields"))
+                return super().find_by_session(*args, **kwargs)
+
+        store = FieldsRecordingStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        argv = ["--dry-run", "--session-id-hash", sid1]
+
+        rc, report = _run(argv, store)
+
+        assert rc == 0
+        assert report["explicit_target_preflight"]["source_ready"] is True
+        assert store.fields_seen == [["doc_type"]]
+
+    def test_explicit_dry_run_reports_preflight_counts_without_writes_or_approval(self, tmp_path) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid1 = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        argv = ["--dry-run", "--session-id-hash", sid1]
+
+        rc, report = _run(argv, store)
+
+        assert rc == 0
+        assert report["dry_run"] is True
+        assert report["selected"] == 1
+        assert report["target_set_digest"] == _explicit_target_set_digest([sid1])
+        assert report["explicit_target_preflight"] == {
+            "target_count": 1,
+            "transcript_session_present_count": 1,
+            "conversation_chunk_present_count": 1,
+            "coverage_manifest_present_count": 1,
+            "projection_state_present_count": 0,
+            "source_ready_count": 1,
+            "source_ready": True,
+        }
+        assert not (tmp_path / "approval.json").exists()

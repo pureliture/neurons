@@ -80,6 +80,9 @@ BUILD_CLI_OPERATION = "couchdb_session_memory_build"
 # still differs from the projected revision.
 MAX_PENDING_ATTEMPTS = 6
 
+EXPLICIT_TARGET_DIGEST_SCHEMA = "agent_knowledge_explicit_session_targets.v1"
+EXPLICIT_TARGET_ATOMICITY = "per_session_non_atomic"
+
 
 def _shard_config(
     shard_index: int | str | None = None,
@@ -1610,6 +1613,16 @@ def main(argv: list[str] | None = None) -> int:
         dest="session_id_hashes",
         help="Project only this session_id_hash (sha256:<hex>, repeatable; event-driven path). Skips checkpoint selection and never writes the checkpoint.",
     )
+    parser.add_argument(
+        "--expected-target-digest",
+        default="",
+        help="Optional sha256:<64hex> digest of the canonical sorted explicit target set; fail closed on drift.",
+    )
+    parser.add_argument(
+        "--redact-session-ids",
+        action="store_true",
+        help="Redact per-session identifiers in the JSON report to hash prefixes.",
+    )
 
     args = parser.parse_args(argv)
     try:
@@ -1812,6 +1825,55 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 2
+
+    target_set_digest = ""
+    expected_target_digest_match = None
+    if explicit_session_ids:
+        target_set_digest = _explicit_target_set_digest(explicit_session_ids)
+        if args.expected_target_digest:
+            expected_target_digest_match = (
+                _valid_sha256_digest(args.expected_target_digest)
+                and args.expected_target_digest == target_set_digest
+            )
+            if not expected_target_digest_match:
+                print(
+                    json.dumps(
+                        {
+                            "schema_version": BUILD_CLI_SCHEMA_VERSION,
+                            "error": "target_digest_mismatch",
+                            "reason": "explicit target set does not match --expected-target-digest",
+                            "dry_run": bool(args.dry_run),
+                            "selected": 0,
+                            "projected": 0,
+                            "failed": 0,
+                            "skipped": 0,
+                            "sessions": [],
+                            "target_set_digest": target_set_digest,
+                            "expected_target_digest_match": False,
+                        },
+                        sort_keys=True,
+                    )
+                )
+                return 2
+    elif args.expected_target_digest:
+        print(
+            json.dumps(
+                {
+                    "schema_version": BUILD_CLI_SCHEMA_VERSION,
+                    "error": "target_digest_requires_explicit_targets",
+                    "dry_run": bool(args.dry_run),
+                    "selected": 0,
+                    "projected": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "sessions": [],
+                },
+                sort_keys=True,
+            )
+        )
+        return 2
+
+    explicit_preflight = None
     try:
         if explicit_session_ids:
             # Event-driven path: the caller already knows which sessions changed.
@@ -1853,24 +1915,74 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     finally:
         _close_if_supported(dead_letter_lookup)
+
+    enforce_explicit_preflight = bool(explicit_session_ids) and (
+        bool(args.dry_run) or bool(args.expected_target_digest)
+    )
+    if enforce_explicit_preflight:
+        try:
+            explicit_preflight = _explicit_target_preflight(store, explicit_session_ids)
+        except Exception:
+            print(
+                json.dumps(
+                    {
+                        "schema_version": BUILD_CLI_SCHEMA_VERSION,
+                        "error": "explicit_target_preflight_unavailable",
+                        "dry_run": bool(args.dry_run),
+                        "selected": 0,
+                        "projected": 0,
+                        "failed": 0,
+                        "skipped": 0,
+                        "sessions": [],
+                        "target_set_digest": target_set_digest,
+                        "expected_target_digest_match": expected_target_digest_match,
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 2
+        if not explicit_preflight.get("source_ready"):
+            failure = {
+                "schema_version": BUILD_CLI_SCHEMA_VERSION,
+                "dry_run": bool(args.dry_run),
+                "selected": len(sessions),
+                "projected": 0,
+                "failed": 0,
+                "skipped": 0,
+                "sessions": [],
+                "target_set_digest": target_set_digest,
+                "expected_target_digest_match": expected_target_digest_match,
+                "explicit_target_preflight": explicit_preflight,
+                "execution_atomicity": EXPLICIT_TARGET_ATOMICITY,
+            }
+            failure["error"] = "explicit_target_preflight_failed"
+            failure["reason"] = "one or more explicit targets lack visible source documents"
+            print(json.dumps(failure, sort_keys=True))
+            return 2
+
     selected_count = len(sessions)
     if not args.dry_run:
         emit_progress("selection", selected_count, selected_count)
 
     if args.dry_run:
-        print(
-            json.dumps(
+        report = {
+            "schema_version": BUILD_CLI_SCHEMA_VERSION,
+            "dry_run": True,
+            "selected": selected_count,
+            "projected": 0,
+            "failed": 0,
+            "skipped": 0,
+        }
+        if enforce_explicit_preflight:
+            report.update(
                 {
-                    "schema_version": BUILD_CLI_SCHEMA_VERSION,
-                    "dry_run": True,
-                    "selected": selected_count,
-                    "projected": 0,
-                    "failed": 0,
-                    "skipped": 0,
-                },
-                sort_keys=True,
+                    "target_set_digest": target_set_digest,
+                    "expected_target_digest_match": expected_target_digest_match,
+                    "explicit_target_preflight": explicit_preflight,
+                    "execution_atomicity": EXPLICIT_TARGET_ATOMICITY,
+                }
             )
-        )
+        print(json.dumps(report, sort_keys=True))
         return 0
 
     # --- Projector construction (live run only) ------------------------------
@@ -2062,6 +2174,19 @@ def main(argv: list[str] | None = None) -> int:
         failure_reason = "single_session_not_projected"
         for row in session_reports:
             row.update(status="failed", error_class=failure_reason)
+    output_session_reports = session_reports
+    if args.redact_session_ids:
+        output_session_reports = []
+        for row in session_reports:
+            redacted = dict(row)
+            session_id_hash = str(redacted.pop("session_id_hash", "") or "")
+            hex_part = (
+                session_id_hash.split(":", 1)[1]
+                if session_id_hash.startswith("sha256:")
+                else ""
+            )
+            redacted["session_id_hash_prefix"] = hex_part[:10]
+            output_session_reports.append(redacted)
     report = {
         "schema_version": BUILD_CLI_SCHEMA_VERSION,
         "dry_run": False,
@@ -2077,8 +2202,17 @@ def main(argv: list[str] | None = None) -> int:
         "segments_total": segments_total,
         "segments_reused": segments_reused,
         "segments_embedded": segments_embedded,
-        "sessions": session_reports,
+        "sessions": output_session_reports,
     }
+    if enforce_explicit_preflight:
+        report.update(
+            {
+                "target_set_digest": target_set_digest,
+                "expected_target_digest_match": expected_target_digest_match,
+                "explicit_target_preflight": explicit_preflight,
+                "execution_atomicity": EXPLICIT_TARGET_ATOMICITY,
+            }
+        )
     if embedding_cycle_cap_enabled:
         report["embedding_cycle_limit"] = (
             embedding_budget["cycle_chunks"] if embedding_budget else 0
@@ -2090,6 +2224,75 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run and not explicit_session_ids:
         _persist_post_projection_pending(session_reports, shard_index, shard_count)
     return 0 if failed == 0 else 1
+
+
+def _explicit_target_set_digest(session_ids: list[str]) -> str:
+    """Digest the canonical target set, independent of caller ordering.
+
+    The preimage is the digest schema line followed by each canonical
+    ``sha256:<lowercase hex>`` session hash in sorted order, one per line.
+    It binds an approved batch without printing or persisting the raw target
+    identifiers in the receipt.
+    """
+
+    preimage = "\n".join(
+        [EXPLICIT_TARGET_DIGEST_SCHEMA, *sorted(set(session_ids)), ""]
+    )
+    return "sha256:" + hashlib.sha256(preimage.encode("utf-8")).hexdigest()
+
+
+def _valid_sha256_digest(value: str) -> bool:
+    return bool(re.fullmatch(r"sha256:[0-9a-f]{64}", str(value or "")))
+
+
+def _explicit_target_preflight(store, session_ids: list[str]) -> dict:
+    """Read-only source-presence summary for an explicit target batch.
+
+    This is deliberately aggregated: target hashes stay in argv/internal state,
+    while the CLI receipt exposes only counts. A target is source-ready when a
+    transcript-session source document and at least one conversation chunk are
+    visible for its session hash. Coverage/projection presence is reported as
+    evidence but does not weaken that minimum source gate.
+    """
+
+    from .document_model import SourceDocType
+
+    counts = {
+        "target_count": len(session_ids),
+        "transcript_session_present_count": 0,
+        "conversation_chunk_present_count": 0,
+        "coverage_manifest_present_count": 0,
+        "projection_state_present_count": 0,
+        "source_ready_count": 0,
+    }
+    for session_id_hash in session_ids:
+        documents = store.find_by_session(
+            session_id_hash=session_id_hash,
+            fields=["doc_type"],
+        )
+        has_session = any(
+            str(doc.get("doc_type") or "") == SourceDocType.TRANSCRIPT_SESSION
+            for doc in documents
+        )
+        has_chunk = any(
+            str(doc.get("doc_type") or "") == SourceDocType.CONVERSATION_CHUNK
+            for doc in documents
+        )
+        has_coverage = any(
+            str(doc.get("doc_type") or "") == SourceDocType.COVERAGE_MANIFEST
+            for doc in documents
+        )
+        has_projection_state = any(
+            str(doc.get("doc_type") or "") == SourceDocType.PROJECTION_STATE
+            for doc in documents
+        )
+        counts["transcript_session_present_count"] += int(has_session)
+        counts["conversation_chunk_present_count"] += int(has_chunk)
+        counts["coverage_manifest_present_count"] += int(has_coverage)
+        counts["projection_state_present_count"] += int(has_projection_state)
+        counts["source_ready_count"] += int(has_session and has_chunk)
+    counts["source_ready"] = counts["source_ready_count"] == counts["target_count"]
+    return counts
 
 
 def _explicit_session_ids(values) -> list[str] | None:
