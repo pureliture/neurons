@@ -57,9 +57,14 @@ class FakeJs:
         self.published = []
         self.dlq_fail = dlq_fail
         self.consumer_config = None
+        self.upserted_consumer_config = None
 
     async def stream_info(self, stream):
         return {"name": stream}
+
+    async def add_consumer(self, stream, *, config):
+        self.upserted_consumer_config = (stream, config)
+        return SimpleNamespace(config=config)
 
     async def pull_subscribe(self, subject, *, durable, stream, config):
         self.consumer_config = (subject, durable, stream, config)
@@ -153,7 +158,7 @@ def test_batch_dedups_sessions_and_acks_projected_and_pending(tmp_path):
     assert counters["acked"] == 3 and counters["event_cycles"] == 1
     subject, durable, stream, config = js.consumer_config
     assert (subject, durable, stream) == ("session_memory.changed", "session_memory_projector", "SESSION_MEMORY_EVENTS")
-    assert config.max_deliver == 5 and config.ack_wait == 360.0 and config.max_ack_pending == 10
+    assert config.max_deliver == 5 and config.ack_wait == 360.0 and config.max_ack_pending == 40
     heartbeat = json.loads(Path(env["SESSION_MEMORY_WATCH_HEARTBEAT"]).read_text())
     assert heartbeat["phase"] == "stopped" and heartbeat["last_reason"] == "changes" and heartbeat["last_build_rc"] == 0
     assert H1 not in json.dumps(heartbeat)
@@ -426,3 +431,104 @@ def test_bare_hex_event_is_normalised_before_build_and_acked_against_stored_hash
     assert builds == [(H1,)]
     assert m1.calls == [("ack", None)]
     assert counters["acked"] == 1 and counters["terminated_invalid"] == 0 and js.published == []
+
+
+def test_max_ack_pending_is_decoupled_from_batch_size_with_floor_and_override():
+    s = watch_cli.WatchSettings({})
+    assert s.build_limit == 10 and s.max_ack_pending == 40
+    s = watch_cli.WatchSettings({"SESSION_MEMORY_BUILD_LIMIT": "6"})
+    assert s.max_ack_pending == 24  # max(6*4, 24) — floor kicks in at the production shape
+    s = watch_cli.WatchSettings({"SESSION_MEMORY_BUILD_LIMIT": "1"})
+    assert s.max_ack_pending == 24
+    s = watch_cli.WatchSettings({"SESSION_MEMORY_WATCH_MAX_ACK_PENDING": "7"})
+    assert s.max_ack_pending == 7
+    s = watch_cli.WatchSettings({"SESSION_MEMORY_WATCH_MAX_ACK_PENDING": "0"})
+    assert s.max_ack_pending == 40  # non-positive override falls back to the default
+
+
+def test_consumer_config_is_upserted_before_binding(tmp_path):
+    """Regression: pull_subscribe alone silently skips the config when the
+    durable already exists, so a code-only max_ack_pending change would never
+    reach the live consumer. The loop must explicitly upsert first."""
+    m1 = FakeMsg(_event_bytes(H1))
+    js = FakeJs(FakeSub([[m1]]))
+    settings, env = _settings(tmp_path, **{"SESSION_MEMORY_BUILD_LIMIT": "6"})
+
+    counters = _run(settings, env, js, lambda ids: (0, {"sessions": [{"session_id_hash": H1, "status": "projected"}]}), max_cycles=1)
+
+    assert counters["acked"] == 1
+    assert js.upserted_consumer_config is not None
+    stream, config = js.upserted_consumer_config
+    assert stream == "SESSION_MEMORY_EVENTS"
+    assert config.durable_name == "session_memory_projector" and config.name == "session_memory_projector"
+    assert config.max_ack_pending == 24 and config.filter_subject == "session_memory.changed"
+    assert config.ack_policy.value == "explicit"
+
+
+def _run_idle(settings, env, js, run_build, max_cycles, logs, monotonic=None):
+    nc = FakeNc(js)
+
+    async def connect(_url):
+        return nc
+
+    kw = {"monotonic": monotonic} if monotonic is not None else {}
+    return asyncio.run(
+        watch_cli.run_consume_loop(
+            settings=settings, environ=env, run_build=run_build, connect=connect,
+            log=logs.append, max_cycles=max_cycles, **kw,
+        )
+    )
+
+
+def test_waiting_log_emitted_once_then_throttled(tmp_path):
+    m1 = FakeMsg(_event_bytes(H1))
+    sub = FakeSub([[], [], [], [], [m1]])
+    js = FakeJs(sub)
+    settings, env = _settings(tmp_path, **{"SESSION_MEMORY_WATCH_WAIT_LOG_SECONDS": "999999"})
+    logs = []
+
+    ticks = [0.0]
+
+    def monotonic():
+        ticks[0] += 1.0
+        return ticks[0]
+
+    _run_idle(settings, env, js, lambda ids: (0, {"sessions": [{"session_id_hash": H1, "status": "projected"}]}), 1, logs, monotonic=monotonic)
+
+    waiting = [l for l in logs if l.startswith("[watch] waiting")]
+    assert len(waiting) == 1
+    line = waiting[0]
+    assert "build_limit=10" in line and "max_ack_pending=40" in line
+    assert "cycles=" in line and "acked=" in line and "naked=" in line and "dead_lettered=" in line
+    assert H1 not in line
+
+
+def test_waiting_log_repeats_after_interval(tmp_path):
+    m1 = FakeMsg(_event_bytes(H1))
+    sub = FakeSub([[], [], [], [], [], [], [m1]])
+    js = FakeJs(sub)
+    settings, env = _settings(tmp_path, **{"SESSION_MEMORY_WATCH_WAIT_LOG_SECONDS": "2"})
+    logs = []
+
+    ticks = [0.0]
+
+    def monotonic():
+        ticks[0] += 5.0
+        return ticks[0]
+
+    _run_idle(settings, env, js, lambda ids: (0, {"sessions": [{"session_id_hash": H1, "status": "projected"}]}), 1, logs, monotonic=monotonic)
+
+    waiting = [l for l in logs if l.startswith("[watch] waiting")]
+    assert len(waiting) >= 2
+
+
+def test_waiting_log_disabled_at_zero(tmp_path):
+    m1 = FakeMsg(_event_bytes(H1))
+    sub = FakeSub([[], [], [m1]])
+    js = FakeJs(sub)
+    settings, env = _settings(tmp_path, **{"SESSION_MEMORY_WATCH_WAIT_LOG_SECONDS": "0"})
+    logs = []
+
+    _run_idle(settings, env, js, lambda ids: (0, {"sessions": [{"session_id_hash": H1, "status": "projected"}]}), 1, logs)
+
+    assert not [l for l in logs if l.startswith("[watch] waiting")]
