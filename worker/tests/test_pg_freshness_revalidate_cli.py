@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import uuid
@@ -12,6 +13,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 import pytest
 
 from agent_knowledge.cli import COMMAND_HANDLERS, COMMAND_METADATA
+from agent_knowledge.postgres_store import freshness_revalidate_cli as freshness_cli
 from agent_knowledge.postgres_store.freshness_revalidate_cli import (
     _RESOLVABLE_SQL,
     _UNRESOLVED_SQL,
@@ -96,6 +98,9 @@ class _FakeConnection:
 
     def execute_on(self, cursor, query, params):
         if query == _RESOLVABLE_SQL:
+            self.store.select_calls += 1
+            if self.store.select_calls == self.store.fail_on_select_batch:
+                raise RuntimeError("injected select failure")
             last_memory_id, batch_limit = params
             self.store.select_params.append((last_memory_id, batch_limit))
             cursor.rows = [
@@ -136,11 +141,13 @@ class _FakeTransaction:
 
 
 class _FakeFreshnessStore:
-    def __init__(self, rows, *, unresolved=0):
+    def __init__(self, rows, *, unresolved=0, fail_on_select_batch=None):
         self.rows = sorted((dict(row) for row in rows), key=lambda row: row["memory_id"])
         self.unresolved = unresolved
+        self.fail_on_select_batch = fail_on_select_batch
         self.conn = _FakeConnection(self)
         self.select_params = []
+        self.select_calls = 0
         self.update_calls = []
         self.update_transaction_sizes = []
         self.transactions = 0
@@ -251,6 +258,54 @@ def test_execute_batches_commit_and_skip_invalid_hashes_idempotently():
     assert second["counts"] == result["counts"]
     assert second["written"] == 3
     assert second_logical_state == logical_state
+
+
+def _cli_failure_rows():
+    return [
+        _fake_row("card-001", _hash("a")),
+        _fake_row("card-002", _hash("b")),
+        _fake_row("card-003", _hash("c")),
+        _fake_row("card-004", _hash("d")),
+    ]
+
+
+def _cli_failure_env(monkeypatch, store):
+    monkeypatch.setattr(freshness_cli, "PgVectorStore", lambda dsn: store)
+    return {"NEURON_LBRAIN_PGVECTOR_DSN": "postgresql://tester@example.invalid/neurons_test"}
+
+
+def test_cli_execute_reports_partially_committed_batches(monkeypatch, capsys):
+    store = _FakeFreshnessStore(_cli_failure_rows(), fail_on_select_batch=2)
+    env = _cli_failure_env(monkeypatch, store)
+
+    assert main(["--execute", "--batch-size", "2"], environ=env) == 1
+    report = _payload(capsys)
+
+    assert report["status"] == "failed"
+    assert report["error_type"] == "RuntimeError"
+    assert report["mutation_performed"] is True
+    assert report["partial_failure"] is True
+    assert report["written"] == 2
+    assert report["batches"] == 1
+    assert report["resolvable_cards"] == 2
+    assert report["counts"] == {"verified_current": 2}
+
+
+def test_cli_execute_first_batch_failure_reports_no_mutation(monkeypatch, capsys):
+    store = _FakeFreshnessStore(_cli_failure_rows(), fail_on_select_batch=1)
+    env = _cli_failure_env(monkeypatch, store)
+
+    assert main(["--execute", "--batch-size", "2"], environ=env) == 1
+    report = _payload(capsys)
+
+    assert report["status"] == "failed"
+    assert report["error_type"] == "RuntimeError"
+    assert report["mutation_performed"] is False
+    assert report["partial_failure"] is False
+    assert report["written"] == 0
+    assert report["batches"] == 0
+    assert report["resolvable_cards"] == 0
+    assert report["counts"] == {}
 
 
 PG_DSN = os.environ.get("LBRAIN_TEST_PG_DSN", "")

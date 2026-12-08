@@ -148,6 +148,25 @@ def _execute_entries(conn: Any, entries: list[tuple[str, str, str, str, str]]) -
     return len(entries)
 
 
+def _update_progress(
+    progress: dict[str, Any] | None,
+    *,
+    written: int,
+    batches: int,
+    resolvable_cards: int,
+    counts: Mapping[str, int],
+) -> None:
+    if progress is None:
+        return
+    progress.update(
+        written=written,
+        batches=batches,
+        resolvable_cards=resolvable_cards,
+        counts=dict(counts),
+        mutation_performed=written > 0,
+    )
+
+
 def revalidate(
     store: PgVectorStore,
     *,
@@ -155,6 +174,7 @@ def revalidate(
     limit: int,
     batch_size: int = _DEFAULT_BATCH_SIZE,
     execute: bool = False,
+    progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if batch_size < 1 or batch_size > _MAX_BATCH_SIZE:
         raise ValueError(f"batch_size must be between 1 and {_MAX_BATCH_SIZE}")
@@ -170,6 +190,13 @@ def revalidate(
     written = 0
     batches = 0
     last_memory_id = ""
+    _update_progress(
+        progress,
+        written=written,
+        batches=batches,
+        resolvable_cards=scanned,
+        counts=counts,
+    )
 
     with store.transaction() as conn:
         unresolved_row = conn.execute(_UNRESOLVED_SQL).fetchone()
@@ -181,11 +208,14 @@ def revalidate(
 
     while scanned < limit:
         batch_limit = min(batch_size, limit - scanned)
+        batch_entries: list[tuple[str, str, str, str, str]] = []
+        batch_counts: dict[str, int] = {}
+        batch_changes: list[dict[str, str]] = []
+        batch_written = 0
         with store.transaction() as conn:
             cursor = conn.cursor()
             cursor.execute(_RESOLVABLE_SQL, (last_memory_id, batch_limit))
             rows = cursor.fetchall()
-            batch_entries: list[tuple[str, str, str, str, str]] = []
 
             for row in rows:
                 entry, memory_id, chunk_id, state = _planned_entry(
@@ -193,21 +223,35 @@ def revalidate(
                     checked_at=checked_at,
                     next_check=next_check_text,
                 )
-                counts[state] = counts.get(state, 0) + 1
-                if state == "verified_changed" and len(changes) < 5:
-                    changes.append({"memory_id": memory_id, "chunk_id": chunk_id})
+                batch_counts[state] = batch_counts.get(state, 0) + 1
+                if state == "verified_changed" and len(batch_changes) < 5:
+                    batch_changes.append({"memory_id": memory_id, "chunk_id": chunk_id})
                 if entry is not None:
                     batch_entries.append(entry)
 
             if execute and batch_entries:
-                written += _execute_entries(conn, batch_entries)
+                batch_written = _execute_entries(conn, batch_entries)
 
         batches += 1
+        if rows:
+            scanned += len(rows)
+            entries.extend(batch_entries)
+            written += batch_written
+            for state, count in batch_counts.items():
+                counts[state] = counts.get(state, 0) + count
+            for change in batch_changes:
+                if len(changes) < 5:
+                    changes.append(change)
+            last_memory_id = str(_row_value(rows[-1], "memory_id", 0))
+        _update_progress(
+            progress,
+            written=written,
+            batches=batches,
+            resolvable_cards=scanned,
+            counts=counts,
+        )
         if not rows:
             break
-        scanned += len(rows)
-        entries.extend(batch_entries)
-        last_memory_id = str(_row_value(rows[-1], "memory_id", 0))
         if len(rows) < batch_limit:
             break
 
@@ -290,6 +334,13 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
 
     store = PgVectorStore(dsn=dsn)
     report["network_used"] = True
+    progress: dict[str, Any] = {
+        "written": 0,
+        "batches": 0,
+        "resolvable_cards": 0,
+        "counts": {},
+        "mutation_performed": False,
+    }
     try:
         result = revalidate(
             store,
@@ -297,6 +348,7 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
             limit=args.limit,
             batch_size=args.batch_size,
             execute=args.execute,
+            progress=progress,
         )
         report.update({k: v for k, v in result.items() if k not in {"entries", "written"}})
         report["entries"] = len(result["entries"])
@@ -307,7 +359,17 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
         _emit(report)
         return 0
     except Exception as exc:  # never echo driver text: it may carry the DSN
-        report.update(status="failed", error_type=type(exc).__name__)
+        written = int(progress.get("written") or 0)
+        report.update(
+            status="failed",
+            error_type=type(exc).__name__,
+            written=written,
+            batches=int(progress.get("batches") or 0),
+            resolvable_cards=int(progress.get("resolvable_cards") or 0),
+            counts=dict(progress.get("counts") or {}),
+            mutation_performed=written > 0,
+            partial_failure=written > 0,
+        )
         _emit(report)
         return 1
 
