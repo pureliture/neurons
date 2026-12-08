@@ -60,6 +60,19 @@ def _selected_sessions(plan: dict[str, Any], max_sessions: int) -> list[dict[str
     return sessions[: max(0, int(max_sessions))] if max_sessions else sessions
 
 
+def _payload_identity(document: dict[str, Any]) -> str:
+    """Payload identity with the mutable label excluded.
+
+    Chunk and bundle payload identity never includes ``project``, so this is a
+    no-op for the base contract. The transcript_session store fallback identity
+    historically covers every non-bookkeeping field including the label being
+    corrected; excluding it here keeps the content-invariance check meaningful
+    while the project value itself stays pinned by ``expected_project``.
+    """
+
+    return payload_hash({key: value for key, value in dict(document).items() if key != "project"})
+
+
 def _preimage_mismatch(current: dict[str, Any], preimage: dict[str, Any]) -> str:
     if str(current.get("_rev") or "") != str(preimage.get("expected_rev") or ""):
         return "revision_mismatch"
@@ -69,15 +82,24 @@ def _preimage_mismatch(current: dict[str, Any], preimage: dict[str, Any]) -> str
         return "content_hash_mismatch"
     if str(current.get("coverage_hash") or "") != str(preimage.get("expected_coverage_hash") or ""):
         return "coverage_hash_mismatch"
-    recomputed = payload_hash(dict(current))
+    recomputed = _payload_identity(current)
     if recomputed != str(preimage.get("expected_payload_hash") or ""):
         return "payload_hash_mismatch"
     return ""
 
 
 def _validate_doc_shape(doc: dict[str, Any], preimage: dict[str, Any]) -> str:
-    if str(doc.get("doc_type") or "") not in CORRECTABLE_TYPES:
-        return "uncorrectable_doc_type"
+    doc_type = str(doc.get("doc_type") or "")
+    if doc_type not in CORRECTABLE_TYPES:
+        # A transcript_session document is the canonical identity anchor in the
+        # base contract. Only a preimage carrying an explicit external evidence
+        # provenance token may correct it; without one the base contract is
+        # unchanged and the document stays uncorrectable.
+        if not (
+            doc_type == dm.SourceDocType.TRANSCRIPT_SESSION
+            and str(preimage.get("evidence_source") or "").strip()
+        ):
+            return "uncorrectable_doc_type"
     if doc.get("source_snapshot_schema_version") or doc.get("current_source_scope"):
         return "revision_scoped_immutable_copy"
     return ""
@@ -133,7 +155,7 @@ def _already_corrected(current: dict[str, Any], preimage: dict[str, Any]) -> boo
         return False
     if str(current.get("coverage_hash") or "") != str(preimage.get("expected_coverage_hash") or ""):
         return False
-    return payload_hash(dict(current)) == str(preimage.get("expected_payload_hash") or "")
+    return _payload_identity(current) == str(preimage.get("expected_payload_hash") or "")
 
 
 def _protection_reason(store: Any, sessions: list[dict[str, Any]]) -> str:
@@ -222,10 +244,10 @@ def execute_plan(*, store: Any, plan: dict[str, Any], backup_dir: Path, apply: b
             reason = "missing_document" if current is None else _preimage_mismatch(current, preimage)
             if reason:
                 raise RuntimeError(reason)
-            original_payload_hash = payload_hash(dict(current))
+            original_payload_hash = _payload_identity(current)
             updated = copy.deepcopy(current)
             updated["project"] = str(preimage.get("replacement_project") or "")
-            if payload_hash(dict(updated)) != original_payload_hash:
+            if _payload_identity(updated) != original_payload_hash:
                 raise RuntimeError("payload_hash_would_change")
             updated["envelope_fingerprint"] = _document_envelope_fingerprint(updated)
             updated["_rev"] = str(preimage["expected_rev"])
