@@ -25,6 +25,7 @@ from .idempotency import (
     classify_idempotency,
     envelope_fingerprint,
 )
+from .payload_archive import PayloadArchive, PayloadArchiveError
 
 
 SQLITE_BUSY_TIMEOUT_MS = 60000
@@ -96,9 +97,21 @@ class ClosingSqliteConnection(sqlite3.Connection):
 
 
 class RAGIngressStateDB:
-    def __init__(self, path: Path | str, *, read_only: bool = False):
+    def __init__(
+        self,
+        path: Path | str,
+        *,
+        read_only: bool = False,
+        payload_archive_dir: Path | str | None = None,
+    ):
         self.path = Path(path)
         self.read_only = bool(read_only)
+        configured_archive_dir = payload_archive_dir
+        if configured_archive_dir is None:
+            configured_archive_dir = os.environ.get("INGRESS_PAYLOAD_ARCHIVE_DIR") or None
+        archive_dir_text = str(configured_archive_dir or "").strip()
+        self.payload_archive_dir = Path(archive_dir_text) if archive_dir_text else None
+        self._payload_archive = PayloadArchive(self.payload_archive_dir) if self.payload_archive_dir else None
         if self.read_only:
             parent = self.path.parent
             if parent.is_symlink() or parent.stat().st_mode & 0o077:
@@ -107,6 +120,8 @@ class RAGIngressStateDB:
             return
         self._prepare_parent_directory()
         self._prepare_database_file()
+        if self._payload_archive is not None:
+            self._payload_archive.ensure_writable()
         self._initialize()
 
     def _prepare_parent_directory(self) -> None:
@@ -301,12 +316,18 @@ class RAGIngressStateDB:
                     payload_hash TEXT NOT NULL,
                     envelope_fingerprint TEXT NOT NULL DEFAULT '',
                     payload_json TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL
+                    recorded_at TEXT NOT NULL,
+                    storage_kind TEXT NOT NULL DEFAULT 'sqlite_inline',
+                    payload_ref TEXT NOT NULL DEFAULT '',
+                    payload_bytes INTEGER NOT NULL DEFAULT 0,
+                    payload_compressed_bytes INTEGER NOT NULL DEFAULT 0,
+                    payload_codec TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
             _migrate_backend_neutral_delivery_schema(connection)
             _migrate_envelope_fingerprint_schema(connection)
+            _migrate_payload_archive_schema(connection)
 
     def command_transaction(self) -> "CommandTransaction":
         return CommandTransaction(self)
@@ -961,6 +982,14 @@ class RAGIngressStateDB:
         if not payload_hash:
             raise ValueError("contentHash is required")
         fingerprint = envelope_fingerprint(payload)
+        canonical_payload_json = _json_dumps(payload)
+        archive_result = None
+        if self._payload_archive is not None:
+            # Publish immutable bytes before the metadata commit. If the database
+            # commit fails, the reconcile lane can classify the object as an orphan;
+            # a committed metadata ref never points at a payload that was not first
+            # durably written and hash-verified.
+            archive_result = self._payload_archive.write_text(canonical_payload_json)
         with self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
@@ -980,21 +1009,42 @@ class RAGIngressStateDB:
                 if decision.duplicate:
                     return "already_present"
                 return "conflict"
+            canonical_bytes = canonical_payload_json.encode("utf-8")
+            if archive_result is None:
+                stored_payload_json = canonical_payload_json
+                storage_kind = "sqlite_inline"
+                payload_ref = ""
+                payload_bytes = len(canonical_bytes)
+                payload_compressed_bytes = 0
+                payload_codec = ""
+            else:
+                stored_payload_json = ""
+                storage_kind = "archive_zstd"
+                payload_ref = archive_result.payload_ref
+                payload_bytes = archive_result.payload_bytes
+                payload_compressed_bytes = archive_result.payload_compressed_bytes
+                payload_codec = archive_result.payload_codec
             try:
                 connection.execute(
                     """
                     INSERT INTO delivery_payloads (
                         idempotency_key, payload_hash, envelope_fingerprint,
-                        payload_json, recorded_at
+                        payload_json, recorded_at, storage_kind, payload_ref,
+                        payload_bytes, payload_compressed_bytes, payload_codec
                     )
-                    VALUES (?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         idempotency_key,
                         payload_hash,
                         fingerprint,
-                        _json_dumps(payload),
+                        stored_payload_json,
                         _iso(now),
+                        storage_kind,
+                        payload_ref,
+                        payload_bytes,
+                        payload_compressed_bytes,
+                        payload_codec,
                     ),
                 )
             except sqlite3.IntegrityError:
@@ -1005,8 +1055,20 @@ class RAGIngressStateDB:
         row = self.get_row("delivery_payloads", "idempotency_key", idempotency_key)
         if row is None:
             return None
+        storage_kind = str(row.get("storage_kind") or "sqlite_inline")
+        payload_json = str(row.get("payload_json") or "")
+        if storage_kind == "archive_zstd":
+            if self._payload_archive is None:
+                return None
+            payload_ref = str(row.get("payload_ref") or "")
+            try:
+                payload_json = self._payload_archive.read_text(payload_ref)
+            except (PayloadArchiveError, ValueError, OSError):
+                return None
+        elif storage_kind != "sqlite_inline":
+            return None
         try:
-            payload = json.loads(str(row.get("payload_json") or ""))
+            payload = json.loads(payload_json)
         except json.JSONDecodeError:
             return None
         return payload if isinstance(payload, dict) else None
@@ -1729,3 +1791,18 @@ def _migrate_envelope_fingerprint_schema(connection: sqlite3.Connection) -> None
 
     for table in ("inbox_events", "commands", "delivery_jobs", "delivery_payloads"):
         _ensure_column(connection, table, "envelope_fingerprint", "TEXT NOT NULL DEFAULT ''")
+
+
+def _migrate_payload_archive_schema(connection: sqlite3.Connection) -> None:
+    """Add payload storage metadata without rewriting legacy inline rows."""
+
+    _ensure_column(connection, "delivery_payloads", "storage_kind", "TEXT NOT NULL DEFAULT 'sqlite_inline'")
+    _ensure_column(connection, "delivery_payloads", "payload_ref", "TEXT NOT NULL DEFAULT ''")
+    _ensure_column(connection, "delivery_payloads", "payload_bytes", "INTEGER NOT NULL DEFAULT 0")
+    _ensure_column(
+        connection,
+        "delivery_payloads",
+        "payload_compressed_bytes",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    _ensure_column(connection, "delivery_payloads", "payload_codec", "TEXT NOT NULL DEFAULT ''")
