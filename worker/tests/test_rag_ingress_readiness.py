@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
 from pathlib import Path
 
 import pytest
+import zstandard as zstd
 
 from agent_knowledge.rag_ingress.product_surface_switch_plan import (
     build_m9_product_surface_switch_plan,
@@ -16,7 +18,11 @@ from agent_knowledge.rag_ingress.retirement_readiness import (
     build_m9_legacy_retirement_readiness_report,
     build_m9_product_surface_evidence_packet,
 )
-from agent_knowledge.rag_ingress.state_db import RAGIngressStateDB
+from agent_knowledge.rag_ingress.state_db import (
+    CommandResultSpec,
+    DeliveryJobSpec,
+    RAGIngressStateDB,
+)
 from agent_knowledge.rag_ingress.state_shadow_readiness import (
     build_state_shadow_readiness_report,
 )
@@ -71,6 +77,104 @@ def _accepted_authority_packet() -> dict[str, object]:
         reason="unit authority evidence",
         authority="renamed-ledger-owned",
         reviewed_authority_disposition=True,
+    )
+
+
+def _readiness_payload(*, key: str, body: str) -> dict[str, object]:
+    return {
+        "schemaVersion": "rag_ingress_enqueue.v1",
+        "source": {"provider": "pytest", "project": "retirement-readiness"},
+        "payload": {
+            "kind": "redacted_rag_ready_document",
+            "redactionVersion": "redaction.v2",
+            "document": {
+                "body": body,
+                "metadata": {
+                    "type": "conversation_chunk",
+                    "project": "retirement-readiness",
+                },
+            },
+        },
+        "contentHash": "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        "targetProfile": "index-transcript-memory",
+        "kind": "conversation_chunk",
+        "idempotencyKey": key,
+    }
+
+
+def _record_succeeded_delivery(state_db: RAGIngressStateDB, payload: dict[str, object]) -> str:
+    key = str(payload["idempotencyKey"])
+    payload_hash = str(payload["contentHash"])
+    suffix = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    job_id = f"job-{suffix}"
+    assert state_db.record_delivery_payload(payload) == "recorded"
+    result = state_db.command_transaction().execute(
+        command_id=f"command-{suffix}",
+        command_type="transcript_ingest",
+        idempotency_key=key,
+        payload_hash=payload_hash,
+        result=CommandResultSpec(decision="accepted"),
+        delivery_jobs=[
+            DeliveryJobSpec(
+                job_id=job_id,
+                target_profile="index-transcript-memory",
+                document_kind="conversation_chunk",
+                idempotency_key=key,
+                payload_hash=payload_hash,
+            )
+        ],
+    )
+    assert result.status == "completed"
+    assert job_id in result.delivery_job_ids
+    state_db.record_delivery_evidence(
+        job_id,
+        status="succeeded",
+        dataset_ref="target-ref",
+        document_ref="document-ref",
+        run="run-ref",
+    )
+    return job_id
+
+
+def _archive_backed_state(
+    tmp_path: Path,
+    *,
+    key: str,
+    body: str,
+) -> tuple[Path, Path, Path, Path, str]:
+    private = _private_dir(tmp_path)
+    state_db_path = private / "rag-ingress-state.sqlite"
+    ledger = private / "legacy-ledger.sqlite"
+    queue = private / "queue"
+    archive_dir = tmp_path / "payload-archive"
+    state_db = RAGIngressStateDB(state_db_path, payload_archive_dir=archive_dir)
+    payload = _readiness_payload(key=key, body=body)
+    _record_succeeded_delivery(state_db, payload)
+    _legacy_ledger(ledger)
+    queue.mkdir()
+    row = state_db.get_row("delivery_payloads", "idempotency_key", key)
+    assert row["storage_kind"] == "archive_zstd"
+    assert row["payload_json"] == ""
+    return state_db_path, ledger, queue, archive_dir, str(row["payload_ref"])
+
+
+def _readiness_report(
+    *,
+    state_db_path: Path,
+    ledger: Path,
+    queue: Path,
+    payload_archive_dir: Path | None = None,
+) -> dict[str, object]:
+    return build_m9_legacy_retirement_readiness_report(
+        state_db_path=state_db_path,
+        legacy_ledger_path=ledger,
+        queue_root=queue,
+        dry_run=True,
+        redact_paths=True,
+        payload_archive_dir=payload_archive_dir,
+        derived_memory_authority="not-evaluated",
+        product_surface_evidence=_accepted_product_surface_packet(),
+        derived_memory_authority_evidence=_accepted_authority_packet(),
     )
 
 
@@ -241,6 +345,114 @@ def test_retirement_readiness_accepts_digest_bound_evidence_packets(tmp_path: Pa
     assert report["blockers"] == []
     assert report["product_surface"]["evidence_source"] == "packet"
     assert report["derived_memory_authority"]["evidence_source"] == "packet"
+
+
+def test_retirement_readiness_resolves_archive_payloads_transparently(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("INGRESS_PAYLOAD_ARCHIVE_DIR", raising=False)
+    state_db, ledger, queue, archive_dir, _payload_ref = _archive_backed_state(
+        tmp_path,
+        key="archive-readiness-ok",
+        body="archive readiness body",
+    )
+
+    report = _readiness_report(
+        state_db_path=state_db,
+        ledger=ledger,
+        queue=queue,
+        payload_archive_dir=archive_dir,
+    )
+
+    coverage = report["state_db_product_coverage"]
+    assert report["blockers"] == []
+    assert coverage["succeeded_delivery_count"] == 1
+    assert coverage["payload_missing_count"] == 0
+    assert coverage["payload_hash_mismatch_count"] == 0
+    assert coverage["matched_payload_type_counts"] == {"conversation_chunk": 1}
+
+
+def test_retirement_readiness_uses_archive_env_when_dir_not_passed(tmp_path: Path, monkeypatch):
+    state_db, ledger, queue, archive_dir, _payload_ref = _archive_backed_state(
+        tmp_path,
+        key="archive-readiness-env",
+        body="archive readiness env body",
+    )
+    monkeypatch.setenv("INGRESS_PAYLOAD_ARCHIVE_DIR", str(archive_dir))
+
+    report = _readiness_report(state_db_path=state_db, ledger=ledger, queue=queue)
+
+    assert report["blockers"] == []
+    assert report["state_db_product_coverage"]["payload_missing_count"] == 0
+
+
+def test_retirement_readiness_archive_payload_fails_closed_without_archive_config(
+    tmp_path: Path,
+    monkeypatch,
+):
+    monkeypatch.delenv("INGRESS_PAYLOAD_ARCHIVE_DIR", raising=False)
+    state_db, ledger, queue, _archive_dir, _payload_ref = _archive_backed_state(
+        tmp_path,
+        key="archive-readiness-unconfigured",
+        body="archive readiness unconfigured body",
+    )
+
+    report = _readiness_report(state_db_path=state_db, ledger=ledger, queue=queue)
+
+    coverage = report["state_db_product_coverage"]
+    assert coverage["payload_missing_count"] == 1
+    assert coverage["payload_hash_mismatch_count"] == 0
+    assert report["blocking_codes"] == ["state_db_payload_missing_for_succeeded_delivery"]
+    assert report["legacy_retirement_status"] == "NO-GO"
+
+
+def test_retirement_readiness_archive_payload_fails_closed_when_object_missing(
+    tmp_path: Path,
+    monkeypatch,
+):
+    monkeypatch.delenv("INGRESS_PAYLOAD_ARCHIVE_DIR", raising=False)
+    state_db, ledger, queue, archive_dir, payload_ref = _archive_backed_state(
+        tmp_path,
+        key="archive-readiness-missing-object",
+        body="archive readiness missing object body",
+    )
+    (archive_dir / payload_ref).unlink()
+
+    report = _readiness_report(
+        state_db_path=state_db,
+        ledger=ledger,
+        queue=queue,
+        payload_archive_dir=archive_dir,
+    )
+
+    coverage = report["state_db_product_coverage"]
+    assert coverage["payload_missing_count"] == 1
+    assert report["blocking_codes"] == ["state_db_payload_missing_for_succeeded_delivery"]
+    assert report["legacy_retirement_status"] == "NO-GO"
+
+
+def test_retirement_readiness_archive_payload_fails_closed_when_object_corrupt(
+    tmp_path: Path,
+    monkeypatch,
+):
+    monkeypatch.delenv("INGRESS_PAYLOAD_ARCHIVE_DIR", raising=False)
+    state_db, ledger, queue, archive_dir, payload_ref = _archive_backed_state(
+        tmp_path,
+        key="archive-readiness-corrupt-object",
+        body="archive readiness corrupt object body",
+    )
+    archive_object = archive_dir / payload_ref
+    archive_object.write_bytes(zstd.ZstdCompressor(level=3).compress(b"tampered payload"))
+
+    report = _readiness_report(
+        state_db_path=state_db,
+        ledger=ledger,
+        queue=queue,
+        payload_archive_dir=archive_dir,
+    )
+
+    coverage = report["state_db_product_coverage"]
+    assert coverage["payload_missing_count"] == 1
+    assert report["blocking_codes"] == ["state_db_payload_missing_for_succeeded_delivery"]
+    assert report["legacy_retirement_status"] == "NO-GO"
 
 
 def test_legacy_retirement_plan_stays_blocked_until_readiness_is_ready(tmp_path: Path):
