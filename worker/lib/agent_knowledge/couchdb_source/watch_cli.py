@@ -61,6 +61,9 @@ DEFAULT_MAX_DELIVER = 5
 DEFAULT_NAK_BACKOFF_SECONDS = (30, 60, 120, 300)
 DEFAULT_BUILD_LIMIT = 10
 DEFAULT_BUILD_TIMEOUT_SECONDS = 300
+DEFAULT_WAIT_LOG_SECONDS = 300
+MIN_MAX_ACK_PENDING = 24
+MAX_ACK_PENDING_BATCH_MULTIPLE = 4
 ACK_STATUSES = frozenset({"projected", "pending", "skipped", "terminal_skipped"})
 
 
@@ -120,6 +123,18 @@ class WatchSettings:
         )
         self.ack_wait_seconds = _positive_int(
             environ.get("SESSION_MEMORY_WATCH_ACK_WAIT_SECONDS"), self.build_timeout_seconds + 60
+        )
+        # Decoupled from the batch size on purpose: with max_ack_pending ==
+        # build_limit a single batch abandoned by a rollout SIGTERM saturates
+        # the server-side flow control and halts all delivery for up to
+        # ack_wait. Headroom of one batch multiple keeps delivery alive.
+        self.max_ack_pending = _positive_int(
+            environ.get("SESSION_MEMORY_WATCH_MAX_ACK_PENDING"),
+            max(self.build_limit * MAX_ACK_PENDING_BATCH_MULTIPLE, MIN_MAX_ACK_PENDING),
+        )
+        # 0 disables the periodic idle log line.
+        self.wait_log_seconds = _non_negative_int(
+            environ.get("SESSION_MEMORY_WATCH_WAIT_LOG_SECONDS"), DEFAULT_WAIT_LOG_SECONDS
         )
         self.build_script = str(environ.get("SESSION_MEMORY_BUILD_SCRIPT") or DEFAULT_BUILD_SCRIPT)
         self.heartbeat_path = str(environ.get("SESSION_MEMORY_WATCH_HEARTBEAT") or DEFAULT_HEARTBEAT_PATH)
@@ -474,16 +489,24 @@ async def run_consume_loop(
         from nats.js import api
 
         config = api.ConsumerConfig(
+            name=settings.durable,
             durable_name=settings.durable,
             ack_policy=api.AckPolicy.EXPLICIT,
             ack_wait=float(settings.ack_wait_seconds),
             max_deliver=settings.max_deliver,
-            max_ack_pending=settings.build_limit,
+            max_ack_pending=settings.max_ack_pending,
             filter_subject=settings.subject,
         )
+        # nats.py pull_subscribe binds WITHOUT applying the config when the
+        # durable already exists, so a code-only change would silently no-op on
+        # the live consumer. add_consumer is a server-side upsert: it creates
+        # the consumer when absent and updates mutable fields (ack_wait,
+        # max_deliver, max_ack_pending) when present.
+        await js.add_consumer(settings.stream, config=config)
         sub = await js.pull_subscribe(settings.subject, durable=settings.durable, stream=settings.stream, config=config)
 
         last_build = monotonic()
+        wait_log_due = monotonic()
         if settings.startup_sweep and not cycles_done():
             counters["sweeps"] += 1
             await run_cycle((), "startup_sweep")
@@ -502,6 +525,18 @@ async def run_consume_loop(
                 wait = min(wait, remaining)
             batch = await _fetch(sub, settings.build_limit, wait)
             if not batch:
+                now = monotonic()
+                if settings.wait_log_seconds > 0 and now >= wait_log_due:
+                    wait_log_due = now + settings.wait_log_seconds
+                    log(
+                        "[watch] waiting"
+                        f" build_limit={settings.build_limit}"
+                        f" max_ack_pending={settings.max_ack_pending}"
+                        f" cycles={counters['cycles']}"
+                        f" acked={counters['acked']}"
+                        f" naked={counters['naked']}"
+                        f" dead_lettered={counters['dead_lettered']}"
+                    )
                 continue
 
             # Debounce: a session arrives as several ingress deliveries; keep
