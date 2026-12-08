@@ -255,6 +255,13 @@ def _embedding_cycle_cap_enabled() -> bool:
     }
 
 
+def _defer_local_embedding_enabled() -> bool:
+    """Leave durable local embedding work to the dedicated outbox consumer."""
+    return str(os.environ.get("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
 def _local_cycle_embedding_budget() -> int:
     """Bound actual local embedding egress per build cycle (not just plan size)."""
     try:
@@ -778,6 +785,22 @@ class PgSessionMemoryProjector:
                 )
                 pending_ids.append(segment.segment_id)
             segment_ids.append(segment.segment_id)
+
+        if pending_ids and _defer_local_embedding_enabled():
+            deferred_error = None
+            pending_set = set(pending_ids)
+            for segment in segments:
+                if segment.segment_id not in pending_set:
+                    continue
+                try:
+                    self._raise_local_pending_or_terminal(
+                        target_id=segment.segment_id,
+                        content_hash=segment.content_hash,
+                        input_hash=compute_input_hash(segment.text),
+                    )
+                except EmbeddingChunksPending as exc:
+                    deferred_error = deferred_error or exc
+            raise deferred_error or EmbeddingChunksPending()
 
         if self._cycle_cap_enabled:
             if pending_ids and self._local_egress_remaining > 0:

@@ -27,7 +27,7 @@ PROGRESS_SCHEMAS = frozenset(
         "pipeline_progress.v1",
     }
 )
-OUTCOME_STATUSES = frozenset({"projected", "pending", "skipped", "failed"})
+OUTCOME_STATUSES = frozenset({"projected", "pending", "skipped", "terminal_skipped", "failed"})
 PROGRESS_NUMERIC_KEYS = (
     "done", "total", "chunks_done", "chunks_total", "processed",
     "selected", "projected", "failed", "skipped",

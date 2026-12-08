@@ -112,6 +112,9 @@ class InMemoryLocalPgStore:
         assert embedding_profile == LOCAL_EMBEDDING_PROFILE_ID
         return self.local_embeddings.get(target_id)
 
+    def has_dead_letter_local_outbox(self, **_kwargs) -> bool:
+        return False
+
     def seed_row(self, row: SessionChunk) -> None:
         self.rows[row.chunk_id] = row
         self._set_ready_local_embedding(row)
@@ -501,3 +504,72 @@ def test_ambiguous_rows_still_require_source_hash_for_local_v1() -> None:
         projector.project(target_profile="session-memory", document=document)
 
     assert store.insert_count == 0
+
+
+def test_defer_local_embedding_enqueues_without_inline_worker(monkeypatch):
+    from agent_knowledge.rag_ingress.pg_embedding_chunks import EmbeddingChunksPending
+
+    class PendingSegmentStore(InMemoryLocalPgStore):
+        def insert_chunk_with_local_outbox(self, chunk: SessionChunk, **_kwargs):
+            self.rows[chunk.chunk_id] = chunk
+            self.insert_count += 1
+            self.local_embeddings[chunk.chunk_id] = {
+                "state": "pending",
+                "source_content_hash": chunk.content_hash,
+                "input_hash": compute_input_hash(chunk.content_markdown),
+                "vector": None,
+            }
+            return chunk.chunk_id, self.insert_count
+
+    class CountingWorker:
+        created = 0
+
+        def __init__(self, **_kwargs):
+            CountingWorker.created += 1
+
+        def run_once(self):
+            raise AssertionError("deferred mode must not run inline worker")
+
+    monkeypatch.setattr(
+        "agent_knowledge.postgres_store.outbox_worker.LocalEmbeddingOutboxWorker",
+        CountingWorker,
+    )
+    monkeypatch.setenv("SESSION_MEMORY_DEFER_LOCAL_EMBEDDING", "1")
+
+    def view(index: int, text: str) -> ChunkView:
+        return ChunkView(
+            content_hash=sha256_hash(f"defer-view-{index}-{text}"),
+            turn_start_index=index,
+            turn_end_index=index,
+            part_index=1,
+            part_count=1,
+            char_start=0,
+            char_end=len(text),
+            redaction_version="test",
+            text=text,
+        )
+
+    body = "deferred synthetic session body"
+    document = {
+        **_document(body),
+        "conversation_views": (view(1, "a" * 70), view(2, "b" * 70)),
+        "tool_evidence_bodies": (),
+    }
+    store = PendingSegmentStore()
+    provider = SegmentEmbedProvider()
+    projector = PgSessionMemoryProjector(
+        store,
+        provider,
+        representation="segment_v1",
+        segment_max_bytes=350,
+    )
+
+    with pytest.raises(EmbeddingChunksPending):
+        projector.project(target_profile=INDEX_RECALL_PROFILE, document=document)
+
+    assert CountingWorker.created == 0
+    assert provider.calls == 0
+    assert store.insert_count == 1
+    assert len(store.local_embeddings) == 1
+    assert all(row["state"] == "pending" for row in store.local_embeddings.values())
+    assert all(row["vector"] is None for row in store.local_embeddings.values())
