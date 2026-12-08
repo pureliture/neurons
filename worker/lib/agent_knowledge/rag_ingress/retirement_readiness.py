@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any, Mapping
 
+from .payload_archive import PayloadArchive, PayloadArchiveError
 from .product_surface_switch_plan import (
     APPROVAL_PACKET_SCHEMA as PRODUCT_SURFACE_SWITCH_APPROVAL_PACKET_SCHEMA,
     ROLLBACK_MATERIAL_MANIFEST_SCHEMA as PRODUCT_SURFACE_SWITCH_ROLLBACK_MANIFEST_SCHEMA,
@@ -55,6 +57,7 @@ def build_m9_legacy_retirement_readiness_report(
     queue_root: Path | str,
     dry_run: bool,
     redact_paths: bool,
+    payload_archive_dir: Path | str | None = None,
     mcp_state_db_recall_configured: bool = False,
     codex_hook_state_db_recall_configured: bool = False,
     session_entry_hook_state_db_recall_configured: bool = False,
@@ -157,6 +160,7 @@ def build_m9_legacy_retirement_readiness_report(
     state_db_coverage = _inspect_state_db_product_coverage(
         Path(state_db_path),
         expected_product_result_classes=normalized_classes,
+        payload_archive_dir=payload_archive_dir,
         blockers=blockers,
     )
 
@@ -1766,9 +1770,11 @@ def _inspect_state_db_product_coverage(
     *,
     expected_product_result_classes: tuple[str, ...],
     blockers: list[dict[str, object]],
+    payload_archive_dir: Path | str | None = None,
 ) -> dict[str, object]:
     exists = path.exists()
     read_only_open = False
+    payload_archive = _payload_archive_from_config(payload_archive_dir)
     delivery_payloads_table_exists = False
     delivery_job_status_counts: dict[str, int] = {}
     succeeded_document_kind_counts: dict[str, int] = {}
@@ -1820,7 +1826,11 @@ def _inspect_state_db_product_coverage(
                     )
                     if not job.get("index_target_id") or not job.get("index_document_id"):
                         missing_index_ref_count += 1
-                    payload = _payload_for_job(connection, job) if delivery_payloads_table_exists else None
+                    payload = (
+                        _payload_for_job(connection, job, payload_archive=payload_archive)
+                        if delivery_payloads_table_exists
+                        else None
+                    )
                     if payload is None:
                         payload_missing_count += 1
                         continue
@@ -1902,15 +1912,41 @@ def _group_counts(connection: sqlite3.Connection, table: str, column: str) -> di
     return {str(row["bucket"]): int(row["count"]) for row in rows}
 
 
-def _payload_for_job(connection: sqlite3.Connection, job: Mapping[str, Any]) -> dict[str, object] | None:
+def _payload_archive_from_config(payload_archive_dir: Path | str | None) -> PayloadArchive | None:
+    configured = payload_archive_dir
+    if configured is None:
+        configured = os.environ.get("INGRESS_PAYLOAD_ARCHIVE_DIR") or None
+    archive_dir_text = str(configured or "").strip()
+    return PayloadArchive(Path(archive_dir_text)) if archive_dir_text else None
+
+
+def _payload_for_job(
+    connection: sqlite3.Connection,
+    job: Mapping[str, Any],
+    *,
+    payload_archive: PayloadArchive | None = None,
+) -> dict[str, object] | None:
     row = connection.execute(
-        "SELECT payload_json FROM delivery_payloads WHERE idempotency_key = ?",
+        "SELECT * FROM delivery_payloads WHERE idempotency_key = ?",
         (str(job.get("idempotency_key") or ""),),
     ).fetchone()
     if row is None:
         return None
+    payload_row = _row_to_dict(row)
+    storage_kind = str(payload_row.get("storage_kind") or "sqlite_inline")
+    payload_json = str(payload_row.get("payload_json") or "")
+    if storage_kind == "archive_zstd":
+        archive = payload_archive or _payload_archive_from_config(None)
+        if archive is None:
+            return None
+        try:
+            payload_json = archive.read_text(str(payload_row.get("payload_ref") or ""))
+        except (PayloadArchiveError, ValueError, OSError):
+            return None
+    elif storage_kind != "sqlite_inline":
+        return None
     try:
-        payload = json.loads(str(row["payload_json"] or ""))
+        payload = json.loads(payload_json)
     except json.JSONDecodeError:
         return None
     return payload if isinstance(payload, dict) else None
