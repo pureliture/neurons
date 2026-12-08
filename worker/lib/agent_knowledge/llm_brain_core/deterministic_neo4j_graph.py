@@ -65,6 +65,12 @@ MATCH (e:{_EPISODE_LABEL} {{group_id: $group_id, episode_id: $episode_id}})
 RETURN e.content_json AS content_json
 """
 
+_AUTHORITY_CARDS_BY_MEMORY_IDS = f"""
+MATCH (c:{_CARD_LABEL} {{group_id: $group_id}})
+WHERE c.authority_memory_id IN $memory_ids
+RETURN c.authority_memory_id AS authority_memory_id
+"""
+
 _MERGE_EPISODE = f"""
 MERGE (e:{_EPISODE_LABEL} {{group_id: $group_id, episode_id: $episode_id}})
 ON CREATE SET e.content_json = $content_json,
@@ -310,6 +316,33 @@ class DeterministicNeo4jGraphMemoryAdapter:
             return
         with self._session() as session:
             session.execute_read(lambda tx: tx.run("RETURN 1 AS ok").single())
+
+    def authority_memory_ids_present(
+        self,
+        memory_ids: list[str] | tuple[str, ...],
+        *,
+        brain_id: str,
+    ) -> frozenset[str]:
+        wanted = list(dict.fromkeys(str(item) for item in memory_ids if str(item or "")))
+        if not wanted:
+            return frozenset()
+        if len(wanted) > 2000:
+            raise ValueError("authority memory id batch exceeds bound")
+        group_id = graph_group_id(brain_id)
+        if not group_id:
+            raise DeterministicNeo4jGraphError("deterministic_neo4j_read_failed")
+        try:
+            rows = self._read_rows(
+                _AUTHORITY_CARDS_BY_MEMORY_IDS,
+                {"group_id": group_id, "memory_ids": wanted},
+            )
+        except Exception:
+            raise DeterministicNeo4jGraphError("deterministic_neo4j_read_failed") from None
+        return frozenset(
+            str(row.get("authority_memory_id") or "")
+            for row in rows
+            if str(row.get("authority_memory_id") or "")
+        )
 
     def upsert_episode(self, episode: OntologyEpisode) -> UpsertEpisodeResult:
         validated = _validate_authority_episode(episode, self._default_group_id)

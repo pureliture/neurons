@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from agent_knowledge.llm_brain_core.deterministic_neo4j_graph import (
+    _AUTHORITY_CARDS_BY_MEMORY_IDS,
     _EPISODES_BY_IDS,
     _MATCH_EPISODE,
     _MERGE_AUTHORITY,
@@ -66,6 +67,13 @@ class FakeTx:
         if query == _MATCH_EPISODE:
             row = state["episodes"].get((params["group_id"], params["episode_id"]))
             return FakeResult([{"content_json": row["content_json"]}] if row else [])
+        if query == _AUTHORITY_CARDS_BY_MEMORY_IDS:
+            wanted = set(params["memory_ids"])
+            return FakeResult([
+                {"authority_memory_id": key[1]}
+                for key in state["cards"]
+                if key[0] == params["group_id"] and key[1] in wanted
+            ])
         if query == _MERGE_EPISODE:
             stored = state["episodes"].setdefault((params["group_id"], params["episode_id"]), copy.deepcopy(params))
             return FakeResult([{"content_json": stored["content_json"]}])
@@ -584,6 +592,21 @@ def test_default_read_preserves_conflicted_but_excludes_superseded_and_retired()
     assert result.status == "available"
     memory_ids = {item.payload["authority_memory_id"] for item in result.episodes}
     assert memory_ids == {"mc_default_current", "mc_default_conflicted"}
+
+
+def test_authority_memory_ids_present_uses_exact_current_project_scope():
+    adapter, _driver = _adapter()
+    alpha = _episode(project="alpha")
+    beta = _episode(project="beta")
+    adapter.upsert_episode(alpha)
+    adapter.upsert_episode(beta)
+
+    alpha_id = alpha.payload["authority_memory_id"]
+    beta_id = beta.payload["authority_memory_id"]
+
+    assert adapter.authority_memory_ids_present([alpha_id, beta_id], brain_id="/project/alpha") == frozenset({alpha_id})
+    assert adapter.authority_memory_ids_present([alpha_id, beta_id], brain_id="/project/beta") == frozenset({beta_id})
+    assert adapter.authority_memory_ids_present([], brain_id="/project/alpha") == frozenset()
 
 
 def test_project_group_isolation_for_write_and_read():

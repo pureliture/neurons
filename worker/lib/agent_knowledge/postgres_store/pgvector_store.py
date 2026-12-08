@@ -510,25 +510,7 @@ class PgVectorStore(PiCheckpointStore):
                     payload_text=_card_payload_text(card),
                 )
             # M7: PG authority transaction writes graph_projection_outbox
-            episode = {
-                "source_type": "memory_card",
-                "source_id": card.memory_id,
-                "source_revision": card.content_hash,
-                "content_hash": card.content_hash,
-                "authority_memory_id": card.memory_id,
-                "memory_id": card.memory_id,
-                "project": card.project,
-                "card_type": card.card_type,
-                "title": card.title,
-                "summary": card.summary,
-                "typed_payload": card.typed_payload,
-                "lifecycle_state": card.lifecycle_state,
-                "currentness": card.currentness,
-                "valid_from": card.valid_from.isoformat() if getattr(card, "valid_from", None) else "",
-                "valid_to": (card.valid_to.isoformat() if getattr(card, "valid_to", None) else ""),
-                "observed_at": str((card.typed_payload or {}).get("observed_at") or card.created_at.isoformat()),
-                "created_at": card.created_at.isoformat() if getattr(card, "created_at", None) else "",
-            }
+            episode = _graph_episode_payload_from_memory_card(card)
             self._enqueue_graph_outbox_on(
                 db,
                 source_type="memory_card",
@@ -2628,6 +2610,189 @@ class PgVectorStore(PiCheckpointStore):
         if row is None:
             raise RuntimeError("graph projection outbox insert returned no id")
         return int(_row_value(row, "projection_id", 0))
+
+    def list_active_memory_card_graph_projection_states(
+        self,
+        *,
+        projects: Sequence[str] | None = None,
+        memory_ids: Sequence[str] | None = None,
+        after_memory_id: str | None = None,
+        batch_size: int = 500,
+        conn: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        if batch_size < 1 or batch_size > 500:
+            raise ValueError("graph replay scan batch_size must be between 1 and 500")
+        if projects is not None and not projects:
+            return []
+        if memory_ids is not None and not memory_ids:
+            return []
+        clauses = ["mc.authorization_status = 'active'"]
+        params: list[Any] = []
+        if projects is not None:
+            clauses.append("mc.project = ANY(%s)")
+            params.append(list(projects))
+        if memory_ids is not None:
+            clauses.append("mc.memory_id = ANY(%s)")
+            params.append(list(memory_ids))
+        if after_memory_id:
+            clauses.append("mc.memory_id > %s")
+            params.append(str(after_memory_id))
+        params.append(int(batch_size))
+        with self._scope(conn=conn) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT mc.memory_id, mc.project, mc.card_type, mc.title, mc.summary,
+                           mc.typed_payload, mc.lifecycle_state, mc.authorization_status,
+                           mc.currentness, mc.valid_from, mc.valid_to, mc.content_hash,
+                           mc.created_at, mc.updated_at, mc.observed_at,
+                           latest.projection_id AS outbox_projection_id,
+                           latest.source_revision AS outbox_source_revision,
+                           latest.content_hash AS outbox_content_hash,
+                           latest.status AS outbox_status,
+                           EXISTS (
+                               SELECT 1
+                                 FROM graph_projection_outbox active_job
+                                WHERE active_job.source_type = 'memory_card'
+                                  AND active_job.source_id = mc.memory_id
+                                  AND active_job.status IN ('queued', 'processing')
+                           ) AS has_active_outbox
+                      FROM memory_cards mc
+                      LEFT JOIN LATERAL (
+                          SELECT job.projection_id, job.source_revision, job.content_hash,
+                                 job.status, job.created_at
+                            FROM graph_projection_outbox job
+                           WHERE job.source_type = 'memory_card'
+                             AND job.source_id = mc.memory_id
+                           ORDER BY job.created_at DESC, job.projection_id DESC
+                           LIMIT 1
+                      ) latest ON TRUE
+                     WHERE {' AND '.join(clauses)}
+                     ORDER BY mc.memory_id
+                     LIMIT %s
+                    """,
+                    params,
+                )
+                rows = cur.fetchall()
+                names = [column.name for column in cur.description]
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row) if isinstance(row, Mapping) else dict(zip(names, row))
+            item["typed_payload"] = _json_value(item.get("typed_payload"))
+            result.append(item)
+        return result
+
+    def apply_graph_replay_missing_targets(
+        self,
+        targets: Sequence[Mapping[str, Any]],
+        *,
+        conn: Any | None = None,
+    ) -> dict[str, int]:
+        if len(targets) > 2000:
+            raise ValueError("graph replay apply batch exceeds bound")
+        enqueued = 0
+        requeued = 0
+        with self._scope(conn=conn, write=True) as db:
+            with db.cursor() as cur:
+                for target in targets:
+                    memory_id = str(target.get("memory_id") or "")
+                    expected_hash = str(target.get("content_hash") or "")
+                    classification = str(target.get("replay_classification") or "")
+                    if not memory_id or not expected_hash:
+                        raise ValueError("graph replay target key fields are required")
+                    cur.execute(
+                        """
+                        SELECT project, card_type, title, summary, typed_payload,
+                               lifecycle_state, authorization_status, currentness,
+                               valid_from, valid_to, content_hash, created_at, observed_at
+                          FROM memory_cards
+                         WHERE memory_id = %s
+                         FOR UPDATE
+                        """,
+                        (memory_id,),
+                    )
+                    parent = cur.fetchone()
+                    if parent is None:
+                        raise RuntimeError("graph replay parent card missing")
+                    if str(_row_value(parent, "authorization_status", 6) or "") != "active":
+                        raise RuntimeError("graph replay parent card is not active")
+                    if str(_row_value(parent, "content_hash", 10) or "") != expected_hash:
+                        raise RuntimeError("graph replay parent content hash changed")
+
+                    if classification == "no_outbox":
+                        cur.execute(
+                            """
+                            SELECT projection_id
+                              FROM graph_projection_outbox
+                             WHERE source_type = 'memory_card'
+                               AND source_id = %s
+                             LIMIT 1
+                            """,
+                            (memory_id,),
+                        )
+                        if cur.fetchone() is not None:
+                            raise RuntimeError("graph replay outbox state changed")
+                        card = MemoryCard(
+                            memory_id=memory_id,
+                            project=str(_row_value(parent, "project", 0) or ""),
+                            card_type=str(_row_value(parent, "card_type", 1) or ""),
+                            title=str(_row_value(parent, "title", 2) or ""),
+                            summary=str(_row_value(parent, "summary", 3) or ""),
+                            typed_payload=_json_value(_row_value(parent, "typed_payload", 4)),
+                            lifecycle_state=str(_row_value(parent, "lifecycle_state", 5) or ""),
+                            authorization_status=str(_row_value(parent, "authorization_status", 6) or ""),
+                            currentness=str(_row_value(parent, "currentness", 7) or ""),
+                            valid_from=_as_aware_datetime(_row_value(parent, "valid_from", 8)),
+                            valid_to=_as_optional_datetime(_row_value(parent, "valid_to", 9)),
+                            content_hash=expected_hash,
+                            created_at=_as_aware_datetime(_row_value(parent, "created_at", 11)),
+                            observed_at=_as_optional_datetime(_row_value(parent, "observed_at", 12)),
+                        )
+                        projection_id = self._enqueue_graph_outbox_on(
+                            db,
+                            source_type="memory_card",
+                            source_id=memory_id,
+                            source_revision=expected_hash,
+                            content_hash=expected_hash,
+                            episode_payload=_graph_episode_payload_from_memory_card(card),
+                        )
+                        cur.execute(
+                            "SELECT status FROM graph_projection_outbox WHERE projection_id = %s",
+                            (projection_id,),
+                        )
+                        queued = cur.fetchone()
+                        if queued is None or str(_row_value(queued, "status", 0) or "") != "queued":
+                            raise RuntimeError("graph replay enqueue did not produce queued outbox row")
+                        enqueued += 1
+                    elif classification == "completed_missing_node":
+                        projection_id = int(target.get("outbox_projection_id") or 0)
+                        source_revision = str(target.get("outbox_source_revision") or "")
+                        if projection_id < 1 or not source_revision:
+                            raise ValueError("graph replay requeue target key fields are required")
+                        cur.execute(
+                            """
+                            UPDATE graph_projection_outbox
+                               SET status = 'queued',
+                                   retry_count = 0,
+                                   lease_until = NULL,
+                                   worker_id = NULL,
+                                   claimed_at = NULL,
+                                   last_error = NULL,
+                                   updated_at = clock_timestamp()
+                             WHERE projection_id = %s
+                               AND source_type = 'memory_card'
+                               AND source_id = %s
+                               AND source_revision = %s
+                               AND status = 'completed'
+                            """,
+                            (projection_id, memory_id, source_revision),
+                        )
+                        if cur.rowcount != 1:
+                            raise RuntimeError("graph replay completed outbox state changed")
+                        requeued += 1
+                    else:
+                        raise ValueError("unsupported graph replay target classification")
+        return {"enqueued_count": enqueued, "requeued_count": requeued}
 
     def claim_graph_projection_leases(
         self,
@@ -5895,6 +6060,33 @@ def _card_payload_text(card: MemoryCard) -> str:
         sort_keys=True,
         separators=(",", ":"),
     )
+
+
+def _graph_episode_payload_from_memory_card(
+    card: MemoryCard,
+    *,
+    source_revision: str | None = None,
+) -> dict[str, Any]:
+    revision = str(source_revision or card.content_hash)
+    return {
+        "source_type": "memory_card",
+        "source_id": card.memory_id,
+        "source_revision": revision,
+        "content_hash": card.content_hash,
+        "authority_memory_id": card.memory_id,
+        "memory_id": card.memory_id,
+        "project": card.project,
+        "card_type": card.card_type,
+        "title": card.title,
+        "summary": card.summary,
+        "typed_payload": card.typed_payload,
+        "lifecycle_state": card.lifecycle_state,
+        "currentness": card.currentness,
+        "valid_from": card.valid_from.isoformat() if getattr(card, "valid_from", None) else "",
+        "valid_to": card.valid_to.isoformat() if getattr(card, "valid_to", None) else "",
+        "observed_at": str((card.typed_payload or {}).get("observed_at") or card.created_at.isoformat()),
+        "created_at": card.created_at.isoformat() if getattr(card, "created_at", None) else "",
+    }
 
 
 def _vector_literal(vector: list[float] | tuple[float, ...] | None) -> str | None:

@@ -185,6 +185,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "couchdb-temporal-evidence-inventory": temporal_evidence_inventory.main,
     "transcript-migration": migration_cli.main,
     "pg-graph-project": _lazy_handler(".postgres_store.graph_projection_cli"),
+    "pg-graph-replay-missing": _lazy_handler(".postgres_store.graph_replay_cli"),
     "pg-embedding-outbox": _lazy_handler(".postgres_store.embedding_outbox_cli"),
     "provider-pipeline-health": _lazy_handler(".provider_pipeline_health"),
     "pg-local-embedding-requeue": _lazy_handler(".postgres_store.local_embedding_requeue_cli"),
@@ -243,6 +244,11 @@ COMMAND_METADATA: dict[str, dict[str, object]] = {
     },
     "pg-freshness-revalidate": {
         "runtime_category": "human_gated_metadata_repair",
+        "deletion_candidate": False,
+        "live_mutation_requires_approval": True,
+    },
+    "pg-graph-replay-missing": {
+        "runtime_category": "human_gated_additive_repair",
         "deletion_candidate": False,
         "live_mutation_requires_approval": True,
     },
