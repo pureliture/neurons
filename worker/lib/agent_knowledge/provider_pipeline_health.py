@@ -149,7 +149,7 @@ def _load_couch_sessions(store: Any, *, now: datetime) -> list[dict]:
     return list(store.find_by_type(
         "transcript_session",
         fields=PROVIDER_FIELDS,
-        selector={"doc_type": "transcript_session", "observed_at_end": {"$gte": since}},
+        selector={"doc_type": "transcript_session", "$or": [{"observed_at_end": {"$gte": since}}, {"ended_at": {"$gte": since}}, {"observed_at_start": {"$gte": since}}, {"started_at": {"$gte": since}}]},
         page_size=1000,
     ))
 
@@ -192,7 +192,7 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
         from .couchdb_source.couchdb_http_store import CouchDBHttpSourceStore, basic_auth_header
 
         couch_url = str(env.get("COUCHDB_URL") or "").strip().rstrip("/")
-        pg_dsn = str(env.get("NEURON_LBRAIN_PGVECTOR_DSN") or "").strip()
+        pg_dsn = str(env.get("NEURON_LBRAIN_PGVECTOR_DSN") or env.get("NEURON_LEDGER_PG_DSN") or "").strip()
         if not couch_url or not pg_dsn:
             raise ValueError("configuration_required")
         user = str(env.get("COUCHDB_USER") or "")

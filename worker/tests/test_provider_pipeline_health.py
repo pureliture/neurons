@@ -118,3 +118,38 @@ def test_cli_strict_nonzero_on_degraded(monkeypatch, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "unhealthy"
     assert any(f["reason_code"] == "provider_silence" for f in payload["findings"])
+
+
+
+def test_pg_dsn_env_fallback(monkeypatch, capsys):
+    from agent_knowledge import provider_pipeline_health as health
+
+    seen = {}
+    monkeypatch.setattr(health, "_load_couch_sessions", lambda store, *, now: [doc("devin")])
+    def fake_embedding(dsn, *, now):
+        seen["dsn"] = dsn
+        return base_embedding()
+
+    monkeypatch.setattr(health, "_load_embedding_outbox", fake_embedding)
+    code = health.main(["--expected-active", "devin"], environ={
+        "COUCHDB_URL": "http://couch.invalid",
+        "NEURON_LEDGER_PG_DSN": "postgresql://ledger-fallback",
+    })
+    assert code == 0
+    capsys.readouterr()
+    assert seen["dsn"] == "postgresql://ledger-fallback"
+
+
+def test_couch_selector_covers_all_session_time_fields():
+    from agent_knowledge import provider_pipeline_health as health
+
+    class Store:
+        def find_by_type(self, doc_type, *, fields, selector, page_size):
+            self.selector = selector
+            return []
+
+    store = Store()
+    assert health._load_couch_sessions(store, now=NOW) == []
+    branches = store.selector["$or"]
+    keys = {next(iter(branch)) for branch in branches}
+    assert keys == {"observed_at_end", "ended_at", "observed_at_start", "started_at"}
