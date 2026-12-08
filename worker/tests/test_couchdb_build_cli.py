@@ -2172,3 +2172,40 @@ class TestExplicitSessionSelection:
             "source_ready": True,
         }
         assert not (tmp_path / "approval.json").exists()
+
+
+def test_embedding_chunks_pending_records_pending_projection_state(tmp_path) -> None:
+    from agent_knowledge.rag_ingress.pg_embedding_chunks import EmbeddingChunksPending
+
+    store = InMemoryCouchDBSourceStore()
+    sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="deferred-pending")
+    approval_path = tmp_path / "approval.json"
+    argv = ["--approval", str(approval_path)]
+    approval_path.write_text(json.dumps({
+        "schema_version": "agent_knowledge_live_approval.v1",
+        "operation": "couchdb_session_memory_build",
+        "operator_approval": {"approved": True},
+        "redaction_required": True,
+        "rollback_or_abort_criteria": ["abort on error"],
+        "timeout_seconds": 60,
+        "command": {"argv": argv},
+    }), encoding="utf-8")
+
+    class PendingProjector:
+        def project(self, **_kwargs):
+            raise EmbeddingChunksPending()
+
+    rc, report = _run(argv, store, projector=PendingProjector())
+
+    assert rc == 0
+    assert report["selected"] == 1
+    assert report["projected"] == 0
+    assert report["failed"] == 0
+    assert report["sessions"][0]["status"] == "pending"
+    state = store.get(dm.projection_state_doc_id(sid))
+    assert state is not None
+    receipt = state["backend_receipts"]["postgres_pgvector"]
+    assert receipt["projection_status"] == dm.ProjectionStatus.PENDING
+    assert receipt["failure_reason"] == "embedding_chunks_pending"
+    assert receipt.get("projected_source_hash") in ("", None)
+    assert receipt.get("session_memory_knowledge_id") in ("", None)

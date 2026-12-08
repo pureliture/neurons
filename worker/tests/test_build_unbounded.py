@@ -66,7 +66,7 @@ if [ "${1:-}" = "-m" ] && [ "${2:-}" = "agent_knowledge.cli" ]; then
       printf '{"selected":%s,"projected":%s,"failed":%s}\n' "${FAKE_SELECTED:-0}" "${FAKE_PROJECTED:-0}" "${FAKE_FAILED:-0}"
       exit "${FAKE_RC:-0}" ;;
     outcomes)
-      echo '{"selected":3,"projected":1,"failed":1,"sessions":[{"session_id_hash":"sha256:1111111111111111111111111111111111111111111111111111111111111111","status":"projected","error_class":""},{"session_id_hash":"sha256:2222222222222222222222222222222222222222222222222222222222222222","status":"failed","error_class":"SyntheticError","secret":"NOPE"},{"session_id_hash":"sha256:3333333333333333333333333333333333333333333333333333333333333333","status":"pending","error_class":""},{"session_id_hash":"sha256:4444444444444444444444444444444444444444444444444444444444444444","status":"skipped","error_class":""}]}'
+      echo '{"selected":3,"projected":1,"failed":1,"sessions":[{"session_id_hash":"sha256:1111111111111111111111111111111111111111111111111111111111111111","status":"projected","error_class":""},{"session_id_hash":"sha256:2222222222222222222222222222222222222222222222222222222222222222","status":"failed","error_class":"SyntheticError","secret":"NOPE"},{"session_id_hash":"sha256:3333333333333333333333333333333333333333333333333333333333333333","status":"pending","error_class":""},{"session_id_hash":"sha256:4444444444444444444444444444444444444444444444444444444444444444","status":"skipped","error_class":""},{"session_id_hash":"sha256:5555555555555555555555555555555555555555555555555555555555555555","status":"terminal_skipped","error_class":"terminal_input_reason"}]}'
       exit "${FAKE_RC:-0}" ;;
     *) echo "second-line"
        printf '{"selected":%s,"projected":%s,"failed":%s}\n' "${FAKE_SELECTED:-0}" "${FAKE_PROJECTED:-0}" "${FAKE_FAILED:-0}"
@@ -342,6 +342,11 @@ def test_internal_outcomes_file_is_allowlisted_and_private(tmp_path):
             "status": "skipped",
             "error_class": "",
         },
+        {
+            "session_id_hash": "sha256:" + "5" * 64,
+            "status": "terminal_skipped",
+            "error_class": "terminal_input_reason",
+        },
     ]
     assert "NOPE" not in path.read_text()
     assert "sha256:" not in result.stdout
@@ -379,6 +384,31 @@ exit 0
     assert decision("sha256:" + "1" * 64) == "ack"   # projected
     assert decision("sha256:" + "2" * 64) == "nak"   # failed
     assert decision("sha256:" + "5" * 64) == "nak"   # missing report row
+
+
+def test_terminal_skipped_outcome_is_preserved_and_watch_acks(tmp_path):
+    module = _load_stream_report()
+    sid = "sha256:" + "5" * 64
+    report = json.dumps({
+        "selected": 1,
+        "projected": 0,
+        "failed": 0,
+        "skipped": 0,
+        "terminal_skipped": 1,
+        "sessions": [{"session_id_hash": sid, "status": "terminal_skipped", "error_class": "terminal_input_reason"}],
+    }).encode()
+
+    outcomes = module.extract_outcomes(report)
+    assert outcomes == [{"session_id_hash": sid, "status": "terminal_skipped", "error_class": "terminal_input_reason"}]
+
+    from agent_knowledge.couchdb_source import watch_cli
+    from agent_knowledge.session_memory import change_events as ce
+
+    outcome_map = watch_cli.session_outcomes({"sessions": outcomes})
+    decision, error_class = watch_cli.classify_message(
+        ce.SessionChangedEvent(session_id_hash=sid), rc=0, outcomes=outcome_map
+    )
+    assert (decision, error_class) == ("ack", "")
 
 
 def test_pipeline_progress_v1_is_forwarded():
