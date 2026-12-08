@@ -175,6 +175,7 @@ def revalidate(
     batch_size: int = _DEFAULT_BATCH_SIZE,
     execute: bool = False,
     progress: dict[str, Any] | None = None,
+    collect_entries: bool = True,
 ) -> dict[str, Any]:
     if batch_size < 1 or batch_size > _MAX_BATCH_SIZE:
         raise ValueError(f"batch_size must be between 1 and {_MAX_BATCH_SIZE}")
@@ -186,6 +187,7 @@ def revalidate(
     counts: dict[str, int] = {}
     changes: list[dict[str, str]] = []
     entries: list[tuple[str, str, str, str, str]] = []
+    entries_count = 0
     scanned = 0
     written = 0
     batches = 0
@@ -235,7 +237,9 @@ def revalidate(
         batches += 1
         if rows:
             scanned += len(rows)
-            entries.extend(batch_entries)
+            entries_count += len(batch_entries)
+            if collect_entries:
+                entries.extend(batch_entries)
             written += batch_written
             for state, count in batch_counts.items():
                 counts[state] = counts.get(state, 0) + count
@@ -265,6 +269,7 @@ def revalidate(
         "invalid_source_hash": counts.get("invalid_source_hash", 0),
         "verified_changed_sample": changes,
         "entries": entries,
+        "entries_count": entries_count,
         "written": written,
         "batch_size": batch_size,
         "batches": batches,
@@ -349,9 +354,10 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
             batch_size=args.batch_size,
             execute=args.execute,
             progress=progress,
+            collect_entries=False,
         )
-        report.update({k: v for k, v in result.items() if k not in {"entries", "written"}})
-        report["entries"] = len(result["entries"])
+        report.update({k: v for k, v in result.items() if k not in {"entries", "entries_count", "written"}})
+        report["entries"] = int(result["entries_count"])
         if args.execute:
             report.update(status="applied", mutation_performed=True, written=result["written"])
         else:
