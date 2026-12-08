@@ -213,7 +213,8 @@ def _decode_token(value: str) -> dict:
 
 
 def commit_bundle(service, *, project, brain_id, scope, member_ids, snapshot_token,
-                  action, actor, decision_id, reason="") -> dict:
+                  action, actor, decision_id, reason="", reviewer="", decision_rationale="",
+                  gate_results=None) -> dict:
     from .brain_steward import assert_public_safe
     from .memory_card import _ensure_no_forbidden_content, validate_memory_card_envelope
     from .memory_evaluation import classify_candidate_block_reason
@@ -233,9 +234,27 @@ def commit_bundle(service, *, project, brain_id, scope, member_ids, snapshot_tok
         _ensure_no_forbidden_content([actor, decision_id, reason], "bundle_decision")
     except ValueError:
         raise ValueError("review bundle decision contains forbidden data") from None
+    auto_review = None
+    if reviewer or decision_rationale or gate_results is not None:
+        if (not isinstance(reviewer, str) or not reviewer.strip() or len(reviewer) > 128
+                or not isinstance(decision_rationale, str) or not decision_rationale.strip()
+                or len(decision_rationale) > 2000 or not isinstance(gate_results, dict)):
+            raise ValueError("auto review decision metadata invalid")
+        auto_review = {
+            "reviewer": reviewer,
+            "decision_rationale": decision_rationale,
+            "gate_results": gate_results,
+        }
+        try:
+            if len(_json(auto_review).encode()) > 8192:
+                raise ValueError("auto review decision metadata too large")
+            _ensure_no_forbidden_content(auto_review, "auto_review_decision")
+        except ValueError:
+            raise ValueError("auto review decision metadata invalid") from None
     request_fingerprint = _digest({"version": _VERSION, "project": project, "brain_id": brain_id,
                                    "scope": scope, "member_ids": ids, "snapshot_token": snapshot_token,
-                                   "action": action, "actor": actor, "reason": reason})
+                                   "action": action, "actor": actor, "reason": reason,
+                                   "auto_review": auto_review})
 
     def decide(store):
         # Audit retry is handled by the owner before invoking this callback:
@@ -299,6 +318,8 @@ def commit_bundle(service, *, project, brain_id, scope, member_ids, snapshot_tok
                   "brain_id": brain_id, "scope": scope, "decision_id": decision_id, "action": action,
                   "actor": actor, "reason": reason, "member_ids": ids, "count": len(ids), "items": items,
                   "canonical_write_performed": True, "authoritative_memory_changed": action == "approve"}
+        if auto_review is not None:
+            result.update(auto_review)
         return assert_public_safe(result, "review_bundle_decision")
 
     return service._pg().steward_bundle_decision(decision_id=decision_id, request_fingerprint=request_fingerprint,

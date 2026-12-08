@@ -1381,6 +1381,44 @@ class PgVectorStore(PiCheckpointStore):
             raise ValueError("PG ready chunk identity is not unique")
         return _chunk_from_row(rows[0])
 
+    def session_chunk_revision_state(
+        self,
+        *,
+        chunk_id: str,
+        project: str,
+        provider: str,
+        content_hash: str,
+        conn: Any | None = None,
+    ) -> str:
+        """Return ``match``/``mismatch``/``missing`` for source metadata only.
+
+        This deliberately does not read ``content_markdown``: reviewers need the
+        authoritative revision comparison, not the source body.
+        """
+
+        if not str(chunk_id or "").strip() or not str(content_hash or "").strip():
+            raise ValueError("chunk identity and content hash are required")
+        with self._scope(conn=conn) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT project, provider, content_hash
+                      FROM session_memory_chunks
+                     WHERE chunk_id = %s
+                    """,
+                    (str(chunk_id),),
+                )
+                row = cur.fetchone()
+        if row is None:
+            return "missing"
+        if (
+            str(_row_value(row, "project", 0) or "") != str(project or "")
+            or str(_row_value(row, "provider", 1) or "") != str(provider or "")
+            or str(_row_value(row, "content_hash", 2) or "") != str(content_hash or "")
+        ):
+            return "mismatch"
+        return "match"
+
     def search_session_chunks(
         self,
         query_vector: list[float],

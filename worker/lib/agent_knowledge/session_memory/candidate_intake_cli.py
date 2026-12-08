@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 import tempfile
@@ -39,13 +40,137 @@ DEFAULT_MAX_CANDIDATES_PER_CHUNK = 5
 DEFAULT_MAX_CHUNKS_PER_RUN = 100
 DEFAULT_REVISION_LIMIT = 64
 DEFAULT_CHECKPOINT_VERSION = 1
+MAX_REPORT_PROJECT_DIGESTS = 32
 _PROPOSAL_ONLY_NOTE = (
     "candidate intake writes review-queue proposals only; accepted authority is unchanged"
 )
+_AUTO_EXCLUDED_PROJECT_PREFIXES = ("unknown-", "unresolved-", "rh-")
+_AUTO_EXCLUDED_PROJECT_PARTS = ("probe", "worktree")
+_GENERIC_PROJECT_NAMES = {
+    "default",
+    "tmp",
+    "config",
+    "workspace",
+    "projects",
+    "new project",
+    "cli project",
+    "[redacted_path]",
+}
 
 
 class CandidateIntakeConfigError(ValueError):
     """Raised when the intake is asked to run without the required inputs."""
+
+
+def project_exclusion_reason(project: str) -> str:
+    """Return the public-safe auto-exclusion class for a discovered project label."""
+
+    value = str(project or "")
+    normalized = value.strip().lower()
+    if not normalized:
+        return "empty"
+    if normalized.startswith(_AUTO_EXCLUDED_PROJECT_PREFIXES):
+        return "unknown_or_unresolved"
+    if any(part in normalized for part in _AUTO_EXCLUDED_PROJECT_PARTS):
+        return "probe_or_worktree"
+    if value.startswith(("-", ".")) or "/" in value or "\\" in value:
+        return "path_like"
+    if normalized in _GENERIC_PROJECT_NAMES:
+        return "generic"
+    return ""
+
+
+def _project_digest(project: str) -> str:
+    return "sha256:" + hashlib.sha256(str(project).encode("utf-8")).hexdigest()
+
+
+def normalize_project_allowlist(values: Iterable[str] | None) -> tuple[str, ...]:
+    """Normalize repeated CLI/env allowlist values without exposing raw labels."""
+
+    normalized: list[str] = []
+    for value in values or ():
+        for item in str(value or "").split(","):
+            project = item.strip()
+            if project and project not in normalized:
+                normalized.append(project)
+    return tuple(normalized)
+
+
+def load_project_allowlist_file(path: str) -> tuple[str, ...]:
+    """Load an explicit JSON project allowlist used with dynamic discovery."""
+
+    if not path:
+        return ()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise CandidateIntakeConfigError("project policy file is missing or invalid") from exc
+    if not isinstance(payload, Mapping) or not isinstance(payload.get("allowlist_projects"), list):
+        raise CandidateIntakeConfigError("project policy requires allowlist_projects")
+    if any(not isinstance(item, str) or not item.strip() for item in payload["allowlist_projects"]):
+        raise CandidateIntakeConfigError("project policy allowlist entries must be nonempty strings")
+    return normalize_project_allowlist(payload["allowlist_projects"])
+
+
+def resolve_project_allowlist(
+    cli_values: Iterable[str] | None,
+    *,
+    env_value: str = "",
+    policy_file: str = "",
+) -> tuple[str, ...]:
+    """Combine CLI, environment, and policy-file allowlists in deterministic order."""
+
+    return normalize_project_allowlist(
+        [
+            *(cli_values or ()),
+            env_value,
+            *load_project_allowlist_file(policy_file),
+        ]
+    )
+
+
+def select_discovery_projects(
+    projects: Sequence[str],
+    *,
+    allowlist: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Select writable dynamic-discovery projects and return a public-safe report.
+
+    Automatic hygiene exclusions always apply. When an allowlist is present the
+    writable set is the intersection of active discovered projects and that
+    allowlist; this prevents unreviewed active labels from becoming write scope.
+    """
+
+    allowset = set(allowlist or ())
+    selected: list[str] = []
+    excluded_reason_counts: dict[str, int] = {}
+    excluded_digests: set[str] = set()
+    for raw in projects:
+        project = str(raw or "").strip()
+        reason = project_exclusion_reason(project)
+        if reason:
+            excluded_reason_counts[reason] = excluded_reason_counts.get(reason, 0) + 1
+            excluded_digests.add(_project_digest(project))
+            continue
+        if allowset and project not in allowset:
+            excluded_reason_counts["not_allowlisted"] = excluded_reason_counts.get("not_allowlisted", 0) + 1
+            excluded_digests.add(_project_digest(project))
+            continue
+        if project not in selected:
+            selected.append(project)
+    digests = sorted(excluded_digests)
+    return {
+        "mode": "allowlist_with_discovery" if allowset else "discovery_auto_exclude",
+        "discovered_count": len(projects),
+        "selected_count": len(selected),
+        "excluded_count": len(projects) - len(selected),
+        "excluded_reason_counts": dict(sorted(excluded_reason_counts.items())),
+        "excluded_project_digests": digests[:MAX_REPORT_PROJECT_DIGESTS],
+        "excluded_project_digest_truncated_count": max(0, len(digests) - MAX_REPORT_PROJECT_DIGESTS),
+        "allowlisted_missing_count": len(allowset - set(selected)) if allowset else 0,
+        "projects": selected,
+    }
 
 
 @dataclass(frozen=True)
@@ -90,6 +215,8 @@ class CandidateIntakeReport:
     error_code: str = ""
     remaining_chunks: int = 0
     auto_accepted_count: int = 0
+    auto_accept_failed_count: int = 0
+    auto_accept_error_classes: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -106,10 +233,13 @@ class CandidateIntakeReport:
             "remaining_chunks": self.remaining_chunks,
             "proposal_only": self.auto_accepted_count == 0,
             "authoritative_memory_changed": self.auto_accepted_count > 0,
+            "auto_accept_failed_count": self.auto_accept_failed_count,
             "note": _PROPOSAL_ONLY_NOTE,
         }
         if self.auto_accepted_count > 0:
             payload["auto_accepted_count"] = self.auto_accepted_count
+        if self.auto_accept_error_classes:
+            payload["auto_accept_error_classes"] = list(self.auto_accept_error_classes)
         return payload
 
 
@@ -412,6 +542,8 @@ def _run_candidate_intake(
     proposed = 0
     duplicates = 0
     auto_accepted = 0
+    auto_accept_failed = 0
+    auto_accept_error_classes: list[str] = []
     seen_ids: set[str] = set()
     processed_sources: set[str] = set()
 
@@ -436,6 +568,8 @@ def _run_candidate_intake(
                 enabled=True, examined_chunks=len(bounded), proposed_count=proposed,
                 error_code="proposal_write_failed",
                 auto_accepted_count=auto_accepted,
+                auto_accept_failed_count=auto_accept_failed,
+                auto_accept_error_classes=tuple(auto_accept_error_classes),
             ), state
         if isinstance(outcome, Mapping) and outcome.get("proposal_write_performed") is False:
             duplicates += 1
@@ -462,8 +596,11 @@ def _run_candidate_intake(
                         or accept_outcome.get("committed") is True
                     ):
                         auto_accepted += 1
-                except Exception:
-                    pass
+                except Exception as exc:
+                    auto_accept_failed += 1
+                    error_class = type(exc).__name__ or "Exception"
+                    if error_class not in auto_accept_error_classes:
+                        auto_accept_error_classes.append(error_class)
 
     # Repeat state is keyed on the chunk's own content hash, so one project has
     # many revisions and no chunk is ever skipped by a project-level key.
@@ -491,6 +628,8 @@ def _run_candidate_intake(
         skipped_count=skipped,
         remaining_chunks=len(fresh_all) - len(fresh),
         auto_accepted_count=auto_accepted,
+        auto_accept_failed_count=auto_accept_failed,
+        auto_accept_error_classes=tuple(auto_accept_error_classes),
     )
     return report, state
 
@@ -501,6 +640,17 @@ def build_parser() -> argparse.ArgumentParser:
         description="Proposal-only session-memory candidate intake for LBrain.",
     )
     parser.add_argument("--project", required=True, help="single project scope or 'all' for PG active projects")
+    parser.add_argument(
+        "--allowlist-project",
+        action="append",
+        default=[],
+        help="project allowed for dynamic discovery writes; repeatable or comma-separated",
+    )
+    parser.add_argument(
+        "--project-policy-file",
+        default="",
+        help="JSON policy file with allowlist_projects for dynamic discovery writes",
+    )
     parser.add_argument(
         "--mode",
         choices=("dry-run", "once", "continuous"),
@@ -636,6 +786,15 @@ def load_chunks_from_pg(dsn: str, *, project: str, limit: int) -> list[Mapping[s
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        allowlist_projects = resolve_project_allowlist(
+            args.allowlist_project,
+            env_value=os.environ.get("NEURON_MEMORY_INTAKE_PROJECT_ALLOWLIST", ""),
+            policy_file=args.project_policy_file,
+        )
+    except CandidateIntakeConfigError as exc:
+        print(json.dumps({"error_code": "invalid_project_policy", "message": str(exc)}, sort_keys=True))
+        return 2
     auto_accept_work_items = (
         bool(args.auto_accept_work_items)
         if args.auto_accept_work_items is not None
@@ -673,6 +832,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     dsn = ""
     project_chunks: list[tuple[str, list[Mapping[str, Any]]]] = []
+    discovery_report: dict[str, Any] | None = None
     try:
         if dry_run:
             chunks = []
@@ -687,7 +847,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "NEURON_LBRAIN_PGVECTOR_DSN is required for --source-mode pg"
                 )
             if settings.project in ("all", "*"):
-                target_projects = list_active_projects_from_pg(dsn)
+                discovered_projects = list_active_projects_from_pg(dsn)
+                selection = select_discovery_projects(discovered_projects, allowlist=allowlist_projects)
+                target_projects = list(selection["projects"])
+                discovery_report = {key: value for key, value in selection.items() if key != "projects"}
             elif "," in settings.project:
                 target_projects = [p.strip() for p in settings.project.split(",") if p.strip()]
             else:
@@ -795,17 +958,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     overall_ok = False
             except (CandidateIntakeConfigError, OSError):
                 overall_ok = False
-        print(
-            json.dumps(
-                {
-                    "schema_version": "llm_brain_candidate_intake_multi.v1",
-                    "project": settings.project,
-                    "status": "completed" if overall_ok else "partial_failure",
-                    "reports": reports,
-                },
-                sort_keys=True,
-            )
-        )
+        result = {
+            "schema_version": "llm_brain_candidate_intake_multi.v1",
+            "project": settings.project,
+            "status": "completed" if overall_ok else "partial_failure",
+            "reports": reports,
+        }
+        if discovery_report is not None:
+            result["project_discovery"] = discovery_report
+        print(json.dumps(result, sort_keys=True))
         return 0 if overall_ok else 1
 
     try:

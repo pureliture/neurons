@@ -16,9 +16,12 @@ from agent_knowledge.session_memory.candidate_intake_cli import (
     checkpoint_source_hash,
     load_checkpoint,
     main,
+    project_exclusion_reason,
     record_processed,
+    resolve_project_allowlist,
     run_candidate_intake,
     save_checkpoint,
+    select_discovery_projects,
 )
 
 
@@ -541,3 +544,106 @@ def test_auto_accept_work_items_promotes_valid_candidates_and_redacts_paths():
     assert "/Users/alice" not in steward.calls[0]["source_span"]["title"]
     assert len(steward.auto_accepts) == 1
     assert steward.auto_accepts[0]["candidate_memory_id"] == "mem_steward_test"
+
+
+# ------------------------------------------------------ dynamic project hygiene
+
+
+@pytest.mark.parametrize(
+    ("project", "reason"),
+    [
+        ("unknown-session", "unknown_or_unresolved"),
+        ("unresolved-atlas", "unknown_or_unresolved"),
+        ("rh-20261208", "unknown_or_unresolved"),
+        ("canary-probe", "probe_or_worktree"),
+        ("feature-worktree", "probe_or_worktree"),
+        ("-path-like", "path_like"),
+        ("repo/project", "path_like"),
+        ("workspace", "generic"),
+        ("Projects", "generic"),
+        ("neurons", ""),
+        (".openclaw", "path_like"),
+    ],
+)
+def test_dynamic_project_exclusion_reason_is_deterministic(project, reason):
+    assert project_exclusion_reason(project) == reason
+
+
+def test_discovery_selection_reports_only_counts_and_digests():
+    projects = ["neurons", "atlas", "unknown-session", "repo/project", "workspace", "probe-canary"]
+
+    selection = select_discovery_projects(projects)
+
+    assert selection["mode"] == "discovery_auto_exclude"
+    assert selection["projects"] == ["neurons", "atlas"]
+    assert selection["selected_count"] == 2
+    assert selection["excluded_count"] == 4
+    assert selection["excluded_reason_counts"] == {
+        "generic": 1,
+        "path_like": 1,
+        "probe_or_worktree": 1,
+        "unknown_or_unresolved": 1,
+    }
+    assert len(selection["excluded_project_digests"]) == 4
+    serialized = json.dumps(selection)
+    assert "unknown-session" not in serialized
+    assert "repo/project" not in serialized
+    assert "workspace" not in serialized
+    assert "probe-canary" not in serialized
+
+
+def test_allowlist_with_discovery_intersects_active_projects_and_hides_excluded_names():
+    selection = select_discovery_projects(
+        ["neurons", "atlas", "unknown-session", "repo/project"],
+        allowlist=["neurons", "missing-project", "unknown-session"],
+    )
+
+    assert selection["mode"] == "allowlist_with_discovery"
+    assert selection["projects"] == ["neurons"]
+    assert selection["excluded_reason_counts"] == {
+        "not_allowlisted": 1,
+        "path_like": 1,
+        "unknown_or_unresolved": 1,
+    }
+    # The explicit but inactive allowlist entry is counted, not named.
+    assert selection["allowlisted_missing_count"] == 2
+    assert "missing-project" not in json.dumps(selection)
+    assert "unknown-session" not in json.dumps(selection)
+
+
+def test_project_allowlist_resolution_combines_cli_env_and_policy_file(tmp_path, monkeypatch):
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps({"allowlist_projects": ["neurons", "atlas"]}), encoding="utf-8")
+
+    resolved = resolve_project_allowlist(
+        ["neurons,hermes", "neurons"],
+        env_value="atlas,neurons",
+        policy_file=str(policy),
+    )
+
+    assert resolved == ("neurons", "hermes", "atlas")
+
+
+def test_auto_accept_failure_is_counted_with_public_error_class_only():
+    class FailingAutoAcceptSteward(RecordingSteward):
+        allow_auto_accept = True
+
+        def candidate_autopilot_accept(self, **kwargs):
+            raise RuntimeError("sensitive implementation detail")
+
+    steward = FailingAutoAcceptSteward()
+    report, _state = run_candidate_intake(
+        settings=_settings(enable_proposals=True, auto_accept_work_items=True),
+        chunks=[_chunk()],
+        completion_fn=_completion,
+        steward=steward,
+    )
+
+    assert report.status == "completed"
+    assert report.auto_accepted_count == 0
+    assert report.auto_accept_failed_count == 1
+    assert report.auto_accept_error_classes == ("RuntimeError",)
+    payload = report.to_dict()
+    assert payload["auto_accept_failed_count"] == 1
+    assert payload["auto_accept_error_classes"] == ["RuntimeError"]
+    assert "sensitive implementation detail" not in json.dumps(payload)
