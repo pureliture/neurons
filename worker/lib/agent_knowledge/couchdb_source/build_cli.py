@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from ..ledger import Ledger
 from ..session_memory.terminal_skipped_quarantine import record_terminal_skipped_audit
 from agent_knowledge.pipeline_progress import emit_progress
+from agent_knowledge.session_chunk_storage import derived_chunk_id
 from agent_knowledge.rag_ingress.pg_embedding_chunks import (
     INCONSISTENT_HERMES_PROJECT_SCOPE,
     LOCAL_EMBEDDING_DEAD_LETTER,
@@ -702,6 +703,51 @@ def _legacy_ready_projection_sessions(store, states: list[dict]) -> set[tuple[st
             result.add((session_id_hash, source_hash))
     return result
 
+
+
+def _ready_chunk_or_split_family_matches(
+    store,
+    *,
+    chunk_id: str,
+    content_hash: str,
+    session_id_hash: str,
+    project: str,
+    provider: str,
+) -> bool:
+    if not chunk_id or not content_hash:
+        return False
+    root = store.get_chunk(chunk_id)
+    if (
+        root is not None
+        and str(getattr(root, "content_hash", "") or "") == content_hash
+        and str(getattr(root, "embedding_state", "") or "") == "ready"
+    ):
+        return True
+
+    parts = []
+    for part_index in range(10_000):
+        row = store.get_chunk(derived_chunk_id(chunk_id, part_index))
+        if row is None:
+            break
+        parts.append(row)
+    if not parts:
+        return False
+    digest = hashlib.sha256()
+    for row in parts:
+        if (
+            str(getattr(row, "session_id_hash", "") or "") != session_id_hash
+            or str(getattr(row, "project", "") or "") != project
+            or str(getattr(row, "provider", "") or "") != provider
+            or str(getattr(row, "embedding_state", "") or "") != "ready"
+        ):
+            return False
+        body = str(getattr(row, "content_markdown", "") or "")
+        if "sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest() != str(
+            getattr(row, "content_hash", "") or ""
+        ):
+            return False
+        digest.update(body.encode("utf-8"))
+    return "sha256:" + digest.hexdigest() == content_hash
 
 
 def _ready_content_matches(
@@ -1691,11 +1737,13 @@ def main(argv: list[str] | None = None) -> int:
                 return False
             try:
                 if chunk_id:
-                    row = lookup_store.get_chunk(chunk_id)
-                    return bool(
-                        row is not None
-                        and str(getattr(row, "content_hash", "") or "") == content_hash
-                        and str(getattr(row, "embedding_state", "") or "") == "ready"
+                    return _ready_chunk_or_split_family_matches(
+                        lookup_store,
+                        chunk_id=chunk_id,
+                        content_hash=content_hash,
+                        session_id_hash=session_id_hash,
+                        project=project,
+                        provider=provider,
                     )
                 return (
                     lookup_store.find_ready_chunk_by_identity(
