@@ -312,6 +312,14 @@ Latest current-session configured MCP read-path recheck was repeated after PR #1
   - `brain_approval_board_decide` with `target=production` returned denied/no-mutation.
   - `brain_source_to_candidate_runtime_readiness` without live evidence returned `PASS_WITH_GAPS`, `production_ready=false`, and `production_mutation_performed=false`.
 
+### live.production.source-to-candidate-review-tools
+
+- status: `validated`
+- reason: `deployed_http_mcp_smoke_validated`
+- evidence:
+  - deployed HTTP MCP `tools/list` exposed `brain_objects_query`, `brain_source_to_candidate_graph`, `brain_candidate_review_edit`, `brain_approval_board_decide`, and `brain_source_to_candidate_runtime_readiness` after PR #115 rollout.
+  - deployed read-only/no-mutation smoke results are recorded in `live.production.source-review-readiness-tools` and `live.production.source-to-candidate-denial-smokes`.
+
 ## Denied As Expected
 
 ### production.corpus-ingest
@@ -367,14 +375,6 @@ Latest current-session configured MCP read-path recheck was repeated after PR #1
   - Review-follow-up commit `0c70111` is included and addressed the production gate/type and corpus approval-hash review findings before merge.
   - GitHub checks passed and unresolved review thread count was `0` before merge.
   - No image rebuild, GitOps manifest update, Argo sync, or live rollout evidence for PR #95 was performed in this validation slice.
-
-### live.production.source-to-candidate-review-tools
-
-- status: `validated`
-- reason: `deployed_http_mcp_smoke_validated`
-- evidence:
-  - deployed HTTP MCP `tools/list` exposed `brain_objects_query`, `brain_source_to_candidate_graph`, `brain_candidate_review_edit`, `brain_approval_board_decide`, and `brain_source_to_candidate_runtime_readiness` after PR #115 rollout.
-  - deployed read-only/no-mutation smoke results are recorded in `live.production.source-review-readiness-tools` and `live.production.source-to-candidate-denial-smokes`.
 
 ### live.production.agent-context-tool-hints
 

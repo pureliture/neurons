@@ -147,7 +147,7 @@ def test_agent_context_object_packs_preserves_preference_evidence_refs():
             {
                 "rule": "Use concise Korean status updates.",
                 "currentness": "current",
-                "evidence_refs": ["mem_pref"],
+                "evidence_refs": ["mem  pref"],
             }
         ],
         style_profile={"claims": []},
@@ -158,8 +158,8 @@ def test_agent_context_object_packs_preserves_preference_evidence_refs():
 
     preference_pack = packs["preferences"]
     preference_obj = preference_pack["lanes"]["accepted_current"][0]
-    assert preference_obj["evidence_refs"] == ["mem_pref"]
-    assert [evidence["evidence_id"] for evidence in preference_pack["evidence"]] == ["mem_pref"]
+    assert preference_obj["evidence_refs"] == ["mem pref"]
+    assert [evidence["evidence_id"] for evidence in preference_pack["evidence"]] == ["mem pref"]
 
 
 def test_agent_context_object_packs_treats_missing_preferences_as_empty():

@@ -1680,7 +1680,11 @@ def _preference_pack(preferences: list[Mapping[str, Any]] | None) -> dict[str, A
             str(item.get("authority_decision_id") or ""),
             max_chars=180,
         )
-        evidence_refs = [str(ref) for ref in item.get("evidence_refs") or [] if ref]
+        evidence_refs = [
+            public_safe_text(str(ref), max_chars=180)
+            for ref in item.get("evidence_refs") or []
+            if ref
+        ]
         obj = KnowledgeObjectEnvelope.from_parts(
             object_type="ArtifactPreference" if item.get("artifact_preference") else "PreferenceRule",
             natural_key=title,
