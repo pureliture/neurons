@@ -24,7 +24,10 @@ production activation 증거는 아니다.
 `neuron-knowledge pg-memory-propose --project all ...`의 multi-project 보고서는
 기존 `status: partial_failure`와 `reports[].status/error_code` 계약을 유지하고,
 최상위 `project_count`, `failed_projects`, `failed_project_count`,
-`all_projects_failed`만 추가한다. 개별 프로젝트 실패는 그대로 보고되지만,
+`all_projects_failed`, `project_retries`를 추가하고, 전역 runtime 오류가 있으면
+`global_error_count`도 추가한다. 개별 report에는 재시도가 실제로 발생했을 때
+`project_attempts`, chunk budget 때문에 retry를 생략했을 때
+`retry_budget_exhausted`가 conditional field로 들어간다. 개별 프로젝트 실패는 그대로 보고되지만,
 기본 동작에서는 일부 프로젝트만 실패한 실행을 scheduler 실행 실패로 승격하지
 않는다.
 
