@@ -532,3 +532,24 @@ def test_legacy_bundle_missing_coverage_hash_correctable_only_with_opt_in(tmp_pa
     assert applied["status"] == "applied"
     assert store.get(bundle_id)["project"] == CORRECT
     assert "coverage_hash" not in store.get(bundle_id)
+
+
+def test_legacy_apply_rejects_document_that_has_envelope_even_with_valid_preimage(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "legenv")
+    chunk_ids = _chunk_doc_ids(sid, "legenv")
+    for doc_id in chunk_ids:
+        _strip_to_legacy(store, doc_id)
+    entries = [{"session_id_hash": sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE}]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries, expected_target_count=1, allow_legacy_preimage=True)
+    plan = selected_plan_document(report)
+    # Executor-side defense in depth: if the live document somehow carries an
+    # envelope fingerprint (not legacy-schema), the legacy path must refuse it
+    # independently of what the planner pinned.
+    doc = dict(store._docs[chunk_ids[0]])
+    doc["envelope_fingerprint"] = "sha256:" + "ef" * 32
+    store._docs[chunk_ids[0]] = doc
+    result = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=True)
+    assert result["status"] == "conflict_aborted"
+    assert result["counts"]["written_documents"] == 0
+    assert result["conflict_reason_counts"].get("legacy_preimage_has_envelope", 0) >= 1

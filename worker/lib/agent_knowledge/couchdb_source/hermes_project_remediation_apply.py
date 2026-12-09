@@ -84,6 +84,8 @@ def _preimage_mismatch(current: dict[str, Any], preimage: dict[str, Any]) -> str
     if str(current.get("coverage_hash") or "") != str(preimage.get("expected_coverage_hash") or ""):
         return "coverage_hash_mismatch"
     if preimage.get("legacy_schema"):
+        if str(current.get("envelope_fingerprint") or ""):
+            return "legacy_preimage_has_envelope"
         expected_digest = str(preimage.get("immutable_content_digest") or "")
         if not expected_digest:
             return "legacy_preimage_missing_digest"
