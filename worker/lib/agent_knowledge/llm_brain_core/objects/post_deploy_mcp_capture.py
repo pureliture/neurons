@@ -390,7 +390,7 @@ async def collect_source_to_candidate_post_deploy_mcp_capture(
         "tool_names": tool_names,
         "runtime_readiness_plan": _runtime_readiness_plan_view(plan),
         "runtime_collected_packet": _runtime_collected_packet_summary(attested_runtime_packet),
-        "agent_context_product": _agent_context_product_from_context_pack(context_pack),
+        "agent_context_product": _agent_context_product_from_context_pack(context_pack, consumer=consumer),
         "brain_objects_query_smokes": smokes,
         "expected_commit": public_safe_text(str(expected_commit or ""), max_chars=80),
         "gitops_desired_state": desired_state,
@@ -1792,7 +1792,9 @@ def _mapping_reports_mutation(value: Mapping[str, Any]) -> bool:
     )
 
 
-def _agent_context_product_from_context_pack(context_pack: Mapping[str, Any]) -> dict[str, Any]:
+def _agent_context_product_from_context_pack(
+    context_pack: Mapping[str, Any], *, consumer: str = "codex"
+) -> dict[str, Any]:
     pack = _remote_mapping_or_failure(context_pack)
     authority = pack.get("authority") if isinstance(pack.get("authority"), Mapping) else {}
     product = authority.get("agent_context_product")
@@ -1800,16 +1802,40 @@ def _agent_context_product_from_context_pack(context_pack: Mapping[str, Any]) ->
         product = pack.get("agent_context_product")
     if isinstance(product, Mapping):
         return _agent_context_product_view(product)
+    safe_consumer = consumer if consumer in ALLOWED_AGENT_CONTEXT_CONSUMERS else "codex"
+    error_type = public_safe_text(
+        str(pack.get("collector_error_type") or "missing_agent_context_product"),
+        max_chars=80,
+    )
+    failure_gap = "agent_context_product_capture_failed"
     return {
-        "schema_version": "",
-        "sections": {},
-        "surface_policy": {"mutation_allowed": False},
-        "missing_evidence_before_promotion": ["agent_context_product_capture_failed"],
+        "schema_version": "agent_context_product_pack.v1",
+        "consumer": safe_consumer,
+        "sections": {
+            name: _agent_context_section_view({}) for name in _AGENT_CONTEXT_SECTION_NAMES
+        },
+        "surface_policy": {
+            "consumer": safe_consumer,
+            "read_only": True,
+            "mutation_allowed": False,
+            "allowed_actions": [],
+            "property_omissions": [],
+        },
+        "degraded_mode": {
+            "active": True,
+            "gap_hashes": [hash_payload(failure_gap)],
+            "gaps": [failure_gap],
+        },
+        "freshness": {
+            "stale_evidence_visible": False,
+            "stale_memory_count": 0,
+            "no_recent_source": True,
+        },
+        "missing_evidence_before_promotion": [failure_gap],
+        "action_hints": [],
         "tool_hints": [],
-        "collector_error_type": public_safe_text(
-            str(pack.get("collector_error_type") or "missing_agent_context_product"),
-            max_chars=80,
-        ),
+        "collector_error_type": error_type,
+        "source_payload_hash": hash_payload({"capture_failure": error_type}),
     }
 
 

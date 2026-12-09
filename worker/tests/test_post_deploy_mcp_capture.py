@@ -3413,8 +3413,11 @@ def test_collect_post_deploy_mcp_capture_keeps_missing_agent_context_as_public_s
     )
 
     product = capture["agent_context_product"]
-    assert product["schema_version"] == ""
+    assert product["schema_version"] == "agent_context_product_pack.v1"
+    assert product["consumer"] == "codex"
     assert product["surface_policy"]["mutation_allowed"] is False
+    assert product["degraded_mode"]["active"] is True
+    assert product["degraded_mode"]["gaps"] == ["agent_context_product_capture_failed"]
     assert product["missing_evidence_before_promotion"] == ["agent_context_product_capture_failed"]
     assert product["collector_error_type"] == "McpToolError"
 

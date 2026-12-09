@@ -139,6 +139,43 @@ def test_agent_context_object_packs_marks_current_preferences_as_accepted_curren
     assert style_pack["lanes"]["reference_only"][0]["title"] == "Repository prefers compact summaries."
 
 
+
+def test_agent_context_object_packs_preserves_preference_evidence_refs():
+    packs = build_agent_context_object_packs(
+        documents=[],
+        preferences=[
+            {
+                "rule": "Use concise Korean status updates.",
+                "currentness": "current",
+                "evidence_refs": ["mem  pref"],
+            }
+        ],
+        style_profile={"claims": []},
+        current_work=[],
+        required_verification=[],
+        guardrails=[],
+    )
+
+    preference_pack = packs["preferences"]
+    preference_obj = preference_pack["lanes"]["accepted_current"][0]
+    assert preference_obj["evidence_refs"] == ["mem pref"]
+    assert [evidence["evidence_id"] for evidence in preference_pack["evidence"]] == ["mem pref"]
+
+
+def test_agent_context_object_packs_treats_missing_preferences_as_empty():
+    packs = build_agent_context_object_packs(
+        documents=[],
+        preferences=None,
+        style_profile={"claims": []},
+        current_work=[],
+        required_verification=[],
+        guardrails=[],
+    )
+
+    assert packs["preferences"]["objects"] == []
+    assert packs["preferences"]["confidence"]["score"] == 0.0
+
+
 def test_candidate_graph_review_pack_exposes_editable_review_surface_without_authority_write():
     evidence = EvidenceRef.from_parts(
         evidence_type="source_hash",

@@ -1656,9 +1656,9 @@ def _simple_pack(route: str, titles: list[str], object_type: str) -> dict[str, A
     return pack
 
 
-def _preference_pack(preferences: list[Mapping[str, Any]]) -> dict[str, Any]:
+def _preference_pack(preferences: list[Mapping[str, Any]] | None) -> dict[str, Any]:
     pack = _empty_pack("code_style_preference")
-    for item in preferences:
+    for item in preferences or []:
         if not isinstance(item, Mapping):
             continue
         currentness = str(item.get("currentness") or "unknown")
@@ -1680,6 +1680,11 @@ def _preference_pack(preferences: list[Mapping[str, Any]]) -> dict[str, Any]:
             str(item.get("authority_decision_id") or ""),
             max_chars=180,
         )
+        evidence_refs = [
+            public_safe_text(str(ref), max_chars=180)
+            for ref in item.get("evidence_refs") or []
+            if ref
+        ]
         obj = KnowledgeObjectEnvelope.from_parts(
             object_type="ArtifactPreference" if item.get("artifact_preference") else "PreferenceRule",
             natural_key=title,
@@ -1691,6 +1696,7 @@ def _preference_pack(preferences: list[Mapping[str, Any]]) -> dict[str, Any]:
             verification_state="source_hash_verified" if lane == "accepted_current" else "unverified",
             review_state="accepted" if lane == "accepted_current" else "needs_review",
             content_hash=source_content_hash or hash_payload(["code_style_preference", title, currentness]),
+            evidence_refs=tuple(evidence_refs),
             recommended_action=action,
             payload={
                 "scope": public_safe_text(str(item.get("scope") or ""), max_chars=180),
@@ -1714,6 +1720,8 @@ def _preference_pack(preferences: list[Mapping[str, Any]]) -> dict[str, Any]:
         if target_object_id:
             obj["object_id"] = target_object_id
             obj["payload"]["target_object_id"] = target_object_id
+        for ref in evidence_refs:
+            pack["evidence"].append(_evidence_ref_view(ref, authority_lane="reference_only"))
         pack["objects"].append(obj)
         pack["lanes"][lane].append(obj)
         pack["recommended_actions"].append({"object_id": obj["object_id"], "action": action})

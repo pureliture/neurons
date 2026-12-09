@@ -1954,6 +1954,58 @@ def test_projection_surfaces_http_status_and_safe_provider_error_codes_without_r
         assert "apollo" not in blob
 
 
+def test_bounded_selection_retries_transient_slot_collision_before_duplicate_error(monkeypatch):
+    store = InMemoryCouchDBSourceStore()
+    _seed_session(store, raw_id="slot-collision-a", project="neurons")
+    _seed_session(store, raw_id="slot-collision-b", project="neurons")
+    original_rank = couchdb_projection_cli._round_robin_rank
+    rank_calls = {"count": 0}
+
+    def _collide_once(*args, **kwargs):
+        rank_calls["count"] += 1
+        if rank_calls["count"] == 2:
+            return 0
+        return original_rank(*args, **kwargs)
+
+    original_iter = couchdb_projection_cli._iter_session_revisions
+    iter_calls = {"count": 0}
+
+    def _reverse_second_pass(source_store, *, project, provider, **kwargs):
+        iter_calls["count"] += 1
+        rows = list(original_iter(source_store, project=project, provider=provider, **kwargs))
+        if iter_calls["count"] == 2:
+            rows.reverse()
+        yield from rows
+
+    monkeypatch.setattr(couchdb_projection_cli, "_iter_session_revisions", _reverse_second_pass)
+    monkeypatch.setattr(couchdb_projection_cli, "_round_robin_rank", _collide_once)
+    selection = couchdb_projection_cli._select_sessions_bounded(
+        store,
+        project="",
+        provider=PROVIDER,
+        limit=2,
+    )
+
+    assert len(selection.sessions) == 2
+
+
+def test_bounded_selection_keeps_stable_slot_collision_as_duplicate_error(monkeypatch):
+    store = InMemoryCouchDBSourceStore()
+    _seed_session(store, raw_id="stable-collision-a", project="neurons")
+    _seed_session(store, raw_id="stable-collision-b", project="neurons")
+
+    monkeypatch.setattr(couchdb_projection_cli, "_round_robin_rank", lambda *args, **kwargs: 0)
+    with pytest.raises(ValueError, match="duplicate session identity") as excinfo:
+        couchdb_projection_cli._select_sessions_bounded(
+            store,
+            project="",
+            provider=PROVIDER,
+            limit=2,
+        )
+
+    assert excinfo.value.reason_code == "graph_selection_duplicate_session"
+
+
 def test_bounded_selection_snapshot_race_fails_closed_with_safe_reason_code(
     tmp_path, monkeypatch
 ):

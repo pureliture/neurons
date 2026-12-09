@@ -1282,6 +1282,7 @@ def _select_sessions_bounded(
         selected_by_slot: dict[int, dict[str, Any]] = {}
         selected_session_ids: set[str] = set()
         snapshot_drifted = False
+        duplicate_slot_collision = False
         # Re-snapshot projection state for pass 2 so a concurrent change is
         # not masked by the pass-1 cache.
         _projected_state = (
@@ -1352,10 +1353,11 @@ def _select_sessions_bounded(
             if slot < selection_limit:
                 sid_value = str(session.get("session_id_hash") or "")
                 if slot in selected_by_slot or (sid_value and sid_value in selected_session_ids):
-                    raise _selection_value_error(
-                        "graph selection source contains duplicate session identity",
-                        reason_code="graph_selection_duplicate_session",
-                    )
+                    # A drifted ordering can collide before the digest comparison proves
+                    # drift. Retry first; only a collision in matching snapshots is a
+                    # duplicate source identity.
+                    duplicate_slot_collision = True
+                    continue
                 selected_by_slot[slot] = session
                 if sid_value:
                     selected_session_ids.add(sid_value)
@@ -1369,6 +1371,11 @@ def _select_sessions_bounded(
         ):
             continue
 
+        if duplicate_slot_collision:
+            raise _selection_value_error(
+                "graph selection source contains duplicate session identity",
+                reason_code="graph_selection_duplicate_session",
+            )
         selected = [selected_by_slot[index] for index in sorted(selected_by_slot)]
         return _SessionSelection(
             sessions=selected,
