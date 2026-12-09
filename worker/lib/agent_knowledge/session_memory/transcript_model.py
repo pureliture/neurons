@@ -4,6 +4,7 @@ import hashlib
 import re
 from dataclasses import asdict, dataclass
 
+from ..project_scope import canonicalize_project_scope_kind
 from ..redaction import redact_public_ingress_text, redact_text_v2
 
 REDACTION_VERSION = "redaction.v2"
@@ -171,11 +172,13 @@ class TranscriptSession:
     source_hash: str = ""
     materialized_at: str = ""
     project_provenance: str = ""
+    project_scope_kind: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider", canonicalize_provider(self.provider))
         object.__setattr__(self, "project", canonicalize_project(self.project))
         object.__setattr__(self, "project_provenance", canonicalize_project_provenance(self.project_provenance))
+        object.__setattr__(self, "project_scope_kind", canonicalize_project_scope_kind(self.project_scope_kind))
         object.__setattr__(self, "observed_at_start", self.observed_at_start or self.started_at)
         object.__setattr__(self, "observed_at_end", self.observed_at_end or self.ended_at)
 
@@ -183,6 +186,8 @@ class TranscriptSession:
         record = asdict(self)
         if not record.get("project_provenance"):
             record.pop("project_provenance", None)
+        if not record.get("project_scope_kind"):
+            record.pop("project_scope_kind", None)
         return record
 
 
@@ -241,12 +246,14 @@ class TranscriptChunk:
     observed_at_start: str = ""
     observed_at_end: str = ""
     project_provenance: str = ""
+    project_scope_kind: str = ""
 
     def __post_init__(self) -> None:
         redacted_text = redact_text_v2(self.redacted_text)
         object.__setattr__(self, "provider", canonicalize_provider(self.provider))
         object.__setattr__(self, "project", canonicalize_project(self.project))
         object.__setattr__(self, "project_provenance", canonicalize_project_provenance(self.project_provenance))
+        object.__setattr__(self, "project_scope_kind", canonicalize_project_scope_kind(self.project_scope_kind))
         object.__setattr__(self, "redacted_text", redacted_text)
         object.__setattr__(self, "content_hash", _sha256(redacted_text))
 
@@ -265,6 +272,7 @@ class TranscriptChunk:
         observed_at_start: str = "",
         observed_at_end: str = "",
         project_provenance: str = "",
+        project_scope_kind: str = "",
     ) -> "TranscriptChunk":
         redacted_text = redact_text_v2(text)
         return cls(
@@ -280,6 +288,7 @@ class TranscriptChunk:
             observed_at_start=observed_at_start,
             observed_at_end=observed_at_end,
             project_provenance=project_provenance,
+            project_scope_kind=project_scope_kind,
         )
 
     def title(self) -> str:
@@ -292,6 +301,8 @@ class TranscriptChunk:
         record = asdict(self)
         if not record.get("project_provenance"):
             record.pop("project_provenance", None)
+        if not record.get("project_scope_kind"):
+            record.pop("project_scope_kind", None)
         return record
 
 

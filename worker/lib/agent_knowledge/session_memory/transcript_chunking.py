@@ -62,6 +62,7 @@ def _build_chunk_for_turns(parsed: ParsedTranscript, turns: list[TranscriptTurn]
         observed_at_start=observed_at_start,
         observed_at_end=observed_at_end,
         project_provenance=parsed.session.project_provenance,
+        project_scope_kind=parsed.session.project_scope_kind,
     )
 
 
@@ -93,6 +94,7 @@ def _build_chunks_for_long_turn(parsed: ParsedTranscript, turn: TranscriptTurn) 
                 observed_at_start=observed_at_start,
                 observed_at_end=observed_at_end,
                 project_provenance=parsed.session.project_provenance,
+                project_scope_kind=parsed.session.project_scope_kind,
             )
         )
     return chunks

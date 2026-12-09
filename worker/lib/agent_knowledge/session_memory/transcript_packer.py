@@ -131,6 +131,7 @@ def pack_conversation_chunk_document(
             source_status=session.source_status,
             capture_request_id=capture_request_id,
             project_provenance=session.project_provenance,
+            project_scope_kind=session.project_scope_kind,
             part_index=part_index,
             part_count=part_count,
             char_start=char_start,

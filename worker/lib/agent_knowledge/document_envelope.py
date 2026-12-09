@@ -31,6 +31,7 @@ class ConversationEnvelopeInput:
     source_status: str
     capture_request_id: str = ""
     project_provenance: str = ""
+    project_scope_kind: str = ""
     part_index: int = 1
     part_count: int = 1
     char_start: int = 0
@@ -63,6 +64,7 @@ def build_conversation_document_metadata(envelope: ConversationEnvelopeInput) ->
         "domain": "agent_memory",
         "type": "conversation_chunk",
         **({"project_provenance": envelope.project_provenance} if envelope.project_provenance else {}),
+        **({"project_scope_kind": envelope.project_scope_kind} if envelope.project_scope_kind else {}),
         "provenance": {
             "capture_request_id": envelope.capture_request_id,
             "provider_source_contract": f"{envelope.provider}-transcript-source.v1",

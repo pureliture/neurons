@@ -947,6 +947,8 @@ def build_transcript_session_document(*, session: TranscriptSession) -> dict:
     )
     if session.project_provenance:
         doc["project_provenance"] = session.project_provenance
+    if session.project_scope_kind:
+        doc["project_scope_kind"] = session.project_scope_kind
     return _finalize(doc)
 
 
@@ -987,6 +989,8 @@ def build_conversation_chunk_document(*, chunk: TranscriptChunk, source_locator_
     )
     if chunk.project_provenance:
         doc["project_provenance"] = chunk.project_provenance
+    if chunk.project_scope_kind:
+        doc["project_scope_kind"] = chunk.project_scope_kind
     return _finalize(doc)
 
 
