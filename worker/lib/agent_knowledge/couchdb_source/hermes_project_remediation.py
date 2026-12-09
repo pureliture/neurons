@@ -600,6 +600,7 @@ def build_evidence_backed_plan(
     store: Any,
     evidence_entries: Iterable[Mapping[str, object]],
     expected_target_count: int | None = None,
+    provider: str = "hermes",
 ) -> dict[str, Any]:
     """Build a remediation plan whose correction authority is external evidence.
 
@@ -620,6 +621,10 @@ def build_evidence_backed_plan(
     blocked exactly like the base planner, and blocked entries never reach the
     plan document.
     """
+
+    provider = str(provider or "").strip()
+    if not provider:
+        raise ValueError("evidence-backed remediation requires a non-empty provider")
 
     entries = list(evidence_entries or ())
     seen: set[str] = set()
@@ -642,9 +647,9 @@ def build_evidence_backed_plan(
     # fallback payload identity covers every non-bookkeeping field. Iterating
     # them in full keeps the preimage recomputation byte-exact; chunk/bundle
     # identity is metadata-defined and stays projected.
-    session_docs = _iter_type(store, dm.SourceDocType.TRANSCRIPT_SESSION, provider="hermes", fields=None)
-    chunk_docs = _iter_type(store, dm.SourceDocType.CONVERSATION_CHUNK, provider="hermes", fields=SOURCE_METADATA_FIELDS)
-    bundle_docs = _iter_type(store, dm.SourceDocType.TOOL_EVIDENCE_BUNDLE, provider="hermes", fields=SOURCE_METADATA_FIELDS)
+    session_docs = _iter_type(store, dm.SourceDocType.TRANSCRIPT_SESSION, provider=provider, fields=None)
+    chunk_docs = _iter_type(store, dm.SourceDocType.CONVERSATION_CHUNK, provider=provider, fields=SOURCE_METADATA_FIELDS)
+    bundle_docs = _iter_type(store, dm.SourceDocType.TOOL_EVIDENCE_BUNDLE, provider=provider, fields=SOURCE_METADATA_FIELDS)
     control_docs = {
         doc_type: _iter_type(store, doc_type, fields=CONTROL_METADATA_FIELDS)
         for doc_type in (
@@ -783,7 +788,7 @@ def build_evidence_backed_plan(
             "planner_reads_source_bodies": False,
             "evidence_backed_session_document_correction": True,
         },
-        "provider": "hermes",
+        "provider": provider,
         "database_identity_digest": _digest(database_identity),
         "counts": {
             "evidence_entries": len(entries),

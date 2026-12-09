@@ -312,3 +312,92 @@ def test_evidence_plan_normalizes_worktree_cwd_to_repo_label():
     assert report["status"] == "dry_run"
     assert report["target_sessions"][0]["canonical_project"] == "neurons"
     assert "feat-x" not in json.dumps(report["target_sessions"])
+
+
+# ------------------------------------------- provider-parameterized evidence plans
+
+import pytest
+
+NON_HERMES_PROVIDERS = ("omp", "antigravity", "opencode")
+
+
+def seed_provider_mislabeled(store: InMemoryCouchDBSourceStore, provider: str, raw_id: str) -> str:
+    sid = dm.build_session_id_hash(provider, raw_id)
+    store.put(dm.build_transcript_session_document(session=TranscriptSession(session_id_hash=sid, provider=provider, project=provider, started_at="2026-06-21T00:00:00Z")))
+    for index in range(2):
+        store.put(dm.build_conversation_chunk_document(chunk=TranscriptChunk.from_text(chunk_id=f"chunk_{raw_id}_{index}", session_id_hash=sid, provider=provider, project=provider, turn_start_index=index, turn_end_index=index, text=f"synthetic turn {index}")))
+    return sid
+
+
+@pytest.mark.parametrize("provider", NON_HERMES_PROVIDERS)
+def test_evidence_backed_plan_roundtrip_for_non_hermes_providers(tmp_path, provider):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_provider_mislabeled(store, provider, "nonhermes")
+    evidence_source = f"{provider}_local_evidence"
+    entries = [{"session_id_hash": sid, "cwd": CORRECT, "evidence_source": evidence_source}]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries, expected_target_count=1, provider=provider)
+    assert report["status"] == "dry_run"
+    assert report["provider"] == provider
+    plan = selected_plan_document(report)
+    preimages = plan["target_sessions"][0]["correction_documents"]
+    assert {pre["doc_type"] for pre in preimages} == {dm.SourceDocType.TRANSCRIPT_SESSION, dm.SourceDocType.CONVERSATION_CHUNK}
+    assert all(pre.get("evidence_source") == evidence_source for pre in preimages)
+
+    before = {pre["doc_id"]: dict(store.get(pre["doc_id"])) for pre in preimages}
+    dry = execute_plan(store=store, plan=plan, backup_dir=tmp_path / "dry", apply=False)
+    assert dry["status"] == "dry_run"
+    assert dry["counts"]["validated_documents"] == len(preimages)
+    assert dry["counts"]["written_documents"] == 0
+    assert not (tmp_path / "dry").exists()
+    for pre in preimages:
+        assert store.get(pre["doc_id"]) == before[pre["doc_id"]]
+
+    applied = execute_plan(store=store, plan=plan, backup_dir=tmp_path / "apply", apply=True)
+    assert applied["status"] == "applied"
+    assert applied["counts"]["written_documents"] == len(preimages)
+    for pre in preimages:
+        after = store.get(pre["doc_id"])
+        prior = before[pre["doc_id"]]
+        assert after["project"] == CORRECT
+        assert after["payload_hash"] == prior["payload_hash"]
+        assert after["envelope_fingerprint"] != prior["envelope_fingerprint"]
+        for key, value in prior.items():
+            if key not in {"project", "envelope_fingerprint", "_rev"}:
+                assert after[key] == value
+
+
+def test_evidence_backed_plan_rejects_empty_or_blank_provider():
+    store = InMemoryCouchDBSourceStore()
+    entries = [{"session_id_hash": "sha256:" + "0" * 64, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE}]
+    for bad in ("", "   ", None):
+        with pytest.raises(ValueError):
+            build_evidence_backed_plan(store=store, evidence_entries=entries, provider=bad)
+
+
+def test_evidence_backed_plan_provider_isolation(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    hermes_sid = seed_mislabeled(store, "hermes-iso")
+    omp_sid = seed_provider_mislabeled(store, "omp", "omp-iso")
+
+    # Evidence for the hermes session must be invisible to an omp-scoped plan.
+    hermes_entries = [{"session_id_hash": hermes_sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE}]
+    cross = build_evidence_backed_plan(store=store, evidence_entries=hermes_entries, provider="omp")
+    assert cross["counts"]["selected_target_sessions"] == 0
+    assert cross["counts"]["evidence_unknown_sessions"] == 1
+    assert "evidence_contains_unknown_sessions" in cross["invariant_failures"]
+
+    # The omp-scoped plan corrects only omp documents; hermes documents stay untouched.
+    omp_entries = [{"session_id_hash": omp_sid, "cwd": CORRECT, "evidence_source": "omp_local_evidence"}]
+    report = build_evidence_backed_plan(store=store, evidence_entries=omp_entries, expected_target_count=1, provider="omp")
+    assert report["status"] == "dry_run"
+    plan = selected_plan_document(report)
+    preimages = [pre for entry in plan["target_sessions"] for pre in entry["correction_documents"]]
+    hermes_doc_ids = {dm.session_doc_id(hermes_sid), dm.conversation_chunk_doc_id(hermes_sid, "chunk_hermes-iso_0"), dm.conversation_chunk_doc_id(hermes_sid, "chunk_hermes-iso_1")}
+    assert hermes_doc_ids.isdisjoint({pre["doc_id"] for pre in preimages})
+    hermes_before = {doc_id: dict(store.get(doc_id)) for doc_id in hermes_doc_ids}
+    applied = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=True)
+    assert applied["status"] == "applied"
+    for doc_id in hermes_doc_ids:
+        assert store.get(doc_id) == hermes_before[doc_id]
+        assert store.get(doc_id)["project"] == PROFILE
+    assert store.get(dm.session_doc_id(omp_sid))["project"] == CORRECT
