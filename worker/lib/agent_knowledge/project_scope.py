@@ -53,7 +53,7 @@ def classify_project_scope(raw_path: str, *, home_dir: str = "") -> tuple[str, s
     for idx, part in enumerate(lower_parts):
         if part == ".hermes":
             if idx + 2 < len(parts) and lower_parts[idx + 1] == "profiles":
-                return "agent_ops", "ops-" + parts[idx + 2]
+                return "agent_ops", "ops-" + parts[idx + 2].lower()
             return "agent_ops", "ops-hermes"
         if part == ".openclaw":
             return "agent_ops", "ops-openclaw"
@@ -69,16 +69,20 @@ def classify_project_scope(raw_path: str, *, home_dir: str = "") -> tuple[str, s
     if lower_parts[-1] in _MULTI_REPO_NAMES:
         return "multi_repo", "cross-project"
 
-    # Children of a multi-repository container are repository scope unless they
-    # are hidden runtime/state directories or generic scratch space.
-    for idx, part in enumerate(lower_parts):
-        if part in _MULTI_REPO_NAMES:
-            if idx + 1 >= len(parts):
-                return "multi_repo", "cross-project"
-            child = parts[idx + 1]
-            if child.startswith(".") or child.lower() == "scratch":
-                return _UNSCOPED
-            return "repo", child
+    # Children of the innermost multi-repository container are repository
+    # scope. Consecutive container tokens (for example relocated/projects-full)
+    # must not be mistaken for repository names themselves.
+    container_indexes = [idx for idx, part in enumerate(lower_parts) if part in _MULTI_REPO_NAMES]
+    if container_indexes:
+        idx = container_indexes[-1]
+        if idx + 1 >= len(parts):
+            return "multi_repo", "cross-project"
+        child = parts[idx + 1]
+        if child.lower() in _MULTI_REPO_NAMES:
+            return "multi_repo", "cross-project"
+        if child.startswith(".") or child.lower() == "scratch":
+            return _UNSCOPED
+        return "repo", child
 
     # Provider self-labels and unscoped home-like labels are evidence absence,
     # not repository identity.
