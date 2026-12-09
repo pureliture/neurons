@@ -14,6 +14,11 @@ Cost safety is the default. The runner performs no model call and no write
 unless a source of session chunks is actually available and the caller has
 opted in with ``--enable``. ``--dry-run`` stops before any model call.
 
+Multi-project scheduler runs are partial-failure tolerant by default: one
+project's failure stays in that project's report while the run exit code
+reflects only total project failure or a global runtime failure. Retryable
+project failures receive one bounded additional attempt by default.
+
 Repeat state is a durable checkpoint file that retains every successfully
 processed source revision per project; it is not a rolling cache. It never mutates the existing
 source projection cursor and never marks a failed candidate as a completed
@@ -40,7 +45,11 @@ DEFAULT_MAX_CANDIDATES_PER_CHUNK = 5
 DEFAULT_MAX_CHUNKS_PER_RUN = 100
 DEFAULT_REVISION_LIMIT = 64
 DEFAULT_CHECKPOINT_VERSION = 1
+DEFAULT_PROJECT_RETRIES = 1
+MAX_PROJECT_RETRIES = 3
 MAX_REPORT_PROJECT_DIGESTS = 32
+_PROJECT_SUCCESS_STATUSES = frozenset({"completed", "no_source"})
+_RETRYABLE_PROJECT_FAILURE_STATUSES = frozenset({"mining_failed"})
 _PROPOSAL_ONLY_NOTE = (
     "candidate intake writes review-queue proposals only; accepted authority is unchanged"
 )
@@ -197,6 +206,7 @@ class CandidateIntakeSettings:
     checkpoint_path: str = ""
     refresh_watermark: str = ""
     auto_accept_work_items: bool = False
+    proposal_write_retries: int = 0
 
     def __post_init__(self) -> None:
         if not str(self.project or "").strip():
@@ -209,6 +219,8 @@ class CandidateIntakeSettings:
             raise CandidateIntakeConfigError("max_chunks_per_run must be within 1..1000")
         if int(self.max_call_chars) < 1:
             raise CandidateIntakeConfigError("max_call_chars must be positive")
+        if not 0 <= int(self.proposal_write_retries) <= MAX_PROJECT_RETRIES:
+            raise CandidateIntakeConfigError("proposal_write_retries must be within 0..3")
 
 
 @dataclass(frozen=True)
@@ -563,25 +575,30 @@ def _run_candidate_intake(
         if not memory_id or memory_id in seen_ids:
             continue
         seen_ids.add(memory_id)
-        try:
-            outcome = steward.candidate_create(
-                source_span=candidate,
-                refresh_watermark=watermark,
-                mark_needs_review=True,
-                review_reason="session-memory candidate intake",
-                proposer="candidate-intake",
-            )
-        except Exception:
-            # Earlier successful proposals may exist, but never claim source
-            # completion when a proposal write is failed or uncertain.
-            return CandidateIntakeReport(
-                project=settings.project, status="proposal_failed", dry_run=False,
-                enabled=True, examined_chunks=len(bounded), proposed_count=proposed,
-                error_code="proposal_write_failed",
-                auto_accepted_count=auto_accepted,
-                auto_accept_failed_count=auto_accept_failed,
-                auto_accept_error_classes=tuple(auto_accept_error_classes),
-            ), state
+        outcome = None
+        write_attempts = 1 + max(0, min(int(settings.proposal_write_retries), MAX_PROJECT_RETRIES))
+        for attempt in range(write_attempts):
+            try:
+                outcome = steward.candidate_create(
+                    source_span=candidate,
+                    refresh_watermark=watermark,
+                    mark_needs_review=True,
+                    review_reason="session-memory candidate intake",
+                    proposer="candidate-intake",
+                )
+                break
+            except Exception:
+                if attempt == write_attempts - 1:
+                    # Earlier successful proposals may exist, but never claim source
+                    # completion when a proposal write is failed or uncertain.
+                    return CandidateIntakeReport(
+                        project=settings.project, status="proposal_failed", dry_run=False,
+                        enabled=True, examined_chunks=len(bounded), proposed_count=proposed,
+                        error_code="proposal_write_failed",
+                        auto_accepted_count=auto_accepted,
+                        auto_accept_failed_count=auto_accept_failed,
+                        auto_accept_error_classes=tuple(auto_accept_error_classes),
+                    ), state
         if isinstance(outcome, Mapping) and outcome.get("proposal_write_performed") is False:
             duplicates += 1
         else:
@@ -643,6 +660,80 @@ def _run_candidate_intake(
         auto_accept_error_classes=tuple(auto_accept_error_classes),
     )
     return report, state
+
+
+def _run_project_intake_with_retries(
+    *,
+    settings: CandidateIntakeSettings,
+    chunks: Sequence[Mapping[str, Any]],
+    completion_fn: Callable[[list[dict]], Any],
+    steward: Any,
+    project_retries: int,
+    chunk_budget: int | None = None,
+) -> tuple[CandidateIntakeReport, dict[str, Any], int, int, bool]:
+    """Run one project with a small, explicit retry budget.
+
+    Mining failures happen before proposal writes and are the only project-level
+    retry here; proposal writes use their own bounded in-place retry. ``chunk_budget``
+    is a conservative upper-bound accounting input: another attempt is allowed only
+    when repeating the reported examined chunks still fits the remaining budget.
+    """
+
+    retries_remaining = max(0, min(int(project_retries), MAX_PROJECT_RETRIES))
+    attempts = 0
+    consumed_chunk_budget = 0
+    retry_budget_exhausted = False
+    while True:
+        report, state = run_candidate_intake(
+            settings=settings,
+            chunks=chunks,
+            completion_fn=completion_fn,
+            steward=steward,
+            dry_run=False,
+        )
+        attempts += 1
+        attempt_cost = max(0, int(report.examined_chunks))
+        consumed_chunk_budget += attempt_cost
+        if report.status not in _RETRYABLE_PROJECT_FAILURE_STATUSES or retries_remaining <= 0:
+            return report, state, attempts, consumed_chunk_budget, retry_budget_exhausted
+        retries_remaining -= 1
+        if chunk_budget is not None:
+            remaining_budget = max(0, int(chunk_budget) - consumed_chunk_budget)
+            if attempt_cost > remaining_budget:
+                retry_budget_exhausted = True
+                return report, state, attempts, consumed_chunk_budget, retry_budget_exhausted
+
+
+def _project_report_payload(
+    report: CandidateIntakeReport,
+    *,
+    attempts: int,
+    retry_budget_exhausted: bool = False,
+) -> dict[str, Any]:
+    payload = report.to_dict()
+    if attempts > 1:
+        payload["project_attempts"] = attempts
+    if retry_budget_exhausted:
+        payload["retry_budget_exhausted"] = True
+    return payload
+
+
+def _multi_project_exit_code(
+    *,
+    project_count: int,
+    failed_project_count: int,
+    global_error_count: int = 0,
+    fail_on_partial_failure: bool = False,
+) -> int:
+    """Scheduler exit semantics: partial failure is not an execution failure."""
+
+    if global_error_count > 0:
+        return 1
+    if failed_project_count == 0:
+        return 0
+    if fail_on_partial_failure:
+        return 1
+    return 1 if project_count > 0 and failed_project_count >= project_count else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -719,6 +810,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="multi-project runs: total fresh-chunk model budget across projects; 0 keeps per-project bounds only",
+    )
+    parser.add_argument(
+        "--project-retries",
+        type=int,
+        default=DEFAULT_PROJECT_RETRIES,
+        help="additional bounded attempts for project mining failures and individual proposal writes (0..3)",
+    )
+    parser.add_argument(
+        "--fail-on-partial-failure",
+        action="store_true",
+        help="multi-project runs: exit non-zero when any project fails; default tolerates partial failure",
     )
     parser.add_argument(
         "--max-call-chars",
@@ -830,6 +932,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.auto_accept_work_items is not None
         else (args.source_mode == "pg")
     )
+    if not 0 <= int(args.project_retries) <= MAX_PROJECT_RETRIES:
+        print(json.dumps({"error_code": "invalid_settings", "message": "project_retries must be within 0..3"}, sort_keys=True))
+        return 2
     try:
         settings = CandidateIntakeSettings(
             project=args.project,
@@ -840,6 +945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             checkpoint_path=args.checkpoint,
             refresh_watermark=args.refresh_watermark,
             auto_accept_work_items=auto_accept_work_items,
+            proposal_write_retries=int(args.project_retries),
         )
     except CandidateIntakeConfigError as exc:
         print(json.dumps({"error_code": "invalid_settings", "message": str(exc)}, sort_keys=True))
@@ -895,9 +1001,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 or ""
             ).strip()
             if not dsn:
-                raise CandidateIntakeConfigError(
-                    "NEURON_LBRAIN_PGVECTOR_DSN is required for --source-mode pg"
-                )
+                print(json.dumps({"error_code": "postgresql_required", "status": "failed"}, sort_keys=True))
+                return 1
             if settings.project in ("all", "*"):
                 discovered_projects = list_active_projects_from_pg(dsn, limit=int(args.max_projects))
                 selection = select_discovery_projects(
@@ -916,6 +1021,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             chunks = _load_chunks(args.source_json)
             project_chunks = [(settings.project, chunks)]
     except (CandidateIntakeConfigError, OSError, ValueError) as exc:
+        if args.source_mode == "pg":
+            print(
+                json.dumps(
+                    {"error_code": "source_unavailable", "status": "failed", "error_type": type(exc).__name__,
+                     "message": "PostgreSQL source is unavailable or invalid"}, sort_keys=True
+                )
+            )
+            return 1
         print(
             json.dumps(
                 {"error_code": "invalid_source", "error_type": type(exc).__name__,
@@ -962,27 +1075,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         load_checkpoint(settings.checkpoint_path)
     except CandidateIntakeConfigError:
-        print(json.dumps({"error_code": "checkpoint_unavailable"}, sort_keys=True))
-        return 2
+        print(json.dumps({"error_code": "checkpoint_unavailable", "status": "failed"}, sort_keys=True))
+        return 1
 
     try:
         completion_fn = build_intake_completion_from_env()
     except Exception as exc:
         print(
             json.dumps(
-                {"error_code": "model_unavailable", "message": type(exc).__name__},
+                {"error_code": "model_unavailable", "status": "failed", "message": type(exc).__name__},
                 sort_keys=True,
             )
         )
-        return 3
+        return 1
 
     from .brain_steward import BrainStewardService
 
     ledger = None
-    pgvector_store = _build_store_from_env()
+    try:
+        pgvector_store = _build_store_from_env()
+    except Exception as exc:
+        print(
+            json.dumps(
+                {"error_code": "postgresql_unavailable", "status": "failed", "error_type": type(exc).__name__},
+                sort_keys=True,
+            )
+        )
+        return 1
     if pgvector_store is None:
-        print(json.dumps({"error_code": "postgresql_required"}, sort_keys=True))
-        return 3
+        print(json.dumps({"error_code": "postgresql_required", "status": "failed"}, sort_keys=True))
+        return 1
     steward = BrainStewardService(
         ledger,
         pgvector_store=pgvector_store,
@@ -992,7 +1114,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if len(project_chunks) > 1 or settings.project in ("all", "*"):
         reports = []
-        overall_ok = True
+        failed_projects: list[str] = []
+        global_error_count = 0
         budget: int | None = int(args.max_total_chunks_per_run) or None
         budget_exhausted = 0
         for proj, proj_chunks in project_chunks:
@@ -1012,28 +1135,54 @@ def main(argv: Sequence[str] | None = None) -> int:
                 checkpoint_path=settings.checkpoint_path,
                 refresh_watermark=settings.refresh_watermark or proj,
                 auto_accept_work_items=settings.auto_accept_work_items,
+                proposal_write_retries=settings.proposal_write_retries,
             )
             try:
-                rep, _ = run_candidate_intake(
+                rep, _state, attempts, consumed_budget, retry_budget_exhausted = _run_project_intake_with_retries(
                     settings=proj_settings,
                     chunks=proj_chunks,
                     completion_fn=completion_fn,
                     steward=steward,
-                    dry_run=False,
+                    project_retries=int(args.project_retries),
+                    chunk_budget=budget,
                 )
-                reports.append(rep.to_dict())
+                reports.append(_project_report_payload(
+                    rep,
+                    attempts=attempts,
+                    retry_budget_exhausted=retry_budget_exhausted,
+                ))
                 if budget is not None:
-                    budget -= int(rep.examined_chunks)
-                if rep.status not in ("completed", "no_source"):
-                    overall_ok = False
+                    budget -= consumed_budget
+                if rep.status not in _PROJECT_SUCCESS_STATUSES:
+                    failed_projects.append(proj)
             except (CandidateIntakeConfigError, OSError):
-                overall_ok = False
+                global_error_count += 1
+                failed_projects.append(proj)
+                reports.append(CandidateIntakeReport(
+                    project=proj,
+                    status="failed",
+                    dry_run=False,
+                    enabled=True,
+                    error_code="checkpoint_unavailable",
+                ).to_dict())
+                # Checkpoint history/locking is shared global runtime state. Do
+                # not spend more model budget after it becomes unavailable.
+                break
+        failed_project_count = len(failed_projects)
+        all_projects_failed = bool(project_chunks) and failed_project_count == len(project_chunks)
         result = {
             "schema_version": "llm_brain_candidate_intake_multi.v1",
             "project": settings.project,
-            "status": "completed" if overall_ok else "partial_failure",
+            "status": "completed" if failed_project_count == 0 and global_error_count == 0 else "partial_failure",
             "reports": reports,
+            "project_count": len(project_chunks),
+            "failed_projects": failed_projects,
+            "failed_project_count": failed_project_count,
+            "all_projects_failed": all_projects_failed,
+            "project_retries": int(args.project_retries),
         }
+        if global_error_count:
+            result["global_error_count"] = global_error_count
         if discovery_report is not None:
             result["project_discovery"] = discovery_report
         if int(args.max_total_chunks_per_run):
@@ -1041,20 +1190,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             if budget_exhausted:
                 result["budget_exhausted_project_count"] = budget_exhausted
         print(json.dumps(result, sort_keys=True))
-        return 0 if overall_ok else 1
+        return _multi_project_exit_code(
+            project_count=len(project_chunks),
+            failed_project_count=failed_project_count,
+            global_error_count=global_error_count,
+            fail_on_partial_failure=bool(args.fail_on_partial_failure),
+        )
 
     try:
-        report, state = run_candidate_intake(
+        report, _state, attempts, _consumed_budget, retry_budget_exhausted = _run_project_intake_with_retries(
             settings=settings,
             chunks=chunks,
             completion_fn=completion_fn,
             steward=steward,
-            dry_run=False,
+            project_retries=int(args.project_retries),
         )
     except (CandidateIntakeConfigError, OSError):
         print(json.dumps({"error_code": "checkpoint_unavailable", "status": "failed"}, sort_keys=True))
-        return 3
-    print(json.dumps(report.to_dict(), sort_keys=True))
+        return 1
+    print(json.dumps(_project_report_payload(
+        report,
+        attempts=attempts,
+        retry_budget_exhausted=retry_budget_exhausted,
+    ), sort_keys=True))
     # ``no_source`` is a normal terminal outcome (project has nothing to intake),
     # matching the multi-project path above; only real failures are non-zero so a
     # scheduled run does not fail forever on an empty project.
