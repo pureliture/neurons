@@ -370,11 +370,11 @@ Latest current-session configured MCP read-path recheck was repeated after PR #1
 
 ### live.production.source-to-candidate-review-tools
 
-- status: `not_validated`
-- reason: `live_evidence_packet_not_supplied`
+- status: `validated`
+- reason: `deployed_http_mcp_smoke_validated`
 - evidence:
-  - local readiness report expects `brain_objects_query`, `brain_source_to_candidate_graph`, `brain_candidate_review_edit`, `brain_approval_board_decide`, and `brain_source_to_candidate_runtime_readiness` in deployed MCP `tools/list`.
-  - current branch-local smoke did not contact live MCP and therefore reports `live_mcp_review_tools_unverified`.
+  - deployed HTTP MCP `tools/list` exposed `brain_objects_query`, `brain_source_to_candidate_graph`, `brain_candidate_review_edit`, `brain_approval_board_decide`, and `brain_source_to_candidate_runtime_readiness` after PR #115 rollout.
+  - deployed read-only/no-mutation smoke results are recorded in `live.production.source-review-readiness-tools` and `live.production.source-to-candidate-denial-smokes`.
 
 ### live.production.agent-context-tool-hints
 
@@ -387,7 +387,7 @@ Latest current-session configured MCP read-path recheck was repeated after PR #1
 ### live.production.brain-objects-query-route-smokes
 
 - status: `PASS_WITH_GAPS`
-- reason: `route_activation_validated_authority_overlay_and_runtime_evidence_gaps_remain`
+- reason: `route_activation_validated_runtime_evidence_gaps_remain`
 - evidence:
   - local readiness report expects read-only live `brain_objects_query` smoke for `authority_archive_separation`, `code_style_preference`, `temporal_work_recall`, `code_change_impact`, `html_visualization_preference`, and `deployment_runtime_truth`.
   - post-#115 deployed HTTP MCP and current Codex-session `mcp__lbrain.brain_objects_query` were called read-only for all six required routes.
