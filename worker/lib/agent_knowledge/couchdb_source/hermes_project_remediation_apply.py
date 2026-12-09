@@ -11,8 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..project_scope import canonicalize_project_scope_kind
 from .source_store import _document_envelope_fingerprint, payload_hash
-from .hermes_project_remediation import immutable_content_digest
+from .hermes_project_remediation import correction_payload_identity, immutable_content_digest
 from . import document_model as dm
 
 COMMAND = "hermes-project-remediation-apply"
@@ -64,14 +65,15 @@ def _selected_sessions(plan: dict[str, Any], max_sessions: int) -> list[dict[str
 def _payload_identity(document: dict[str, Any]) -> str:
     """Payload identity with the mutable label excluded.
 
-    Chunk and bundle payload identity never includes ``project``, so this is a
-    no-op for the base contract. The transcript_session store fallback identity
-    historically covers every non-bookkeeping field including the label being
-    corrected; excluding it here keeps the content-invariance check meaningful
-    while the project value itself stays pinned by ``expected_project``.
+    Chunk and bundle payload identity never includes these metadata labels, so
+    this is a no-op for the base contract. The transcript_session store fallback
+    identity historically covers every non-bookkeeping field including the
+    correction-mutable project metadata; excluding it here keeps the
+    content-invariance check meaningful while the pre-patch project value itself
+    stays pinned by ``expected_project``.
     """
 
-    return payload_hash({key: value for key, value in dict(document).items() if key != "project"})
+    return correction_payload_identity(document)
 
 
 def _preimage_mismatch(current: dict[str, Any], preimage: dict[str, Any]) -> str:
@@ -126,7 +128,7 @@ def _collect_documents(sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _snapshot(doc: dict[str, Any]) -> dict[str, Any]:
-    return {key: doc.get(key) for key in ("_id", "_rev", "doc_type", "provider", "project", "session_id_hash", "content_hash", "coverage_hash", "payload_hash", "envelope_fingerprint")}
+    return {key: doc.get(key) for key in ("_id", "_rev", "doc_type", "provider", "project", "project_scope_kind", "session_id_hash", "content_hash", "coverage_hash", "payload_hash", "envelope_fingerprint")}
 
 
 def _write_backup(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -160,6 +162,9 @@ def _put_cas(store: Any, doc_id: str, updated: dict[str, Any], expected_rev: str
 
 def _already_corrected(current: dict[str, Any], preimage: dict[str, Any]) -> bool:
     if str(current.get("project") or "") != str(preimage.get("replacement_project") or ""):
+        return False
+    replacement_scope_kind = canonicalize_project_scope_kind(preimage.get("replacement_project_scope_kind"))
+    if replacement_scope_kind and str(current.get("project_scope_kind") or "") != replacement_scope_kind:
         return False
     if str(current.get("content_hash") or "") != str(preimage.get("expected_content_hash") or ""):
         return False
@@ -258,6 +263,9 @@ def execute_plan(*, store: Any, plan: dict[str, Any], backup_dir: Path, apply: b
             original_content_digest = immutable_content_digest(current) if preimage.get("legacy_schema") else ""
             updated = copy.deepcopy(current)
             updated["project"] = str(preimage.get("replacement_project") or "")
+            replacement_scope_kind = canonicalize_project_scope_kind(preimage.get("replacement_project_scope_kind"))
+            if replacement_scope_kind:
+                updated["project_scope_kind"] = replacement_scope_kind
             if _payload_identity(updated) != original_payload_hash:
                 raise RuntimeError("payload_hash_would_change")
             if original_content_digest and immutable_content_digest(updated) != original_content_digest:

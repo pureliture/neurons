@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 
 from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.couchdb_source.hermes_project_remediation import build_hermes_project_remediation_plan, selected_plan_document
@@ -553,3 +554,157 @@ def test_legacy_apply_rejects_document_that_has_envelope_even_with_valid_preimag
     assert result["status"] == "conflict_aborted"
     assert result["counts"]["written_documents"] == 0
     assert result["conflict_reason_counts"].get("legacy_preimage_has_envelope", 0) >= 1
+
+# ------------------------------------------- project_scope_kind evidence remediation
+
+def test_scope_classification_is_opt_in_and_default_behavior_is_unchanged():
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "scopedef")
+    cwd = posixpath.join("/Users/example", ".hermes", "profiles", "atlas")
+    entries = [{"session_id_hash": sid, "cwd": cwd, "evidence_source": EVIDENCE_SOURCE}]
+
+    default_report = build_evidence_backed_plan(store=store, evidence_entries=entries, expected_target_count=1)
+    assert default_report["status"] == "dry_run"
+    default_entry = default_report["target_sessions"][0]
+    assert default_entry["canonical_project"] == "atlas"
+    assert "canonical_project_scope_kind" not in default_entry
+    assert all("replacement_project_scope_kind" not in pre for pre in default_entry["correction_documents"])
+
+    scoped_report = build_evidence_backed_plan(
+        store=store,
+        evidence_entries=entries,
+        expected_target_count=1,
+        use_scope_classification=True,
+    )
+    assert scoped_report["status"] == "dry_run"
+    scoped_entry = scoped_report["target_sessions"][0]
+    assert scoped_entry["canonical_project"] == "ops-atlas"
+    assert scoped_entry["canonical_project_scope_kind"] == "agent_ops"
+    assert all(pre["replacement_project_scope_kind"] == "agent_ops" for pre in scoped_entry["correction_documents"])
+
+
+def test_scope_classification_matrix_repo_multi_repo_and_agent_ops():
+    store = InMemoryCouchDBSourceStore()
+    cases = [
+        (
+            seed_mislabeled(store, "scopeagent"),
+            posixpath.join("/Users/example", ".hermes", "profiles", "atlas"),
+            "ops-atlas",
+            "agent_ops",
+        ),
+        (
+            seed_mislabeled(store, "scopemulti"),
+            posixpath.join("/Volumes", "AI-SSD", "relocated", "projects-full"),
+            "cross-project",
+            "multi_repo",
+        ),
+        (
+            seed_mislabeled(store, "scoperepo"),
+            posixpath.join("/Volumes", "AI-SSD", "relocated", "projects-full", "neurons", ".worktrees", "fix-1"),
+            "neurons",
+            "repo",
+        ),
+    ]
+    entries = [{"session_id_hash": sid, "cwd": cwd, "evidence_source": EVIDENCE_SOURCE} for sid, cwd, _project, _kind in cases]
+    report = build_evidence_backed_plan(
+        store=store,
+        evidence_entries=entries,
+        expected_target_count=len(cases),
+        use_scope_classification=True,
+    )
+    assert report["status"] == "dry_run", report.get("invariant_failures")
+    by_sid = {entry["session_id_hash"]: entry for entry in report["target_sessions"]}
+    for sid, _cwd, project, scope_kind in cases:
+        entry = by_sid[sid]
+        assert entry["canonical_project"] == project
+        assert entry["canonical_project_scope_kind"] == scope_kind
+        assert entry["correction_documents"]
+        assert all(pre["replacement_project"] == project for pre in entry["correction_documents"])
+        assert all(pre["replacement_project_scope_kind"] == scope_kind for pre in entry["correction_documents"])
+
+
+def test_scope_classification_unscoped_evidence_is_excluded_without_guessing():
+    store = InMemoryCouchDBSourceStore()
+    cases = [
+        (seed_mislabeled(store, "scopehome"), "~"),
+        (seed_mislabeled(store, "scopetmp"), posixpath.join("/tmp", "capture")),
+        (seed_mislabeled(store, "scopescratch"), posixpath.join("/var", "scratch", "capture")),
+    ]
+    entries = [{"session_id_hash": sid, "cwd": cwd, "evidence_source": EVIDENCE_SOURCE} for sid, cwd in cases]
+    report = build_evidence_backed_plan(
+        store=store,
+        evidence_entries=entries,
+        use_scope_classification=True,
+    )
+    assert report["status"] == "dry_run", report.get("invariant_failures")
+    assert report["counts"]["selected_target_sessions"] == 0
+    assert report["counts"]["selected_correction_documents"] == 0
+    assert report["invalid_preimage_reason_counts"].get("unscoped_evidence_project") == len(cases)
+
+
+def test_scope_classification_apply_sets_additive_scope_and_preserves_payload(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "scopeapply")
+    cwd = posixpath.join("/Volumes", "AI-SSD", "relocated", "projects-full", "neurons", ".worktrees", "fix-1")
+    report = build_evidence_backed_plan(
+        store=store,
+        evidence_entries=[{"session_id_hash": sid, "cwd": cwd, "evidence_source": EVIDENCE_SOURCE}],
+        expected_target_count=1,
+        use_scope_classification=True,
+    )
+    assert report["status"] == "dry_run", report.get("invariant_failures")
+    plan = selected_plan_document(report)
+    preimages = plan["target_sessions"][0]["correction_documents"]
+    before = {pre["doc_id"]: dict(store.get(pre["doc_id"])) for pre in preimages}
+
+    result = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=True)
+    assert result["status"] == "applied", result
+    mutable = {"project", "project_scope_kind", "envelope_fingerprint", "_rev"}
+    for pre in preimages:
+        after = store.get(pre["doc_id"])
+        prior = before[pre["doc_id"]]
+        assert after["project"] == "neurons"
+        assert after["project_scope_kind"] == "repo"
+        assert after["payload_hash"] == prior["payload_hash"]
+        assert payload_hash({k: v for k, v in after.items() if k not in {"project", "project_scope_kind"}}) == payload_hash({k: v for k, v in prior.items() if k not in {"project", "project_scope_kind"}})
+        for key, value in prior.items():
+            if key not in mutable:
+                assert after[key] == value
+
+
+def test_legacy_scope_roundtrip_sets_scope_without_digest_or_payload_mutation(tmp_path):
+    from agent_knowledge.couchdb_source.hermes_project_remediation import immutable_content_digest
+
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "legscope")
+    for doc_id in _chunk_doc_ids(sid, "legscope"):
+        _strip_to_legacy(store, doc_id)
+    cwd = posixpath.join("/Users/example", ".hermes", "profiles", "atlas")
+    report = build_evidence_backed_plan(
+        store=store,
+        evidence_entries=[{"session_id_hash": sid, "cwd": cwd, "evidence_source": EVIDENCE_SOURCE}],
+        expected_target_count=1,
+        allow_legacy_preimage=True,
+        use_scope_classification=True,
+    )
+    assert report["status"] == "dry_run", report.get("invariant_failures")
+    plan = selected_plan_document(report)
+    preimages = plan["target_sessions"][0]["correction_documents"]
+    assert preimages
+    assert all(pre["replacement_project"] == "ops-atlas" for pre in preimages)
+    assert all(pre["replacement_project_scope_kind"] == "agent_ops" for pre in preimages)
+    assert any(pre.get("legacy_schema") for pre in preimages)
+    before = {pre["doc_id"]: dict(store.get(pre["doc_id"])) for pre in preimages}
+
+    result = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=True)
+    assert result["status"] == "applied", result
+    assert result["counts"]["written_documents"] == len(preimages)
+    for pre in preimages:
+        after = store.get(pre["doc_id"])
+        prior = before[pre["doc_id"]]
+        assert after["project"] == "ops-atlas"
+        assert after["project_scope_kind"] == "agent_ops"
+        assert after["payload_hash"] == prior["payload_hash"]
+        assert payload_hash({k: v for k, v in after.items() if k not in {"project", "project_scope_kind"}}) == payload_hash({k: v for k, v in prior.items() if k not in {"project", "project_scope_kind"}})
+        if pre.get("legacy_schema"):
+            assert immutable_content_digest(after) == immutable_content_digest(prior)
