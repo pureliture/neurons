@@ -38,6 +38,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+import psycopg
+
 from ..project_scope import infer_project_scope_kind
 from .batch_miner import DEFAULT_MAX_CALL_CHARS
 
@@ -590,8 +592,10 @@ def _run_candidate_intake(
                     proposer="candidate-intake",
                 )
                 break
-            except Exception:
+            except Exception as exc:
                 if attempt == write_attempts - 1:
+                    if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
+                        raise
                     # Earlier successful proposals may exist, but never claim source
                     # completion when a proposal write is failed or uncertain.
                     return CandidateIntakeReport(
@@ -1023,7 +1027,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             chunks = _load_chunks(args.source_json)
             project_chunks = [(settings.project, chunks)]
-    except (CandidateIntakeConfigError, OSError, ValueError) as exc:
+    except (CandidateIntakeConfigError, OSError, ValueError, psycopg.Error) as exc:
         if args.source_mode == "pg":
             print(
                 json.dumps(
@@ -1158,7 +1162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     budget -= consumed_budget
                 if rep.status not in _PROJECT_SUCCESS_STATUSES:
                     failed_projects.append(proj)
-            except (CandidateIntakeConfigError, OSError):
+            except (CandidateIntakeConfigError, OSError, psycopg.OperationalError, psycopg.InterfaceError):
                 global_error_count += 1
                 failed_projects.append(proj)
                 reports.append(CandidateIntakeReport(
@@ -1208,7 +1212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             steward=steward,
             project_retries=int(args.project_retries),
         )
-    except (CandidateIntakeConfigError, OSError):
+    except (CandidateIntakeConfigError, OSError, psycopg.OperationalError, psycopg.InterfaceError):
         print(json.dumps({"error_code": "checkpoint_unavailable", "status": "failed"}, sort_keys=True))
         return 1
     print(json.dumps(_project_report_payload(

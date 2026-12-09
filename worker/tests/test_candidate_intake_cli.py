@@ -1163,3 +1163,58 @@ def test_single_project_retry_failure_remains_exit_one(monkeypatch, capsys, tmp_
     assert payload["status"] == "mining_failed"
     assert payload["error_code"] == "model_call_failed"
     assert payload["project_attempts"] == 2
+
+
+def test_pg_discovery_operational_error_returns_source_unavailable(monkeypatch, capsys):
+    import psycopg
+
+    import agent_knowledge.session_memory.candidate_intake_cli as intake_cli
+
+    monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://tester@example.invalid/db")
+
+    def raise_operational(*args, **kwargs):
+        raise psycopg.OperationalError("synthetic connection failure")
+
+    monkeypatch.setattr(intake_cli, "list_active_projects_from_pg", raise_operational)
+
+    rc = intake_cli.main([
+        "--project", "all", "--mode", "once", "--enable", "--source-mode", "pg",
+        "--no-auto-accept-work-items",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 1
+    assert payload["error_code"] == "source_unavailable"
+    assert payload["status"] == "failed"
+    assert payload["error_type"] == "OperationalError"
+
+
+def test_multi_project_proposal_write_connection_failure_is_global(monkeypatch, capsys, tmp_path):
+    import psycopg
+
+    import agent_knowledge.session_memory.brain_steward as brain_steward
+    import agent_knowledge.session_memory.candidate_intake_cli as intake_cli
+    import agent_knowledge.session_memory.extraction_llm as extraction_llm
+
+    class FailingSteward:
+        allow_auto_accept = False
+
+        def candidate_create(self, **kwargs):
+            raise psycopg.OperationalError("synthetic write connection failure")
+
+    _pg_fake_modules(monkeypatch, ["alpha", "beta"], _multi_project_pg_rows())
+    monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://tester@example.invalid/db")
+    monkeypatch.setattr(extraction_llm, "build_intake_completion_from_env", lambda: CountingCompletion())
+    monkeypatch.setattr(intake_cli, "_build_store_from_env", lambda: object())
+    monkeypatch.setattr(brain_steward, "BrainStewardService", lambda *a, **kw: FailingSteward())
+
+    rc = intake_cli.main([
+        "--project", "all", "--mode", "once", "--enable", "--source-mode", "pg",
+        "--checkpoint", str(tmp_path / "checkpoint.json"), "--no-auto-accept-work-items",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert rc == 1
+    assert payload["global_error_count"] == 1
+    assert payload["failed_projects"] == ["alpha"]
+    assert payload["reports"][0]["status"] == "failed"

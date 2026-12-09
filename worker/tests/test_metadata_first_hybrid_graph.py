@@ -301,3 +301,76 @@ def test_hybrid_wrapper_exposes_probe_only_when_wrapped_backend_has_one():
 
     plain = MetadataFirstHybridGraphAdapter(FakeGraphMemoryAdapter(), text_mirror=None)
     assert getattr(plain, "projection_health", None) is None
+
+
+def test_metadata_first_episode_preserves_nested_session_scope():
+    episode = _task_episode()
+    payload = dict(episode.payload)
+    typed_payload = dict(payload["typed_payload"])
+    session = "sha256:" + "4" * 64
+    typed_payload["session_id_hash"] = session
+    payload["typed_payload"] = typed_payload
+    scoped = OntologyEpisode.from_payload(
+        event_id=episode.event_id,
+        entity_type=episode.entity_type,
+        natural_id=episode.natural_id,
+        payload=payload,
+        source_event_ids=episode.source_event_ids,
+        source_ref_ids=episode.source_ref_ids,
+        observed_at=episode.observed_at,
+    )
+
+    metadata_episode = metadata_first_episode(scoped)
+
+    assert metadata_episode.payload["session_id_hash"] == session
+    assert "typed_payload" not in metadata_episode.payload
+
+
+def test_hybrid_exact_join_applies_session_and_temporal_scope_with_unscoped_backend():
+    graph = FakeGraphMemoryAdapter()
+    mirror = InMemoryHybridTextMirror()
+    adapter = MetadataFirstHybridGraphAdapter(graph, text_mirror=mirror)
+    episode = _task_episode()
+    payload = dict(episode.payload)
+    typed_payload = dict(payload["typed_payload"])
+    session = "sha256:" + "5" * 64
+    other_session = "sha256:" + "6" * 64
+    typed_payload["session_id_hash"] = session
+    payload["typed_payload"] = typed_payload
+    scoped = OntologyEpisode.from_payload(
+        event_id=episode.event_id,
+        entity_type=episode.entity_type,
+        natural_id=episode.natural_id,
+        payload=payload,
+        source_event_ids=episode.source_event_ids,
+        source_ref_ids=episode.source_ref_ids,
+        observed_at=episode.observed_at,
+    )
+    adapter.upsert_episode(scoped)
+
+    wrong_session = adapter.search_context(
+        brain_id="/project/neurons",
+        query="Restart Neo4j graph projection",
+        entity_types=["Task"],
+        limit=5,
+        session_id_hash=other_session,
+    )
+    correct_session = adapter.search_context(
+        brain_id="/project/neurons",
+        query="Restart Neo4j graph projection",
+        entity_types=["Task"],
+        limit=5,
+        session_id_hash=session,
+    )
+    before_valid = adapter.search_context(
+        brain_id="/project/neurons",
+        query="Restart Neo4j graph projection",
+        entity_types=["Task"],
+        limit=5,
+        session_id_hash=session,
+        as_of="2026-06-21T00:00:00+00:00",
+    )
+
+    assert wrong_session.episodes == ()
+    assert [item.episode_id for item in correct_session.episodes] == [scoped.episode_id]
+    assert before_valid.episodes == ()

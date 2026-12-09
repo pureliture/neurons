@@ -5,6 +5,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol
 
 from ._util import ensure_public_safe, hash_payload, public_safe_text, stable_json
@@ -148,6 +149,10 @@ class InMemoryHybridTextMirror:
             "brain_id": _episode_brain_id(episode),
             "entity_type": episode.entity_type,
             "observed_at": episode.observed_at,
+            "valid_from": episode.valid_from,
+            "valid_to": episode.valid_to,
+            "currentness": episode.currentness,
+            "session_id_hash": _episode_session_id_hash(episode),
             "text": safe_text,
             "text_hash": text_hash,
             "payload_hints": _payload_hints_for_episode(episode),
@@ -161,15 +166,25 @@ class InMemoryHybridTextMirror:
         query: str,
         entity_types: list[str] | None = None,
         limit: int = 10,
+        as_of: str | None = None,
+        include_historical: bool = False,
+        session_id_hash: str = "",
     ) -> tuple[HybridTextMirrorHit, ...]:
         bounded = max(1, min(int(limit), 100))
         wanted = set(entity_types or [])
         terms = _terms(query)
+        instant = _parse_scope_instant(as_of) if as_of else None
         hits: list[tuple[dict[str, Any], int]] = []
         for entry in self._entries.values():
             if brain_id and entry["brain_id"] != brain_id:
                 continue
             if wanted and entry["entity_type"] not in wanted:
+                continue
+            if session_id_hash and entry["session_id_hash"] != session_id_hash:
+                continue
+            if instant is not None and not _valid_at_values(entry["valid_from"], entry["valid_to"], instant):
+                continue
+            if not include_historical and not _currentness_visible(entry["currentness"], as_of=as_of):
                 continue
             score = _match_score(entry["text"], terms)
             if terms and score <= 0:
@@ -265,19 +280,27 @@ class MetadataFirstHybridGraphAdapter:
                 "limit": search_limit,
             }
             kwargs.update(_supported_kwargs(search, scope))
-            return search(**kwargs)
+            result = search(**kwargs)
+            return GraphMemoryResult(
+                status=result.status,
+                episodes=tuple(episode for episode in result.episodes if _episode_matches_scope(episode, scope)),
+                details=result.details,
+            )
 
         if self._text_mirror is None:
             result = search_graph(search_limit=bounded)
             return _with_details(result, "metadata_first_graph_only")
 
         try:
-            hits = self._text_mirror.search_episode_hits(
-                brain_id=brain_id,
-                query=query,
-                entity_types=entity_types,
-                limit=bounded,
-            )
+            mirror_search = self._text_mirror.search_episode_hits
+            mirror_kwargs = {
+                "brain_id": brain_id,
+                "query": query,
+                "entity_types": entity_types,
+                "limit": max(bounded, min(100, bounded * 4)),
+            }
+            mirror_kwargs.update(_supported_kwargs(mirror_search, scope))
+            hits = mirror_search(**mirror_kwargs)
         except Exception as exc:
             fallback = search_graph(search_limit=bounded)
             status = "degraded" if fallback.status == "available" else fallback.status
@@ -341,6 +364,10 @@ class MetadataFirstHybridGraphAdapter:
 
 def metadata_first_episode(episode: OntologyEpisode) -> OntologyEpisode:
     metadata_payload = _metadata_payload(episode.payload)
+    if not metadata_payload.get("session_id_hash"):
+        session_id_hash = _episode_session_id_hash(episode)
+        if session_id_hash:
+            metadata_payload["session_id_hash"] = session_id_hash
     metadata_payload.update(
         {
             "metadata_first": True,
@@ -392,6 +419,61 @@ def _episode_brain_id(episode: OntologyEpisode) -> str:
     return f"/project/{project}" if project else ""
 
 
+def _episode_session_id_hash(episode: OntologyEpisode) -> str:
+    typed = episode.payload.get("typed_payload")
+    typed = typed if isinstance(typed, Mapping) else {}
+    return str(episode.payload.get("session_id_hash") or typed.get("session_id_hash") or "")
+
+
+def _parse_scope_instant(value: str | None) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        raise ValueError("scope as_of must be timezone-aware ISO-8601") from None
+    if parsed.tzinfo is None:
+        raise ValueError("scope as_of must be timezone-aware ISO-8601")
+    return parsed
+
+
+def _instant_value(value: str) -> float:
+    if not value:
+        return 0.0
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    return parsed.timestamp()
+
+
+def _valid_at_values(valid_from: str, valid_to: str, instant: datetime) -> bool:
+    start = _instant_value(valid_from)
+    end = _instant_value(valid_to)
+    if valid_from and not start:
+        return False
+    if valid_to and not end:
+        return False
+    target = instant.timestamp()
+    return (not start or start <= target) and (not end or target < end)
+
+
+def _currentness_visible(currentness: str, *, as_of: str | None) -> bool:
+    allowed = ("current", "conflicted", "superseded") if as_of else ("current", "conflicted")
+    return str(currentness or "") in allowed
+
+
+def _episode_matches_scope(episode: OntologyEpisode, scope: Mapping[str, Any]) -> bool:
+    session_id_hash = str(scope.get("session_id_hash") or "")
+    if session_id_hash and _episode_session_id_hash(episode) != session_id_hash:
+        return False
+    as_of = scope.get("as_of")
+    if as_of:
+        if not _valid_at_values(episode.valid_from, episode.valid_to, _parse_scope_instant(str(as_of))):
+            return False
+    if not bool(scope.get("include_historical")) and not _currentness_visible(episode.currentness, as_of=as_of):
+        return False
+    return True
+
+
 def _metadata_episodes_by_ids(
     graph_adapter: GraphMemoryAdapter,
     episode_ids: tuple[str, ...],
@@ -410,6 +492,7 @@ def _metadata_episodes_by_ids(
             }
             kwargs.update(_supported_kwargs(getter, scope))
             episodes = tuple(getter(list(episode_ids), **kwargs))
+            episodes = tuple(episode for episode in episodes if _episode_matches_scope(episode, scope))
             return episodes, "available", ("metadata_exact_join",)
         except Exception as exc:
             return (), "degraded", (f"metadata_exact_join:{type(exc).__name__}",)
@@ -423,7 +506,8 @@ def _metadata_episodes_by_ids(
     }
     kwargs.update(_supported_kwargs(search, scope))
     fallback = search(**kwargs)
-    return fallback.episodes, fallback.status, tuple([*fallback.details, "metadata_pool_join"])
+    episodes = tuple(episode for episode in fallback.episodes if _episode_matches_scope(episode, scope))
+    return episodes, fallback.status, tuple([*fallback.details, "metadata_pool_join"])
 
 
 def _metadata_relations(relations: tuple[dict[str, Any], ...]) -> tuple[dict[str, Any], ...]:
