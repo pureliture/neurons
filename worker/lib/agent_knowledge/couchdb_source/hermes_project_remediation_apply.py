@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .source_store import _document_envelope_fingerprint, payload_hash
+from .hermes_project_remediation import immutable_content_digest
 from . import document_model as dm
 
 COMMAND = "hermes-project-remediation-apply"
@@ -82,6 +83,15 @@ def _preimage_mismatch(current: dict[str, Any], preimage: dict[str, Any]) -> str
         return "content_hash_mismatch"
     if str(current.get("coverage_hash") or "") != str(preimage.get("expected_coverage_hash") or ""):
         return "coverage_hash_mismatch"
+    if preimage.get("legacy_schema"):
+        if str(current.get("envelope_fingerprint") or ""):
+            return "legacy_preimage_has_envelope"
+        expected_digest = str(preimage.get("immutable_content_digest") or "")
+        if not expected_digest:
+            return "legacy_preimage_missing_digest"
+        if immutable_content_digest(current) != expected_digest:
+            return "immutable_content_digest_mismatch"
+        return ""
     recomputed = _payload_identity(current)
     if recomputed != str(preimage.get("expected_payload_hash") or ""):
         return "payload_hash_mismatch"
@@ -245,10 +255,13 @@ def execute_plan(*, store: Any, plan: dict[str, Any], backup_dir: Path, apply: b
             if reason:
                 raise RuntimeError(reason)
             original_payload_hash = _payload_identity(current)
+            original_content_digest = immutable_content_digest(current) if preimage.get("legacy_schema") else ""
             updated = copy.deepcopy(current)
             updated["project"] = str(preimage.get("replacement_project") or "")
             if _payload_identity(updated) != original_payload_hash:
                 raise RuntimeError("payload_hash_would_change")
+            if original_content_digest and immutable_content_digest(updated) != original_content_digest:
+                raise RuntimeError("immutable_content_digest_would_change")
             updated["envelope_fingerprint"] = _document_envelope_fingerprint(updated)
             updated["_rev"] = str(preimage["expected_rev"])
             _put_cas(store, doc_id, updated, str(preimage["expected_rev"]))

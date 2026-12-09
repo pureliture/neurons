@@ -247,6 +247,80 @@ def _membership_digest(documents: Iterable[Mapping[str, object]]) -> str:
     return _digest(sorted(rows, key=lambda row: str(row["doc_id"])))
 
 
+IMMUTABLE_DIGEST_EXCLUDED_FIELDS = frozenset({"project", "_rev", "envelope_fingerprint", "body"})
+LEGACY_PREIMAGE_REASONS = frozenset({"payload_hash_bookkeeping_mismatch", "missing_coverage_hash"})
+
+
+def immutable_content_digest(document: Mapping[str, object]) -> str:
+    """SHA-256 over every invariant document field.
+
+    Excludes only the fields the correction is allowed to touch (``project``,
+    ``envelope_fingerprint``) plus the volatile ``_rev`` and the raw ``body``.
+    The body is still pinned transitively: chunk ``content_hash`` is
+    ``sha256(body)`` by construction in the document model, so covering
+    ``content_hash`` inside this digest commits to the exact body bytes without
+    the planner ever reading raw source text. Stored bookkeeping
+    (``payload_hash``/``coverage_hash``) is covered as-is, so any drift or
+    rewrite of those fields is detected at apply time.
+    """
+
+    payload = {key: value for key, value in dict(document).items() if key not in IMMUTABLE_DIGEST_EXCLUDED_FIELDS}
+    return "sha256:" + hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _is_legacy_schema_document(document: Mapping[str, object]) -> bool:
+    """True only for verifiable pre-envelope-bookkeeping documents.
+
+    ``envelope_fingerprint`` bookkeeping was introduced with the canonical
+    envelope dedupe contract; documents ingested before that schema carry no
+    fingerprint at all. A document that *has* a fingerprint but fails payload
+    bookkeeping recomputation is corrupted in a way legacy schema drift cannot
+    explain and must never enter the legacy path.
+    """
+
+    if str(document.get("envelope_fingerprint") or ""):
+        return False
+    if document.get("source_snapshot_schema_version") or document.get("current_source_scope"):
+        return False
+    return bool(str(document.get("_rev") or ""))
+
+
+def _legacy_correction_preimage(
+    document: Mapping[str, object], canonical_project: str, *, evidence_source: str
+) -> tuple[dict, str]:
+    """Strict preimage for verifiable legacy-schema documents.
+
+    Never rewrites stored bookkeeping: the unverifiable legacy ``payload_hash``
+    is pinned verbatim inside ``immutable_content_digest`` instead of being
+    recomputed. The digest covers every invariant field (body transitively via
+    ``content_hash``), so the apply-time CAS contract still proves byte-exact
+    invariance of everything except the corrected label.
+    """
+
+    doc_type = str(document.get("doc_type") or "")
+    if doc_type == dm.SourceDocType.CONVERSATION_CHUNK and not str(document.get("content_hash") or ""):
+        return {}, "missing_content_hash"
+    preimage = {
+        "doc_id": str(document.get("_id") or ""),
+        "doc_type": doc_type,
+        "patch_operation": PATCH_OPERATION,
+        "expected_rev": str(document.get("_rev") or ""),
+        "expected_project": str(document.get("project") or ""),
+        "replacement_project": canonical_project,
+        "expected_content_hash": str(document.get("content_hash") or ""),
+        "expected_coverage_hash": str(document.get("coverage_hash") or ""),
+        "expected_payload_hash": str(document.get("payload_hash") or ""),
+        "payload_hash_source": "legacy_stored_unverifiable_pinned",
+        "expected_envelope_fingerprint": str(document.get("envelope_fingerprint") or ""),
+        "envelope_fingerprint_source": "unavailable_metadata_only",
+        "legacy_schema": True,
+        "immutable_content_digest": immutable_content_digest(document),
+    }
+    if evidence_source:
+        preimage["evidence_source"] = evidence_source
+    return preimage, ""
+
+
 def _correction_preimage(
     document: Mapping[str, object], canonical_project: str, *, evidence_source: str = ""
 ) -> tuple[dict, str]:
@@ -601,6 +675,7 @@ def build_evidence_backed_plan(
     evidence_entries: Iterable[Mapping[str, object]],
     expected_target_count: int | None = None,
     provider: str = "hermes",
+    allow_legacy_preimage: bool = False,
 ) -> dict[str, Any]:
     """Build a remediation plan whose correction authority is external evidence.
 
@@ -723,6 +798,16 @@ def build_evidence_backed_plan(
         invalid: list[str] = []
         for document in correction_candidates:
             preimage, reason = _correction_preimage(document, correct, evidence_source=source)
+            if reason and allow_legacy_preimage and reason in LEGACY_PREIMAGE_REASONS:
+                fetched = store.get(str(document.get("_id") or ""))
+                # Raw source bodies are never needed: the digest pins them
+                # transitively through content_hash, so drop the field before
+                # any further handling instead of retaining it in memory.
+                full_document = (
+                    {key: value for key, value in fetched.items() if key != "body"} if fetched else None
+                )
+                if full_document and _is_legacy_schema_document(full_document):
+                    preimage, reason = _legacy_correction_preimage(full_document, correct, evidence_source=source)
             if reason:
                 invalid.append(reason)
                 continue
@@ -787,6 +872,8 @@ def build_evidence_backed_plan(
             "pinned_correction_requires_immutable_successor_source_revision": True,
             "planner_reads_source_bodies": False,
             "evidence_backed_session_document_correction": True,
+            "legacy_preimage_opt_in": bool(allow_legacy_preimage),
+            "legacy_preimage_body_pinned_via_content_hash": True,
         },
         "provider": provider,
         "database_identity_digest": _digest(database_identity),

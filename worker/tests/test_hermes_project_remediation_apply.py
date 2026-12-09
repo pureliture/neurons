@@ -401,3 +401,155 @@ def test_evidence_backed_plan_provider_isolation(tmp_path):
         assert store.get(doc_id) == hermes_before[doc_id]
         assert store.get(doc_id)["project"] == PROFILE
     assert store.get(dm.session_doc_id(omp_sid))["project"] == CORRECT
+
+
+# ------------------------------------------- legacy-schema preimage opt-in
+
+def _strip_to_legacy(store: InMemoryCouchDBSourceStore, doc_id: str) -> None:
+    """Shape a stored document into verifiable pre-envelope-bookkeeping legacy form."""
+    doc = dict(store._docs[doc_id])
+    doc.pop("envelope_fingerprint", None)
+    doc["payload_hash"] = "sha256:" + "ab" * 32
+    store._docs[doc_id] = doc
+
+
+def _chunk_doc_ids(sid: str, raw_id: str, count: int = 2) -> list[str]:
+    return [dm.conversation_chunk_doc_id(sid, f"chunk_{raw_id}_{index}") for index in range(count)]
+
+
+def test_legacy_documents_are_fail_closed_without_opt_in():
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "legoff")
+    for doc_id in _chunk_doc_ids(sid, "legoff"):
+        _strip_to_legacy(store, doc_id)
+    entries = [{"session_id_hash": sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE}]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries)
+    assert report["counts"]["selected_target_sessions"] == 0
+    assert report["counts"]["blocked_invalid_correction_preimage"] == 1
+    assert report["invalid_preimage_reason_counts"].get("payload_hash_bookkeeping_mismatch", 0) >= 1
+
+
+def test_legacy_preimage_opt_in_roundtrip_preserves_bookkeeping_and_body(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "legon")
+    chunk_ids = _chunk_doc_ids(sid, "legon")
+    for doc_id in chunk_ids:
+        _strip_to_legacy(store, doc_id)
+    entries = [{"session_id_hash": sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE}]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries, expected_target_count=1, allow_legacy_preimage=True)
+    assert report["status"] == "dry_run", report.get("invariant_failures")
+    assert (report.get("compatibility") or {}).get("legacy_preimage_opt_in") is True
+    plan = selected_plan_document(report)
+    preimages = plan["target_sessions"][0]["correction_documents"]
+    legacy_preimages = [pre for pre in preimages if pre.get("legacy_schema")]
+    assert legacy_preimages, "expected legacy chunk preimages"
+    assert all(str(pre.get("immutable_content_digest") or "").startswith("sha256:") for pre in legacy_preimages)
+    # session documents keep the base strict contract (verbatim stored bookkeeping guard)
+    session_preimages = [pre for pre in preimages if pre["doc_type"] == dm.SourceDocType.TRANSCRIPT_SESSION]
+    assert session_preimages and not any(pre.get("legacy_schema") for pre in session_preimages)
+
+    before = {pre["doc_id"]: dict(store.get(pre["doc_id"])) for pre in preimages}
+    dry = execute_plan(store=store, plan=plan, backup_dir=tmp_path / "dry", apply=False)
+    assert dry["status"] == "dry_run"
+    assert dry["counts"]["validated_documents"] == len(preimages)
+    applied = execute_plan(store=store, plan=plan, backup_dir=tmp_path / "apply", apply=True)
+    assert applied["status"] == "applied"
+    assert applied["counts"]["written_documents"] == len(preimages)
+    for pre in preimages:
+        after = store.get(pre["doc_id"])
+        prior = before[pre["doc_id"]]
+        assert after["project"] == CORRECT
+        # stored bookkeeping is never rewritten, even when it is unverifiable legacy data
+        assert after["payload_hash"] == prior["payload_hash"]
+        for key, value in prior.items():
+            if key not in {"project", "envelope_fingerprint", "_rev"}:
+                assert after[key] == value
+
+
+def test_legacy_opt_in_still_rejects_corrupted_modern_documents():
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "legmod")
+    # modern-schema document (envelope present) whose bookkeeping does not recompute:
+    # legacy drift cannot explain this, so even the opt-in must stay fail-closed.
+    for doc_id in _chunk_doc_ids(sid, "legmod"):
+        doc = dict(store._docs[doc_id])
+        assert doc.get("envelope_fingerprint")
+        doc["payload_hash"] = "sha256:" + "cd" * 32
+        store._docs[doc_id] = doc
+    entries = [{"session_id_hash": sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE}]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries, allow_legacy_preimage=True)
+    assert report["counts"]["selected_target_sessions"] == 0
+    assert report["counts"]["blocked_invalid_correction_preimage"] == 1
+
+
+def test_legacy_apply_detects_immutable_digest_mismatch(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "legdig")
+    chunk_ids = _chunk_doc_ids(sid, "legdig")
+    for doc_id in chunk_ids:
+        _strip_to_legacy(store, doc_id)
+    entries = [{"session_id_hash": sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE}]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries, expected_target_count=1, allow_legacy_preimage=True)
+    plan = selected_plan_document(report)
+    # mutate an invariant metadata field after the plan was frozen
+    victim = dict(store._docs[chunk_ids[0]])
+    victim["turn_end_index"] = int(victim.get("turn_end_index") or 0) + 5
+    store._docs[chunk_ids[0]] = victim
+    result = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=True)
+    assert result["status"] == "conflict_aborted"
+    assert result["counts"]["written_documents"] == 0
+    assert result["conflict_reason_counts"].get("immutable_content_digest_mismatch", 0) >= 1
+    for doc_id in chunk_ids:
+        assert store.get(doc_id)["project"] == PROFILE
+
+
+def test_legacy_bundle_missing_coverage_hash_correctable_only_with_opt_in(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "legcov")
+    bundle_id = dm.tool_evidence_bundle_doc_id(sid, 0)
+    bundle = {
+        "_id": bundle_id,
+        "doc_type": dm.SourceDocType.TOOL_EVIDENCE_BUNDLE,
+        "provider": PROVIDER,
+        "project": PROFILE,
+        "session_id_hash": sid,
+        "content_hash": "sha256:" + "11" * 32,
+        "observed_at_start": "2026-06-21T00:00:00Z",
+        "observed_at_end": "2026-06-21T00:00:01Z",
+    }
+    store.put(bundle)
+    _strip_to_legacy(store, bundle_id)
+    store._docs[bundle_id] = {key: value for key, value in store._docs[bundle_id].items() if key != "coverage_hash"}
+    entries = [{"session_id_hash": sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE}]
+    strict_report = build_evidence_backed_plan(store=store, evidence_entries=entries)
+    assert strict_report["counts"]["selected_target_sessions"] == 0
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries, expected_target_count=1, allow_legacy_preimage=True)
+    assert report["status"] == "dry_run", report.get("invariant_failures")
+    plan = selected_plan_document(report)
+    bundle_preimages = [pre for entry in plan["target_sessions"] for pre in entry["correction_documents"] if pre["doc_id"] == bundle_id]
+    assert len(bundle_preimages) == 1 and bundle_preimages[0].get("legacy_schema")
+    applied = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=True)
+    assert applied["status"] == "applied"
+    assert store.get(bundle_id)["project"] == CORRECT
+    assert "coverage_hash" not in store.get(bundle_id)
+
+
+def test_legacy_apply_rejects_document_that_has_envelope_even_with_valid_preimage(tmp_path):
+    store = InMemoryCouchDBSourceStore()
+    sid = seed_mislabeled(store, "legenv")
+    chunk_ids = _chunk_doc_ids(sid, "legenv")
+    for doc_id in chunk_ids:
+        _strip_to_legacy(store, doc_id)
+    entries = [{"session_id_hash": sid, "cwd": CORRECT, "evidence_source": EVIDENCE_SOURCE}]
+    report = build_evidence_backed_plan(store=store, evidence_entries=entries, expected_target_count=1, allow_legacy_preimage=True)
+    plan = selected_plan_document(report)
+    # Executor-side defense in depth: if the live document somehow carries an
+    # envelope fingerprint (not legacy-schema), the legacy path must refuse it
+    # independently of what the planner pinned.
+    doc = dict(store._docs[chunk_ids[0]])
+    doc["envelope_fingerprint"] = "sha256:" + "ef" * 32
+    store._docs[chunk_ids[0]] = doc
+    result = execute_plan(store=store, plan=plan, backup_dir=tmp_path, apply=True)
+    assert result["status"] == "conflict_aborted"
+    assert result["counts"]["written_documents"] == 0
+    assert result["conflict_reason_counts"].get("legacy_preimage_has_envelope", 0) >= 1
