@@ -1,4 +1,4 @@
-"""Operator-gated selective requeue for lease-exhausted local embedding dead letters."""
+"""Operator-gated selective requeue for local embedding dead letters."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
     mode.add_argument("--apply", action="store_true", help="Apply the selective requeue")
     parser.add_argument("--expected-count", type=_non_negative_int, default=None)
     parser.add_argument("--limit", type=_positive_int, default=None)
+    parser.add_argument("--transient", action="store_true", help="Requeue transient-code dead letters instead of lease-exhausted ones")
     parser.add_argument("--profile", default=LOCAL_EMBEDDING_PROFILE_ID)
     args = parser.parse_args(argv)
 
@@ -41,7 +42,7 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
     report: dict[str, Any] = {
         "schema_version": "local_embedding_requeue.v1",
         "status": "planned" if dry_run else "apply_requested",
-        "profile": args.profile,
+        "kind": "transient" if args.transient else "lease_exhausted",
         "dry_run": dry_run,
         "limit": args.limit,
         "expected_count": args.expected_count,
@@ -60,7 +61,12 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
 
     try:
         store = PgVectorStore(dsn=dsn)
-        summary = store.requeue_lease_exhausted_local_dead_letters(
+        requeue = (
+            store.requeue_transient_local_dead_letters
+            if args.transient
+            else store.requeue_lease_exhausted_local_dead_letters
+        )
+        summary = requeue(
             dry_run=dry_run,
             limit=args.limit,
             expected_count=args.expected_count,
@@ -77,7 +83,7 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
             "eligible",
             "selected",
             "requeued",
-            "skipped_parent_missing_or_mismatch",
+            "skipped_tombstone_or_active_duplicate",
             "skipped_ready_embedding_present",
             "expected_count_mismatch",
             "mutation_performed",
