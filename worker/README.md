@@ -19,6 +19,33 @@ production activation 증거는 아니다.
 - 출처(provenance): `agent-knowledge` advisor source revision `d571800`의 벤더링 사본.
 - 외부 의존: `nats-py>=2.6` 하나(런타임). 그 외 표준 라이브러리만 사용.
 
+## `pg-memory-propose` 다중 프로젝트 실패 의미
+
+`neuron-knowledge pg-memory-propose --project all ...`의 multi-project 보고서는
+기존 `status: partial_failure`와 `reports[].status/error_code` 계약을 유지하고,
+최상위 `project_count`, `failed_projects`, `failed_project_count`,
+`all_projects_failed`만 추가한다. 개별 프로젝트 실패는 그대로 보고되지만,
+기본 동작에서는 일부 프로젝트만 실패한 실행을 scheduler 실행 실패로 승격하지
+않는다.
+
+- `--project-retries`(기본 `1`, 범위 `0..3`): 프로젝트 mining 실패는 같은
+  chunk budget 안에서 bounded retry하고, individual proposal write는 같은
+  immutable candidate에 대해 in-place bounded retry한다. `invalid_source`와
+  checkpoint upgrade 필요처럼 deterministic한 실패는 재시도하지 않는다.
+  mining retry는 extraction cost를 다시 사용할 수 있으므로
+  `--max-total-chunks-per-run`이 있으면 반복 시도의 examined chunk도 보수적으로
+  예산에서 차감한다. 예산 부족으로 retry를 생략하면 해당 report에
+  `retry_budget_exhausted: true`를 남긴다.
+- 기본 exit 의미: 부분 실패는 `0`, 선택된 모든 프로젝트가 실패하면 `1`,
+  PostgreSQL DSN/연결, model construction, durable checkpoint 같은 전역 runtime
+  오류도 `1`이다. CLI 인자/입력 JSON 검증 오류는 기존대로 `2`다.
+- `--fail-on-partial-failure`: 하나라도 실패하면 `1`이던 기존 strict 해석이
+  필요한 호출자를 위한 opt-in이다. 기본값은 부분 실패 허용이다.
+- Python 호출자 호환: `run_candidate_intake` 시그니처는 바뀌지 않았고,
+  `CandidateIntakeSettings.proposal_write_retries`는 기본 `0`이라 기존 직접
+  호출자는 retry 없는 기존 write 경로를 유지한다. project-level mining retry와
+  multi-project exit 해석은 CLI 경계에서 적용한다.
+
 ## PostgreSQL session-memory의 큰 입력과 격리
 
 PG projector는 UTF-8 본문이 8KiB를 넘으면 원문을 보존한 채 청크로 나눠

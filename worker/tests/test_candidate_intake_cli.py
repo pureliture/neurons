@@ -443,6 +443,37 @@ def test_model_failure_is_reported_not_counted_as_completed():
     ) is False
 
 
+def test_proposal_write_retry_uses_same_candidate_without_remining():
+    class FlakySteward(RecordingSteward):
+        def candidate_create(self, **kwargs):
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                raise OSError("synthetic transient write failure")
+            return {
+                "schema_version": "brain_steward_proposal.v1",
+                "accepted": False,
+                "authoritative_memory_changed": False,
+                "proposal_write_performed": True,
+                "memory_id": "mem_steward_test",
+                "proposal": {"memory_id": "mem_steward_test"},
+            }
+
+    completion = CountingCompletion()
+    steward = FlakySteward()
+    report, _state = run_candidate_intake(
+        settings=_settings(enable_proposals=True, proposal_write_retries=1),
+        chunks=[_chunk(_hash(1))],
+        completion_fn=completion,
+        steward=steward,
+    )
+
+    assert report.status == "completed"
+    assert report.proposed_count == 1
+    assert completion.calls == 1
+    assert len(steward.calls) == 2
+    assert steward.calls[0]["source_span"] == steward.calls[1]["source_span"]
+
+
 def test_load_chunks_from_pg_maps_rows(monkeypatch):
     import sys
     from types import SimpleNamespace
@@ -930,3 +961,205 @@ def test_already_processed_project_does_not_consume_budget(monkeypatch, capsys, 
     assert reports["alpha"]["examined_chunks"] == 0
     assert reports["beta"]["examined_chunks"] == 2
     assert "budget_exhausted_project_count" not in payload
+
+
+def _project_completion(calls, failing_projects=()):
+    def completion(messages):
+        content = messages[-1]["content"]
+        project = "alpha" if "body alpha" in content else "beta" if "body beta" in content else "unknown"
+        calls[project] = calls.get(project, 0) + 1
+        if project in failing_projects:
+            raise RuntimeError("synthetic model outage")
+        return _completion(messages)
+
+    return completion
+
+
+def _multi_project_pg_rows():
+    return {
+        "alpha": [("body alpha one", _hash(1))],
+        "beta": [("body beta one", _hash(2))],
+    }
+
+
+def _run_multi_project_once(monkeypatch, tmp_path, completion, extra_argv=()):
+    _pg_fake_modules(monkeypatch, ["alpha", "beta"], _multi_project_pg_rows())
+    monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://tester@example.invalid/db")
+    _enable_pg_run_mocks(monkeypatch, completion)
+    checkpoint = tmp_path / "checkpoint.json"
+
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    return main([
+        "--project", "all", "--mode", "once", "--enable",
+        "--source-mode", "pg", "--checkpoint", str(checkpoint),
+        "--no-auto-accept-work-items", *extra_argv,
+    ])
+
+
+def test_multi_project_one_failure_is_partial_success_exit_zero_and_retried_once(monkeypatch, capsys, tmp_path):
+    calls = {}
+    exit_code = _run_multi_project_once(monkeypatch, tmp_path, _project_completion(calls, {"beta"}))
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    assert payload["status"] == "partial_failure"
+    assert payload["failed_projects"] == ["beta"]
+    assert payload["failed_project_count"] == 1
+    assert payload["all_projects_failed"] is False
+    reports = {report["project"]: report for report in payload["reports"]}
+    assert reports["alpha"]["status"] == "completed"
+    assert reports["beta"]["status"] == "mining_failed"
+    assert reports["beta"]["error_code"] == "model_call_failed"
+    assert reports["beta"]["project_attempts"] == 2
+    assert calls["beta"] == 2
+
+
+def test_multi_project_all_failures_remain_exit_one(monkeypatch, capsys, tmp_path):
+    calls = {}
+    exit_code = _run_multi_project_once(monkeypatch, tmp_path, _project_completion(calls, {"alpha", "beta"}))
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 1
+    assert payload["status"] == "partial_failure"
+    assert payload["failed_projects"] == ["alpha", "beta"]
+    assert payload["failed_project_count"] == 2
+    assert payload["all_projects_failed"] is True
+    assert all(report["status"] == "mining_failed" for report in payload["reports"])
+    assert calls == {"alpha": 2, "beta": 2}
+
+
+def test_multi_project_retry_success_clears_failure_and_preserves_attempt_count(monkeypatch, capsys, tmp_path):
+    calls = {}
+
+    def fail_beta_once(messages):
+        content = messages[-1]["content"]
+        if "body beta" in content:
+            calls["beta"] = calls.get("beta", 0) + 1
+            if calls["beta"] == 1:
+                raise RuntimeError("synthetic transient outage")
+        return _completion(messages)
+
+    exit_code = _run_multi_project_once(monkeypatch, tmp_path, fail_beta_once)
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    assert payload["status"] == "completed"
+    assert payload["failed_projects"] == []
+    reports = {report["project"]: report for report in payload["reports"]}
+    assert reports["beta"]["status"] == "completed"
+    assert reports["beta"]["project_attempts"] == 2
+    assert calls["beta"] == 2
+
+
+def test_multi_project_global_dsn_error_is_exit_one(monkeypatch, capsys, tmp_path):
+    monkeypatch.delenv("NEURON_LBRAIN_PGVECTOR_DSN", raising=False)
+    monkeypatch.delenv("LLM_BRAIN_PGVECTOR_DSN", raising=False)
+    checkpoint = tmp_path / "checkpoint.json"
+
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    exit_code = main([
+        "--project", "all", "--mode", "once", "--enable",
+        "--source-mode", "pg", "--checkpoint", str(checkpoint),
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 1
+    assert payload["error_code"] == "postgresql_required"
+    assert payload["status"] == "failed"
+
+
+def test_multi_project_all_completed_is_exit_zero(monkeypatch, capsys, tmp_path):
+    calls = {}
+    exit_code = _run_multi_project_once(monkeypatch, tmp_path, _project_completion(calls))
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 0
+    assert payload["status"] == "completed"
+    assert payload["failed_projects"] == []
+    assert payload["failed_project_count"] == 0
+    assert payload["all_projects_failed"] is False
+    assert [report["status"] for report in payload["reports"]] == ["completed", "completed"]
+
+
+def test_fail_on_partial_failure_restores_legacy_exit_one(monkeypatch, capsys, tmp_path):
+    calls = {}
+    exit_code = _run_multi_project_once(
+        monkeypatch,
+        tmp_path,
+        _project_completion(calls, {"beta"}),
+        extra_argv=["--fail-on-partial-failure"],
+    )
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 1
+    assert payload["status"] == "partial_failure"
+    assert payload["failed_projects"] == ["beta"]
+
+
+def test_project_retries_zero_disables_retry(monkeypatch, capsys, tmp_path):
+    calls = {}
+    exit_code = _run_multi_project_once(
+        monkeypatch,
+        tmp_path,
+        _project_completion(calls, {"beta"}),
+        extra_argv=["--project-retries", "0"],
+    )
+    payload = json.loads(capsys.readouterr().out)
+    reports = {report["project"]: report for report in payload["reports"]}
+
+    assert exit_code == 0
+    assert reports["beta"]["status"] == "mining_failed"
+    assert "project_attempts" not in reports["beta"]
+    assert calls["beta"] == 1
+
+
+def test_project_retry_does_not_exceed_total_chunk_budget(monkeypatch, capsys, tmp_path):
+    calls = {}
+    exit_code = _run_multi_project_once(
+        monkeypatch,
+        tmp_path,
+        _project_completion(calls, {"beta"}),
+        extra_argv=["--max-total-chunks-per-run", "2"],
+    )
+    payload = json.loads(capsys.readouterr().out)
+    reports = {report["project"]: report for report in payload["reports"]}
+
+    assert exit_code == 0
+    assert reports["beta"]["status"] == "mining_failed"
+    assert reports["beta"]["retry_budget_exhausted"] is True
+    assert "project_attempts" not in reports["beta"]
+    assert calls["beta"] == 1
+
+
+@pytest.mark.parametrize("value", ["-1", "4"])
+def test_cli_rejects_unbounded_project_retries(value, capsys):
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    assert main(["--project", "neurons", "--project-retries", value]) == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error_code"] == "invalid_settings"
+
+
+def test_single_project_retry_failure_remains_exit_one(monkeypatch, capsys, tmp_path):
+    def broken(_messages):
+        raise RuntimeError("synthetic persistent model outage")
+
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps([_chunk(_hash(1))]), encoding="utf-8")
+    checkpoint = tmp_path / "checkpoint.json"
+    _enable_pg_run_mocks(monkeypatch, broken)
+
+    from agent_knowledge.session_memory.candidate_intake_cli import main
+
+    exit_code = main([
+        "--project", PROJECT, "--mode", "once", "--enable",
+        "--source-json", str(source), "--checkpoint", str(checkpoint),
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert exit_code == 1
+    assert payload["status"] == "mining_failed"
+    assert payload["error_code"] == "model_call_failed"
+    assert payload["project_attempts"] == 2
