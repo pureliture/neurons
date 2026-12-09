@@ -95,3 +95,70 @@ def test_requeue_cli_expected_count_mismatch_fails_closed(monkeypatch, capsys) -
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == "expected_count_mismatch"
     assert out["mutation_performed"] is False
+
+
+def test_requeue_transient_store_contract_is_bounded_and_fail_closed() -> None:
+    source = inspect.getsource(PgVectorStore.requeue_transient_local_dead_letters)
+    assert "_TRANSIENT_LOCAL_OUTBOX_ERRORS" in source
+    assert "o.status = 'dead_letter'" in source
+    assert "skipped_ready_embedding_present" in source
+    assert "skipped_tombstone_or_active_duplicate" in source
+    assert "expected_count_mismatch" in source
+    assert "last_error = NULL" in source
+    assert "state <> 'ready'" in source
+
+
+def test_requeue_cli_transient_defaults_to_dry_run(monkeypatch, capsys) -> None:
+    calls = []
+
+    def fake_requeue(self, **kwargs):
+        calls.append(kwargs)
+        return {
+            "candidates": 3,
+            "eligible": 3,
+            "selected": 3,
+            "requeued": 0,
+            "skipped_parent_missing_or_mismatch": 0,
+            "skipped_ready_embedding_present": 0,
+            "skipped_tombstone_or_active_duplicate": 0,
+            "expected_count_mismatch": False,
+            "mutation_performed": False,
+        }
+
+    monkeypatch.setattr(PgVectorStore, "requeue_transient_local_dead_letters", fake_requeue)
+    rc = local_embedding_requeue_cli.main(
+        ["--transient", "--expected-count", "3"],
+        environ={"NEURON_LBRAIN_PGVECTOR_DSN": "postgresql://example.invalid/db"},
+    )
+    assert rc == 0
+    assert calls[0]["dry_run"] is True
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "planned"
+    assert out["kind"] == "transient"
+    assert out["mutation_performed"] is False
+
+
+def test_requeue_cli_transient_expected_count_mismatch_fails_closed(monkeypatch, capsys) -> None:
+    def fake_requeue(self, **kwargs):
+        return {
+            "candidates": 3,
+            "eligible": 1,
+            "selected": 1,
+            "requeued": 0,
+            "skipped_parent_missing_or_mismatch": 2,
+            "skipped_ready_embedding_present": 0,
+            "skipped_tombstone_or_active_duplicate": 0,
+            "expected_count_mismatch": True,
+            "mutation_performed": False,
+        }
+
+    monkeypatch.setattr(PgVectorStore, "requeue_transient_local_dead_letters", fake_requeue)
+    rc = local_embedding_requeue_cli.main(
+        ["--transient", "--apply", "--expected-count", "3"],
+        environ={"NEURON_LBRAIN_PGVECTOR_DSN": "postgresql://example.invalid/db"},
+    )
+    assert rc == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out["status"] == "expected_count_mismatch"
+    assert out["kind"] == "transient"
+    assert out["mutation_performed"] is False

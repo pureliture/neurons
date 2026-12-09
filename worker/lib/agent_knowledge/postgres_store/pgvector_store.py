@@ -4480,6 +4480,181 @@ class PgVectorStore(PiCheckpointStore):
             summary["mutation_performed"] = requeued > 0
             return summary
 
+    def requeue_transient_local_dead_letters(
+        self,
+        *,
+        dry_run: bool = True,
+        limit: int | None = None,
+        expected_count: int | None = None,
+        profile_id: str = LOCAL_EMBEDDING_PROFILE_ID,
+    ) -> dict[str, int | bool]:
+        """Selectively requeue transient-code dead-letters whose embeddings are still absent.
+
+        Fail-closed mirror of ``requeue_lease_exhausted_local_dead_letters`` for
+        retry-budget-exhausted rows: only ``_TRANSIENT_LOCAL_OUTBOX_ERRORS``
+        codes match (after the optional ``retryable_error:`` prefix and before
+        any ``|stage=...`` suffix), rows with a ready derived vector for the
+        same hashes are skipped, parent hash must still match, tombstone or
+        active-duplicate rows are skipped, and an expected-count mismatch
+        prevents all writes.
+        """
+        if limit is not None and (isinstance(limit, bool) or int(limit) < 1):
+            raise ValueError("limit must be positive")
+        if expected_count is not None and (isinstance(expected_count, bool) or int(expected_count) < 0):
+            raise ValueError("expected_count must be non-negative")
+        if profile_id != LOCAL_EMBEDDING_PROFILE_ID:
+            raise ValueError("unsupported local embedding profile_id")
+
+        allowed = sorted(_TRANSIENT_LOCAL_OUTBOX_ERRORS)
+        with self._scope(write=not dry_run) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT o.outbox_id, o.target_type, o.target_id, o.source_content_hash,
+                           o.input_hash, o.incarnation,
+                           CASE
+                               WHEN o.target_type = 'memory_card' THEN mc.content_hash
+                               ELSE sc.content_hash
+                           END AS parent_hash,
+                           CASE
+                               WHEN o.target_type = 'memory_card' THEN ce.state
+                               ELSE se.state
+                           END AS derived_state,
+                           CASE
+                               WHEN o.target_type = 'memory_card' THEN ce.source_content_hash
+                               ELSE se.source_content_hash
+                           END AS derived_source_hash,
+                           CASE
+                               WHEN o.target_type = 'memory_card' THEN ce.input_hash
+                               ELSE se.input_hash
+                           END AS derived_input_hash,
+                           EXISTS (
+                               SELECT 1 FROM local_embedding_tombstones t
+                                WHERE t.target_type = o.target_type
+                                  AND t.target_id = o.target_id
+                                  AND t.profile_id = o.profile_id
+                                  AND (t.deleted_at IS NOT NULL OR t.incarnation <> o.incarnation)
+                           ) AS tombstone_blocked,
+                           EXISTS (
+                               SELECT 1 FROM local_embedding_outbox a
+                                WHERE a.outbox_id <> o.outbox_id
+                                  AND a.target_type = o.target_type
+                                  AND a.target_id = o.target_id
+                                  AND a.profile_id = o.profile_id
+                                  AND a.source_content_hash = o.source_content_hash
+                                  AND a.input_hash = o.input_hash
+                                  AND a.incarnation = o.incarnation
+                                  AND a.status IN ('queued', 'processing', 'failed', 'completed')
+                           ) AS active_duplicate
+                      FROM local_embedding_outbox o
+                      LEFT JOIN memory_cards mc
+                        ON o.target_type = 'memory_card' AND mc.memory_id = o.target_id
+                      LEFT JOIN session_memory_chunks sc
+                        ON o.target_type = 'session_chunk' AND sc.chunk_id = o.target_id
+                      LEFT JOIN card_local_embeddings ce
+                        ON o.target_type = 'memory_card' AND ce.memory_id = o.target_id
+                       AND ce.profile_id = o.profile_id
+                      LEFT JOIN session_local_embeddings se
+                        ON o.target_type = 'session_chunk' AND se.chunk_id = o.target_id
+                       AND se.profile_id = o.profile_id
+                     WHERE o.profile_id = %s
+                       AND o.status = 'dead_letter'
+                       AND split_part(regexp_replace(o.last_error, '^retryable_error:', ''), '|', 1) = ANY(%s)
+                     ORDER BY o.outbox_id ASC
+                    """,
+                    (profile_id, allowed),
+                )
+                rows = cur.fetchall()
+
+            summary: dict[str, int | bool] = {
+                "candidates": len(rows),
+                "eligible": 0,
+                "selected": 0,
+                "requeued": 0,
+                "skipped_parent_missing_or_mismatch": 0,
+                "skipped_ready_embedding_present": 0,
+                "skipped_tombstone_or_active_duplicate": 0,
+                "mutation_performed": False,
+            }
+            eligible_rows = []
+            for row in rows:
+                if (
+                    str(_row_value(row, "derived_state", 7) or "") == "ready"
+                    and str(_row_value(row, "derived_source_hash", 8) or "")
+                    == str(_row_value(row, "source_content_hash", 3) or "")
+                    and str(_row_value(row, "derived_input_hash", 9) or "")
+                    == str(_row_value(row, "input_hash", 4) or "")
+                ):
+                    summary["skipped_ready_embedding_present"] += 1
+                    continue
+                parent_hash = _row_value(row, "parent_hash", 6)
+                if not parent_hash or str(parent_hash) != str(_row_value(row, "source_content_hash", 3)):
+                    summary["skipped_parent_missing_or_mismatch"] += 1
+                    continue
+                if bool(_row_value(row, "tombstone_blocked", 10)) or bool(
+                    _row_value(row, "active_duplicate", 11)
+                ):
+                    summary["skipped_tombstone_or_active_duplicate"] += 1
+                    continue
+                eligible_rows.append(row)
+
+            summary["eligible"] = len(eligible_rows)
+            selected = eligible_rows[: int(limit)] if limit is not None else eligible_rows
+            summary["selected"] = len(selected)
+            if expected_count is not None and len(selected) != int(expected_count):
+                summary["expected_count_mismatch"] = True
+                return summary
+            summary["expected_count_mismatch"] = False
+            if dry_run or not selected:
+                return summary
+
+            requeued = 0
+            with db.cursor() as cur:
+                for row in selected:
+                    outbox_id = int(_row_value(row, "outbox_id", 0))
+                    target_type = str(_row_value(row, "target_type", 1))
+                    target_id = str(_row_value(row, "target_id", 2))
+                    source_hash = str(_row_value(row, "source_content_hash", 3))
+                    cur.execute(
+                        """
+                        UPDATE local_embedding_outbox
+                           SET status = 'queued',
+                               retry_count = 0,
+                               next_attempt_at = NULL,
+                               lease_until = NULL,
+                               worker_id = NULL,
+                               claimed_at = NULL,
+                               last_error = NULL,
+                               updated_at = NOW()
+                         WHERE outbox_id = %s
+                           AND profile_id = %s
+                           AND status = 'dead_letter'
+                           AND split_part(regexp_replace(last_error, '^retryable_error:', ''), '|', 1) = ANY(%s)
+                        """,
+                        (outbox_id, profile_id, allowed),
+                    )
+                    if cur.rowcount != 1:
+                        continue
+                    derived_table = (
+                        "card_local_embeddings" if target_type == "memory_card" else "session_local_embeddings"
+                    )
+                    parent_id_col = "memory_id" if target_type == "memory_card" else "chunk_id"
+                    cur.execute(
+                        f"""
+                        UPDATE {derived_table}
+                           SET state = 'pending', updated_at = NOW()
+                         WHERE {parent_id_col} = %s
+                           AND profile_id = %s
+                           AND source_content_hash = %s
+                           AND state <> 'ready'
+                        """,
+                        (target_id, profile_id, source_hash),
+                    )
+                    requeued += 1
+            summary["requeued"] = requeued
+            summary["mutation_performed"] = requeued > 0
+            return summary
+
     @staticmethod
     def _retire_satisfied_local_dead_letters_on(
         db: Any,

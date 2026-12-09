@@ -355,6 +355,70 @@ def test_dead_letter_requeue_matches_suffixed_error_codes(isolated_pg_store):
         assert job.next_attempt_at is None
 
 
+
+def test_transient_dead_letter_requeue_method_is_operator_gated(isolated_pg_store):
+    store = _local(isolated_pg_store)
+    store.upsert_card(_card("pg-dl-cli-transient", "일시 장애 CLI 카드"))
+    store.upsert_card(_card("pg-dl-cli-terminal", "영구 오류 CLI 카드"))
+    jobs = {
+        j.target_id: j
+        for j in store.claim_local_outbox_leases("w-cli", batch_size=4, lease_seconds=30)
+    }
+    for tid, code in (
+        ("pg-dl-cli-transient", "retryable_error:model_unavailable|stage=batch_http"),
+        ("pg-dl-cli-terminal", "terminal_error:internal_error|stage=batch_http"),
+    ):
+        job = jobs[tid]
+        assert (
+            store.mark_local_outbox_failed(
+                outbox_id=job.outbox_id,
+                worker_id="w-cli",
+                fencing_token=job.fencing_token,
+                error_code=code,
+                retryable=False,
+                max_retries=1,
+            )
+            == "dead_letter"
+        )
+
+    planned = store.requeue_transient_local_dead_letters(expected_count=1)
+    assert planned["candidates"] == 1
+    assert planned["eligible"] == 1
+    assert planned["selected"] == 1
+    assert planned["requeued"] == 0
+    assert planned["mutation_performed"] is False
+    assert {j.target_id for j in store.list_local_outbox_jobs(status="dead_letter")} == {
+        "pg-dl-cli-transient",
+        "pg-dl-cli-terminal",
+    }
+
+    mismatched = store.requeue_transient_local_dead_letters(
+        dry_run=False, expected_count=2
+    )
+    assert mismatched["expected_count_mismatch"] is True
+    assert mismatched["requeued"] == 0
+    assert {j.target_id for j in store.list_local_outbox_jobs(status="dead_letter")} == {
+        "pg-dl-cli-transient",
+        "pg-dl-cli-terminal",
+    }
+
+    applied = store.requeue_transient_local_dead_letters(
+        dry_run=False, expected_count=1
+    )
+    assert applied["requeued"] == 1
+    assert applied["mutation_performed"] is True
+    queued = {j.target_id: j for j in store.list_local_outbox_jobs(status="queued")}
+    assert "pg-dl-cli-transient" in queued
+    assert queued["pg-dl-cli-transient"].retry_count == 0
+    assert queued["pg-dl-cli-transient"].last_error is None
+    assert {j.target_id for j in store.list_local_outbox_jobs(status="dead_letter")} == {
+        "pg-dl-cli-terminal"
+    }
+
+    again = store.requeue_transient_local_dead_letters(dry_run=False, expected_count=0)
+    assert again["candidates"] == 0
+    assert again["requeued"] == 0
+
 def test_session_chunks_local_profile_and_legacy_column_untouched(isolated_pg_store, local_client):
     store = _local(isolated_pg_store)
     text = "세션 메모리에서 Model2Vec 256차원 로컬 임베딩 검색이 동작한다."
