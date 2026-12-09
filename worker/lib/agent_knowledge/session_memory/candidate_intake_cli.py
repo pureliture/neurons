@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from ..project_scope import infer_project_scope_kind
 from .batch_miner import DEFAULT_MAX_CALL_CHARS
 
 DEFAULT_BATCH_CANDIDATES = 5
@@ -179,6 +180,8 @@ def select_discovery_projects(
             continue
         if project not in selected:
             selected.append(project)
+    scope_rank = {"repo": 0, "multi_repo": 1, "agent_ops": 2, "unscoped": 3}
+    selected.sort(key=lambda item: scope_rank.get(infer_project_scope_kind(item), 0))
     digests = sorted(excluded_digests)
     return {
         "mode": "allowlist_with_discovery" if allowset else "discovery_auto_exclude",

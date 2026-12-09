@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 from typing import Protocol, runtime_checkable
 
 from ..rag_ingress.idempotency import IdempotencyOutcome, classify_idempotency, envelope_fingerprint
+from ..project_scope import canonicalize_project_scope_kind
 from ..session_memory.transcript_model import canonicalize_project_provenance
 from .document_model import (
     SourceDocType,
@@ -662,6 +663,10 @@ def _merge_project_provenance(existing_value: object, incoming_value: object) ->
     return existing
 
 
+def _merge_project_scope_kind(existing_value: object, incoming_value: object) -> str:
+    return canonicalize_project_scope_kind(existing_value) or canonicalize_project_scope_kind(incoming_value)
+
+
 def merge_transcript_session_documents(
     *,
     existing: dict | None,
@@ -729,6 +734,11 @@ def merge_transcript_session_documents(
         merged["project_provenance"] = project_provenance
     else:
         merged.pop("project_provenance", None)
+    scope_kind = _merge_project_scope_kind(existing.get("project_scope_kind"), incoming.get("project_scope_kind"))
+    if scope_kind:
+        merged["project_scope_kind"] = scope_kind
+    else:
+        merged.pop("project_scope_kind", None)
     validate_for_write(merged)
     return merged
 

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..ledger import Ledger
+from ..project_scope import canonicalize_project_scope_kind
 from ..redaction import redact_public_ingress_text
 from .tool_evidence_sync import DEFAULT_TRANSCRIPT_TARGET_PROFILE
 from .transcript_chunking import build_transcript_chunks, knowledge_id_for_chunk
@@ -82,12 +83,14 @@ class TranscriptIngestWorker:
             )
 
     def index_parsed_transcript(self, *, request: dict, parsed: ParsedTranscript) -> TranscriptIngestResult:
-        if request.get("project_provenance"):
+        project_scope_kind = canonicalize_project_scope_kind(request.get("project_scope_kind"))
+        if request.get("project_provenance") or project_scope_kind:
             parsed = replace(
                 parsed,
                 session=replace(
                     parsed.session,
                     project_provenance=str(request.get("project_provenance") or ""),
+                    project_scope_kind=project_scope_kind,
                 ),
             )
         self.ledger.upsert_transcript_session(parsed.session)

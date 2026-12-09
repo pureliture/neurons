@@ -92,6 +92,7 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from ..project_scope import canonicalize_project_scope_kind
 from ..couchdb_source.couchdb_http_store import CouchDBError
 from ..couchdb_source.document_model import (
     SourceDocType,
@@ -723,6 +724,7 @@ class CouchDBDeliveryBackend:
         )
         project = str(metadata.get("project") or source.get("project") or "")
         project_provenance = str(metadata.get("project_provenance") or "")
+        project_scope_kind = canonicalize_project_scope_kind(metadata.get("project_scope_kind"))
         chunk_id = str(metadata.get("chunk_id") or "")
         redaction_version = str(pkg.get("redactionVersion") or REDACTION_VERSION)
         observed_at_start = str(metadata.get("observed_at_start") or "")
@@ -774,6 +776,7 @@ class CouchDBDeliveryBackend:
             observed_at_start=observed_at_start,
             observed_at_end=observed_at_end,
             project_provenance=project_provenance,
+            project_scope_kind=project_scope_kind,
         )
 
         session = TranscriptSession(
@@ -787,6 +790,7 @@ class CouchDBDeliveryBackend:
             observed_at_start=observed_at_start,
             observed_at_end=observed_at_end,
             project_provenance=project_provenance,
+            project_scope_kind=project_scope_kind,
         )
 
         db_name = getattr(self._store, "db", "couchdb")
