@@ -88,6 +88,7 @@ def test_output_is_aggregate_and_does_not_expose_raw_ids_paths_or_bodies():
 def test_cli_json_success_and_strict_exit(monkeypatch, capsys):
     from agent_knowledge import provider_pipeline_health as health
 
+    monkeypatch.setattr(health, "_utcnow", lambda: NOW)
     monkeypatch.setattr(health, "_load_couch_sessions", lambda store, *, now: [doc("devin")])
     monkeypatch.setattr(health, "_load_embedding_outbox", lambda dsn, *, now: base_embedding())
     code = health.main(["--strict", "--expected-active", "devin"], environ={
@@ -108,6 +109,7 @@ def test_cli_json_success_and_strict_exit(monkeypatch, capsys):
 def test_cli_strict_nonzero_on_degraded(monkeypatch, capsys):
     from agent_knowledge import provider_pipeline_health as health
 
+    monkeypatch.setattr(health, "_utcnow", lambda: NOW)
     monkeypatch.setattr(health, "_load_couch_sessions", lambda store, *, now: [])
     monkeypatch.setattr(health, "_load_embedding_outbox", lambda dsn, *, now: base_embedding())
     code = health.main(["--strict", "--expected-active", "devin"], environ={
@@ -125,6 +127,7 @@ def test_pg_dsn_env_fallback(monkeypatch, capsys):
     from agent_knowledge import provider_pipeline_health as health
 
     seen = {}
+    monkeypatch.setattr(health, "_utcnow", lambda: NOW)
     monkeypatch.setattr(health, "_load_couch_sessions", lambda store, *, now: [doc("devin")])
     def fake_embedding(dsn, *, now):
         seen["dsn"] = dsn
