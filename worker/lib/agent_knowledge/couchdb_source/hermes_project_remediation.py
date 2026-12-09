@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from . import document_model as dm
+from ..project_scope import canonicalize_project_scope_kind, classify_project_scope
 from .source_store import payload_hash
 from .hermes_project_scope import (
     HERMES_PROFILE_NAMES_ENV,
@@ -247,7 +248,7 @@ def _membership_digest(documents: Iterable[Mapping[str, object]]) -> str:
     return _digest(sorted(rows, key=lambda row: str(row["doc_id"])))
 
 
-IMMUTABLE_DIGEST_EXCLUDED_FIELDS = frozenset({"project", "_rev", "envelope_fingerprint", "body"})
+IMMUTABLE_DIGEST_EXCLUDED_FIELDS = frozenset({"project", "project_scope_kind", "_rev", "envelope_fingerprint", "body"})
 LEGACY_PREIMAGE_REASONS = frozenset({"payload_hash_bookkeeping_mismatch", "missing_coverage_hash"})
 
 
@@ -255,7 +256,8 @@ def immutable_content_digest(document: Mapping[str, object]) -> str:
     """SHA-256 over every invariant document field.
 
     Excludes only the fields the correction is allowed to touch (``project``,
-    ``envelope_fingerprint``) plus the volatile ``_rev`` and the raw ``body``.
+    ``project_scope_kind``, ``envelope_fingerprint``) plus the volatile ``_rev``
+    and the raw ``body``.
     The body is still pinned transitively: chunk ``content_hash`` is
     ``sha256(body)`` by construction in the document model, so covering
     ``content_hash`` inside this digest commits to the exact body bytes without
@@ -266,6 +268,13 @@ def immutable_content_digest(document: Mapping[str, object]) -> str:
 
     payload = {key: value for key, value in dict(document).items() if key not in IMMUTABLE_DIGEST_EXCLUDED_FIELDS}
     return "sha256:" + hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def correction_payload_identity(document: Mapping[str, object]) -> str:
+    """Payload identity excluding the metadata fields this correction may change."""
+
+    mutable_correction_fields = {"project", "project_scope_kind"}
+    return payload_hash({key: value for key, value in dict(document).items() if key not in mutable_correction_fields})
 
 
 def _is_legacy_schema_document(document: Mapping[str, object]) -> bool:
@@ -286,7 +295,11 @@ def _is_legacy_schema_document(document: Mapping[str, object]) -> bool:
 
 
 def _legacy_correction_preimage(
-    document: Mapping[str, object], canonical_project: str, *, evidence_source: str
+    document: Mapping[str, object],
+    canonical_project: str,
+    *,
+    evidence_source: str,
+    replacement_project_scope_kind: str = "",
 ) -> tuple[dict, str]:
     """Strict preimage for verifiable legacy-schema documents.
 
@@ -316,13 +329,20 @@ def _legacy_correction_preimage(
         "legacy_schema": True,
         "immutable_content_digest": immutable_content_digest(document),
     }
+    scope_kind = canonicalize_project_scope_kind(replacement_project_scope_kind)
+    if scope_kind:
+        preimage["replacement_project_scope_kind"] = scope_kind
     if evidence_source:
         preimage["evidence_source"] = evidence_source
     return preimage, ""
 
 
 def _correction_preimage(
-    document: Mapping[str, object], canonical_project: str, *, evidence_source: str = ""
+    document: Mapping[str, object],
+    canonical_project: str,
+    *,
+    evidence_source: str = "",
+    replacement_project_scope_kind: str = "",
 ) -> tuple[dict, str]:
     """Return a safe exact preimage or ``({}, reason)``.
 
@@ -348,7 +368,7 @@ def _correction_preimage(
         return {}, "missing_content_hash"
     if doc_type == dm.SourceDocType.TOOL_EVIDENCE_BUNDLE and not str(document.get("coverage_hash") or ""):
         return {}, "missing_coverage_hash"
-    recomputed_payload_hash = payload_hash({key: value for key, value in dict(document).items() if key != "project"})
+    recomputed_payload_hash = correction_payload_identity(document)
     stored_payload_hash = str(document.get("payload_hash") or "")
     if stored_payload_hash and doc_type in CORRECTABLE_SOURCE_TYPES:
         # Chunks and bundles never fold the project label into their payload
@@ -375,6 +395,9 @@ def _correction_preimage(
         "expected_envelope_fingerprint": envelope_fingerprint,
         "envelope_fingerprint_source": "stored_bookkeeping" if envelope_fingerprint else "unavailable_metadata_only",
     }
+    scope_kind = canonicalize_project_scope_kind(replacement_project_scope_kind)
+    if scope_kind:
+        preimage["replacement_project_scope_kind"] = scope_kind
     if evidence:
         preimage["evidence_source"] = evidence
     return preimage, ""
@@ -676,6 +699,7 @@ def build_evidence_backed_plan(
     expected_target_count: int | None = None,
     provider: str = "hermes",
     allow_legacy_preimage: bool = False,
+    use_scope_classification: bool = False,
 ) -> dict[str, Any]:
     """Build a remediation plan whose correction authority is external evidence.
 
@@ -694,7 +718,9 @@ def build_evidence_backed_plan(
     Only sessions whose stored labels disagree with the evidence become
     targets. Protected sessions (active or staged source revisions) stay
     blocked exactly like the base planner, and blocked entries never reach the
-    plan document.
+    plan document. With ``use_scope_classification=True``, scoped evidence may
+    carry ``replacement_project_scope_kind`` as additive correction metadata;
+    unscoped evidence remains excluded instead of guessed.
     """
 
     provider = str(provider or "").strip()
@@ -715,8 +741,18 @@ def build_evidence_backed_plan(
         if sid in seen:
             raise ValueError("duplicate evidence session")
         seen.add(sid)
-        correct = normalize_evidence_project(str(raw.get("cwd") or raw.get("correct_project") or ""))
-        normalized_evidence[sid] = {"correct_project": correct, "evidence_source": source}
+        raw_correct = str(raw.get("cwd") or raw.get("correct_project") or "")
+        correct = normalize_evidence_project(raw_correct)
+        scope_kind = ""
+        if use_scope_classification:
+            scope_kind, scoped_project = classify_project_scope(raw_correct)
+            correct = scoped_project if scope_kind in {"repo", "multi_repo", "agent_ops"} else ""
+        normalized_evidence[sid] = {
+            "correct_project": correct,
+            "evidence_source": source,
+            "project_scope_kind": scope_kind,
+            "unscoped_evidence": "yes" if use_scope_classification and raw_correct.strip() and scope_kind == "unscoped" else "",
+        }
 
     # Session documents are small metadata-only documents, and their store
     # fallback payload identity covers every non-bookkeeping field. Iterating
@@ -756,6 +792,7 @@ def build_evidence_backed_plan(
         evidence = normalized_evidence[sid]
         correct = evidence["correct_project"]
         source = evidence["evidence_source"]
+        scope_kind = evidence.get("project_scope_kind") or ""
         session_members = sessions_by_sid.get(sid, [])
         source_members = source_by_sid.get(sid, [])
         if not session_members and not source_members:
@@ -763,9 +800,11 @@ def build_evidence_backed_plan(
             classification_counts["evidence_unknown_session"] += 1
             continue
         if not correct:
+            reason = "unscoped_evidence_project" if evidence.get("unscoped_evidence") else "empty_evidence_project"
             classification_counts[CLASS_BLOCKED_INVALID_PREIMAGE] += 1
-            invalid_preimage_reasons["empty_evidence_project"] += 1
-            invalid_evidence_reasons["empty_evidence_project"] += 1
+            invalid_preimage_reasons[reason] += 1
+            if reason == "empty_evidence_project":
+                invalid_evidence_reasons[reason] += 1
             continue
         if len(session_members) != 1:
             classification_counts[CLASS_BLOCKED_MISSING_SESSION] += 1
@@ -797,7 +836,12 @@ def build_evidence_backed_plan(
         preimages: list[dict[str, object]] = []
         invalid: list[str] = []
         for document in correction_candidates:
-            preimage, reason = _correction_preimage(document, correct, evidence_source=source)
+            preimage, reason = _correction_preimage(
+                document,
+                correct,
+                evidence_source=source,
+                replacement_project_scope_kind=scope_kind,
+            )
             if reason and allow_legacy_preimage and reason in LEGACY_PREIMAGE_REASONS:
                 fetched = store.get(str(document.get("_id") or ""))
                 # Raw source bodies are never needed: the digest pins them
@@ -807,7 +851,12 @@ def build_evidence_backed_plan(
                     {key: value for key, value in fetched.items() if key != "body"} if fetched else None
                 )
                 if full_document and _is_legacy_schema_document(full_document):
-                    preimage, reason = _legacy_correction_preimage(full_document, correct, evidence_source=source)
+                    preimage, reason = _legacy_correction_preimage(
+                        full_document,
+                        correct,
+                        evidence_source=source,
+                        replacement_project_scope_kind=scope_kind,
+                    )
             if reason:
                 invalid.append(reason)
                 continue
@@ -833,6 +882,7 @@ def build_evidence_backed_plan(
                 "session_id_hash": sid,
                 "original_project": str(session_full.get("project") or ""),
                 "canonical_project": correct,
+                **({"canonical_project_scope_kind": scope_kind} if use_scope_classification and scope_kind else {}),
                 "evidence_source": source,
                 "normalized_project_label_count": len({str(doc.get("project") or "") for doc in docs}),
                 "policy_notes": ["evidence_backed_sqlite_cwd"],
@@ -874,6 +924,7 @@ def build_evidence_backed_plan(
             "evidence_backed_session_document_correction": True,
             "legacy_preimage_opt_in": bool(allow_legacy_preimage),
             "legacy_preimage_body_pinned_via_content_hash": True,
+            "scope_classification_opt_in": bool(use_scope_classification),
         },
         "provider": provider,
         "database_identity_digest": _digest(database_identity),
