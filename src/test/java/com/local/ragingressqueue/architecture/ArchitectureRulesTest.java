@@ -6,6 +6,8 @@ import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 import com.local.ragingressqueue.queue.port.IngestConsumer;
 import com.local.ragingressqueue.queue.port.IngestPublisher;
 import com.local.ragingressqueue.queue.port.QueueStatusProvider;
+import com.local.ragingressqueue.rawarchive.port.RawArchiveCredentialStore;
+import com.local.ragingressqueue.rawarchive.port.RawArchiveWorkerPort;
 import com.local.ragingressqueue.target.port.RagTargetAdapter;
 import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.junit.AnalyzeClasses;
@@ -56,6 +58,8 @@ class ArchitectureRulesTest {
                     .or().areAssignableTo(IngestPublisher.class)
                     .or().areAssignableTo(IngestConsumer.class)
                     .or().areAssignableTo(QueueStatusProvider.class)
+                    .or().areAssignableTo(RawArchiveWorkerPort.class)
+                    .or().areAssignableTo(RawArchiveCredentialStore.class)
                     .should().resideInAnyPackage("..adapter..", "..port..")
                     .because("port 구현체는 adapter 패키지에 위치해야 한다 (ADR-0002 Rule 4)");
 
