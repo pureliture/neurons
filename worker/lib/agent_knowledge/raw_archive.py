@@ -402,6 +402,11 @@ class S3ObjectStore:
 
     def ensure_bucket(self) -> None:
         path = "/" + urllib.parse.quote(self.bucket, safe="-_.~")
+        status, _body = self._send("HEAD", path, b"")
+        if status == 200:
+            return
+        if status != 404:
+            raise RawArchiveError(f"bucket head failed: status={status}")
         headers = self._signed("PUT", path, sha256_hex(b""), {})
         headers["Content-Length"] = "0"
         host, port, use_tls = self._parts()
