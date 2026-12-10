@@ -45,3 +45,11 @@ rag-ingress:
     index-procedural-memory:
       adapter: retired_index_bridge
       dataset-role: procedural-memory
+  raw-archive:
+    max-size-bytes: 67108864
+    worker-url: ${RAW_ARCHIVE_WORKER_URL:}
+    # Full worker receive URL, e.g. http://<worker-host>:8791/internal/raw-archive/receive (#564).
+    worker-internal-token: ${RAW_ARCHIVE_WORKER_INTERNAL_TOKEN:}
+    connect-timeout-ms: 5000
+    read-timeout-ms: 120000
+    # Machine credentials (token store). Example entry fields: token, machine-id, expires-at (ISO-8601, optional).
