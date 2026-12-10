@@ -70,6 +70,7 @@ session-memory-quarantine-terminal-skipped = "agent_knowledge.session_memory.ter
 session-memory-repair-zombie-snapshots = "agent_knowledge.session_memory.zombie_snapshot_repair:main"
 hermes-project-remediation-plan = "agent_knowledge.couchdb_source.hermes_project_remediation:main"
 hermes-project-remediation-apply = "agent_knowledge.couchdb_source.hermes_project_remediation_apply:main"
+raw-archive-worker-ingress = "agent_knowledge.raw_archive_http:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
