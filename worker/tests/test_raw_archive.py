@@ -149,8 +149,24 @@ def test_s3_put_uses_conditional_header_and_sigv4(fake_s3) -> None:
 
 def test_s3_ensure_bucket_tolerates_existing(fake_s3) -> None:
     server, handler = fake_s3
-    handler.canned = {"PUT": 409}
+    handler.canned = {"HEAD": 404, "PUT": 409}
     _client(server).ensure_bucket()  # 예외가 나지 않아야 한다
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT"]
+
+
+def test_s3_ensure_bucket_skips_put_when_head_200(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 200}
+    _client(server).ensure_bucket()
+    assert [c["method"] for c in handler.recorded] == ["HEAD"]
+
+
+def test_s3_ensure_bucket_raises_on_unexpected_head_status(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 403}
+    with pytest.raises(RawArchiveError):
+        _client(server).ensure_bucket()
+    assert [c["method"] for c in handler.recorded] == ["HEAD"]
 
 
 def test_s3_precondition_failure_means_already_present(fake_s3) -> None:
