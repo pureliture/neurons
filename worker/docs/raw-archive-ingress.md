@@ -16,6 +16,7 @@ Java ingress(`POST /v1/raw-archive/enqueue`, 별도 이슈)는 이 계약의 클
 | `Authorization: Bearer <token>` | ✅ | 내부 token. `RAW_ARCHIVE_INGEST_TOKEN` 환경변수와 상수시간 비교. 없거나 틀리면 **401** |
 | `Content-Type: application/octet-stream` | ✅ | 파라미터(`; charset=...`)는 무시하고 media type만 비교 |
 | `Content-Length` | ✅ | 없으면 **411**, 잘못된 값(비숫자·음수)이면 **400**. chunked 전송은 받지 않는다(ingress는 파일 크기를 미리 안다) |
+| `Transfer-Encoding` | - | 있으면(identity 제외) 임시 파일 생성 전에 **400 `unsupported_transfer_encoding`** |
 | `X-Content-Length` | - | 있으면 `Content-Length`와 일치해야 함(불일치 **400**) |
 | `X-Provider` | ✅ | `KNOWN_PROVIDERS` 중 하나 |
 | `X-Machine-Id` | ✅ | collect의 machine_id로 그대로 전달 |
@@ -25,8 +26,8 @@ Java ingress(`POST /v1/raw-archive/enqueue`, 별도 이슈)는 이 계약의 클
 | `X-Observed-At` | - | ISO-8601 tz-aware. 있으면 `collect(now=...)`로 전달, 잘못되면 **400**, 없으면 수신 시각 |
 
 - 최대 크기 기본 **64 MiB** (`RAW_ARCHIVE_INGEST_MAX_BYTES` / `--max-bytes`). 선언 길이가 초과하면 body를 읽기 전에 **413**.
-- 동시 수신 상한 기본 4. 초과 시 **503** + `Retry-After: 5` (backpressure).
-- 읽기 timeout 기본 30초(`DEFAULT_READ_TIMEOUT`). 중단·timeout 시 임시 파일을 지운다.
+- 동시 수신 상한 기본 4. 초과 시 **503** + `Retry-After: 5` (backpressure). 동시 연결 상한도 같은 값이며 스레드 생성 전에 초과 연결을 **503**으로 거절한다.
+- 읽기 timeout 기본 30초(`DEFAULT_READ_TIMEOUT`). 헤더 수신 단계부터 적용되며 중단·timeout 시 임시 파일을 지운다.
 - 같은 source가 이미 수신 중이면 **409**.
 
 ## 응답
@@ -50,7 +51,7 @@ Java ingress(`POST /v1/raw-archive/enqueue`, 별도 이슈)는 이 계약의 클
 - body는 메모리 버퍼링 없이 1 MiB 청크로 `{temp_dir}/raw-incoming-<sha256(provider,machine,source)>.bin` (0600)에 쓴다.
 - 파일명이 결정적인 이유: `collect()`의 source fingerprint가 상대경로 기반이라, 무작위명이면 재시도마다 새 source가 된다.
 - 성공·실패·중단·검증 실패 모두 `finally`에서 삭제. 검증 실패 시 `collect()`를 호출하지 않으므로 부분 객체가 남지 않는다.
-- 서버 시작 시 이전 프로세스가 남긴 `raw-incoming-*` 파일을 전부 sweep 한다(worker 재시작 규칙).
+- 서버 시작 시 이전 프로세스가 남긴 `raw-incoming-*` 파일을 전부 sweep 한다(worker 재시작 규칙). bind 성공 후에만 sweep하므로 포트 충돌로 시작에 실패한 프로세스가 실행 중인 서버의 임시 파일을 지우지 않는다.
 - 기본 temp_dir: `RAW_ARCHIVE_INGEST_TEMP_DIR` 또는 `$TMPDIR/raw-archive-ingress`.
 
 ## 로그

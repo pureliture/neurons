@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -92,10 +93,65 @@ class RawArchiveIngressServer(ThreadingHTTPServer):
             pass
         self.max_bytes = max_bytes
         self.read_timeout = read_timeout
-        self._slots = threading.BoundedSemaphore(max(1, max_concurrent))
-        # 이전 run이 죽으며 남긴 임시 파일 정리(재시작 규칙).
-        sweep_stale_temp_files(self.temp_dir)
+        self.max_concurrent = max(1, max_concurrent)
+        self._slots = threading.BoundedSemaphore(self.max_concurrent)
+        # 동시 연결 상한도 같은 값으로 건다: 스레드를 만들기 전에 거절한다.
+        self._conn_slots = threading.BoundedSemaphore(self.max_concurrent)
         super().__init__(server_address, _RawArchiveHandler)
+        # bind 성공 후에만 sweep — 포트 충돌로 죽는 두 번째 프로세스가
+        # 실행 중인 첫 프로세스의 임시 파일을 지우지 않게 한다.
+        sweep_stale_temp_files(self.temp_dir)
+
+    def process_request(self, request: socket.socket, client_address: object) -> None:
+        if not self._conn_slots.acquire(blocking=False):
+            self._reject_busy_connection(request)
+            return
+        try:
+            super().process_request(request, client_address)  # type: ignore[arg-type]
+        except Exception:
+            self._conn_slots.release()
+            raise
+        # 슬롯은 process_request_thread의 finally에서 돌려준다.
+
+    def process_request_thread(self, request: socket.socket, client_address: object) -> None:
+        try:
+            super().process_request_thread(request, client_address)  # type: ignore[arg-type]
+        finally:
+            self._conn_slots.release()
+
+    def _reject_busy_connection(self, request: socket.socket) -> None:
+        logger.info("raw archive rejected status=503 error=busy")
+        body = json.dumps(
+            {"error": "busy", "retry_after": 5, "status": "error"},
+            ensure_ascii=True,
+            sort_keys=True,
+        ).encode("utf-8")
+        response = (
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
+            b"Retry-After: 5\r\n"
+            b"Connection: close\r\n\r\n" + body
+        )
+        try:
+            request.settimeout(5.0)
+            request.sendall(response)
+            # 쓰기 방향만 닫고, 클라이언트가 보낸 요청 바이트를 소량 drain한다.
+            # 읽지 않은 데이터가 남은 채 닫으면 TCP RST가 나가 503이 유실된다.
+            try:
+                request.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            request.settimeout(0.5)
+            drained = 0
+            while drained < 65536:
+                chunk = request.recv(4096)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+        self.shutdown_request(request)
 
     def handle_error(self, _request: object, _client_address: object) -> None:
         # 기본 구현은 트레이스백을 stderr에 찍는다 — 예외 메시지·경로가 새지 않게 막는다.
@@ -154,6 +210,12 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
     server: RawArchiveIngressServer
     protocol_version = "HTTP/1.1"
 
+    def setup(self) -> None:
+        super().setup()
+        # 헤더 수신 단계부터 timeout을 건다 — 헤더를 보내지 않는 연결이
+        # 스레드·소켓을 무한 점유하지 않게 한다.
+        self.connection.settimeout(self.server.read_timeout)
+
     # -- 진입 -----------------------------------------------------------------
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract
@@ -193,6 +255,13 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
 
     def _receive(self) -> None:
         server = self.server
+        # chunked 등 identity가 아닌 Transfer-Encoding은 받지 않는다.
+        # Content-Length: 0 + 빈 해시 조합으로 빈 archive가 저장되지 않게,
+        # 임시 파일을 만들기 전에 거절한다.
+        te_values = self.headers.get_all("Transfer-Encoding", [])
+        if any(value.strip().lower() != "identity" for value in te_values):
+            self._fail(400, "unsupported_transfer_encoding")
+            return
 
         media_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if media_type != "application/octet-stream":

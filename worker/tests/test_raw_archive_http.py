@@ -410,3 +410,86 @@ def test_same_source_concurrent_is_409(tmp_path: Path) -> None:
         gate.set()
         server.close()
     assert server.leftovers() == []
+
+# ---------------------------------------------------------------- CodeRabbit #572 회귀
+
+def test_failed_second_bind_preserves_first_server_temp(tmp_path: Path) -> None:
+    first = _Server(tmp_path)
+    try:
+        live = first.temp_dir / "raw-incoming-live.bin"
+        live.write_bytes(b"live")
+        with pytest.raises(OSError):
+            build_raw_archive_server(
+                "127.0.0.1", first.port,
+                token=TOKEN,
+                objects=_RecordingObjects(),
+                store=_RecordingStore(),
+                temp_dir=first.temp_dir,
+            )
+        assert live.exists()
+    finally:
+        first.close()
+
+
+def test_chunked_transfer_encoding_rejected_before_temp(srv: _Server) -> None:
+    req = (
+        f"POST {ENDPOINT_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        f"Authorization: Bearer {TOKEN}\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Length: 0\r\n"
+        "X-Provider: claude\r\nX-Machine-Id: machine-1\r\n"
+        "X-Source-Id: locator-chunked\r\n"
+        f"X-Content-Sha256: {sha256_hex(b'')}\r\n\r\n"
+    ).encode()
+    with socket.create_connection(("127.0.0.1", srv.port), timeout=10) as sock:
+        sock.sendall(req)
+        data = b""
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+    assert b" 400 " in data.splitlines()[0]
+    assert b"unsupported_transfer_encoding" in data
+    assert srv.objects.put == []
+    assert srv.store.snapshots == []
+    assert srv.leftovers() == []
+    # identity는 허용된다 (과잉 거절 방지). http.client는 Transfer-Encoding이 있으면
+    # Content-Length를 자동 생략하므로 명시한다.
+    status, _ = srv.post(
+        b"payload",
+        headers={"Transfer-Encoding": "identity", "Content-Length": "7"},
+    )
+    assert status == 201
+
+
+def test_headerless_connection_times_out(tmp_path: Path) -> None:
+    server = _Server(tmp_path, read_timeout=0.3)
+    try:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+            sock.settimeout(5)
+            assert sock.recv(1) == b""
+        assert server.objects.put == []
+    finally:
+        server.close()
+
+
+def test_excess_idle_connection_gets_503_before_thread(tmp_path: Path) -> None:
+    server = _Server(tmp_path, max_concurrent=1)
+    idle = socket.create_connection(("127.0.0.1", server.port), timeout=10)
+    try:
+        with socket.create_connection(("127.0.0.1", server.port), timeout=10) as second:
+            second.sendall(f"POST {ENDPOINT_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+            data = b""
+            while True:
+                chunk = second.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        assert b" 503 " in data.splitlines()[0]
+        assert b'"busy"' in data
+        assert server.objects.put == []
+    finally:
+        idle.close()
+        server.close()
