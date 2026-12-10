@@ -1,0 +1,436 @@
+"""클러스터 내부 전용 raw archive 수신 endpoint (설계 v2 §5.5).
+
+ingress(Java, 별도 이슈)가 원문 바이트를 이 endpoint로 스트리밍하면, body를
+임시 파일에 흘려 쓴 뒤 크기·SHA-256을 검증하고 기존 ``collect()`` 어댑터로
+저장한다. 외부에 노출하지 않는 것이 전제이며, 내부 Bearer token 인증 없이는
+어떤 요청도 받지 않는다.
+
+계약 전문은 ``worker/docs/raw-archive-ingress.md`` 참고. 이 모듈의 불변식:
+
+* 메모리 전량 버퍼링 금지 — 청크 단위로 임시 파일에 쓰고 해시를 갱신한다.
+* 성공·실패·중단 모두 임시 파일을 지운다. 시작 시 이전 프로세스가 남긴
+  임시 파일도 swept 한다.
+* 원문 body, source path, session id, machine id를 로그·응답에 남기지 않는다.
+  로그에는 provider, 크기, 결과 코드만 남긴다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .raw_archive import (
+    KNOWN_PROVIDERS,
+    ArchiveStore,
+    S3ObjectStore,
+    collect,
+)
+
+logger = logging.getLogger(__name__)
+
+#: ingress → worker 내부 endpoint 경로.
+ENDPOINT_PATH = "/internal/raw-archive/receive"
+
+#: 기본 최대 크기. 설계 §10 확정값 64 MiB.
+DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+
+#: 기본 소켓 읽기 timeout(초). 중단된 전송을 이 시간 안에 정리한다.
+DEFAULT_READ_TIMEOUT = 30.0
+
+#: 동시 수신 상한(backpressure). 초과 시 503 + Retry-After.
+DEFAULT_MAX_CONCURRENT = 4
+
+_CHUNK_BYTES = 1024 * 1024
+_TEMP_PREFIX = "raw-incoming-"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_HEADER_VALUE_RE = re.compile(r"^[!-~]{1,256}$")
+
+TOKEN_ENV = "RAW_ARCHIVE_INGEST_TOKEN"
+
+
+class RawArchiveIngressServer(ThreadingHTTPServer):
+    """수신 설정과 저장 어댑터를 담은 서버."""
+
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        *,
+        token: str,
+        objects: S3ObjectStore,
+        store: ArchiveStore,
+        temp_dir: str | Path,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        read_timeout: float = DEFAULT_READ_TIMEOUT,
+        max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+    ) -> None:
+        if not token:
+            raise ValueError("internal token is required")
+        if max_bytes < 1:
+            raise ValueError("max_bytes must be positive")
+        self.token = token.encode("utf-8")
+        self.objects = objects
+        self.store = store
+        self.temp_dir = Path(temp_dir)
+        self.temp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.temp_dir, 0o700)
+        except OSError:
+            pass
+        self.max_bytes = max_bytes
+        self.read_timeout = read_timeout
+        self._slots = threading.BoundedSemaphore(max(1, max_concurrent))
+        # 이전 run이 죽으며 남긴 임시 파일 정리(재시작 규칙).
+        sweep_stale_temp_files(self.temp_dir)
+        super().__init__(server_address, _RawArchiveHandler)
+
+    def handle_error(self, _request: object, _client_address: object) -> None:
+        # 기본 구현은 트레이스백을 stderr에 찍는다 — 예외 메시지·경로가 새지 않게 막는다.
+        logger.info("raw archive handler error")
+
+
+def sweep_stale_temp_files(temp_dir: str | Path) -> int:
+    """이 endpoint가 만든 임시 파일을 전부 지운다. 시작 시 1회 호출."""
+    removed = 0
+    for entry in Path(temp_dir).glob(f"{_TEMP_PREFIX}*"):
+        try:
+            entry.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def build_raw_archive_server(
+    host: str = "127.0.0.1",
+    port: int = 0,
+    *,
+    token: str,
+    objects: S3ObjectStore,
+    store: ArchiveStore,
+    temp_dir: str | Path,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    read_timeout: float = DEFAULT_READ_TIMEOUT,
+    max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+) -> RawArchiveIngressServer:
+    return RawArchiveIngressServer(
+        (host, port),
+        token=token,
+        objects=objects,
+        store=store,
+        temp_dir=temp_dir,
+        max_bytes=max_bytes,
+        read_timeout=read_timeout,
+        max_concurrent=max_concurrent,
+    )
+
+
+def _parse_observed_at(raw: str | None) -> datetime.datetime | None:
+    if raw is None:
+        return None
+    try:
+        value = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if value.tzinfo is None:
+        return None
+    return value.astimezone(datetime.timezone.utc)
+
+
+class _RawArchiveHandler(BaseHTTPRequestHandler):
+    server: RawArchiveIngressServer
+    protocol_version = "HTTP/1.1"
+
+    # -- 진입 -----------------------------------------------------------------
+
+    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract
+        self.close_connection = True
+        if self.path != ENDPOINT_PATH:
+            self._fail(404, "not_found")
+            return
+        if not self._authorized():
+            self._fail(401, "unauthorized")
+            return
+        if not self._slots_acquire():
+            self._fail(503, "busy", retry_after=5)
+            return
+        try:
+            self._receive()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            # 클라이언트 중단/timeout. 임시 파일은 _receive의 finally가 정리했다.
+            logger.info("raw archive receive aborted provider=%s", self._provider_for_log())
+        except Exception:  # noqa: BLE001 - 응답·로그 노출 없이 중단으로 접는다
+            logger.info("raw archive receive aborted provider=%s", self._provider_for_log())
+        finally:
+            self.server._slots.release()
+
+    def _slots_acquire(self) -> bool:
+        return self.server._slots.acquire(blocking=False)
+
+    def _provider_for_log(self) -> str:
+        provider = self.headers.get("X-Provider") or ""
+        return provider if provider in KNOWN_PROVIDERS else "-"
+
+    def _authorized(self) -> bool:
+        header = self.headers.get("Authorization") or ""
+        expected = b"Bearer " + self.server.token
+        return hmac.compare_digest(header.encode("utf-8", "surrogatepass"), expected)
+
+    # -- 수신·검증·저장 --------------------------------------------------------
+
+    def _receive(self) -> None:
+        server = self.server
+
+        media_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if media_type != "application/octet-stream":
+            self._fail(400, "invalid_content_type")
+            return
+
+        provider = self.headers.get("X-Provider") or ""
+        machine_id = self.headers.get("X-Machine-Id") or ""
+        source_id = self.headers.get("X-Source-Id") or ""
+        expected_sha = (self.headers.get("X-Content-Sha256") or "").strip()
+        if (
+            provider not in KNOWN_PROVIDERS
+            or _HEADER_VALUE_RE.fullmatch(machine_id) is None
+            or _HEADER_VALUE_RE.fullmatch(source_id) is None
+            or _SHA256_RE.fullmatch(expected_sha) is None
+        ):
+            self._fail(400, "invalid_headers")
+            return
+
+        observed_at = _parse_observed_at(self.headers.get("X-Observed-At"))
+        if self.headers.get("X-Observed-At") is not None and observed_at is None:
+            self._fail(400, "invalid_headers")
+            return
+
+        declared = self._declared_length()
+        if declared is None:
+            self._fail(411, "length_required")
+            return
+        if declared < 0:
+            self._fail(400, "invalid_length")
+            return
+        x_length = self.headers.get("X-Content-Length")
+        if x_length is not None:
+            try:
+                if int(x_length) != declared:
+                    self._fail(400, "length_mismatch")
+                    return
+            except ValueError:
+                self._fail(400, "length_mismatch")
+                return
+        if declared > server.max_bytes:
+            self._fail(413, "payload_too_large")
+            return
+
+        # 원본 source 식별은 헤더 값을 그대로 경로에 쓰지 않고 해시로 접는다.
+        # (경로 탈출 방지 + session/source 원값의 저장·로그 노출 회피)
+        stem_source = "\x00".join((provider, machine_id, source_id)).encode("utf-8")
+        stem = hashlib.sha256(stem_source).hexdigest()
+
+        total = 0
+        digest = hashlib.sha256()
+        tmp_path: Path | None = None
+        try:
+            self.connection.settimeout(server.read_timeout)
+            # 파일명은 source 신원 해시로 결정적이다. 무작위명을 쓰면 collect()가
+            # 매 요청 새 source로 보아 재시도 idempotency가 깨진다.
+            tmp_path = server.temp_dir / f"{_TEMP_PREFIX}{stem}.bin"
+            try:
+                fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                self._fail(409, "receive_in_progress")
+                tmp_path = None
+                return
+            with os.fdopen(fd, "wb") as tmp:
+                remaining = declared
+                while remaining > 0:
+                    chunk = self.rfile.read(min(_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        # 선언 길이보다 먼저 끊김 — 클라이언트 중단/절단.
+                        self._fail(400, "truncated_body")
+                        return
+                    remaining -= len(chunk)
+                    total += len(chunk)
+                    digest.update(chunk)
+                    tmp.write(chunk)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            if not hmac.compare_digest(digest.hexdigest(), expected_sha):
+                self._fail(400, "hash_mismatch")
+                return
+
+            try:
+                outcome = collect(
+                    files=[(provider, tmp_path)],
+                    objects=server.objects,
+                    store=server.store,
+                    machine_id=machine_id,
+                    home=server.temp_dir,
+                    now=observed_at,
+                    max_file_bytes=server.max_bytes,
+                    strict=True,
+                )
+            except Exception:  # noqa: BLE001 - psycopg 등 RawArchiveError 밖의 저장 실패 포함
+                # 예외 메시지에는 임시 경로·DSN이 들어갈 수 있어 로그에 남기지 않는다.
+                logger.info(
+                    "raw archive collect failed provider=%s size=%d", provider, total
+                )
+                self._fail(503, "storage_unavailable")
+                return
+            if outcome.failed:  # strict=True라 통상 도달하지 않음
+                logger.info(
+                    "raw archive collect failed provider=%s size=%d", provider, total
+                )
+                self._fail(503, "storage_unavailable")
+                return
+
+            created = outcome.objects_created > 0 or outcome.snapshots_created > 0
+            logger.info(
+                "raw archive stored provider=%s size=%d created=%s",
+                provider,
+                total,
+                created,
+            )
+            self._write_json(
+                201 if created else 200,
+                {
+                    "status": "stored",
+                    "content_sha256": expected_sha,
+                    "size_bytes": total,
+                    "object_created": outcome.objects_created > 0,
+                    "snapshot_created": outcome.snapshots_created > 0,
+                },
+            )
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _declared_length(self) -> int | None:
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return None
+        try:
+            value = int(raw)
+        except ValueError:
+            return -1
+        return value if value >= 0 else -1
+
+    # -- 응답 ------------------------------------------------------------------
+
+    def _fail(self, status: int, error: str, *, retry_after: int | None = None) -> None:
+        logger.info("raw archive rejected status=%d error=%s", status, error)
+        body_extra: dict[str, Any] = {}
+        if retry_after is not None:
+            body_extra["retry_after"] = retry_after
+        try:
+            self._write_json(status, {"status": "error", "error": error}, body_extra)
+        except OSError:
+            pass  # 클라이언트가 이미 끊겼다.
+
+    def _write_json(
+        self, status: int, value: dict[str, Any], extra: dict[str, Any] | None = None
+    ) -> None:
+        if extra:
+            value = {**value, **extra}
+        body = json.dumps(value, ensure_ascii=True, sort_keys=True).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if extra and "retry_after" in extra:
+            self.send_header("Retry-After", str(extra["retry_after"]))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, _format: str, *_args: object) -> None:
+        # 기본 접근 로그는 경로·헤더를 남길 수 있어 끈다.
+        return
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`raw-archive-worker-ingress` 진입점. 비밀은 환경변수에서만 읽는다."""
+    env = os.environ
+    parser = argparse.ArgumentParser(prog="raw-archive-worker-ingress")
+    parser.add_argument("--host", default=env.get("RAW_ARCHIVE_INGEST_HOST", "127.0.0.1"))
+    parser.add_argument(
+        "--port", type=int, default=int(env.get("RAW_ARCHIVE_INGEST_PORT", "8791"))
+    )
+    parser.add_argument(
+        "--temp-dir", default=env.get("RAW_ARCHIVE_INGEST_TEMP_DIR", "")
+    )
+    parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=int(env.get("RAW_ARCHIVE_INGEST_MAX_BYTES", str(DEFAULT_MAX_BYTES))),
+    )
+    parser.add_argument("--endpoint", default=env.get("RAW_ARCHIVE_S3_ENDPOINT", ""))
+    parser.add_argument("--bucket", default=env.get("RAW_ARCHIVE_S3_BUCKET", ""))
+    parser.add_argument("--dsn", default=env.get("RAW_ARCHIVE_PG_DSN", ""))
+    parser.add_argument(
+        "--schema", default=env.get("RAW_ARCHIVE_PG_SCHEMA", "raw_archive")
+    )
+    args = parser.parse_args(argv)
+
+    token = env.get(TOKEN_ENV, "")
+    required = {
+        TOKEN_ENV: token,
+        "RAW_ARCHIVE_S3_ENDPOINT": args.endpoint,
+        "RAW_ARCHIVE_S3_BUCKET": args.bucket,
+        "RAW_ARCHIVE_S3_ACCESS_KEY": env.get("RAW_ARCHIVE_S3_ACCESS_KEY", ""),
+        "RAW_ARCHIVE_S3_SECRET_KEY": env.get("RAW_ARCHIVE_S3_SECRET_KEY", ""),
+        "RAW_ARCHIVE_PG_DSN": args.dsn,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        print(f"missing configuration: {', '.join(missing)}", file=sys.stderr)
+        return 2
+
+    objects = S3ObjectStore(
+        args.endpoint,
+        args.bucket,
+        required["RAW_ARCHIVE_S3_ACCESS_KEY"],
+        required["RAW_ARCHIVE_S3_SECRET_KEY"],
+    )
+    objects.ensure_bucket()
+    store = ArchiveStore(args.dsn, schema=args.schema)
+    store.ensure_schema()
+    temp_dir = (
+        Path(args.temp_dir)
+        if args.temp_dir
+        else Path(tempfile.gettempdir()) / "raw-archive-ingress"
+    )
+    server = build_raw_archive_server(
+        args.host,
+        args.port,
+        token=token,
+        objects=objects,
+        store=store,
+        temp_dir=temp_dir,
+        max_bytes=args.max_bytes,
+    )
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
