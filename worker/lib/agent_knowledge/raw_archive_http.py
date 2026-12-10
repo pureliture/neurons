@@ -44,8 +44,8 @@ logger = logging.getLogger(__name__)
 #: ingress → worker 내부 endpoint 경로.
 ENDPOINT_PATH = "/internal/raw-archive/receive"
 
-#: 기본 최대 크기. 설계 §10 확정값 64 MiB.
-DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+#: 기본 최대 크기 256 MiB.
+DEFAULT_MAX_BYTES = 256 * 1024 * 1024
 
 #: 기본 소켓 읽기 timeout(초). 중단된 전송을 이 시간 안에 정리한다.
 DEFAULT_READ_TIMEOUT = 30.0

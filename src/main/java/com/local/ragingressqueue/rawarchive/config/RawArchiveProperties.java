@@ -10,8 +10,8 @@ import java.util.List;
 @ConfigurationProperties("rag-ingress.raw-archive")
 public class RawArchiveProperties {
 
-    /** 64 MiB per design §10. */
-    public static final long DEFAULT_MAX_SIZE_BYTES = 64L * 1024 * 1024;
+    /** 256 MiB. */
+    public static final long DEFAULT_MAX_SIZE_BYTES = 256L * 1024 * 1024;
 
     private long maxSizeBytes = DEFAULT_MAX_SIZE_BYTES;
     private String workerUrl = "";
