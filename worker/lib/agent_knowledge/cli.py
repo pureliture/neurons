@@ -133,6 +133,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "session-memory-gc": session_memory_gc.main,
     "session-memory-stale-plan": session_memory_stale_plan.main,
     "raw-archive-collect": raw_archive.main,
+    "raw-archive-reconcile": raw_archive.reconcile_main,
     "transcript-backfill": transcript_backfill.main,
     "transcript-memory-gc": transcript_memory_gc.main,
     "transcript-session-gc": transcript_session_gc.main,
