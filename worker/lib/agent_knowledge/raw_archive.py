@@ -26,10 +26,12 @@ from __future__ import annotations
 import datetime
 import errno
 import hashlib
+import math
 import os
 import hmac
 import http.client
 import urllib.parse
+import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +41,7 @@ KNOWN_PROVIDERS = frozenset(
 )
 DEFAULT_MEDIA_TYPE = "application/octet-stream"
 DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024
+DEFAULT_INTENT_LEASE_SECONDS = 300
 
 _PROVIDER_LIST = ", ".join(f"'{p}'" for p in sorted(KNOWN_PROVIDERS))
 
@@ -137,6 +140,89 @@ class RecordResult:
     revision: int
 
 
+# --------------------------------------------------------------------- intent
+# 완료 프로토콜(설계 §5.6): PG intent(pending) → S3 put-if-absent → PG committed.
+# 201 은 intent 가 committed 된 뒤에만 돌려준다. 같은 키의 재전송은 200 이고
+# snapshot_created 는 False 다. 살아 있는 lease 는 409(InProgress) 로 알린다.
+
+
+@dataclass(frozen=True)
+class IntentKey:
+    """멱등 키: (machine_id, provider, source_id, content_sha256)."""
+
+    machine_id: str
+    provider: str
+    source_id: str
+    content_sha256: str
+
+    def __post_init__(self) -> None:
+        if self.provider not in KNOWN_PROVIDERS:
+            raise RawArchiveError(f"unknown provider: {self.provider!r}")
+        if not self.machine_id:
+            raise RawArchiveError("machine_id is required")
+        if not self.source_id:
+            raise RawArchiveError("source_id is required")
+        object_key(self.content_sha256)
+
+    @property
+    def object_key(self) -> str:
+        return object_key(self.content_sha256)
+
+    def lock_seed(self) -> str:
+        return "\x00".join(
+            ("raw-archive-intent", self.machine_id, self.provider, self.source_id, self.content_sha256)
+        )
+
+
+@dataclass(frozen=True)
+class IntentRecord:
+    key: IntentKey
+    size_bytes: int
+    status: str  # pending | committed | failed
+    lease_expires_at: datetime.datetime | None
+    created_at: datetime.datetime
+    updated_at: datetime.datetime
+    snapshot_created: bool | None = None
+    revision: int | None = None
+
+
+@dataclass(frozen=True)
+class IntentClaim:
+    outcome: str  # claimed | committed | in_progress
+    record: IntentRecord
+    created: bool = False
+    reclaimed: bool = False
+    retry_after_seconds: int = 0
+
+
+class IntentInProgress(RawArchiveError):
+    """살아 있는 lease. 호출자는 409 + Retry-After 로 응답한다."""
+
+    def __init__(self, key: IntentKey, retry_after_seconds: int) -> None:
+        self.intent_key = key
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+        super().__init__(
+            f"intent in progress: retry after {self.retry_after_seconds}s "
+            f"(provider={key.provider} sha256={key.content_sha256})"
+        )
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    status_code: int  # 201 신규 완료 | 200 이미 committed
+    snapshot_created: bool
+    object_created: bool
+    revision: int | None
+    intent_status: str
+
+
+@dataclass(frozen=True)
+class StoredObject:
+    key: str
+    size_bytes: int
+    last_modified: datetime.datetime | None
+
+
 # --------------------------------------------------------------------------- S3
 
 
@@ -172,7 +258,7 @@ class S3ObjectStore:
         return host, port, parsed.scheme == "https"
 
     def _signed(
-        self, method: str, path: str, payload_hash: str, extra: dict[str, str]
+        self, method: str, path: str, payload_hash: str, extra: dict[str, str], query: str = ""
     ) -> dict[str, str]:
         host, port, _ = self._parts()
         host_header = f"{host}:{port}"
@@ -194,7 +280,7 @@ class S3ObjectStore:
             [
                 method,
                 path,
-                "",
+                query,
                 "".join(f"{n}:{headers[n].strip()}\n" for n in names),
                 ";".join(names),
                 payload_hash,
@@ -223,15 +309,15 @@ class S3ObjectStore:
         return sent
 
     def _send(
-        self, method: str, path: str, body: bytes, extra: dict[str, str] | None = None
+        self, method: str, path: str, body: bytes, extra: dict[str, str] | None = None, query: str = ""
     ) -> tuple[int, bytes]:
         host, port, use_tls = self._parts()
-        headers = self._signed(method, path, sha256_hex(body), extra or {})
+        headers = self._signed(method, path, sha256_hex(body), extra or {}, query=query)
         headers["Content-Length"] = str(len(body))
         conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
         conn = conn_cls(host, port, timeout=self.timeout_seconds)
         try:
-            conn.request(method, path, body=body, headers=headers)
+            conn.request(method, f"{path}?{query}" if query else path, body=body, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.read()
         except OSError as exc:
@@ -266,6 +352,53 @@ class S3ObjectStore:
         if status in (403, 404):
             return False
         raise RawArchiveError(f"HEAD {key} failed: status={status}")
+
+    def delete(self, key: str) -> bool:
+        status, body = self._send("DELETE", self._object_path(key), b"")
+        if status in (200, 204):
+            return True
+        if status == 404:
+            return False
+        raise RawArchiveError(f"DELETE {key} failed: status={status} body={body[:200]!r}")
+
+    def list_objects(self, prefix: str = "raw/sha256/") -> list[StoredObject]:
+        """ListObjectsV2. reconciliation 의 고아 객체 탐색용이다."""
+        path = "/" + urllib.parse.quote(self.bucket, safe="-_.~")
+        found: list[StoredObject] = []
+        token = ""
+        while True:
+            params = {"list-type": "2", "prefix": prefix, "max-keys": "1000"}
+            if token:
+                params["continuation-token"] = token
+            query = urllib.parse.urlencode(params)
+            status, body = self._send("GET", path, b"", query=query)
+            if status != 200:
+                raise RawArchiveError(f"LIST {prefix} failed: status={status} body={body[:200]!r}")
+            root = ET.fromstring(body)
+            ns = {"s3": "http://s3.amazonaws.com/doc/2009-10-26/"}
+
+            def text(tag: str, el=root) -> str:
+                found_el = el.find(f"s3:{tag}", ns)
+                return found_el.text if found_el is not None and found_el.text else ""
+
+            for contents in root.findall("s3:Contents", ns):
+                lm_raw = contents.findtext("s3:LastModified", default="", namespaces=ns)
+                last_modified = None
+                if lm_raw:
+                    parsed = datetime.datetime.fromisoformat(lm_raw.replace("Z", "+00:00"))
+                    last_modified = parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)
+                found.append(
+                    StoredObject(
+                        key=contents.findtext("s3:Key", default="", namespaces=ns),
+                        size_bytes=int(contents.findtext("s3:Size", default="0", namespaces=ns) or 0),
+                        last_modified=last_modified,
+                    )
+                )
+            if text("IsTruncated").lower() != "true":
+                return found
+            token = text("NextContinuationToken")
+            if not token:
+                raise RawArchiveError(f"LIST {prefix} truncated without continuation token")
 
     def ensure_bucket(self) -> None:
         path = "/" + urllib.parse.quote(self.bucket, safe="-_.~")
@@ -348,6 +481,26 @@ CREATE TABLE IF NOT EXISTS retention_policy (
     note         text NOT NULL DEFAULT '',
     CHECK (tier <> 'raw_immutable' OR max_age_days IS NULL)
 );
+
+CREATE TABLE IF NOT EXISTS raw_archive_intent (
+    machine_id       text NOT NULL,
+    provider         text NOT NULL CHECK (provider IN ({_PROVIDER_LIST})),
+    source_id        text NOT NULL,
+    content_sha256   text NOT NULL CHECK (content_sha256 ~ '^[0-9a-f]{{64}}$'),
+    size_bytes       bigint NOT NULL CHECK (size_bytes >= 0),
+    status           text NOT NULL CHECK (status IN ('pending', 'committed', 'failed')),
+    lease_expires_at timestamptz,
+    snapshot_created boolean,
+    revision         integer,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    updated_at       timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (machine_id, provider, source_id, content_sha256)
+);
+
+CREATE INDEX IF NOT EXISTS raw_archive_intent_pending
+    ON raw_archive_intent (status, created_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS raw_archive_intent_by_content
+    ON raw_archive_intent (content_sha256, status);
 """
 
 
@@ -386,75 +539,289 @@ class ArchiveStore:
             conn.close()
 
     def observe_source(self, snapshot: SourceSnapshot) -> RecordResult:
+        conn = self._connect()
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    return self._observe_source_cur(cur, snapshot)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _observe_source_cur(cur, snapshot: SourceSnapshot) -> RecordResult:
+        """커서 안에서 raw_object/source_file/source_snapshot 를 기록한다.
+
+        호출자가 트랜잭션 경계를 정한다. commit_intent 는 intent 갱신과
+        같은 트랜잭션으로 묶기 위해 이 메서드를 쓴다.
+        """
         ident = snapshot.identity
         digest = snapshot.content_sha256
+        cur.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+            (ident.fingerprint,),
+        )
+        cur.execute(
+            "INSERT INTO raw_object (content_sha256, size_bytes, media_type) "
+            "VALUES (%s, %s, %s) "
+            "ON CONFLICT (content_sha256) DO NOTHING RETURNING 1",
+            (digest, snapshot.size_bytes, DEFAULT_MEDIA_TYPE),
+        )
+        object_created = cur.fetchone() is not None
+        if not object_created:
+            cur.execute(
+                "SELECT size_bytes, media_type FROM raw_object "
+                "WHERE content_sha256 = %s",
+                (digest,),
+            )
+            size, media = cur.fetchone()
+            if size != snapshot.size_bytes or media != DEFAULT_MEDIA_TYPE:
+                raise RawArchiveError(
+                    f"raw_object attribute mismatch for {digest}: "
+                    f"stored=({size},{media!r}) "
+                    f"new=({snapshot.size_bytes},{DEFAULT_MEDIA_TYPE!r})"
+                )
+        # unchanged 여도 last_seen_at 은 움직여야 한다("언제 마지막으로 봤나").
+        cur.execute(
+            "INSERT INTO source_file "
+            "(fingerprint, provider, machine_id, source_path, session_hint) "
+            "VALUES (%s, %s, %s, %s, %s) "
+            "ON CONFLICT (fingerprint) DO UPDATE "
+            "SET last_seen_at = now(), missing_since = NULL",
+            (
+                ident.fingerprint,
+                ident.provider,
+                ident.machine_id,
+                ident.source_path,
+                ident.session_hint,
+            ),
+        )
+        cur.execute(
+            "SELECT revision, content_sha256 FROM source_snapshot "
+            "WHERE fingerprint = %s ORDER BY revision DESC LIMIT 1",
+            (ident.fingerprint,),
+        )
+        row = cur.fetchone()
+        if row and row[1] == digest:
+            return RecordResult(object_created, False, row[0])
+        revision = (row[0] if row else 0) + 1
+        cur.execute(
+            "INSERT INTO source_snapshot "
+            "(fingerprint, revision, content_sha256, observed_at, modified_at) "
+            "VALUES (%s, %s, %s, %s, %s)",
+            (
+                ident.fingerprint,
+                revision,
+                digest,
+                snapshot.observed_at,
+                snapshot.modified_at,
+            ),
+        )
+        return RecordResult(object_created, True, revision)
+
+    _INTENT_COLUMNS = (
+        "machine_id, provider, source_id, content_sha256, size_bytes, status, "
+        "lease_expires_at, snapshot_created, revision, created_at, updated_at"
+    )
+
+    @staticmethod
+    def _intent_from_row(row) -> IntentRecord:
+        machine, provider, source_id, digest, size, status, lease, snap, rev, created, updated = row
+        return IntentRecord(
+            key=IntentKey(machine, provider, source_id, digest),
+            size_bytes=size,
+            status=status,
+            lease_expires_at=lease,
+            created_at=created,
+            updated_at=updated,
+            snapshot_created=snap,
+            revision=rev,
+        )
+
+    def claim_intent(
+        self,
+        key: IntentKey,
+        size_bytes: int,
+        *,
+        now: datetime.datetime,
+        lease_seconds: int = DEFAULT_INTENT_LEASE_SECONDS,
+    ) -> IntentClaim:
+        """pending 행을 만들거나, 만료 lease 를 회수하거나, 남의 lease 를 알린다."""
+        if now.tzinfo is None:
+            raise RawArchiveError("now must be timezone-aware")
+        if lease_seconds <= 0:
+            raise RawArchiveError("lease_seconds must be > 0")
+        lease_expires = now + datetime.timedelta(seconds=lease_seconds)
+        where = "machine_id = %s AND provider = %s AND source_id = %s AND content_sha256 = %s"
+        key_params = (key.machine_id, key.provider, key.source_id, key.content_sha256)
         conn = self._connect()
         try:
             with conn.transaction():
                 with conn.cursor() as cur:
                     cur.execute(
                         "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                        (ident.fingerprint,),
+                        (key.lock_seed(),),
                     )
                     cur.execute(
-                        "INSERT INTO raw_object (content_sha256, size_bytes, media_type) "
-                        "VALUES (%s, %s, %s) "
-                        "ON CONFLICT (content_sha256) DO NOTHING RETURNING 1",
-                        (digest, snapshot.size_bytes, DEFAULT_MEDIA_TYPE),
-                    )
-                    object_created = cur.fetchone() is not None
-                    if not object_created:
-                        cur.execute(
-                            "SELECT size_bytes, media_type FROM raw_object "
-                            "WHERE content_sha256 = %s",
-                            (digest,),
-                        )
-                        size, media = cur.fetchone()
-                        if size != snapshot.size_bytes or media != DEFAULT_MEDIA_TYPE:
-                            raise RawArchiveError(
-                                f"raw_object attribute mismatch for {digest}: "
-                                f"stored=({size},{media!r}) "
-                                f"new=({snapshot.size_bytes},{DEFAULT_MEDIA_TYPE!r})"
-                            )
-
-                    # unchanged 여도 last_seen_at 은 움직여야 한다("언제 마지막으로 봤나").
-                    cur.execute(
-                        "INSERT INTO source_file "
-                        "(fingerprint, provider, machine_id, source_path, session_hint) "
-                        "VALUES (%s, %s, %s, %s, %s) "
-                        "ON CONFLICT (fingerprint) DO UPDATE "
-                        "SET last_seen_at = now(), missing_since = NULL",
-                        (
-                            ident.fingerprint,
-                            ident.provider,
-                            ident.machine_id,
-                            ident.source_path,
-                            ident.session_hint,
-                        ),
-                    )
-                    cur.execute(
-                        "SELECT revision, content_sha256 FROM source_snapshot "
-                        "WHERE fingerprint = %s ORDER BY revision DESC LIMIT 1",
-                        (ident.fingerprint,),
+                        f"SELECT {self._INTENT_COLUMNS} FROM raw_archive_intent WHERE {where}",
+                        key_params,
                     )
                     row = cur.fetchone()
-                    if row and row[1] == digest:
-                        return RecordResult(object_created, False, row[0])
-
-                    revision = (row[0] if row else 0) + 1
+                    if row is None:
+                        cur.execute(
+                            "INSERT INTO raw_archive_intent "
+                            "(machine_id, provider, source_id, content_sha256, size_bytes, "
+                            "status, lease_expires_at, created_at, updated_at) "
+                            "VALUES (%s, %s, %s, %s, %s, 'pending', %s, %s, %s) "
+                            f"RETURNING {self._INTENT_COLUMNS}",
+                            (*key_params, size_bytes, lease_expires, now, now),
+                        )
+                        return IntentClaim(
+                            "claimed", self._intent_from_row(cur.fetchone()), created=True
+                        )
+                    record = self._intent_from_row(row)
+                    if record.size_bytes != size_bytes:
+                        raise RawArchiveError(
+                            f"intent size mismatch for {key.content_sha256}: "
+                            f"stored={record.size_bytes} new={size_bytes}"
+                        )
+                    if record.status == "committed":
+                        return IntentClaim("committed", record)
+                    if (
+                        record.status == "pending"
+                        and record.lease_expires_at is not None
+                        and record.lease_expires_at > now
+                    ):
+                        retry = math.ceil((record.lease_expires_at - now).total_seconds())
+                        return IntentClaim(
+                            "in_progress", record, retry_after_seconds=retry
+                        )
+                    # pending + 만료 lease, 또는 failed: 재호출이 새 lease 를 잡는다.
                     cur.execute(
-                        "INSERT INTO source_snapshot "
-                        "(fingerprint, revision, content_sha256, observed_at, modified_at) "
-                        "VALUES (%s, %s, %s, %s, %s)",
+                        "UPDATE raw_archive_intent SET status = 'pending', "
+                        "lease_expires_at = %s, snapshot_created = NULL, revision = NULL, "
+                        f"updated_at = %s WHERE {where} RETURNING {self._INTENT_COLUMNS}",
+                        (lease_expires, now, *key_params),
+                    )
+                    return IntentClaim(
+                        "claimed", self._intent_from_row(cur.fetchone()), reclaimed=True
+                    )
+        finally:
+            conn.close()
+
+    def get_intent(self, key: IntentKey) -> IntentRecord | None:
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT {self._INTENT_COLUMNS} FROM raw_archive_intent "
+                    "WHERE machine_id = %s AND provider = %s AND source_id = %s "
+                    "AND content_sha256 = %s",
+                    (key.machine_id, key.provider, key.source_id, key.content_sha256),
+                )
+                row = cur.fetchone()
+        finally:
+            conn.close()
+        return self._intent_from_row(row) if row else None
+
+    def list_intents(
+        self, *, status: str | None = None, limit: int = 1000
+    ) -> list[IntentRecord]:
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                if status is None:
+                    cur.execute(
+                        f"SELECT {self._INTENT_COLUMNS} FROM raw_archive_intent "
+                        "ORDER BY created_at, machine_id, provider, source_id LIMIT %s",
+                        (limit,),
+                    )
+                else:
+                    cur.execute(
+                        f"SELECT {self._INTENT_COLUMNS} FROM raw_archive_intent "
+                        "WHERE status = %s ORDER BY created_at, machine_id, provider, "
+                        "source_id LIMIT %s",
+                        (status, limit),
+                    )
+                rows = cur.fetchall()
+        finally:
+            conn.close()
+        return [self._intent_from_row(row) for row in rows]
+
+    def commit_intent(self, key: IntentKey, snapshot: SourceSnapshot) -> RecordResult:
+        """snapshot 기록과 intent committed 갱신을 한 트랜잭션으로 묶는다."""
+        if snapshot.content_sha256 != key.content_sha256:
+            raise RawArchiveError("snapshot content_sha256 does not match intent key")
+        where = "machine_id = %s AND provider = %s AND source_id = %s AND content_sha256 = %s"
+        key_params = (key.machine_id, key.provider, key.source_id, key.content_sha256)
+        conn = self._connect()
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        (key.lock_seed(),),
+                    )
+                    cur.execute(
+                        f"SELECT status FROM raw_archive_intent WHERE {where}",
+                        key_params,
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        raise RawArchiveError(f"intent not found: {key.content_sha256}")
+                    if row[0] != "pending":
+                        raise RawArchiveError(
+                            f"intent not pending: status={row[0]} sha256={key.content_sha256}"
+                        )
+                    result = self._observe_source_cur(cur, snapshot)
+                    cur.execute(
+                        "UPDATE raw_archive_intent SET status = 'committed', "
+                        "snapshot_created = %s, revision = %s, lease_expires_at = NULL, "
+                        f"updated_at = now() WHERE {where} AND status = 'pending'",
+                        (result.snapshot_created, result.revision, *key_params),
+                    )
+                    if cur.rowcount != 1:
+                        raise RawArchiveError(
+                            f"intent commit lost race: sha256={key.content_sha256}"
+                        )
+                    return result
+        finally:
+            conn.close()
+
+    def mark_intent_failed(self, key: IntentKey, *, now: datetime.datetime) -> bool:
+        conn = self._connect()
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE raw_archive_intent SET status = 'failed', "
+                        "lease_expires_at = NULL, updated_at = %s "
+                        "WHERE machine_id = %s AND provider = %s AND source_id = %s "
+                        "AND content_sha256 = %s AND status = 'pending'",
                         (
-                            ident.fingerprint,
-                            revision,
-                            digest,
-                            snapshot.observed_at,
-                            snapshot.modified_at,
+                            now,
+                            key.machine_id,
+                            key.provider,
+                            key.source_id,
+                            key.content_sha256,
                         ),
                     )
-                    return RecordResult(object_created, True, revision)
+                    return cur.rowcount == 1
+        finally:
+            conn.close()
+
+    def has_object_record(self, content_sha256: str) -> bool:
+        """raw_object 행이나 committed intent 가 있으면 고아가 아니다."""
+        object_key(content_sha256)
+        conn = self._connect()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT EXISTS(SELECT 1 FROM raw_object WHERE content_sha256 = %s) "
+                    "OR EXISTS(SELECT 1 FROM raw_archive_intent "
+                    "WHERE content_sha256 = %s AND status = 'committed')",
+                    (content_sha256, content_sha256),
+                )
+                return bool(cur.fetchone()[0])
         finally:
             conn.close()
 
@@ -515,6 +882,202 @@ class ArchiveStore:
             modified_at=modified_at,
         )
 
+
+# --------------------------------------------------------------- intent ingest
+
+
+def _snapshot_for_intent(record: IntentRecord) -> SourceSnapshot:
+    """intent 만으로 복구 snapshot 을 만든다.
+
+    source_path 자리에 source_id(locator hash) 가 들어간다. 실제 경로는
+    ingress 계약에 없으므로, 복구된 snapshot 의 신원은 이 대용 경로로 고정된다.
+    """
+    return SourceSnapshot(
+        identity=SourceIdentity(
+            provider=record.key.provider,
+            machine_id=record.key.machine_id,
+            source_path=record.key.source_id,
+        ),
+        content_sha256=record.key.content_sha256,
+        size_bytes=record.size_bytes,
+        observed_at=record.created_at,
+        revision=1,
+    )
+
+
+def ingest_raw_archive(
+    *,
+    key: IntentKey,
+    data: bytes,
+    objects,
+    store,
+    snapshot: SourceSnapshot | None = None,
+    now: datetime.datetime | None = None,
+    lease_seconds: int = DEFAULT_INTENT_LEASE_SECONDS,
+) -> IngestResult:
+    """intent(pending) → S3 put-if-absent → committed 순서를 실행한다.
+
+    - 이미 committed 인 같은 키: 쓰지 않고 200, snapshot_created=False.
+    - 살아 있는 lease: IntentInProgress(호출자 409 + Retry-After).
+    - 만료 lease 회수 시 객체가 이미 있으면 PUT 을 건너뛰고 PG 만 기록한다.
+      S3 성공 후 PG 실패로 pending 이 남았을 때의 재시도가 이 경로다.
+    - snapshot 을 주지 않으면 intent 로부터 복구용 snapshot 을 만든다
+      (경로는 source_id 대용, `_snapshot_for_intent` 참고).
+    """
+    clock = now or datetime.datetime.now(datetime.timezone.utc)
+    if clock.tzinfo is None:
+        raise RawArchiveError("now must be timezone-aware")
+    if sha256_hex(data) != key.content_sha256:
+        raise RawArchiveError(
+            f"content_sha256 mismatch: key={key.content_sha256} actual={sha256_hex(data)}"
+        )
+    if snapshot is not None:
+        if snapshot.content_sha256 != key.content_sha256 or snapshot.size_bytes != len(data):
+            raise RawArchiveError("snapshot does not match intent key/data")
+        if (
+            snapshot.identity.provider != key.provider
+            or snapshot.identity.machine_id != key.machine_id
+        ):
+            raise RawArchiveError("snapshot identity does not match intent key")
+    claim = store.claim_intent(key, len(data), now=clock, lease_seconds=lease_seconds)
+    if claim.outcome == "committed":
+        return IngestResult(
+            status_code=200,
+            snapshot_created=False,
+            object_created=False,
+            revision=claim.record.revision,
+            intent_status="committed",
+        )
+    if claim.outcome == "in_progress":
+        raise IntentInProgress(key, claim.retry_after_seconds)
+    if claim.record.size_bytes != len(data):
+        raise RawArchiveError("intent size mismatch")
+    object_created = False
+    if claim.reclaimed and objects.exists(key.object_key):
+        # 재시도: 객체는 이미 있다. 다시 쓰지 않고 PG committed 만 기록한다.
+        pass
+    else:
+        object_created = objects.put_if_absent(
+            key.object_key, data, media_type=DEFAULT_MEDIA_TYPE
+        )
+    to_record = snapshot or SourceSnapshot(
+        identity=SourceIdentity(
+            provider=key.provider, machine_id=key.machine_id, source_path=key.source_id
+        ),
+        content_sha256=key.content_sha256,
+        size_bytes=len(data),
+        observed_at=clock,
+        revision=1,
+    )
+    result = store.commit_intent(key, to_record)
+    return IngestResult(
+        status_code=201,
+        snapshot_created=result.snapshot_created,
+        object_created=object_created,
+        revision=result.revision,
+        intent_status="committed",
+    )
+
+
+@dataclass
+class ReconcileOutcome:
+    apply: bool = False
+    pending_seen: int = 0
+    recovered_committed: int = 0
+    would_commit: int = 0
+    marked_failed: int = 0
+    would_fail: int = 0
+    in_progress_skipped: int = 0
+    pending_recent: int = 0
+    orphans_seen: int = 0
+    orphans_deleted: int = 0
+    orphans_would_delete: int = 0
+    orphans_retained: int = 0
+    errors: list[tuple[str, str]] = field(default_factory=list)
+
+    @property
+    def failed(self) -> int:
+        return len(self.errors)
+
+
+def reconcile(
+    *,
+    objects,
+    store,
+    now: datetime.datetime | None = None,
+    apply: bool = False,
+    stale_after_seconds: int = 3600,
+    orphans: bool = False,
+    orphan_retention_days: int = 30,
+    limit: int = 1000,
+) -> ReconcileOutcome:
+    """오래된 pending intent 를 복구/정리하고, 원하면 고아 객체를 센다.
+
+    기본값은 dry-run 이다. apply=False 면 어떤 상태도 바꾸지 않는다
+    (S3 조회와 PG 조회만 한다).
+
+    - pending + 살아 있는 lease: 건너뛴다.
+    - pending + lease 만료 + S3 객체 존재: committed 로 복구한다.
+    - pending + lease 만료 + 객체 없음 + stale_after 경과: failed 로 정리한다.
+    - orphans=True 면 committed 기록이 없는 객체 중 retention 을 넘긴 것만
+      GC 후보로 센다(apply 일 때만 삭제).
+    """
+    clock = now or datetime.datetime.now(datetime.timezone.utc)
+    if clock.tzinfo is None:
+        raise RawArchiveError("now must be timezone-aware")
+    outcome = ReconcileOutcome(apply=apply)
+    pending_hashes: set[str] = set()
+    for record in store.list_intents(status="pending", limit=limit):
+        outcome.pending_seen += 1
+        label = record.key.content_sha256
+        try:
+            if (
+                record.lease_expires_at is not None
+                and record.lease_expires_at > clock
+            ):
+                outcome.in_progress_skipped += 1
+                continue
+            if objects.exists(record.key.object_key):
+                pending_hashes.add(record.key.content_sha256)
+                if apply:
+                    store.commit_intent(record.key, _snapshot_for_intent(record))
+                    outcome.recovered_committed += 1
+                else:
+                    outcome.would_commit += 1
+            elif record.created_at <= clock - datetime.timedelta(seconds=stale_after_seconds):
+                if apply:
+                    store.mark_intent_failed(record.key, now=clock)
+                    outcome.marked_failed += 1
+                else:
+                    outcome.would_fail += 1
+            else:
+                outcome.pending_recent += 1
+        except RawArchiveError as exc:
+            outcome.errors.append((label, str(exc)))
+    if orphans:
+        cutoff = clock - datetime.timedelta(days=orphan_retention_days)
+        for stored in objects.list_objects():
+            digest = stored.key.rsplit("/", 1)[-1]
+            try:
+                object_key(digest)
+            except RawArchiveError:
+                continue
+            outcome.orphans_seen += 1
+            try:
+                if digest in pending_hashes or store.has_object_record(digest):
+                    outcome.orphans_retained += 1
+                    continue
+                if stored.last_modified is not None and stored.last_modified > cutoff:
+                    outcome.orphans_retained += 1
+                    continue
+                if apply:
+                    objects.delete(stored.key)
+                    outcome.orphans_deleted += 1
+                else:
+                    outcome.orphans_would_delete += 1
+            except RawArchiveError as exc:
+                outcome.errors.append((digest, str(exc)))
+    return outcome
 
 # ---------------------------------------------------------------------- collect
 
@@ -734,4 +1297,77 @@ def main(argv: list[str] | None = None) -> int:
     )
     for path, reason in outcome.errors:
         print(f"  ERROR {path}: {reason}")
+    return 1 if outcome.failed else 0
+
+
+def reconcile_main(argv: list[str] | None = None) -> int:
+    """`neuron-knowledge raw-archive-reconcile` 진입점.
+
+    기본은 dry-run 이다. 상태를 바꾸려면 --apply 가 있어야 하고, 고아 객체
+    GC 는 --orphans 를 더해야 한다(역시 --apply 전에는 지우지 않는다).
+    """
+    import argparse
+    import os
+    import sys
+
+    env = os.environ
+    parser = argparse.ArgumentParser(prog="neuron-knowledge raw-archive-reconcile")
+    parser.add_argument("--apply", action="store_true", help="상태를 실제로 바꾼다(기본 dry-run)")
+    parser.add_argument("--orphans", action="store_true", help="고아 객체 GC 후보를 센다")
+    parser.add_argument("--retention-days", type=int, default=30,
+                        help="고아 객체로 지울 수 있는 최소 나이(일)")
+    parser.add_argument("--stale-after-seconds", type=int, default=3600,
+                        help="객체 없는 pending 을 failed 로 정리하는 기준 나이(초)")
+    parser.add_argument("--limit", type=int, default=1000)
+    parser.add_argument("--endpoint", default=env.get("RAW_ARCHIVE_S3_ENDPOINT", ""))
+    parser.add_argument("--bucket", default=env.get("RAW_ARCHIVE_S3_BUCKET", ""))
+    parser.add_argument("--dsn", default=env.get("RAW_ARCHIVE_PG_DSN", ""))
+    parser.add_argument(
+        "--schema",
+        default=env.get("RAW_ARCHIVE_PG_SCHEMA", "raw_archive"),
+        help="메타데이터 스키마. 없으면 만든다",
+    )
+    args = parser.parse_args(argv)
+
+    required = {
+        "RAW_ARCHIVE_S3_ENDPOINT": args.endpoint,
+        "RAW_ARCHIVE_S3_BUCKET": args.bucket,
+        "RAW_ARCHIVE_S3_ACCESS_KEY": env.get("RAW_ARCHIVE_S3_ACCESS_KEY", ""),
+        "RAW_ARCHIVE_S3_SECRET_KEY": env.get("RAW_ARCHIVE_S3_SECRET_KEY", ""),
+        "RAW_ARCHIVE_PG_DSN": args.dsn,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        print(f"missing configuration: {', '.join(missing)}", file=sys.stderr)
+        return 2
+
+    objects = S3ObjectStore(
+        args.endpoint,
+        args.bucket,
+        required["RAW_ARCHIVE_S3_ACCESS_KEY"],
+        required["RAW_ARCHIVE_S3_SECRET_KEY"],
+    )
+    store = ArchiveStore(args.dsn, schema=args.schema)
+    store.ensure_schema()
+    outcome = reconcile(
+        objects=objects,
+        store=store,
+        apply=args.apply,
+        stale_after_seconds=args.stale_after_seconds,
+        orphans=args.orphans,
+        orphan_retention_days=args.retention_days,
+        limit=args.limit,
+    )
+    mode = "apply" if outcome.apply else "dry-run"
+    print(
+        f"mode={mode} pending={outcome.pending_seen} "
+        f"recovered={outcome.recovered_committed} would_commit={outcome.would_commit} "
+        f"failed={outcome.marked_failed} would_fail={outcome.would_fail} "
+        f"in_progress={outcome.in_progress_skipped} recent={outcome.pending_recent} "
+        f"orphans={outcome.orphans_seen} deleted={outcome.orphans_deleted} "
+        f"would_delete={outcome.orphans_would_delete} retained={outcome.orphans_retained} "
+        f"errors={outcome.failed}"
+    )
+    for label, reason in outcome.errors:
+        print(f"  ERROR {label}: {reason}", file=sys.stderr)
     return 1 if outcome.failed else 0
