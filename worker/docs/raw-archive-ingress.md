@@ -25,7 +25,7 @@ Java ingress(`POST /v1/raw-archive/enqueue`, 별도 이슈)는 이 계약의 클
 | `X-Content-Sha256` | ✅ | 64자 lowercase hex. 실제 SHA-256과 불일치 시 **400** |
 | `X-Observed-At` | - | ISO-8601 tz-aware. 있으면 `collect(now=...)`로 전달, 잘못되면 **400**, 없으면 수신 시각 |
 
-- 최대 크기 기본 **64 MiB** (`RAW_ARCHIVE_INGEST_MAX_BYTES` / `--max-bytes`). 선언 길이가 초과하면 body를 읽기 전에 **413**.
+- 최대 크기 기본 **256 MiB** (`RAW_ARCHIVE_INGEST_MAX_BYTES` / `--max-bytes`). 선언 길이가 초과하면 body를 읽기 전에 **413**.
 - 동시 수신 상한 기본 4. 초과 시 **503** + `Retry-After: 5` (backpressure). 동시 연결 상한도 같은 값이며 스레드 생성 전에 초과 연결을 **503**으로 거절한다.
 - 읽기 timeout 기본 30초(`DEFAULT_READ_TIMEOUT`). 헤더 수신 단계부터 적용되며 중단·timeout 시 임시 파일을 지운다.
 - 같은 source가 이미 수신 중이면 **409**.

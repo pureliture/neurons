@@ -63,7 +63,7 @@ class _RecordingStore:
 
 
 class _Server:
-    def __init__(self, tmp_path: Path, *, max_bytes: int = 64 * 1024 * 1024,
+    def __init__(self, tmp_path: Path, *, max_bytes: int = 256 * 1024 * 1024,
                  max_concurrent: int = 4, objects=None, store=None,
                  read_timeout: float = 30.0) -> None:
         self.temp_dir = tmp_path / "spool"

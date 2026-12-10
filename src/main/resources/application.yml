@@ -46,7 +46,7 @@ rag-ingress:
       adapter: retired_index_bridge
       dataset-role: procedural-memory
   raw-archive:
-    max-size-bytes: 67108864
+    max-size-bytes: 268435456
     worker-url: ${RAW_ARCHIVE_WORKER_URL:}
     # Full worker receive URL, e.g. http://<worker-host>:8791/internal/raw-archive/receive (#564).
     worker-internal-token: ${RAW_ARCHIVE_WORKER_INTERNAL_TOKEN:}
