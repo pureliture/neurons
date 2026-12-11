@@ -155,6 +155,26 @@ def test_repeated_same_payload_is_idempotent_200(srv: _Server) -> None:
     assert srv.leftovers() == []
 
 
+@pytest.mark.parametrize("provider", ["omp", "devin"])
+def test_receive_allows_omp_and_devin_providers(srv: _Server, provider: str) -> None:
+    body = f"{provider}-payload\n".encode()
+    status, payload = srv.post(body, headers={"X-Provider": provider})
+    assert status == 201
+    assert payload["status"] == "stored"
+    assert srv.store.snapshots[-1].identity.provider == provider
+    assert srv.leftovers() == []
+
+
+def test_receive_rejects_unknown_provider(srv: _Server) -> None:
+    status, payload = srv.post(
+        b"payload\n", headers={"X-Provider": "not-a-provider"}
+    )
+    assert status == 400
+    assert payload["error"] == "invalid_headers"
+    assert srv.store.snapshots == []
+    assert srv.leftovers() == []
+
+
 # ---------------------------------------------------------------- 거부 경로
 
 def test_oversize_declared_is_413_and_no_temp_left(tmp_path: Path) -> None:
