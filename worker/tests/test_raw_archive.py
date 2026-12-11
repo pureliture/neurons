@@ -18,9 +18,13 @@ import pytest
 
 from agent_knowledge.raw_archive import (
     DEFAULT_MEDIA_TYPE,
+    KNOWN_PROVIDERS,
+    PROVIDER_CONSTRAINT_MIGRATION_SQL,
+    SCHEMA_SQL,
     ArchiveStore,
     CollectOutcome,
     CollectorError,
+    IntentKey,
     RawArchiveError,
     RawObject,
     RecordResult,
@@ -56,6 +60,54 @@ def test_object_key_rejects_non_sha256(bad: str) -> None:
 def test_unknown_provider_is_rejected() -> None:
     with pytest.raises(RawArchiveError):
         SourceIdentity(provider="not-a-provider", machine_id="m", source_path="x")
+
+
+@pytest.mark.parametrize("provider", ["omp", "devin"])
+def test_new_providers_are_known_and_accepted(provider: str) -> None:
+    assert provider in KNOWN_PROVIDERS
+    identity = SourceIdentity(provider=provider, machine_id="m", source_path="x")
+    assert identity.provider == provider
+    key = IntentKey(
+        machine_id="m", provider=provider, source_id="s", content_sha256="a" * 64
+    )
+    assert key.provider == provider
+
+
+def test_known_providers_include_omp_and_devin() -> None:
+    assert {"omp", "devin"} <= KNOWN_PROVIDERS
+    assert len(KNOWN_PROVIDERS) == 10
+
+
+def test_intent_key_rejects_unknown_provider() -> None:
+    with pytest.raises(RawArchiveError):
+        IntentKey(
+            machine_id="m",
+            provider="not-a-provider",
+            source_id="s",
+            content_sha256="a" * 64,
+        )
+
+
+def test_schema_and_provider_migration_include_new_providers() -> None:
+    for sql in (SCHEMA_SQL, PROVIDER_CONSTRAINT_MIGRATION_SQL):
+        assert "'omp'" in sql
+        assert "'devin'" in sql
+    assert (
+        "DROP CONSTRAINT IF EXISTS source_file_provider_check"
+        in PROVIDER_CONSTRAINT_MIGRATION_SQL
+    )
+    assert (
+        "ADD CONSTRAINT source_file_provider_check"
+        in PROVIDER_CONSTRAINT_MIGRATION_SQL
+    )
+    assert (
+        "DROP CONSTRAINT IF EXISTS raw_archive_intent_provider_check"
+        in PROVIDER_CONSTRAINT_MIGRATION_SQL
+    )
+    assert (
+        "ADD CONSTRAINT raw_archive_intent_provider_check"
+        in PROVIDER_CONSTRAINT_MIGRATION_SQL
+    )
 
 
 def test_fingerprint_is_stable_and_path_sensitive() -> None:
@@ -379,6 +431,102 @@ def test_pg_schema_rejects_raw_retention_expiry_and_unknown_provider(
                 cur.execute(
                     "INSERT INTO source_file (fingerprint, provider, machine_id, source_path) "
                     f"VALUES ('{'a' * 64}', 'unknown-cli', 'm', 'p')"
+                )
+            conn.rollback()
+
+
+@requires_pg
+def test_pg_ensure_schema_migrates_existing_provider_constraints(
+    pg_store: ArchiveStore,
+) -> None:
+    """기존 8종 CHECK로 되돌린 뒤 ensure_schema 재호출 시 omp/devin이 허용되어야 한다."""
+    import psycopg
+
+    old_providers = ", ".join(
+        f"'{p}'"
+        for p in (
+            "antigravity",
+            "claude",
+            "codex",
+            "gemini",
+            "grok",
+            "hermes",
+            "opencode",
+            "paseo",
+        )
+    )
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute(
+                "ALTER TABLE source_file "
+                "DROP CONSTRAINT IF EXISTS source_file_provider_check"
+            )
+            cur.execute(
+                "ALTER TABLE source_file "
+                "ADD CONSTRAINT source_file_provider_check "
+                f"CHECK (provider IN ({old_providers}))"
+            )
+            cur.execute(
+                "ALTER TABLE raw_archive_intent "
+                "DROP CONSTRAINT IF EXISTS raw_archive_intent_provider_check"
+            )
+            cur.execute(
+                "ALTER TABLE raw_archive_intent "
+                "ADD CONSTRAINT raw_archive_intent_provider_check "
+                f"CHECK (provider IN ({old_providers}))"
+            )
+        conn.commit()
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            with pytest.raises(psycopg.errors.Error):
+                cur.execute(
+                    "INSERT INTO source_file "
+                    "(fingerprint, provider, machine_id, source_path) "
+                    f"VALUES ('{'a' * 64}', 'omp', 'm', 'p')"
+                )
+            conn.rollback()
+
+    pg_store.ensure_schema()
+
+    _snap(pg_store, b"omp\n", provider="omp", path="omp/s.jsonl")
+    _snap(pg_store, b"devin\n", provider="devin", path="devin/s.jsonl")
+
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            for provider in ("omp", "devin"):
+                content = f"{provider}\n".encode()
+                cur.execute(
+                    "INSERT INTO raw_archive_intent "
+                    "(machine_id, provider, source_id, content_sha256, "
+                    "size_bytes, status) "
+                    "VALUES (%s, %s, %s, %s, %s, 'pending')",
+                    (
+                        "m1",
+                        provider,
+                        f"src-{provider}",
+                        sha256_hex(content),
+                        len(content),
+                    ),
+                )
+        conn.commit()
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            with pytest.raises(psycopg.errors.Error):
+                cur.execute(
+                    "INSERT INTO source_file "
+                    "(fingerprint, provider, machine_id, source_path) "
+                    f"VALUES ('{'b' * 64}', 'not-a-provider', 'm', 'p')"
+                )
+            conn.rollback()
+            with pytest.raises(psycopg.errors.Error):
+                cur.execute(
+                    "INSERT INTO raw_archive_intent "
+                    "(machine_id, provider, source_id, content_sha256, "
+                    "size_bytes, status) "
+                    "VALUES ('m1', 'not-a-provider', 'src-bad', %s, %s, 'pending')",
+                    (sha256_hex(b"bad\n"), len(b"bad\n")),
                 )
             conn.rollback()
 

@@ -37,7 +37,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 KNOWN_PROVIDERS = frozenset(
-    {"claude", "codex", "gemini", "antigravity", "hermes", "paseo", "grok", "opencode"}
+    {
+        "claude",
+        "codex",
+        "gemini",
+        "antigravity",
+        "hermes",
+        "paseo",
+        "grok",
+        "opencode",
+        "omp",
+        "devin",
+    }
 )
 DEFAULT_MEDIA_TYPE = "application/octet-stream"
 DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024
@@ -508,6 +519,16 @@ CREATE INDEX IF NOT EXISTS raw_archive_intent_by_content
     ON raw_archive_intent (content_sha256, status);
 """
 
+PROVIDER_CONSTRAINT_MIGRATION_SQL = f"""
+ALTER TABLE source_file DROP CONSTRAINT IF EXISTS source_file_provider_check;
+ALTER TABLE source_file ADD CONSTRAINT source_file_provider_check
+    CHECK (provider IN ({_PROVIDER_LIST}));
+
+ALTER TABLE raw_archive_intent DROP CONSTRAINT IF EXISTS raw_archive_intent_provider_check;
+ALTER TABLE raw_archive_intent ADD CONSTRAINT raw_archive_intent_provider_check
+    CHECK (provider IN ({_PROVIDER_LIST}));
+"""
+
 
 class ArchiveStore:
     """PostgreSQL 메타데이터 저장소.
@@ -539,6 +560,7 @@ class ArchiveStore:
                     cur.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema}")
                     cur.execute(f"SET search_path TO {self.schema}")
                 cur.execute(SCHEMA_SQL)
+                cur.execute(PROVIDER_CONSTRAINT_MIGRATION_SQL)
             conn.commit()
         finally:
             conn.close()
