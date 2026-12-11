@@ -240,7 +240,10 @@ class StoredObject:
 class S3ObjectStore:
     """S3 프로토콜 클라이언트. 표준 라이브러리만 쓴다(boto3 미설치 환경).
 
-    `put_if_absent` 는 `If-None-Match: *` 를 보낸다. 서버가 무시해도 결과는 같다 —
+    `put_if_absent` 는 먼저 HEAD 로 존재를 확인하고, 없으면 `If-None-Match: *`
+    조건부 PUT 을 보낸다. 존재하는 객체에 대용량 조건부 PUT 을 보내면
+    SeaweedFS(4.56)가 412 대신 연결을 끊으므로(ECONNRESET), HEAD 선확인이
+    멱등 성공 경로를 지킨다. 서버가 조건부 PUT 을 무시해도 결과는 같다 —
     키가 내용 해시라 같은 키에 다른 바이트가 올 수 없다.
     """
 
@@ -341,9 +344,21 @@ class S3ObjectStore:
         return "/" + "/".join(urllib.parse.quote(s, safe="-_.~") for s in segments)
 
     def put_if_absent(self, key: str, data: bytes, *, media_type: str = DEFAULT_MEDIA_TYPE) -> bool:
-        status, body = self._send(
-            "PUT", self._object_path(key), data, {"if-none-match": "*", "content-type": media_type}
-        )
+        if self.exists(key):
+            return False
+        try:
+            status, body = self._send(
+                "PUT", self._object_path(key), data, {"if-none-match": "*", "content-type": media_type}
+            )
+        except (OSError, RawArchiveError):
+            # PUT 전송 중 연결이 끊겼을 수 있다. 객체가 실제로 들어갔으면
+            # 멱등 성공으로 처리하고, 아니면 원래 오류를 그대로 전파한다.
+            try:
+                if self.exists(key):
+                    return False
+            except (OSError, RawArchiveError):
+                pass
+            raise
         if status in (200, 201, 204):
             return True
         if status in (409, 412):
