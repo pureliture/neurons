@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import os
+import socket
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -133,7 +134,8 @@ def test_snapshot_rejects_negative_size_and_naive_time() -> None:
 class _Handler(http.server.BaseHTTPRequestHandler):
     recorded: list[dict] = []
     canned: dict[str, int] = {}
-
+    queued: dict[str, list[int]] = {}
+    drop_put: bool = False
     def _handle(self, method: str) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
@@ -145,7 +147,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 "body": body,
             }
         )
-        self.send_response(type(self).canned.get(method, 200))
+        if method == "PUT" and type(self).drop_put:
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.connection.close()
+            return
+        queued = type(self).queued.get(method)
+        status = queued.pop(0) if queued else type(self).canned.get(method, 200)
+        self.send_response(status)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -166,6 +178,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 def fake_s3():
     _Handler.recorded = []
     _Handler.canned = {}
+    _Handler.queued = {}
+    _Handler.drop_put = False
     server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -186,7 +200,9 @@ def _client(server) -> S3ObjectStore:
 
 def test_s3_put_uses_conditional_header_and_sigv4(fake_s3) -> None:
     server, handler = fake_s3
+    handler.canned = {"HEAD": 404}
     assert _client(server).put_if_absent("raw/sha256/ab/abcd", b"hello") is True
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT"]
     call = handler.recorded[-1]
     assert call["method"] == "PUT"
     assert call["path"] == "/raw-archive/raw/sha256/ab/abcd"
@@ -223,8 +239,42 @@ def test_s3_ensure_bucket_raises_on_unexpected_head_status(fake_s3) -> None:
 
 def test_s3_precondition_failure_means_already_present(fake_s3) -> None:
     server, handler = fake_s3
-    handler.canned = {"PUT": 412}
+    handler.canned = {"HEAD": 404, "PUT": 412}
     assert _client(server).put_if_absent("k", b"x") is False
+
+
+def test_s3_put_if_absent_existing_object_skips_put_large_body(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 200}
+    large = b"x" * (12 * 1024 * 1024)
+    assert _client(server).put_if_absent("k", large) is False
+    assert [c["method"] for c in handler.recorded] == ["HEAD"]
+
+
+def test_s3_put_if_absent_absent_puts_once(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 404, "PUT": 200}
+    assert _client(server).put_if_absent("k", b"hello") is True
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT"]
+    assert handler.recorded[-1]["body"] == b"hello"
+
+
+def test_s3_put_if_absent_put_connection_error_recovers_via_head(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.queued = {"HEAD": [404, 200]}
+    handler.drop_put = True
+    large = b"y" * (12 * 1024 * 1024)
+    assert _client(server).put_if_absent("k", large) is False
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "HEAD"]
+
+
+def test_s3_put_if_absent_put_connection_error_propagates_when_absent(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.queued = {"HEAD": [404, 404]}
+    handler.drop_put = True
+    with pytest.raises(RawArchiveError):
+        _client(server).put_if_absent("k", b"x")
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "HEAD"]
 
 
 def test_s3_head_404_and_403_mean_absent(fake_s3) -> None:
