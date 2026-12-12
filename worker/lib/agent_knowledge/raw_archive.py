@@ -284,9 +284,39 @@ class S3ObjectStore:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         return host, port, parsed.scheme == "https"
 
+    @staticmethod
+    def _canonical_query(
+        query: dict[str, str] | Iterable[tuple[str, str]] | None = None,
+    ) -> str:
+        """SigV4 canonical query string. 전송 query 와 서명 canonical 이 같은 문자열이어야 한다.
+
+        AWS 규칙: 키·값을 RFC3986 인코딩(unreserved `A-Za-z0-9-_.~` 만 그대로,
+        공백은 `+` 가 아닌 `%20`), 인코딩된 키로 정렬하고 같은 키면 인코딩된
+        값으로 정렬, 빈 값도 `k=` 로 쓴다. `urlencode` 는 입력 순서를 유지하고
+        공백을 `+` 로 바꿔 canonical 과 어긋난다.
+        """
+        if not query:
+            return ""
+        items = query.items() if isinstance(query, dict) else query
+        encoded = [
+            (
+                urllib.parse.quote(str(key), safe="-_.~"),
+                urllib.parse.quote(str(value), safe="-_.~"),
+            )
+            for key, value in items
+        ]
+        encoded.sort(key=lambda pair: (pair[0], pair[1]))
+        return "&".join(f"{key}={value}" for key, value in encoded)
+
     def _signed(
-        self, method: str, path: str, payload_hash: str, extra: dict[str, str], query: str = ""
+        self,
+        method: str,
+        path: str,
+        payload_hash: str,
+        extra: dict[str, str],
+        query: dict[str, str] | Iterable[tuple[str, str]] | None = None,
     ) -> dict[str, str]:
+        canonical_query = self._canonical_query(query)
         host, port, _ = self._parts()
         host_header = f"{host}:{port}"
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -307,7 +337,7 @@ class S3ObjectStore:
             [
                 method,
                 path,
-                query,
+                canonical_query,
                 "".join(f"{n}:{headers[n].strip()}\n" for n in names),
                 ";".join(names),
                 payload_hash,
@@ -336,15 +366,27 @@ class S3ObjectStore:
         return sent
 
     def _send(
-        self, method: str, path: str, body: bytes, extra: dict[str, str] | None = None, query: str = ""
+        self,
+        method: str,
+        path: str,
+        body: bytes,
+        extra: dict[str, str] | None = None,
+        query: dict[str, str] | Iterable[tuple[str, str]] | None = None,
     ) -> tuple[int, bytes]:
         host, port, use_tls = self._parts()
+        # 전송 query 와 서명 canonical query 는 같은 헬퍼 산출물 하나만 쓴다.
+        canonical_query = self._canonical_query(query)
         headers = self._signed(method, path, sha256_hex(body), extra or {}, query=query)
         headers["Content-Length"] = str(len(body))
         conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
         conn = conn_cls(host, port, timeout=self.timeout_seconds)
         try:
-            conn.request(method, f"{path}?{query}" if query else path, body=body, headers=headers)
+            conn.request(
+                method,
+                f"{path}?{canonical_query}" if canonical_query else path,
+                body=body,
+                headers=headers,
+            )
             resp = conn.getresponse()
             return resp.status, resp.read()
         except OSError as exc:
@@ -519,8 +561,7 @@ class S3ObjectStore:
             params = {"list-type": "2", "prefix": prefix, "max-keys": "1000"}
             if token:
                 params["continuation-token"] = token
-            query = urllib.parse.urlencode(params)
-            status, body = self._send("GET", path, b"", query=query)
+            status, body = self._send("GET", path, b"", query=params)
             if status != 200:
                 raise RawArchiveError(f"LIST {prefix} failed: status={status} body={body[:200]!r}")
             root = ET.fromstring(body)
