@@ -39,7 +39,12 @@ class _RecordingObjects:
         self.put: list[tuple[str, bytes]] = []
         self._seen: set[str] = set()
 
-    def put_if_absent(self, key: str, data: bytes, *, media_type: str = DEFAULT_MEDIA_TYPE) -> bool:
+    def put_if_absent_stream(self, key, open_stream, *, size_bytes, payload_sha256,
+                             media_type=DEFAULT_MEDIA_TYPE) -> bool:
+        with open_stream() as stream:
+            data = stream.read()
+        assert len(data) == size_bytes
+        assert sha256_hex(data) == payload_sha256
         self.put.append((key, data))
         if key in self._seen:
             return False
@@ -269,9 +274,9 @@ def test_backpressure_returns_503_when_slots_full(tmp_path: Path) -> None:
     gate = threading.Event()
 
     class _BlockingObjects(_RecordingObjects):
-        def put_if_absent(self, key, data, *, media_type=DEFAULT_MEDIA_TYPE):  # type: ignore[override]
+        def put_if_absent_stream(self, key, open_stream, *, size_bytes, payload_sha256, media_type=DEFAULT_MEDIA_TYPE):  # type: ignore[override]
             gate.wait(timeout=10)
-            return super().put_if_absent(key, data, media_type=media_type)
+            return super().put_if_absent_stream(key, open_stream, size_bytes=size_bytes, payload_sha256=payload_sha256, media_type=media_type)
 
     server = _Server(tmp_path, max_concurrent=1, objects=_BlockingObjects())
     results: list[tuple[int, dict]] = []
@@ -410,10 +415,10 @@ def test_same_source_concurrent_is_409(tmp_path: Path) -> None:
     entered = threading.Event()
 
     class _BlockingObjects(_RecordingObjects):
-        def put_if_absent(self, key, data, *, media_type=DEFAULT_MEDIA_TYPE):  # type: ignore[override]
+        def put_if_absent_stream(self, key, open_stream, *, size_bytes, payload_sha256, media_type=DEFAULT_MEDIA_TYPE):  # type: ignore[override]
             entered.set()
             gate.wait(timeout=10)
-            return super().put_if_absent(key, data, media_type=media_type)
+            return super().put_if_absent_stream(key, open_stream, size_bytes=size_bytes, payload_sha256=payload_sha256, media_type=media_type)
 
     server = _Server(tmp_path, objects=_BlockingObjects())
     results: list[tuple[int, dict]] = []
