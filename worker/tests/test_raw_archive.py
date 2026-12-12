@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import http.server
 import os
 import socket
 import threading
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -135,6 +137,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     recorded: list[dict] = []
     canned: dict[str, int] = {}
     queued: dict[str, list[int]] = {}
+    get_bodies: list[bytes] = []
     drop_put: bool = False
     def _handle(self, method: str) -> None:
         length = int(self.headers.get("Content-Length") or 0)
@@ -157,9 +160,14 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return
         queued = type(self).queued.get(method)
         status = queued.pop(0) if queued else type(self).canned.get(method, 200)
+        response_body = b""
+        if method == "GET" and type(self).get_bodies:
+            response_body = type(self).get_bodies.pop(0)
         self.send_response(status)
-        self.send_header("Content-Length", "0")
+        self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
+        if response_body:
+            self.wfile.write(response_body)
 
     def do_PUT(self) -> None:  # noqa: N802
         self._handle("PUT")
@@ -180,6 +188,7 @@ def fake_s3():
     _Handler.canned = {}
     _Handler.queued = {}
     _Handler.drop_put = False
+    _Handler.get_bodies = []
     server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -196,6 +205,133 @@ def _client(server) -> S3ObjectStore:
         access_key="AK",
         secret_key="SK",
     )
+
+def _reference_canonical_query(pairs: list[tuple[str, str]]) -> str:
+    """테스트 독립 참조: RFC3986 인코딩 후 키·값 정렬, 빈 값은 `k=`."""
+    encoded = sorted(
+        (
+            urllib.parse.quote(k, safe="-_.~"),
+            urllib.parse.quote(v, safe="-_.~"),
+        )
+        for k, v in pairs
+    )
+    return "&".join(f"{k}={v}" for k, v in encoded)
+
+
+def _reference_signature(call: dict) -> str:
+    """기록된 요청에서 Authorization 서명을 AWS 규칙으로 독립 재계산한다."""
+    headers = call["headers"]
+    auth_parts = dict(
+        part.strip().split("=", 1)
+        for part in headers["authorization"].split(" ", 1)[1].split(", ")
+    )
+    signed_names = auth_parts["SignedHeaders"].split(";")
+    parsed = urllib.parse.urlsplit(call["path"])
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    canonical = "\n".join(
+        [
+            call["method"],
+            parsed.path,
+            _reference_canonical_query(pairs),
+            "".join(f"{n}:{headers[n].strip()}\n" for n in signed_names),
+            ";".join(signed_names),
+            headers["x-amz-content-sha256"],
+        ]
+    )
+    amz_date = headers["x-amz-date"]
+    date_stamp = amz_date[:8]
+    scope = f"{date_stamp}/us-east-1/s3/aws4_request"
+    to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            scope,
+            hashlib.sha256(canonical.encode()).hexdigest(),
+        ]
+    )
+    key = ("AWS4SK").encode()
+    for part in (date_stamp, "us-east-1", "s3", "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+
+
+def _assert_signature_matches_reference(call: dict) -> None:
+    auth_parts = dict(
+        part.strip().split("=", 1)
+        for part in call["headers"]["authorization"].split(" ", 1)[1].split(", ")
+    )
+    assert auth_parts["Signature"] == _reference_signature(call)
+
+
+def _list_xml(*, truncated: bool, token: str = "", keys: tuple[str, ...] = ()) -> bytes:
+    from xml.sax.saxutils import escape
+
+    contents = "".join(
+        f"<Contents><Key>{escape(k)}</Key><Size>3</Size>"
+        "<LastModified>2026-12-03T01:00:00Z</LastModified></Contents>"
+        for k in keys
+    )
+    token_xml = f"<NextContinuationToken>{escape(token)}</NextContinuationToken>" if token else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2009-10-26/">'
+        f"<IsTruncated>{str(truncated).lower()}</IsTruncated>{token_xml}{contents}"
+        "</ListBucketResult>"
+    ).encode()
+
+
+def test_canonical_query_sorts_encodes_and_keeps_empty_values() -> None:
+    pairs = [("b", "2"), ("a", ""), ("b", "1"), ("a", "x y/z=")]
+    assert S3ObjectStore._canonical_query(pairs) == _reference_canonical_query(pairs)
+    assert S3ObjectStore._canonical_query(pairs) == "a=&a=x%20y%2Fz%3D&b=1&b=2"
+    assert S3ObjectStore._canonical_query(None) == ""
+
+
+def test_s3_list_sigv4_matches_reference_and_encodes_continuation_token(fake_s3) -> None:
+    server, handler = fake_s3
+    token = "tok=/+ a&b=c~d"
+    handler.get_bodies = [
+        _list_xml(truncated=True, token=token),
+        _list_xml(truncated=False, keys=("raw/sha256/ab/abcd",)),
+    ]
+    found = _client(server).list_objects()
+    assert [o.key for o in found] == ["raw/sha256/ab/abcd"]
+    assert len(handler.recorded) == 2
+    expected = [
+        _reference_canonical_query(
+            [("list-type", "2"), ("prefix", "raw/sha256/"), ("max-keys", "1000")]
+        ),
+        _reference_canonical_query(
+            [
+                ("list-type", "2"),
+                ("prefix", "raw/sha256/"),
+                ("max-keys", "1000"),
+                ("continuation-token", token),
+            ]
+        ),
+    ]
+    assert expected[0] == "list-type=2&max-keys=1000&prefix=raw%2Fsha256%2F"
+    for call, expected_query in zip(handler.recorded, expected, strict=True):
+        assert call["method"] == "GET"
+        assert call["path"] == f"/raw-archive?{expected_query}"
+        if "continuation-token" in expected_query:
+            assert "tok%3D%2F%2B%20a%26b%3Dc~d" in call["path"]
+        _assert_signature_matches_reference(call)
+
+
+def test_s3_put_get_head_signatures_match_reference(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 404, "PUT": 200, "GET": 200}
+    client = _client(server)
+    assert client.put_if_absent("raw/sha256/ab/abcd", b"hello") is True
+    assert client.get("raw/sha256/ab/abcd") == b""
+    handler.canned = {"HEAD": 200}
+    assert client.exists("raw/sha256/ab/abcd") is True
+    by_method = {c["method"]: c for c in handler.recorded}
+    assert set(by_method) == {"HEAD", "PUT", "GET"}
+    for call in by_method.values():
+        assert "?" not in call["path"]
+        _assert_signature_matches_reference(call)
 
 
 def test_s3_put_uses_conditional_header_and_sigv4(fake_s3) -> None:
