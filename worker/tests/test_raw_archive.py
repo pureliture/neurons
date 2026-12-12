@@ -265,7 +265,13 @@ def _assert_signature_matches_reference(call: dict) -> None:
     assert auth_parts["Signature"] == _reference_signature(call)
 
 
-def _list_xml(*, truncated: bool, token: str = "", keys: tuple[str, ...] = ()) -> bytes:
+def _list_xml(
+    *,
+    truncated: bool,
+    token: str = "",
+    keys: tuple[str, ...] = (),
+    namespace: str = "http://s3.amazonaws.com/doc/2009-10-26/",
+) -> bytes:
     from xml.sax.saxutils import escape
 
     contents = "".join(
@@ -276,7 +282,7 @@ def _list_xml(*, truncated: bool, token: str = "", keys: tuple[str, ...] = ()) -
     token_xml = f"<NextContinuationToken>{escape(token)}</NextContinuationToken>" if token else ""
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
-        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2009-10-26/">'
+        f'<ListBucketResult xmlns="{namespace}">'
         f"<IsTruncated>{str(truncated).lower()}</IsTruncated>{token_xml}{contents}"
         "</ListBucketResult>"
     ).encode()
@@ -319,6 +325,51 @@ def test_s3_list_sigv4_matches_reference_and_encodes_continuation_token(fake_s3)
         if "continuation-token" in expected_query:
             assert "tok%3D%2F%2B%20a%26b%3Dc~d" in call["path"]
         _assert_signature_matches_reference(call)
+
+
+@pytest.mark.parametrize(
+    "namespace",
+    [
+        "http://s3.amazonaws.com/doc/2006-03-01/",
+        "http://s3.amazonaws.com/doc/2009-10-26/",
+    ],
+)
+def test_s3_list_parses_regardless_of_namespace(fake_s3, namespace: str) -> None:
+    server, handler = fake_s3
+    keys = ("raw/sha256/ab/abcd", "raw/sha256/cd/1234")
+    handler.get_bodies = [_list_xml(truncated=False, keys=keys, namespace=namespace)]
+    found = _client(server).list_objects()
+    assert [o.key for o in found] == list(keys)
+    assert [o.size_bytes for o in found] == [3, 3]
+    expected_lm = datetime(2026, 12, 3, 1, 0, tzinfo=timezone.utc)
+    assert [o.last_modified for o in found] == [expected_lm, expected_lm]
+
+
+def test_s3_list_paginates_full_page_then_continuation(fake_s3) -> None:
+    server, handler = fake_s3
+    ns = "http://s3.amazonaws.com/doc/2006-03-01/"
+    first_page = tuple(f"raw/sha256/ab/{i:064d}" for i in range(1000))
+    second_page = ("raw/sha256/zz/last1", "raw/sha256/zz/last2")
+    handler.get_bodies = [
+        _list_xml(truncated=True, token="next-page", keys=first_page, namespace=ns),
+        _list_xml(truncated=False, keys=second_page, namespace=ns),
+    ]
+    found = _client(server).list_objects()
+    assert len(found) == 1002
+    assert [o.key for o in found[:2]] == list(first_page[:2])
+    assert [o.key for o in found[-2:]] == list(second_page)
+    assert len(handler.recorded) == 2
+    assert "max-keys=1000" in handler.recorded[0]["path"]
+    assert "continuation-token=next-page" in handler.recorded[1]["path"]
+
+
+def test_s3_list_malformed_xml_raises_parse_error(fake_s3) -> None:
+    import xml.etree.ElementTree as ET
+
+    server, handler = fake_s3
+    handler.get_bodies = [b"<ListBucketResult><Contents>"]
+    with pytest.raises(ET.ParseError):
+        _client(server).list_objects()
 
 
 def test_s3_put_get_head_signatures_match_reference(fake_s3) -> None:

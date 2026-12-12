@@ -565,28 +565,36 @@ class S3ObjectStore:
             if status != 200:
                 raise RawArchiveError(f"LIST {prefix} failed: status={status} body={body[:200]!r}")
             root = ET.fromstring(body)
-            ns = {"s3": "http://s3.amazonaws.com/doc/2009-10-26/"}
 
-            def text(tag: str, el=root) -> str:
-                found_el = el.find(f"s3:{tag}", ns)
-                return found_el.text if found_el is not None and found_el.text else ""
+            def local_name(tag: object) -> str:
+                # S3 호환 서버마다 기본 네임스페이스가 다르다(예: 2006-03-01,
+                # 2009-10-26). 태그 전체가 아니라 localname으로만 찾는다.
+                return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
 
-            for contents in root.findall("s3:Contents", ns):
-                lm_raw = contents.findtext("s3:LastModified", default="", namespaces=ns)
+            def child_text(el: ET.Element, name: str) -> str:
+                for child in el:
+                    if local_name(child.tag) == name:
+                        return child.text if child.text else ""
+                return ""
+
+            for contents in root:
+                if local_name(contents.tag) != "Contents":
+                    continue
+                lm_raw = child_text(contents, "LastModified")
                 last_modified = None
                 if lm_raw:
                     parsed = datetime.datetime.fromisoformat(lm_raw.replace("Z", "+00:00"))
                     last_modified = parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)
                 found.append(
                     StoredObject(
-                        key=contents.findtext("s3:Key", default="", namespaces=ns),
-                        size_bytes=int(contents.findtext("s3:Size", default="0", namespaces=ns) or 0),
+                        key=child_text(contents, "Key"),
+                        size_bytes=int(child_text(contents, "Size") or 0),
                         last_modified=last_modified,
                     )
                 )
-            if text("IsTruncated").lower() != "true":
+            if child_text(root, "IsTruncated").lower() != "true":
                 return found
-            token = text("NextContinuationToken")
+            token = child_text(root, "NextContinuationToken")
             if not token:
                 raise RawArchiveError(f"LIST {prefix} truncated without continuation token")
 
