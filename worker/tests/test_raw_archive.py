@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import http.server
+import io
 import os
 import socket
 import threading
@@ -34,6 +35,7 @@ from agent_knowledge.raw_archive import (
     S3ObjectStore,
     SourceIdentity,
     SourceSnapshot,
+    STREAM_CHUNK_BYTES,
     collect,
     object_key,
     sha256_hex,
@@ -423,6 +425,131 @@ def test_s3_head_404_and_403_mean_absent(fake_s3) -> None:
     handler.canned = {"HEAD": 200}
     assert client.exists("k") is True
 
+# ---------------------------------------------------------- S3 스트리밍 PUT
+
+
+class _StatefulS3Handler(http.server.BaseHTTPRequestHandler):
+    """객체를 실제로 저장하는 가짜 S3. Content-Length를 다 받지 못한 PUT은 저장하지 않는다."""
+
+    objects: dict[str, bytes] = {}
+    recorded: list[dict] = []
+
+    def _key(self) -> str:
+        return self.path.split("/", 2)[-1].split("?", 1)[0]
+
+    def _reply(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        type(self).recorded.append({"method": "HEAD", "path": self.path, "headers": {}})
+        self._reply(200 if self._key() in type(self).objects else 404)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        body = b""
+        while len(body) < length:
+            chunk = self.rfile.read(min(65536, length - len(body)))
+            if not chunk:
+                break
+            body += chunk
+        type(self).recorded.append(
+            {"method": "PUT", "path": self.path,
+             "headers": {k.lower(): v for k, v in self.headers.items()},
+             "complete": len(body) == length}
+        )
+        if len(body) == length:
+            type(self).objects[self._key()] = body
+            self._reply(200)
+        else:
+            self._reply(400)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        type(self).recorded.append({"method": "DELETE", "path": self.path, "headers": {}})
+        type(self).objects.pop(self._key(), None)
+        self._reply(200)
+
+    def log_message(self, fmt: str, *args) -> None:
+        return
+
+
+@pytest.fixture()
+def stateful_s3():
+    _StatefulS3Handler.objects = {}
+    _StatefulS3Handler.recorded = []
+    server = http.server.HTTPServer(("127.0.0.1", 0), _StatefulS3Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server, _StatefulS3Handler
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _RecordingStream(io.BytesIO):
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self.read_sizes: list[int] = []
+
+    def read(self, n: int = -1) -> bytes:
+        self.read_sizes.append(n)
+        return super().read(n)
+
+
+def test_s3_stream_put_reads_in_chunks_and_stores_exact_bytes(stateful_s3) -> None:
+    server, handler = stateful_s3
+    data = bytes(range(256)) * (10 * 1024) + b"tail"
+    stream = _RecordingStream(data)
+    created = _client(server).put_if_absent_stream(
+        "raw/sha256/ab/" + "ab" * 32, lambda: stream,
+        size_bytes=len(data), payload_sha256=sha256_hex(data),
+    )
+    assert created is True
+    assert stream.read_sizes and max(stream.read_sizes) <= STREAM_CHUNK_BYTES
+    assert len(stream.read_sizes) > 1
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT"]
+    put = handler.recorded[-1]
+    assert put["complete"] is True
+    assert put["headers"]["content-length"] == str(len(data))
+    assert put["headers"]["x-amz-content-sha256"] == sha256_hex(data)
+    assert list(handler.objects.values()) == [data]
+
+
+def test_s3_stream_put_hash_mismatch_deletes_object(stateful_s3) -> None:
+    server, handler = stateful_s3
+    data = b"x" * 100
+    with pytest.raises(RawArchiveError, match="content_sha256 mismatch"):
+        _client(server).put_if_absent_stream(
+            "k", lambda: io.BytesIO(data),
+            size_bytes=len(data), payload_sha256=sha256_hex(b"different"),
+        )
+    assert handler.objects == {}
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "DELETE"]
+
+
+def test_s3_stream_put_oversized_stream_aborts_without_object(stateful_s3) -> None:
+    server, handler = stateful_s3
+    with pytest.raises(RawArchiveError, match="exceeds expected size"):
+        _client(server).put_if_absent_stream(
+            "k", lambda: io.BytesIO(b"x" * 100),
+            size_bytes=10, payload_sha256=sha256_hex(b"x" * 10),
+        )
+    assert handler.objects == {}
+
+
+def test_s3_stream_put_existing_object_never_opens_stream(stateful_s3) -> None:
+    server, handler = stateful_s3
+    handler.objects["k"] = b"already there"
+
+    def _boom():
+        raise AssertionError("stream must not be opened for an existing object")
+
+    assert _client(server).put_if_absent_stream(
+        "k", _boom, size_bytes=3, payload_sha256=sha256_hex(b"new")
+    ) is False
+    assert [c["method"] for c in handler.recorded] == ["HEAD"]
+
 
 # ---------------------------------------------------------------- 수집기
 
@@ -431,7 +558,12 @@ class _RecordingObjects:
     def __init__(self) -> None:
         self.put: list[tuple[str, bytes]] = []
 
-    def put_if_absent(self, key: str, data: bytes, *, media_type: str = DEFAULT_MEDIA_TYPE) -> bool:
+    def put_if_absent_stream(self, key, open_stream, *, size_bytes, payload_sha256,
+                             media_type=DEFAULT_MEDIA_TYPE) -> bool:
+        with open_stream() as stream:
+            data = stream.read()
+        assert len(data) == size_bytes
+        assert sha256_hex(data) == payload_sha256
         self.put.append((key, data))
         return True
 
@@ -497,6 +629,43 @@ def test_collector_error_is_raised_in_strict_mode(tmp_path: Path) -> None:
         collect(files=[("claude", path)], objects=_RecordingObjects(), store=_RecordingStore(),
                 machine_id="m1", home=tmp_path, now=FIXED_NOW,
                 max_file_bytes=1024, strict=True)
+
+
+def test_collect_streams_large_file_to_s3(tmp_path: Path, stateful_s3) -> None:
+    server, handler = stateful_s3
+    data = bytes(range(256)) * (10 * 1024) + b"tail"
+    path = _write(tmp_path / ".claude/projects/p/s1.jsonl", data)
+    store = _RecordingStore()
+
+    outcome = collect(
+        files=[("claude", path)], objects=_client(server), store=store,
+        machine_id="m1", home=tmp_path, now=FIXED_NOW,
+    )
+
+    digest = sha256_hex(data)
+    assert outcome.failed == 0
+    assert outcome.objects_created == 1
+    assert outcome.bytes_read == len(data)
+    assert handler.objects == {object_key(digest): data}
+    snap = store.snapshots[0]
+    assert snap.content_sha256 == digest and snap.size_bytes == len(data)
+
+
+def test_collect_aborts_when_read_grows_past_limit(tmp_path: Path, monkeypatch) -> None:
+    path = _write(tmp_path / ".claude/projects/p/s1.jsonl", b"small")
+    objects = _RecordingObjects()
+
+    def _growing_open(self, mode="rb", *args, **kwargs):  # noqa: ANN001 - Path.open 대체
+        return io.BytesIO(b"x" * 4096)
+
+    monkeypatch.setattr(Path, "open", _growing_open)
+    outcome = collect(
+        files=[("claude", path)], objects=objects, store=_RecordingStore(),
+        machine_id="m1", home=tmp_path, now=FIXED_NOW, max_file_bytes=1024,
+    )
+    assert outcome.failed == 1
+    assert objects.put == []
+    assert "file too large" in outcome.errors[0][1]
 
 
 # ---------------------------------------------------------------- PostgreSQL

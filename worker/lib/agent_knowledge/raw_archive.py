@@ -32,9 +32,10 @@ import hmac
 import http.client
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 KNOWN_PROVIDERS = frozenset(
     {
@@ -54,6 +55,11 @@ DEFAULT_MEDIA_TYPE = "application/octet-stream"
 DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024
 DEFAULT_INTENT_LEASE_SECONDS = 300
 
+#: 스트리밍 읽기·전송 청크 크기. 전체 body를 메모리에 올리지 않기 위한 상한이다.
+STREAM_CHUNK_BYTES = 1024 * 1024
+
+#: S3 단일 PUT 상한(5GiB). 이보다 크면 스트리밍 단일 PUT을 쓰지 않는다.
+_S3_SINGLE_PUT_MAX_BYTES = 5 * 1024 * 1024 * 1024
 _PROVIDER_LIST = ", ".join(f"'{p}'" for p in sorted(KNOWN_PROVIDERS))
 
 
@@ -63,6 +69,13 @@ class RawArchiveError(Exception):
 
 class CollectorError(RawArchiveError):
     """수집 계약 위반."""
+
+class _StreamVerificationError(RawArchiveError):
+    """스트림이 선언 크기·해시와 어긋났다. complete_body_sent 면 서버에 완전한 body 가 닿았다."""
+
+    def __init__(self, message: str, *, complete_body_sent: bool) -> None:
+        super().__init__(message)
+        self.complete_body_sent = complete_body_sent
 
 
 def sha256_hex(data: bytes) -> str:
@@ -402,6 +415,116 @@ class S3ObjectStore:
                 pass
             raise
         if status in (200, 201, 204):
+            return True
+        if status in (409, 412):
+            return False
+        raise RawArchiveError(f"PUT {key} failed: status={status} body={body[:200]!r}")
+
+    def _send_stream_put(
+        self,
+        path: str,
+        stream: BinaryIO,
+        *,
+        size_bytes: int,
+        payload_sha256: str,
+        extra: dict[str, str],
+    ) -> tuple[int, bytes, str]:
+        """파일형 stream을 고정 청크로 보내고 실제 전송분 해시를 돌려준다.
+
+        Content-Length와 SigV4 payload 해시(내용 해시)를 PUT 전에 알므로
+        단일 PUT으로 충분하다 — multipart 가 필요 없다.
+        """
+        host, port, use_tls = self._parts()
+        headers = self._signed("PUT", path, payload_sha256, extra)
+        headers["Content-Length"] = str(size_bytes)
+        conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=self.timeout_seconds)
+        hasher = hashlib.sha256()
+        sent = 0
+        try:
+            conn.putrequest("PUT", path)
+            for name, value in headers.items():
+                if name.lower() != "host":  # putrequest 가 이미 넣었다
+                    conn.putheader(name, value)
+            conn.endheaders()
+            while True:
+                chunk = stream.read(STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if sent + len(chunk) > size_bytes:
+                    raise _StreamVerificationError(
+                        f"stream exceeds expected size {size_bytes} for {path}",
+                        complete_body_sent=sent == size_bytes,
+                    )
+                hasher.update(chunk)
+                conn.send(chunk)
+                sent += len(chunk)
+            if sent != size_bytes:
+                raise _StreamVerificationError(
+                    f"stream ended early: {sent} < {size_bytes} for {path}",
+                    complete_body_sent=False,
+                )
+            resp = conn.getresponse()
+            return resp.status, resp.read(), hasher.hexdigest()
+        except _StreamVerificationError:
+            raise
+        except OSError as exc:
+            raise RawArchiveError(f"PUT {path} failed: {exc}") from exc
+        finally:
+            conn.close()
+
+    def put_if_absent_stream(
+        self,
+        key: str,
+        open_stream: Callable[[], BinaryIO],
+        *,
+        size_bytes: int,
+        payload_sha256: str,
+        media_type: str = DEFAULT_MEDIA_TYPE,
+    ) -> bool:
+        """스트림을 청크 단위로 PUT 한다. 전체 body를 메모리에 올리지 않는다.
+
+        `open_stream` 은 HEAD 선확인을 통과할 때만 호출된다. 전송 중 해시·크기가
+        선언과 어긋나 서버에 완전한 body 가 닿았으면 그 객체를 삭제하고 실패한다.
+        """
+        if size_bytes < 0 or size_bytes > _S3_SINGLE_PUT_MAX_BYTES:
+            raise RawArchiveError(f"stream size out of single-PUT range: {size_bytes}")
+        if self.exists(key):
+            return False
+        try:
+            with open_stream() as stream:
+                status, body, actual_sha256 = self._send_stream_put(
+                    self._object_path(key),
+                    stream,
+                    size_bytes=size_bytes,
+                    payload_sha256=payload_sha256,
+                    extra={"if-none-match": "*", "content-type": media_type},
+                )
+        except _StreamVerificationError as exc:
+            if exc.complete_body_sent:
+                try:
+                    self.delete(key)
+                except (OSError, RawArchiveError):
+                    pass
+            raise RawArchiveError(str(exc)) from exc
+        except (OSError, RawArchiveError):
+            # PUT 전송 중 연결이 끊겼을 수 있다 (put_if_absent 와 같은 복구).
+            try:
+                if self.exists(key):
+                    return False
+            except (OSError, RawArchiveError):
+                pass
+            raise
+        if status in (200, 201, 204):
+            if actual_sha256 != payload_sha256:
+                try:
+                    self.delete(key)
+                except (OSError, RawArchiveError):
+                    pass
+                raise RawArchiveError(
+                    f"content_sha256 mismatch for {key}: "
+                    f"expected={payload_sha256} actual={actual_sha256}"
+                )
             return True
         if status in (409, 412):
             return False
@@ -1214,11 +1337,14 @@ def discover_source_files(
                 return
 
 
-def _read_exact(path: Path, max_bytes: int) -> tuple[bytes, os.stat_result]:
-    """바이트와 그 바이트를 읽을 때의 stat 을 함께 돌려준다.
+def _hash_source_file(
+    path: Path, max_bytes: int, chunk_bytes: int = STREAM_CHUNK_BYTES
+) -> tuple[str, int, os.stat_result]:
+    """청크 단위로 읽으며 (내용 해시, 크기, 읽기 전 stat) 을 돌려준다.
 
-    읽은 뒤에 다시 stat 하면 그 사이 파일이 바뀌었을 때 해시는 옛 바이트, mtime 은
-    새 시각이 되어 서로 맞지 않는 기록이 남는다.
+    상한을 넘는 바이트가 읽히면 즉시 중단한다 — 파일이 읽는 동안 커져도
+    상한 초과분은 보관소에 닿지 않는다. 읽은 뒤 stat 이 바뀌었으면 신원·시각이
+    어긋난 기록을 남기지 않도록 거부한다.
     """
     try:
         stat = path.stat()
@@ -1226,12 +1352,43 @@ def _read_exact(path: Path, max_bytes: int) -> tuple[bytes, os.stat_result]:
         raise CollectorError(f"stat failed: {exc}") from exc
     if stat.st_size > max_bytes:
         raise CollectorError(f"file too large: {stat.st_size} > {max_bytes}")
+    hasher = hashlib.sha256()
+    total = 0
     try:
-        return path.read_bytes(), stat
+        stream = path.open("rb")
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             raise CollectorError("file disappeared during collection") from exc
         raise CollectorError(f"read failed: {exc}") from exc
+    with stream:
+        try:
+            while True:
+                chunk = stream.read(chunk_bytes)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise CollectorError(f"file too large: {total} > {max_bytes}")
+                hasher.update(chunk)
+        except CollectorError:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise CollectorError("file disappeared during collection") from exc
+            raise CollectorError(f"read failed: {exc}") from exc
+    try:
+        after = path.stat()
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise CollectorError("file disappeared during collection") from exc
+        raise CollectorError(f"stat failed: {exc}") from exc
+    if (after.st_size, after.st_mtime_ns, after.st_ino) != (
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ino,
+    ):
+        raise CollectorError("file changed during collection")
+    return hasher.hexdigest(), total, stat
 
 
 def collect(
@@ -1267,23 +1424,30 @@ def collect(
         # 그것 때문에 소실로 몰지 않는다.
         seen.add(source_fingerprint(provider, machine_id, relative))
         try:
-            data, stat = _read_exact(path, max_file_bytes)
+            digest, size_bytes, stat = _hash_source_file(path, max_file_bytes)
         except CollectorError as exc:
             outcome.errors.append((relative, str(exc)))
             if strict:
                 raise
             continue
 
-        outcome.bytes_read += len(data)
-        digest = sha256_hex(data)
-        obj = RawObject(digest, len(data))
+        outcome.bytes_read += size_bytes
+        obj = RawObject(digest, size_bytes)
         try:
-            if objects.put_if_absent(obj.key, data, media_type=obj.media_type):
+            # 두 번째 패스는 파일형 stream 으로 직접 PUT 한다. 전송분 해시·크기는
+            # put_if_absent_stream 이 선언값과 다시 맞춰 검증한다.
+            if objects.put_if_absent_stream(
+                obj.key,
+                lambda: path.open("rb"),
+                size_bytes=size_bytes,
+                payload_sha256=digest,
+                media_type=obj.media_type,
+            ):
                 outcome.objects_created += 1
             snapshot = SourceSnapshot(
                 identity=SourceIdentity(provider, machine_id, relative, path.stem),
                 content_sha256=digest,
-                size_bytes=len(data),
+                size_bytes=size_bytes,
                 observed_at=clock,
                 revision=1,
                 modified_at=datetime.datetime.fromtimestamp(
