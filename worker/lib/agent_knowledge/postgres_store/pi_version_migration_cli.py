@@ -82,7 +82,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="pi-version-migrate",
         description="Non-destructive legacy -> versioned Pi migration (dry-run by default).",
     )
-    parser.add_argument("--project", required=True, help="Project brain id to migrate.")
+    parser.add_argument("--project", default="", help="Project brain id to migrate (required unless --audit-ddl/--apply-ddl).")
     parser.add_argument("--pg-dsn", required=True, help="Loopback PostgreSQL DSN.")
     parser.add_argument("--neo4j-uri", required=True, help="Loopback Neo4j bolt URI.")
     parser.add_argument("--neo4j-user", default="neo4j")
@@ -94,11 +94,17 @@ def _parser() -> argparse.ArgumentParser:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="Run the full migration pipeline.")
     mode.add_argument("--rollback", action="store_true", help="Remove versioned copies under fingerprint gates.")
+    mode.add_argument("--audit-ddl", action="store_true", help="Read-only duplicate/NULL audit for Pi identity constraints.")
+    mode.add_argument("--apply-ddl", action="store_true", help="Apply fenced composite Pi identity constraints and verify ONLINE.")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    project = str(args.project or "").strip()
+    if not (args.audit_ddl or args.apply_ddl) and not project:
+        print(json.dumps({"status": "refused", "reason": "project is required"}, sort_keys=True), file=sys.stderr)
+        return 2
     try:
         dsn = _pg_loopback_only(args.pg_dsn, "pg-dsn")
         uri = _neo4j_loopback_only(args.neo4j_uri, "neo4j-uri")
@@ -111,21 +117,31 @@ def main(argv: list[str] | None = None) -> int:
     from .pgvector_store import PgVectorStore
     from .pi_version_migration import (
         PiMigrationError,
+        apply_pi_identity_constraints,
         inventory_pi_migration,
         migrate_pi_project,
         rollback_pi_migration,
     )
 
     pg = PgVectorStore(dsn=dsn)
-    graph = PiNeo4jStore(uri=uri, user=args.neo4j_user, password=password)
+    graph = PiNeo4jStore(
+        uri=uri,
+        user=args.neo4j_user,
+        password=password,
+        read_allowlist=(project,) if project else (),
+    )
     try:
         try:
-            if args.rollback:
-                report: dict[str, Any] = rollback_pi_migration(graph=graph, pg=pg, project=args.project)
+            if args.audit_ddl:
+                report: dict[str, Any] = apply_pi_identity_constraints(graph, pg=pg, execute=False)
+            elif args.apply_ddl:
+                report = apply_pi_identity_constraints(graph, pg=pg, execute=True)
+            elif args.rollback:
+                report = rollback_pi_migration(graph=graph, pg=pg, project=project)
             elif args.execute:
-                report = migrate_pi_project(pg, graph, args.project)
+                report = migrate_pi_project(pg, graph, project)
             else:
-                report = inventory_pi_migration(pg, graph, args.project)
+                report = inventory_pi_migration(pg, graph, project)
                 report.pop("operation_provenance", None)
                 report = {**report, "status": "dry_run", "writes": "none"}
         except PiMigrationError as exc:

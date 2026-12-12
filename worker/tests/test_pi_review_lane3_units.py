@@ -114,3 +114,63 @@ def test_neo4j_password_argv_compatibility_and_exclusive_input():
     with pytest.raises(SystemExit):
         _parse_cli("--neo4j-password", "synthetic-argv-value", "--neo4j-password-env", "PI_TEST_NEO4J_SECRET")
 
+
+def test_migration_cli_supports_audit_ddl_and_apply_ddl(monkeypatch, capsys):
+    import json
+    import agent_knowledge.postgres_store.pi_version_migration as migration_module
+    import agent_knowledge.postgres_store.pi_version_migration_cli as cli_module
+    import agent_knowledge.postgres_store.pgvector_store as pg_module
+    import agent_knowledge.llm_brain_core.pi_compact.neo4j_store as neo4j_module
+
+    # Non-DDL modes still require --project
+    assert cli_module.main([
+        "--pg-dsn", "postgresql://postgres@127.0.0.1/db",
+        "--neo4j-uri", "bolt://127.0.0.1:7687",
+    ]) == 2
+
+    calls: list[tuple[bool, frozenset[str]]] = []
+
+    class _FakePg:
+        def __init__(self, *, dsn: str) -> None:
+            self.dsn = dsn
+
+    class _FakeGraph:
+        def __init__(self, *, uri: str, user: str, password: str, read_allowlist=()) -> None:
+            self.read_allowlist = frozenset(read_allowlist)
+
+        def close(self) -> None:
+            return None
+
+    def _fake_apply(graph, *, pg=None, execute=False, await_indexes_seconds=120):
+        calls.append((execute, graph.read_allowlist))
+        return {"status": "applied" if execute else "dry_run", "writes": "none" if not execute else "ddl"}
+
+    monkeypatch.setattr(pg_module, "PgVectorStore", _FakePg)
+    monkeypatch.setattr(neo4j_module, "PiNeo4jStore", _FakeGraph)
+    monkeypatch.setattr(migration_module, "apply_pi_identity_constraints", _fake_apply)
+
+    capsys.readouterr()
+    assert cli_module.main([
+        "--pg-dsn", "postgresql://postgres@127.0.0.1/db",
+        "--neo4j-uri", "bolt://127.0.0.1:7687",
+        "--audit-ddl",
+    ]) == 0
+    out_audit = json.loads(capsys.readouterr().out)
+    assert out_audit["status"] == "dry_run"
+
+    assert cli_module.main([
+        "--pg-dsn", "postgresql://postgres@127.0.0.1/db",
+        "--neo4j-uri", "bolt://127.0.0.1:7687",
+        "--apply-ddl",
+    ]) == 0
+    out_apply = json.loads(capsys.readouterr().out)
+    assert out_apply["status"] == "applied"
+    assert calls == [(False, frozenset()), (True, frozenset())]
+
+    with pytest.raises(SystemExit):
+        _parser().parse_args([
+            "--pg-dsn", "postgresql://postgres@127.0.0.1/db",
+            "--neo4j-uri", "bolt://127.0.0.1:7687",
+            "--audit-ddl", "--apply-ddl",
+        ])
+

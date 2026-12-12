@@ -254,3 +254,48 @@ def test_pilot_neo4j_fake_models_superseded_support_selection_and_deactivation()
 
     retired = driver.response(_SUPERSEDED_WINDOW_SUPPORT_IDS, dict(params))
     assert [row["support_id"] for row in retired] == [old_support]
+
+
+def test_build_pi_runtime_store_is_fail_closed_and_correction_scopes_project(monkeypatch):
+    import pytest
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore, PiStoreError
+
+    class _ZeroSessionDriver:
+        def session(self, **kwargs):
+            raise AssertionError("driver.session must not open when read gate denies")
+
+    monkeypatch.setattr(
+        "agent_knowledge.llm_brain_core.pi_compact.neo4j_store.GraphDatabase.driver",
+        lambda *args, **kwargs: _ZeroSessionDriver(),
+    )
+    monkeypatch.setattr(correction_cli, "PgVectorStore", lambda **kwargs: object())
+    monkeypatch.setattr(correction_cli, "PiPgAuthorityAdapter", lambda pg: object())
+    monkeypatch.setattr(correction_cli, "PiRpcClient", lambda **kwargs: object())
+
+    _, default_store, _ = correction_cli.build_pi_runtime(
+        environ={},
+        pg_dsn="postgresql://postgres@127.0.0.1/db",
+        neo4j_uri="bolt://127.0.0.1:7687",
+    )
+    assert isinstance(default_store, PiNeo4jStore)
+    with pytest.raises(PiStoreError, match="pi project not enabled"):
+        default_store.query_fact_candidates(
+            "proj-a", "decision", version_key="sha256:" + "a" * 64, generation=1,
+        )
+
+    captured_allowlists = []
+    orig_build = correction_cli.build_pi_runtime
+
+    def _recording_build(**kwargs):
+        captured_allowlists.append(kwargs.get("read_allowlist"))
+        raise RuntimeError("stop-after-build")
+
+    monkeypatch.setattr(correction_cli, "build_pi_runtime", _recording_build)
+    report = correction_cli.run_graph_fact_correction(
+        project="proj-a",
+        fact_id="pi_fact:a",
+        support_ids=("sha256:" + "1" * 64,),
+    )
+    assert report["status"] == "failed"
+    assert captured_allowlists == [("proj-a",)]
+    assert callable(orig_build)

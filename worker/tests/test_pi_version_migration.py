@@ -35,7 +35,10 @@ from agent_knowledge.postgres_store.pi_checkpoint_store import (
     _pi_version_safe_output,
 )
 from agent_knowledge.postgres_store.pi_version_migration import (
+    PI_IDENTITY_CONSTRAINT_SPECS,
     PiMigrationError,
+    apply_pi_identity_constraints,
+    audit_pi_identity_constraints,
     commit_pi_migration,
     execute_pi_migration,
     inventory_pi_migration,
@@ -212,7 +215,9 @@ def _graph_props(driver, project, label):
 
 
 def _recall(store, graph, project, query="synthetic"):
-    return PiNeo4jGraphMemoryAdapter(graph, store).search_context(brain_id=project, query=query, limit=100)
+    return PiNeo4jGraphMemoryAdapter(graph, store, read_allowlist=(project,)).search_context(
+        brain_id=project, query=query, limit=100
+    )
 
 
 def test_replace_dsn_database_preserves_ipv6_authority():
@@ -264,7 +269,7 @@ def test_migration_end_to_end_recall_and_legacy_immutable(migration_project, iso
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, result, _ = _seed_legacy(dsn, driver, project, entities=("entity",))
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         legacy_before = store.legacy_pi_provenance_inventory(project)
         with psycopg.connect(dsn) as conn:
@@ -361,7 +366,7 @@ def test_pg_copy_crash_leaves_no_residue_and_rerun_succeeds(migration_project, i
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         def crash():
             raise RuntimeError("injected crash inside copy transaction")
@@ -386,7 +391,7 @@ def test_partial_neo4j_backfill_rerun_completes_idempotently(migration_project, 
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         version = stable_pi_version_key(EXTRACTOR, PROMPT)
         # simulate a crashed first attempt: only PiFact nodes carry the properties
@@ -410,7 +415,7 @@ def test_crash_before_registry_stays_fail_closed_then_completes(migration_projec
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         execution = execute_pi_migration(store, graph, project)
         assert execution["pg_versioned_fingerprint"].startswith("sha256:")
@@ -432,7 +437,7 @@ def test_inventory_rejects_active_lease(migration_project, isolated_graph):
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project, expire=False)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         with pytest.raises(PiMigrationError, match="provenance invalid"):
             inventory_pi_migration(store, graph, project)
@@ -450,7 +455,7 @@ def test_inventory_rejects_uncommitted_output(migration_project, isolated_graph)
     store = PgVectorStore(dsn=dsn)
     result = _result(WINDOW)
     _write_legacy_pg(store, project, WINDOW, result, commit=False, promote=False)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         with pytest.raises(PiMigrationError, match="provenance invalid"):
             inventory_pi_migration(store, graph, project)
@@ -472,7 +477,7 @@ def test_inventory_rejects_correction_operation(migration_project, isolated_grap
               "prompt_version": PROMPT, "operation_kind": "correction", "correction_id": correction_id,
               "entities": [], "facts": [_fact("fact", "slot", "synthetic correction fact", _evidence())]}
     _write_legacy_pg(store, project, WINDOW, result)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         with pytest.raises(PiMigrationError, match="provenance invalid"):
             inventory_pi_migration(store, graph, project)
@@ -488,7 +493,7 @@ def test_migration_rejects_mixed_versions(migration_project, isolated_graph):
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         # a second operation in a different session with a different extractor version
         other_window = "sha256:" + "c" * 64
@@ -509,7 +514,7 @@ def test_inventory_rejects_conflicting_graph_version(migration_project, isolated
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         with driver.session() as session:
             session.run("MATCH (s:PiSupport {project:$p}) SET s.version_key=$v",
@@ -529,7 +534,7 @@ def test_rollback_removes_only_versioned_copies(migration_project, isolated_grap
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project, entities=("entity",))
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         legacy_before = store.legacy_pi_provenance_inventory(project)["fingerprint"]
         execution = execute_pi_migration(store, graph, project)
@@ -561,7 +566,7 @@ def test_rollback_refuses_deviating_versioned_rows(migration_project, isolated_g
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         execution = execute_pi_migration(store, graph, project)
         version = execution["version_key"]
@@ -589,7 +594,7 @@ def test_rollback_refuses_registered_project(migration_project, isolated_graph):
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         report = migrate_pi_project(store, graph, project)
         with pytest.raises(PiMigrationError, match="registry already exists"):
@@ -606,7 +611,7 @@ def test_copy_transaction_fences_legacy_writers(migration_project, isolated_grap
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     entered = Event()
     release = Event()
 
@@ -664,7 +669,7 @@ def test_pg_dump_restore_roundtrip_preserves_fingerprints(migration_project, iso
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     container = os.environ.get("PI_TEST_PG_CONTAINER_ID", "")
     try:
         execution = execute_pi_migration(store, graph, project)
@@ -724,7 +729,7 @@ def test_register_refuses_legacy_project_and_runtime_works_after_migration(migra
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         with pytest.raises(RuntimeError, match="migration"):
             store.register_pi_project_version(project, stable_pi_version_key(EXTRACTOR, PROMPT))
@@ -815,7 +820,7 @@ def test_migration_end_to_end_with_superseded_window(migration_project, isolated
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _ = _seed_legacy_superseded(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     window1 = WINDOW
     try:
         report = migrate_pi_project(store, graph, project)
@@ -847,7 +852,7 @@ def test_migration_with_cross_session_superseded_event_fact(migration_project, i
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, result, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         # exactly what cross-session supersession leaves behind: the support
         # evidence stays active/undisputed, only currentness becomes history
@@ -925,7 +930,7 @@ def test_migration_allows_current_fact_with_only_disputed_support(migration_proj
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _ = _seed_legacy_current_fact_disputed(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         report = migrate_pi_project(store, graph, project)
         assert report["status"] == "migrated"
@@ -944,7 +949,7 @@ def test_commit_rechecks_versioned_fingerprint_before_registry(migration_project
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         execution = execute_pi_migration(store, graph, project)
         verify_pi_migration(store, graph, project, execution)
@@ -981,7 +986,7 @@ def test_commit_and_rollback_race_preserves_published_copy(migration_project, is
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     verified = Event()
     release = Event()
     rollback_locking = Event()
@@ -1035,7 +1040,7 @@ def test_rollback_preserves_preexisting_generation_on_fact(migration_project, is
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         with driver.session() as session:
             session.run("MATCH (f:PiFact {project:$p}) SET f.generation=1", p=project).consume()
@@ -1079,7 +1084,7 @@ def test_commit_does_not_block_other_projects_versioned_writes(migration_project
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     entered = Event()
     release = Event()
     original = migration_module._recheck_execution_fingerprints
@@ -1123,7 +1128,7 @@ def test_rollback_allows_other_projects_versioned_and_legacy_writes(migration_pr
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _, _ = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     entered = Event()
     release = Event()
     original = migration_module._versioned_fingerprint
@@ -1161,3 +1166,243 @@ def test_rollback_allows_other_projects_versioned_and_legacy_writes(migration_pr
         release.set()
         with driver.session() as session:
             session.run("MATCH (n {project:$project}) DETACH DELETE n", project=project).consume()
+
+
+class _FakeDdlResult:
+    def __init__(self, rows: list[dict]) -> None:
+        self._rows = rows
+
+    def single(self):
+        return self._rows[0] if self._rows else None
+
+    def consume(self) -> None:
+        return None
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _FakeDdlSession:
+    def __init__(self, driver: "_FakeDdlDriver") -> None:
+        self._driver = driver
+
+    def __enter__(self) -> "_FakeDdlSession":
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+    def execute_read(self, fn, *args):
+        return fn(self, *args)
+
+    def run(self, cypher: str, params: dict | None = None, **kwargs) -> _FakeDdlResult:
+        merged = {**(params or {}), **kwargs}
+        self._driver.calls.append((cypher, merged))
+        return _FakeDdlResult(self._driver.response(cypher, merged))
+
+
+class _FakeDdlDriver:
+    def __init__(
+        self,
+        *,
+        duplicate_label: str = "",
+        null_label: str = "",
+        conflicting_name: str = "",
+        offline_key: str = "",
+        index_state: str = "ONLINE",
+    ) -> None:
+        self.duplicate_label = duplicate_label
+        self.null_label = null_label
+        self.offline_key = offline_key
+        self.index_state = index_state
+        self.constraints: dict[str, dict] = {}
+        self.indexes: dict[str, dict] = {}
+        self.calls: list[tuple[str, dict]] = []
+        self.ddl_statements: list[str] = []
+        if conflicting_name:
+            self.constraints[conflicting_name] = {
+                "name": conflicting_name,
+                "type": "UNIQUENESS",
+                "entityType": "NODE",
+                "labelsOrTypes": ["PiFact"],
+                "properties": ["project", "fact_id"],
+                "ownedIndex": "idx_" + conflicting_name,
+                "options": {},
+                "createStatement": "legacy",
+            }
+
+    def session(self, **kwargs) -> _FakeDdlSession:
+        return _FakeDdlSession(self)
+
+    def response(self, cypher: str, params: dict) -> list[dict]:
+        if "ORDER BY name" in cypher and "SHOW CONSTRAINTS" in cypher:
+            return [dict(self.constraints[name]) for name in sorted(self.constraints)]
+        if "ORDER BY name" in cypher and "SHOW INDEXES" in cypher:
+            return [dict(self.indexes[name]) for name in sorted(self.indexes)]
+        if "owningConstraint IS NOT NULL" in cypher and "SHOW INDEXES" in cypher:
+            counts = {spec.count_key: 0 for spec in PI_IDENTITY_CONSTRAINT_SPECS}
+            for spec in PI_IDENTITY_CONSTRAINT_SPECS:
+                c = self.constraints.get(spec.name)
+                if c is not None:
+                    idx = self.indexes.get(c["ownedIndex"])
+                    if idx is not None and idx["state"] == "ONLINE":
+                        counts[spec.count_key] = 1
+            if self.offline_key:
+                counts[self.offline_key] = 0
+            return [counts]
+        if "duplicate_groups" in cypher:
+            for spec in PI_IDENTITY_CONSTRAINT_SPECS:
+                if f"MATCH (n:{spec.label})" in cypher and self.duplicate_label == spec.label:
+                    return [{"duplicate_groups": 1, "excess_nodes": 2}]
+            return [{"duplicate_groups": 0, "excess_nodes": 0}]
+        if "null_key_nodes" in cypher:
+            for spec in PI_IDENTITY_CONSTRAINT_SPECS:
+                if f"MATCH (n:{spec.label})" in cypher and self.null_label == spec.label:
+                    return [{"null_key_nodes": 3}]
+            return [{"null_key_nodes": 0}]
+        if cypher.startswith("CREATE CONSTRAINT "):
+            self.ddl_statements.append(cypher)
+            for spec in PI_IDENTITY_CONSTRAINT_SPECS:
+                if spec.cypher == cypher and spec.name not in self.constraints:
+                    idx_name = f"idx_{spec.name}"
+                    self.constraints[spec.name] = {
+                        "name": spec.name,
+                        "type": "UNIQUENESS",
+                        "entityType": "NODE",
+                        "labelsOrTypes": [spec.label],
+                        "properties": list(spec.properties),
+                        "ownedIndex": idx_name,
+                        "options": {},
+                        "createStatement": cypher,
+                    }
+                    state = "POPULATING" if self.offline_key == spec.count_key else self.index_state
+                    self.indexes[idx_name] = {
+                        "name": idx_name,
+                        "type": "RANGE",
+                        "state": state,
+                        "entityType": "NODE",
+                        "labelsOrTypes": [spec.label],
+                        "properties": list(spec.properties),
+                        "owningConstraint": spec.name,
+                        "options": {},
+                        "createStatement": "",
+                    }
+            return []
+        return []
+
+
+def test_identity_constraint_ddl_statement_order_and_idempotency() -> None:
+    driver = _FakeDdlDriver()
+    graph = PiNeo4jStore(driver=driver)
+
+    dry_run = apply_pi_identity_constraints(graph, execute=False)
+    assert dry_run["status"] == "dry_run"
+    assert dry_run["writes"] == "none"
+    assert driver.ddl_statements == []
+
+    first = apply_pi_identity_constraints(graph, execute=True)
+    assert first["status"] == "applied"
+    assert driver.ddl_statements == [spec.cypher for spec in PI_IDENTITY_CONSTRAINT_SPECS]
+    assert first["constraints_applied"] == [
+        "pi_operation_fence_identity",
+        "pi_support_fence_identity",
+        "pi_timeline_fence_identity",
+        "pi_event_fence_identity",
+        "pi_operation_identity",
+        "pi_support_identity",
+        "pi_fact_identity",
+        "pi_entity_identity",
+        "pi_session_identity",
+        "pi_event_identity",
+    ]
+    assert first["pre_fingerprint"] != first["post_fingerprint"]
+    assert any("CALL db.awaitIndexes($timeout)" in cypher for cypher, _ in driver.calls)
+    assert all(value == 1 for value in first["online_counts"].values())
+
+    second = apply_pi_identity_constraints(graph, execute=True)
+    assert second["status"] == "applied"
+    assert second["pre_fingerprint"] == first["post_fingerprint"]
+    assert second["post_fingerprint"] == first["post_fingerprint"]
+
+
+@pytest.mark.parametrize("mode", ["duplicate", "null", "conflict"])
+def test_identity_constraint_ddl_aborts_on_audit_failure(mode: str) -> None:
+    kwargs = {
+        "duplicate": {"duplicate_label": "PiFact"},
+        "null": {"null_label": "PiFact"},
+        "conflict": {"conflicting_name": "pi_fact_identity"},
+    }[mode]
+    driver = _FakeDdlDriver(**kwargs)
+    graph = PiNeo4jStore(driver=driver)
+
+    audit = audit_pi_identity_constraints(graph)
+    assert audit["passed"] is False
+    with pytest.raises(PiMigrationError):
+        apply_pi_identity_constraints(graph, execute=True)
+    assert driver.ddl_statements == []
+
+
+def test_identity_constraint_ddl_aborts_on_active_pg_lease() -> None:
+    class _ActiveLeasePg:
+        def _scope(self, *, write: bool = False):
+            class _Cursor:
+                def __enter__(self_cur):
+                    return self_cur
+
+                def __exit__(self_cur, *args):
+                    return False
+
+                def execute(self_cur, sql, params=None):
+                    return None
+
+                def fetchone(self_cur):
+                    return (1,)
+
+            class _Db:
+                def __enter__(self_db):
+                    return self_db
+
+                def __exit__(self_db, *args):
+                    return False
+
+                def cursor(self_db):
+                    return _Cursor()
+
+            return _Db()
+
+    driver = _FakeDdlDriver()
+    graph = PiNeo4jStore(driver=driver)
+    with pytest.raises(PiMigrationError, match="active lease"):
+        apply_pi_identity_constraints(graph, pg=_ActiveLeasePg(), execute=True)
+    assert driver.ddl_statements == []
+
+
+def test_identity_constraint_ddl_aborts_when_online_verification_fails() -> None:
+    driver = _FakeDdlDriver(offline_key="fact_count")
+    graph = PiNeo4jStore(driver=driver)
+    with pytest.raises(PiMigrationError, match="not online"):
+        apply_pi_identity_constraints(graph, execute=True)
+
+
+def test_commit_pi_migration_aborts_before_registry_publication_when_online_count_fails() -> None:
+    class _RecordingPg:
+        def __init__(self) -> None:
+            self.tx_entered = 0
+
+        def transaction(self):
+            self.tx_entered += 1
+            raise AssertionError("pg.transaction must not open when ONLINE check fails")
+
+    driver = _FakeDdlDriver(offline_key="fact_count")
+    graph = PiNeo4jStore(driver=driver)
+    pg = _RecordingPg()
+    with pytest.raises(PiMigrationError, match="not online"):
+        commit_pi_migration(pg, graph, "proj-a", {"version_key": "sha256:" + "a" * 64})
+    assert pg.tx_entered == 0
+
+
+def test_neo4j_store_contains_no_runtime_auto_ddl() -> None:
+    import inspect
+    import agent_knowledge.llm_brain_core.pi_compact.neo4j_store as neo4j_store_module
+
+    assert "CREATE CONSTRAINT" not in inspect.getsource(neo4j_store_module)

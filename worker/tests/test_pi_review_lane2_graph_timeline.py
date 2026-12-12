@@ -208,6 +208,7 @@ def test_recall_keeps_event_and_verified_facts_while_dispute_is_inflight() -> No
     adapter = PiNeo4jGraphMemoryAdapter(
         _RecallStore([event]),
         _RecallPg(accepted={support_b}, disputed=(support_a,)),
+        read_allowlist=(_PROJECT,),
     )
 
     result = adapter.search_context(
@@ -227,6 +228,7 @@ def test_recall_still_fails_closed_when_missing_support_is_not_disputed() -> Non
     adapter = PiNeo4jGraphMemoryAdapter(
         _RecallStore([_recall_event(support_a, support_b)]),
         _RecallPg(accepted={support_b}, disputed=()),
+        read_allowlist=(_PROJECT,),
     )
 
     result = adapter.search_context(
@@ -269,6 +271,7 @@ def test_recall_filters_duplicate_fact_text_by_fact_id() -> None:
     adapter = PiNeo4jGraphMemoryAdapter(
         _RecallStore([event]),
         _RecallPg(accepted={support_b}, disputed=(support_a,)),
+        read_allowlist=(_PROJECT,),
     )
 
     result = adapter.search_context(brain_id=_PROJECT, query="fact", entity_types=["PiTimelineEvent"])
@@ -288,6 +291,7 @@ def test_recall_keeps_verified_facts_while_dispute_is_pending() -> None:
     adapter = PiNeo4jGraphMemoryAdapter(
         _RecallStore([_recall_event(support_a, support_b)]),
         Pg(accepted={support_b}, disputed=(support_a,)),
+        read_allowlist=(_PROJECT,),
     )
 
     result = adapter.search_context(brain_id=_PROJECT, query="fact", entity_types=["PiTimelineEvent"])
@@ -308,7 +312,7 @@ def test_exact_event_query_preserves_identifier_spelling() -> None:
             captured.update(payload)
             return []
 
-    store = PiNeo4jStore(driver=object())
+    store = PiNeo4jStore(driver=object(), read_allowlist=(_PROJECT,))
     store._session = lambda: Session()
     assert store.query_event_candidates(_PROJECT, "  MIXED-Case-ID  ", exact=True, version_key=_VERSION, generation=7) == ()
     assert captured["q"] == "  MIXED-Case-ID  "
@@ -339,6 +343,7 @@ def test_get_episode_by_id_requests_exact_event_match() -> None:
     adapter = PiNeo4jGraphMemoryAdapter(
         Store([]),
         _RecallPg(accepted=set(), disputed=()),
+        read_allowlist=(_PROJECT,),
     )
 
     assert adapter.get_episodes_by_ids(["pi_event:" + _hash("event")], brain_id=_PROJECT) == ()
@@ -471,7 +476,7 @@ def test_migration_allows_history_fact_absent_from_initial_timeline_cache(migrat
     dsn, project = migration_project
     driver, _ = isolated_graph
     store, _result, _prepared = _seed_legacy(dsn, driver, project)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         with driver.session() as session:
             session.run("MATCH (f:PiFact {project:$p}) SET f.currentness='history'", p=project).consume()
@@ -492,7 +497,7 @@ def test_recovery_finishes_committed_deactivation_after_receipt_supersession(pg_
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, result, cursor)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
@@ -563,7 +568,7 @@ def test_correction_carryover_rejects_partially_disputed_owning_supports(pg_proj
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_two_support_fact(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, original, cursor)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
@@ -596,7 +601,7 @@ def test_event_recall_excludes_history_facts_after_cross_session_supersession(pg
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_two_fact_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, original, cursor)
         _project_prompt_timeline(store, graph, project, version, lease, window, original)
@@ -607,7 +612,7 @@ def test_event_recall_excludes_history_facts_after_cross_session_supersession(pg
                 "MATCH (f:PiFact {project:$p, fact_id:'fact-a'}) SET f.currentness='history'",
                 p=project,
             ).consume()
-        adapter = PiNeo4jGraphMemoryAdapter(graph, store)
+        adapter = PiNeo4jGraphMemoryAdapter(graph, store, read_allowlist=(project,))
         found = adapter.search_context(brain_id=project, query="synthetic", entity_types=["PiTimelineEvent"])
         assert found.status == "available" and found.details == ()
         assert len(found.episodes) == 1

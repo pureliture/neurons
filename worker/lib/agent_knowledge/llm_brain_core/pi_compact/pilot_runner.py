@@ -202,7 +202,7 @@ class _FixtureClient:
 
 def _runtime() -> tuple[_FakePg, PiNeo4jStore, _FixtureClient]:
     pg = _FakePg()
-    store = PiNeo4jStore(driver=_FakeDriver())
+    store = PiNeo4jStore(driver=_FakeDriver(), read_allowlist=(_PROJECT,))
     client = _FixtureClient()
     return pg, store, client
 

@@ -23,7 +23,12 @@ from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
     ParsedTurn,
 )
 from agent_knowledge.llm_brain_core.pi_compact.models import PiGraphAction
-from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
+from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
+    _TIMELINE_EVENT_IDENTITIES,
+    _TIMELINE_SCOPE,
+    PiNeo4jStore,
+    PiStoreError,
+)
 from agent_knowledge.llm_brain_core.pi_compact.timeline import (
     SessionTimeline,
     TimelineEvent,
@@ -267,7 +272,7 @@ def test_query_event_candidates_parses_structural_rows() -> None:
         "fact_texts": [],
     }
     driver = _FakeDriver(events=(event,))
-    store = PiNeo4jStore(driver=driver)
+    store = PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,))
 
     rows = store.query_event_candidates(
         _PROJECT, "edit", limit=5, session_id_hash=_SESSION, version_key=_VERSION, generation=_GENERATION
@@ -1154,3 +1159,74 @@ def test_dry_run_with_real_clients_still_performs_no_pipeline(monkeypatch) -> No
 
     assert report["mutation_performed"] is False
     assert calls == []
+
+
+def test_timeline_scope_queries_do_not_admit_null_version() -> None:
+    assert "IS NULL" not in _TIMELINE_SCOPE
+    assert "IS NULL" not in _TIMELINE_EVENT_IDENTITIES
+
+
+def test_timeline_paths_fail_closed_on_null_version_session_or_event() -> None:
+    class _NullVersionDriver(_FakeDriver):
+        def __init__(self, *, null_session: bool = False, null_event_id: bool = False) -> None:
+            super().__init__(current=1)
+            self.null_session = null_session
+            self.null_event_id = null_event_id
+
+        def response(self, cypher: str, params: dict | None = None) -> list[dict]:
+            if "AS invalid" in cypher:
+                if "MATCH (s:PiSession" in cypher:
+                    return [{"invalid": 1 if self.null_session else 0}]
+                if "UNWIND $event_ids" in cypher:
+                    return [{"invalid": 1 if self.null_event_id else 0}]
+                return [{"invalid": 0}]
+            return super().response(cypher, params)
+
+    for driver in (
+        _NullVersionDriver(null_session=True),
+        _NullVersionDriver(null_event_id=True),
+    ):
+        store = PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,))
+        with pytest.raises(PiStoreError, match="pi timeline version provenance unavailable"):
+            store.stage_session_timeline(
+                _timeline(), version_key=_VERSION, generation=_GENERATION,
+                pg=_TicketPg(), ticket=_ticket("timeline_stage"),
+            )
+        assert not any("MERGE (s:PiSession" in cypher for cypher, _ in driver.calls)
+
+    session_driver = _NullVersionDriver(null_session=True)
+    session_store = PiNeo4jStore(driver=session_driver, read_allowlist=(_PROJECT,))
+    with pytest.raises(PiStoreError, match="pi timeline version provenance unavailable"):
+        session_store.promote_session_timeline(
+            _PROJECT, _SESSION, version_key=_VERSION, generation=_GENERATION,
+            pg=_TicketPg(), ticket=_ticket("timeline_promote"),
+        )
+    assert not any("SET s.status='PROMOTED'" in cypher for cypher, _ in session_driver.calls)
+    assert not any("SET e.fact_ids=" in cypher for cypher, _ in session_driver.calls)
+
+    with pytest.raises(PiStoreError, match="pi timeline version provenance unavailable"):
+        session_store.session_timeline_is_current(
+            _PROJECT, _SESSION, _hash("source"), version_key=_VERSION, generation=_GENERATION,
+        )
+
+    event_driver = _NullVersionDriver(null_session=True)
+    event_store = PiNeo4jStore(driver=event_driver, read_allowlist=(_PROJECT,))
+    # Simulate _QUERY_EVENTS returning one event row so _validate_timeline_scope runs.
+    event_row = {
+        "event_id": _hash("event"),
+        "project": _PROJECT,
+        "session_id_hash": _SESSION,
+        "provider": "codex",
+        "role": "prompt",
+        "ordinal": 1,
+        "observed_at": "2026-01-01T00:05:00Z",
+        "timestamp_quality": "exact_turn_ts",
+        "content_hash": _CONTENT,
+        "fact_ids": [],
+        "fact_texts": [],
+    }
+    event_driver.events = [event_row]
+    with pytest.raises(PiStoreError, match="pi timeline version provenance unavailable"):
+        event_store.query_event_candidates(
+            _PROJECT, "", version_key=_VERSION, generation=_GENERATION,
+        )

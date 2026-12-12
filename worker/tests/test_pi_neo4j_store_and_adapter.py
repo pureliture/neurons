@@ -15,6 +15,7 @@ import pytest
 
 from agent_knowledge.llm_brain_core.pi_compact.adapter import (
     PiNeo4jGraphMemoryAdapter,
+    PiVerificationError,
 )
 from agent_knowledge.llm_brain_core.pi_compact.correction import correct_fact
 from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
@@ -460,7 +461,7 @@ def test_query_only_reads_promoted_facts_with_final_evidence_shape() -> None:
                       "timestamp_quality": "exact_turn_ts"}],
     }
     driver = _FakeDriver(candidates=(candidate,))
-    store = PiNeo4jStore(driver=driver)
+    store = PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,))
     found = store.query_fact_candidates(
         _PROJECT, "decision", version_key=_VERSION_KEY, generation=_GENERATION,
     )
@@ -477,7 +478,7 @@ def test_query_only_reads_promoted_facts_with_final_evidence_shape() -> None:
 
 def test_query_and_adapter_can_scope_to_version_key() -> None:
     driver = _FakeDriver()
-    store = PiNeo4jStore(driver=driver)
+    store = PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,))
     store.query_fact_candidates(
         _PROJECT, "decision", version_key=_VERSION_KEY, generation=_GENERATION,
     )
@@ -491,7 +492,8 @@ def test_query_and_adapter_can_scope_to_version_key() -> None:
         store.query_fact_candidates(_PROJECT, "decision")
 
     adapter = PiNeo4jGraphMemoryAdapter(
-        store, _VerifyPg(set()), default_project=_PROJECT, version_key=_VERSION_KEY
+        store, _VerifyPg(set()), default_project=_PROJECT, version_key=_VERSION_KEY,
+        read_allowlist=(_PROJECT,),
     )
     direct_call_count = len(driver.calls)
     adapter.search_context(brain_id=_PROJECT, query="decision")
@@ -555,7 +557,13 @@ def test_adapter_verifies_all_candidates_in_one_pg_batch() -> None:
         _candidate("pi_fact:bad", "sha256:" + "2" * 64),
     ))
     pg = _VerifyPg({_SUPPORT})
-    adapter = PiNeo4jGraphMemoryAdapter(PiNeo4jStore(driver=driver), pg, default_project=_PROJECT, version_key=_VERSION_KEY)
+    adapter = PiNeo4jGraphMemoryAdapter(
+        PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,)),
+        pg,
+        default_project=_PROJECT,
+        version_key=_VERSION_KEY,
+        read_allowlist=(_PROJECT,),
+    )
 
     result = adapter.search_context(brain_id=_PROJECT, query="decision")
 
@@ -583,7 +591,13 @@ def test_adapter_returns_no_fact_when_pg_verification_fails() -> None:
             raise RuntimeError("backend token leak")
 
     driver = _FakeDriver(candidates=(_candidate("pi_fact:good", _SUPPORT),))
-    adapter = PiNeo4jGraphMemoryAdapter(PiNeo4jStore(driver=driver), FailingPg(set()), default_project=_PROJECT, version_key=_VERSION_KEY)
+    adapter = PiNeo4jGraphMemoryAdapter(
+        PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,)),
+        FailingPg(set()),
+        default_project=_PROJECT,
+        version_key=_VERSION_KEY,
+        read_allowlist=(_PROJECT,),
+    )
     result = adapter.search_context(brain_id=_PROJECT, query="decision")
     assert result.status == "error"
     assert result.episodes == ()
@@ -602,7 +616,12 @@ def test_adapter_requires_project_and_does_not_write_authority_episodes() -> Non
 def test_adapter_normalizes_prefixed_brain_id_for_project_scoped_reads() -> None:
     driver = _FakeDriver(candidates=(_candidate("pi_fact:good", _SUPPORT),))
     pg = _VerifyPg({_SUPPORT})
-    adapter = PiNeo4jGraphMemoryAdapter(PiNeo4jStore(driver=driver), pg, version_key=_VERSION_KEY)
+    adapter = PiNeo4jGraphMemoryAdapter(
+        PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,)),
+        pg,
+        version_key=_VERSION_KEY,
+        read_allowlist=(_PROJECT,),
+    )
 
     result = adapter.search_context(
         brain_id=f"/project/{_PROJECT}", query="decision"
@@ -753,7 +772,11 @@ def test_historical_as_of_read_uses_the_same_pg_gate() -> None:
     driver = _FakeDriver(candidates=(_candidate("pi_fact:good", _SUPPORT),))
     pg = _VerifyPg(set())
     adapter = PiNeo4jGraphMemoryAdapter(
-        PiNeo4jStore(driver=driver), pg, default_project=_PROJECT, version_key=_VERSION_KEY
+        PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,)),
+        pg,
+        default_project=_PROJECT,
+        version_key=_VERSION_KEY,
+        read_allowlist=(_PROJECT,),
     )
     result = adapter.search_context(
         brain_id=_PROJECT, query="decision", as_of=_AT_09, include_historical=True
@@ -863,7 +886,11 @@ def test_legacy_pg_support_id_is_canonicalized_for_graph_candidate() -> None:
         _candidate("pi_fact:good", "pi-support:" + "1" * 64),
     ))
     adapter = PiNeo4jGraphMemoryAdapter(
-        PiNeo4jStore(driver=driver), pg, default_project=_PROJECT, version_key=_VERSION_KEY
+        PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,)),
+        pg,
+        default_project=_PROJECT,
+        version_key=_VERSION_KEY,
+        read_allowlist=(_PROJECT,),
     )
 
     result = adapter.search_context(brain_id=_PROJECT, query="decision")
@@ -892,7 +919,11 @@ def test_adapter_discards_response_when_only_registry_epoch_changes() -> None:
     driver = _FakeDriver(candidates=(_candidate("pi_fact:good", _SUPPORT),))
     pg = EpochSwitchingPg({_SUPPORT})
     adapter = PiNeo4jGraphMemoryAdapter(
-        PiNeo4jStore(driver=driver), pg, default_project=_PROJECT, version_key=_VERSION_KEY
+        PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,)),
+        pg,
+        default_project=_PROJECT,
+        version_key=_VERSION_KEY,
+        read_allowlist=(_PROJECT,),
     )
 
     result = adapter.search_context(brain_id=_PROJECT, query="decision")
@@ -912,3 +943,208 @@ def test_adapter_projection_health_is_explicit_and_free_of_invented_values() -> 
     # Pi read는 legacy memory-card outbox와 무관하고, stage/promotion 지연을
     # 읽는 first-party probe는 아직 없다. 값을 꾸며내지 않고 빈 매핑이 정직한 계약이다.
     assert health == {}
+
+
+def _exception_chain_text(exc: BaseException) -> str:
+    parts: list[str] = []
+    cur: BaseException | None = exc
+    while cur is not None:
+        parts.append(str(cur))
+        cur = cur.__cause__
+    return " | ".join(parts)
+
+
+class _StrictGatePg(_VerifyPg):
+    def __init__(self, verified: set[str], *, epoch_after: int | None = None) -> None:
+        super().__init__(verified)
+        self.snapshot_calls = 0
+        self.epoch_after = epoch_after
+
+    def read_pi_version_snapshot(self, project):
+        self.snapshot_calls += 1
+        epoch = self.epoch_after if (self.epoch_after is not None and self.snapshot_calls > 1) else 1
+        return SimpleNamespace(
+            project=project,
+            active_version_key=_VERSION_KEY,
+            write_version_key=_VERSION_KEY,
+            generation=_GENERATION,
+            registry_epoch=epoch,
+        )
+
+
+class _RecordingGateStore:
+    def __init__(self, project: str) -> None:
+        self.project = project
+        self.fact_calls = 0
+        self.event_calls = 0
+        from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
+            PiFactCandidate,
+            StoredSupportRef,
+        )
+
+        self.fact_obj = PiFactCandidate(
+            fact_id="pi_fact:allowed",
+            window_id=_WINDOW,
+            operation_id=_OP_ID,
+            project=project,
+            session_id_hash=_SESSION,
+            provider="codex",
+            source_hash="sha256:" + "8" * 64,
+            fact_text="allowed project fact",
+            subject_key="subj",
+            slot_key="slot",
+            predicate="is",
+            object_value="ok",
+            object_entity_key="",
+            asserted_at=_AT_09,
+            timestamp_quality="exact_turn_ts",
+            currentness="current",
+            conflict=False,
+            evidence_refs=(
+                StoredSupportRef(
+                    support_id=_SUPPORT,
+                    source_ordinal=3,
+                    redacted_utf8_start=10,
+                    redacted_utf8_end=22,
+                    quote_sha256=_QUOTE_SHA,
+                    observed_at=_AT_09,
+                    timestamp_quality="exact_turn_ts",
+                ),
+            ),
+            version_key=_VERSION_KEY,
+            generation=_GENERATION,
+        )
+
+    def query_fact_candidates(self, project, query, **kwargs):
+        self.fact_calls += 1
+        return [self.fact_obj] if project == self.project else []
+
+    def query_event_candidates(self, project, query, **kwargs):
+        self.event_calls += 1
+        return ()
+
+
+def test_adapter_default_empty_allowlist_denies_all_with_zero_store_or_pg_calls() -> None:
+    allowed_sentinel = "secret-allowed-proj-999"
+    pg = _StrictGatePg({_SUPPORT})
+    store = _RecordingGateStore(allowed_sentinel)
+    adapter = PiNeo4jGraphMemoryAdapter(store, pg, default_project=allowed_sentinel)
+
+    result = adapter.search_context(brain_id=allowed_sentinel, query="allowed")
+    assert result.status == "error"
+    assert result.episodes == ()
+    assert result.details == ("pi_unavailable",)
+
+    with pytest.raises(PiVerificationError) as excinfo:
+        adapter.get_episodes_by_ids(["pi_fact:allowed"], brain_id=allowed_sentinel)
+    assert allowed_sentinel not in _exception_chain_text(excinfo.value)
+    assert store.fact_calls == 0
+    assert store.event_calls == 0
+    assert pg.snapshot_calls == 0
+    assert pg.calls == []
+
+
+def test_adapter_allows_project_a_and_denies_project_b_and_bypass_variants() -> None:
+    proj_a = "secret-allowed-proj-999"
+    proj_b = "secret-denied-proj-888"
+    pg = _StrictGatePg({_SUPPORT})
+    store = _RecordingGateStore(proj_a)
+    adapter = PiNeo4jGraphMemoryAdapter(
+        store, pg, default_project=proj_b, read_allowlist=(proj_a,),
+    )
+
+    # Project A succeeds (bare and /project/ prefixed)
+    res_a = adapter.search_context(brain_id=f"/project/{proj_a}", query="allowed")
+    assert res_a.status == "available"
+    assert [ep.payload["fact_id"] for ep in res_a.episodes] == ["pi_fact:allowed"]
+    exact_a = adapter.get_episodes_by_ids(["pi_fact:allowed"], brain_id=proj_a)
+    assert [ep.payload["fact_id"] for ep in exact_a] == ["pi_fact:allowed"]
+
+    before_store_calls = (store.fact_calls, store.event_calls)
+    before_pg_snapshots = pg.snapshot_calls
+
+    for denied_brain_id in (
+        proj_b,
+        f"/project/{proj_b}",
+        f"project:{proj_a}",
+        proj_a.upper(),
+        f"/project/{proj_a}/sub",
+        "",  # falls back to default_project=proj_b
+    ):
+        res_denied = adapter.search_context(brain_id=denied_brain_id, query="allowed")
+        assert res_denied.status == "error"
+        assert res_denied.episodes == ()
+        assert res_denied.details == ("pi_unavailable",)
+
+        with pytest.raises(PiVerificationError) as excinfo:
+            adapter.get_episodes_by_ids([], brain_id=denied_brain_id)
+        chain = _exception_chain_text(excinfo.value)
+        assert proj_a not in chain
+        assert proj_b not in chain
+
+    assert (store.fact_calls, store.event_calls) == before_store_calls
+    assert pg.snapshot_calls == before_pg_snapshots
+
+
+def test_adapter_denies_allowlisted_project_on_registry_epoch_or_version_mismatch() -> None:
+    proj_a = "secret-allowed-proj-999"
+    store = _RecordingGateStore(proj_a)
+
+    epoch_pg = _StrictGatePg({_SUPPORT}, epoch_after=2)
+    epoch_adapter = PiNeo4jGraphMemoryAdapter(store, epoch_pg, read_allowlist=(proj_a,))
+    assert epoch_adapter.search_context(brain_id=proj_a, query="allowed").status == "error"
+    epoch_pg_exact = _StrictGatePg({_SUPPORT}, epoch_after=2)
+    with pytest.raises(PiVerificationError):
+        PiNeo4jGraphMemoryAdapter(store, epoch_pg_exact, read_allowlist=(proj_a,)).get_episodes_by_ids(
+            ["pi_fact:allowed"], brain_id=proj_a,
+        )
+
+    mismatch_adapter = PiNeo4jGraphMemoryAdapter(
+        store, _StrictGatePg({_SUPPORT}),
+        version_key="sha256:" + "f" * 64,
+        read_allowlist=(proj_a,),
+    )
+    assert mismatch_adapter.search_context(brain_id=proj_a, query="allowed").status == "error"
+    with pytest.raises(PiVerificationError):
+        mismatch_adapter.get_episodes_by_ids(["pi_fact:allowed"], brain_id=proj_a)
+
+
+def test_store_read_gate_blocks_direct_callers_with_zero_driver_sessions_and_no_leak() -> None:
+    proj_a = "secret-allowed-proj-999"
+    proj_b = "secret-denied-proj-888"
+
+    class _ZeroSessionDriver:
+        def session(self, **kwargs):
+            raise AssertionError("driver.session must not be opened when store read gate denies")
+
+    empty_store = PiNeo4jStore(driver=_ZeroSessionDriver())
+    scoped_store = PiNeo4jStore(driver=_ZeroSessionDriver(), read_allowlist=(proj_a,))
+
+    for store, project in ((empty_store, proj_a), (scoped_store, proj_b)):
+        with pytest.raises(PiStoreError) as fact_exc:
+            store.query_fact_candidates(
+                project, "decision", version_key=_VERSION_KEY, generation=_GENERATION,
+            )
+        assert str(fact_exc.value) == "pi project not enabled"
+        assert proj_a not in str(fact_exc.value)
+        assert proj_b not in str(fact_exc.value)
+
+        with pytest.raises(PiStoreError) as event_exc:
+            store.query_event_candidates(
+                project, "decision", version_key=_VERSION_KEY, generation=_GENERATION,
+            )
+        assert str(event_exc.value) == "pi project not enabled"
+        assert proj_a not in str(event_exc.value)
+        assert proj_b not in str(event_exc.value)
+
+    with pytest.raises(TypeError):
+        PiNeo4jStore(driver=_ZeroSessionDriver(), read_allowlist=proj_a)  # type: ignore[arg-type]
+    with pytest.raises(ValueError) as wildcard_store_exc:
+        PiNeo4jStore(driver=_ZeroSessionDriver(), read_allowlist=(f"{proj_a}*",))
+    assert proj_a not in str(wildcard_store_exc.value)
+
+    with pytest.raises(TypeError):
+        PiNeo4jGraphMemoryAdapter(_ZeroSessionDriver(), _StrictGatePg(set()), read_allowlist=proj_a)  # type: ignore[arg-type]
+    with pytest.raises(ValueError) as wildcard_adapter_exc:
+        PiNeo4jGraphMemoryAdapter(_ZeroSessionDriver(), _StrictGatePg(set()), read_allowlist=(f"{proj_a}*",))
+    assert proj_a not in str(wildcard_adapter_exc.value)

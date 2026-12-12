@@ -149,17 +149,21 @@ def test_attached_timeline_fact_requires_pg_verified_support() -> None:
     triple = (_hash("window"), _hash("op"), _hash("support"))
     event = _event(role="response", fact_ids=(_FACT,), fact_texts=("synthetic fact",),
                    support_triples=(triple,))
-    accepted = PiNeo4jGraphMemoryAdapter(_FakeStore(events=[event]), _FakePg({_hash("support")}))
+    accepted = PiNeo4jGraphMemoryAdapter(
+        _FakeStore(events=[event]), _FakePg({_hash("support")}), read_allowlist=(_PROJECT,)
+    )
     result = accepted.search_context(brain_id=_PROJECT, query="fact", entity_types=["PiTimelineEvent"])
     assert result.status == "available" and result.episodes[0].payload["fact_ids"] == [_FACT]
-    denied = PiNeo4jGraphMemoryAdapter(_FakeStore(events=[event]), _FakePg())
+    denied = PiNeo4jGraphMemoryAdapter(
+        _FakeStore(events=[event]), _FakePg(), read_allowlist=(_PROJECT,)
+    )
     result = denied.search_context(brain_id=_PROJECT, query="fact", entity_types=["PiTimelineEvent"])
     assert result.status == "error" and result.episodes == ()
 
 
 def test_adapter_returns_only_requested_lane() -> None:
     store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
-    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}))
+    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}), read_allowlist=(_PROJECT,))
 
     events = adapter.search_context(
         brain_id=f"/project/{_PROJECT}",
@@ -180,7 +184,7 @@ def test_adapter_returns_only_requested_lane() -> None:
 
 def test_adapter_passes_session_filter_to_both_lanes() -> None:
     store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
-    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}))
+    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}), read_allowlist=(_PROJECT,))
 
     result = adapter.search_context(
         brain_id=f"/project/{_PROJECT}",
@@ -195,7 +199,7 @@ def test_adapter_passes_session_filter_to_both_lanes() -> None:
 
 def test_adapter_returns_both_lanes_when_unfiltered() -> None:
     store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
-    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}))
+    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}), read_allowlist=(_PROJECT,))
 
     result = adapter.search_context(brain_id=f"/project/{_PROJECT}", query="sqlite")
 
@@ -208,7 +212,7 @@ def test_adapter_returns_both_lanes_when_unfiltered() -> None:
 
 def test_event_episode_carries_session_provenance_and_no_source_text() -> None:
     adapter = PiNeo4jGraphMemoryAdapter(
-        _FakeStore(events=[_event()]), _FakePg(), default_project=_PROJECT
+        _FakeStore(events=[_event()]), _FakePg(), default_project=_PROJECT, read_allowlist=(_PROJECT,)
     )
     episode = adapter.search_context(
         brain_id=f"/project/{_PROJECT}", query="pytest"
@@ -227,7 +231,7 @@ def test_event_episode_carries_session_provenance_and_no_source_text() -> None:
 
 def test_timeline_card_maps_work_and_prompt_provenance() -> None:
     adapter = PiNeo4jGraphMemoryAdapter(
-        _FakeStore(events=[_event()]), _FakePg(), default_project=_PROJECT
+        _FakeStore(events=[_event()]), _FakePg(), default_project=_PROJECT, read_allowlist=(_PROJECT,)
     )
     episode = adapter.search_context(
         brain_id=f"/project/{_PROJECT}", query="pytest"
@@ -256,7 +260,7 @@ def test_fact_card_carries_session_provider_and_source_provenance() -> None:
     )
 
     store = _FakeStore(facts=[_fact_candidate()])
-    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}))
+    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}), read_allowlist=(_PROJECT,))
     episode = adapter.search_context(
         brain_id=f"/project/{_PROJECT}", query="sqlite", entity_types=["PiFact"]
     ).episodes[0]
@@ -276,6 +280,7 @@ def test_card_memory_id_normalizes_existing_pi_prefixes() -> None:
         _FakeStore(events=[_event(event_id="pi_event:" + _EVENT)]),
         _FakePg(),
         default_project=_PROJECT,
+        read_allowlist=(_PROJECT,),
     )
     event_episode = event_adapter.search_context(
         brain_id=f"/project/{_PROJECT}", query="pytest"
@@ -288,6 +293,7 @@ def test_card_memory_id_normalizes_existing_pi_prefixes() -> None:
         _FakeStore(facts=[_fact_candidate(fact_id="pi_fact:" + _FACT)]),
         _FakePg({_hash("support")}),
         default_project=_PROJECT,
+        read_allowlist=(_PROJECT,),
     )
     fact_episode = fact_adapter.search_context(
         brain_id=f"/project/{_PROJECT}", query="sqlite", entity_types=["PiFact"]
@@ -303,7 +309,10 @@ def test_card_memory_id_normalizes_existing_pi_prefixes() -> None:
 
 def test_timeline_card_rejects_malformed_event() -> None:
     adapter = PiNeo4jGraphMemoryAdapter(
-        _FakeStore(events=[_event(role="unknown")]), _FakePg(), default_project=_PROJECT
+        _FakeStore(events=[_event(role="unknown")]),
+        _FakePg(),
+        default_project=_PROJECT,
+        read_allowlist=(_PROJECT,),
     )
     result = adapter.search_context(brain_id=f"/project/{_PROJECT}", query="pytest")
     assert result.episodes == ()
@@ -335,7 +344,7 @@ def test_registry_active_version_selects_one_fact_and_timeline_projection(versio
         ],
     )
     pg = _FakePg({_hash("support")}, version=version)
-    adapter = PiNeo4jGraphMemoryAdapter(store, pg)
+    adapter = PiNeo4jGraphMemoryAdapter(store, pg, read_allowlist=(_PROJECT,))
     index = (_VERSION, _OTHER_VERSION).index(version)
     result = adapter.search_context(
         brain_id=_PROJECT, query="decision", session_id_hash=_SESSION,
@@ -367,7 +376,7 @@ def test_registry_change_discards_entire_read(lane, by_ids, change) -> None:
 
     pg = SwitchingPg({_hash("support")})
     store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
-    adapter = PiNeo4jGraphMemoryAdapter(store, pg)
+    adapter = PiNeo4jGraphMemoryAdapter(store, pg, read_allowlist=(_PROJECT,))
     kwargs = {"brain_id": _PROJECT, "entity_types": [lane] if lane else None}
     if by_ids:
         with pytest.raises(PiVerificationError, match="pi graph unavailable"):
@@ -394,7 +403,7 @@ def test_invalid_or_ambiguous_candidate_is_unavailable(by_ids, lane, invalid) ->
         candidate = replace(candidate, project="other")
     rows = [candidate, candidate] if invalid == "duplicate" else [candidate]
     store = _FakeStore(**{f"{lane}s": rows})
-    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}))
+    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}), read_allowlist=(_PROJECT,))
     if by_ids:
         with pytest.raises(PiVerificationError):
             adapter.get_episodes_by_ids(
@@ -426,6 +435,7 @@ def test_registry_unavailable_never_falls_back_to_configured_version(by_ids, inv
     adapter = PiNeo4jGraphMemoryAdapter(
         store, InvalidPg({_hash("support")}),
         version_key=_OTHER_VERSION if invalid == "pinned_inactive" else _VERSION,
+        read_allowlist=(_PROJECT,),
     )
     if by_ids:
         with pytest.raises(PiVerificationError):
@@ -440,7 +450,7 @@ def test_registry_unavailable_never_falls_back_to_configured_version(by_ids, inv
 def test_exact_id_read_preserves_requested_order_and_scopes_both_lanes() -> None:
     pg = _FakePg({_hash("support")})
     store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
-    adapter = PiNeo4jGraphMemoryAdapter(store, pg)
+    adapter = PiNeo4jGraphMemoryAdapter(store, pg, read_allowlist=(_PROJECT,))
     episodes = adapter.get_episodes_by_ids(
         ["pi_event:" + _EVENT, _FACT, _FACT], brain_id=_PROJECT,
     )
@@ -454,7 +464,7 @@ def test_exact_id_read_preserves_requested_order_and_scopes_both_lanes() -> None
 @pytest.mark.parametrize("lane", ["PiFact", "PiTimelineEvent"])
 def test_session_scope_mismatch_is_unavailable(lane) -> None:
     store = _FakeStore(facts=[_fact_candidate()], events=[_event()])
-    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}))
+    adapter = PiNeo4jGraphMemoryAdapter(store, _FakePg({_hash("support")}), read_allowlist=(_PROJECT,))
     result = adapter.search_context(
         brain_id=_PROJECT, query="decision", entity_types=[lane],
         session_id_hash=_hash("other_session"),

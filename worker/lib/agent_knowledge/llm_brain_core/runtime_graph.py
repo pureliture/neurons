@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
+from .context_builder import project_from_brain_id
 from .graph import GraphMemoryAdapter, NullGraphMemoryAdapter, UnavailableGraphMemoryAdapter
 
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -32,6 +33,8 @@ DETERMINISTIC_GRAPH_UNAVAILABLE_REASON = "deterministic_graph_unavailable"
 _GRAPH_BACKEND_ENV = "LLM_BRAIN_GRAPH_BACKEND"
 _DETERMINISTIC_BACKEND_NAMES = {DETERMINISTIC_GRAPH_BACKEND, "neo4j_deterministic"}
 _PI_GRAPH_ENV = "LLM_BRAIN_PI_GRAPH_ENABLED"
+_PI_GRAPH_PROJECTS_ENV = "LLM_BRAIN_PI_GRAPH_PROJECTS"
+_PI_ALLOWLIST_WILDCARD_CHARS = frozenset("*?[]")
 _PI_DSN_ENV_NAMES = ("NEURON_LBRAIN_PGVECTOR_DSN", "LLM_BRAIN_PGVECTOR_DSN")
 _PI_NEO4J_URI_ENV_NAMES = ("LLM_BRAIN_NEO4J_URI", "NEO4J_URI")
 
@@ -46,9 +49,61 @@ def pi_graph_env_enabled(environ: Mapping[str, str] | None = None) -> bool:
     return str(env.get(_PI_GRAPH_ENV, "")).lower() in _TRUTHY
 
 
+def normalize_pi_read_allowlist(projects: Iterable[str] | None) -> frozenset[str]:
+    """Validate and normalize an exact per-project Pi read allowlist.
+
+    Empty/None defaults to deny-all; wildcards and malformed entries fail
+    closed with static messages so no allowlist or project value leaks.
+    """
+
+    if projects is None:
+        return frozenset()
+    if isinstance(projects, (str, bytes)):
+        raise TypeError("pi read allowlist must be a collection of project strings")
+    result: set[str] = set()
+    for item in projects:
+        if not isinstance(item, str):
+            raise TypeError("pi read allowlist entries must be strings")
+        trimmed = item.strip()
+        if not trimmed:
+            continue
+        if any(ch in _PI_ALLOWLIST_WILDCARD_CHARS for ch in trimmed):
+            raise ValueError("pi read allowlist must not contain wildcards")
+        if any(ch.isspace() for ch in trimmed):
+            raise ValueError("pi read allowlist entry is invalid")
+        if "/" in trimmed and trimmed.strip("/") == "project":
+            raise ValueError("pi read allowlist entry is invalid")
+        normalized = project_from_brain_id(trimmed)
+        if (
+            not normalized
+            or "/" in normalized
+            or any(ch in _PI_ALLOWLIST_WILDCARD_CHARS for ch in normalized)
+            or any(ch.isspace() for ch in normalized)
+        ):
+            raise ValueError("pi read allowlist entry is invalid")
+        result.add(normalized)
+    return frozenset(result)
+
+
+def parse_pi_graph_project_allowlist(raw: str | None) -> frozenset[str]:
+    """Parse a comma-separated exact project allowlist without wildcards."""
+
+    if raw is None:
+        return frozenset()
+    return normalize_pi_read_allowlist(str(raw).split(","))
+
+
+def pi_graph_project_allowlist(environ: Mapping[str, str] | None = None) -> frozenset[str]:
+    env = os.environ if environ is None else environ
+    return parse_pi_graph_project_allowlist(env.get(_PI_GRAPH_PROJECTS_ENV))
+
+
 def _build_pi_graph_adapter(env: Mapping[str, str]) -> GraphMemoryAdapter:
     """Build the derived Pi graph adapter; failure is static and public-safe."""
 
+    allowlist = pi_graph_project_allowlist(env)
+    if not allowlist:
+        return UnavailableGraphMemoryAdapter(PI_GRAPH_UNAVAILABLE_REASON)
     uri = next(
         (str(env.get(name, "")).strip() for name in _PI_NEO4J_URI_ENV_NAMES if env.get(name)),
         "",
@@ -69,9 +124,10 @@ def _build_pi_graph_adapter(env: Mapping[str, str]) -> GraphMemoryAdapter:
             user=str(env.get("LLM_BRAIN_NEO4J_USER", "neo4j") or "neo4j"),
             password=str(env.get("LLM_BRAIN_NEO4J_PASSWORD", "") or ""),
             database=str(env.get("LLM_BRAIN_NEO4J_DATABASE", "") or "") or None,
+            read_allowlist=allowlist,
         )
         pg = PgVectorStore(dsn=dsn)
-        return PiNeo4jGraphMemoryAdapter(store=store, pg=pg)
+        return PiNeo4jGraphMemoryAdapter(store=store, pg=pg, read_allowlist=allowlist)
     except Exception:
         return UnavailableGraphMemoryAdapter(PI_GRAPH_UNAVAILABLE_REASON)
 

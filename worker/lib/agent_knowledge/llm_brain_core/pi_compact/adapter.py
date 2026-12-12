@@ -7,6 +7,7 @@ candidates are dropped; registry or verification failure exposes no graph rows.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
@@ -14,6 +15,7 @@ from .._util import ensure_public_safe, hash_payload, require_non_empty, require
 from ..context_builder import project_from_brain_id
 from ..graph import UpsertEpisodeResult
 from ..models import GraphMemoryResult, OntologyEpisode
+from ..runtime_graph import normalize_pi_read_allowlist
 from .neo4j_store import PiEventCandidate, PiFactCandidate, PiNeo4jStore
 
 
@@ -97,11 +99,17 @@ class PiNeo4jGraphMemoryAdapter:
         *,
         default_project: str = "",
         version_key: str = "",
+        read_allowlist: Iterable[str] | None = None,
     ) -> None:
         self._store = store
         self._pg = pg
         self._default_project = str(default_project or "")
         self._version_key = str(version_key or "")
+        self._read_allowlist = normalize_pi_read_allowlist(read_allowlist)
+
+    def _require_read_enabled(self, project: str) -> None:
+        if not self._read_allowlist or project not in self._read_allowlist:
+            raise PiVerificationError("pi project not enabled")
 
     def _project(self, brain_id: str) -> str:
         return require_non_empty(
@@ -454,6 +462,7 @@ class PiNeo4jGraphMemoryAdapter:
     ) -> GraphMemoryResult:
         project = self._project(brain_id)
         try:
+            self._require_read_enabled(project)
             snapshot = self._snapshot(project)
             version, generation, _ = snapshot
             episodes: list[OntologyEpisode] = []
@@ -501,6 +510,7 @@ class PiNeo4jGraphMemoryAdapter:
     ) -> tuple[OntologyEpisode, ...]:
         project = self._project(brain_id)
         try:
+            self._require_read_enabled(project)
             snapshot = self._snapshot(project)
             version, generation, _ = snapshot
             wanted = [str(item) for item in episode_ids if str(item or "")]

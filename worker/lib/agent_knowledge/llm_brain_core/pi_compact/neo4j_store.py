@@ -15,7 +15,7 @@ Safety invariants implemented here:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -35,6 +35,7 @@ from .._util import (
     require_opaque_id,
     require_sha256,
 )
+from ..runtime_graph import normalize_pi_read_allowlist
 
 from .models import (
     EvidenceRef,
@@ -712,18 +713,29 @@ SET e.status='PROMOTED'
 """
 
 _TIMELINE_SCOPE = """
-MATCH (s:PiSession {project:$project, session_id_hash:$session_id_hash})
-WHERE s.version_key=$version_key OR s.version_key IS NULL
+MATCH (s:PiSession {project:$project, version_key:$version_key, session_id_hash:$session_id_hash})
 OPTIONAL MATCH (s)-[:HAS_EVENT]->(e)
 OPTIONAL MATCH (e)-[:NEXT]->(n)
 RETURN s AS session, e AS event, n AS next_event
 """
 
+_TIMELINE_SCOPE_GUARD = """
+MATCH (s:PiSession {project:$project, session_id_hash:$session_id_hash})
+WHERE s.version_key IS NULL
+RETURN count(s) AS invalid
+"""
+
 _TIMELINE_EVENT_IDENTITIES = """
 UNWIND $event_ids AS eid
-MATCH (e:PiEvent {project:$project, event_id:eid})
-WHERE e.version_key=$version_key OR e.version_key IS NULL
+MATCH (e:PiEvent {project:$project, version_key:$version_key, event_id:eid})
 RETURN e AS event
+"""
+
+_TIMELINE_EVENT_SCOPE_GUARD = """
+UNWIND $event_ids AS eid
+MATCH (e:PiEvent {project:$project, event_id:eid})
+WHERE e.version_key IS NULL
+RETURN count(e) AS invalid
 """
 
 _TIMELINE_SUPPORT_IDS = """
@@ -858,7 +870,9 @@ class PiNeo4jStore:
         user: str = "",
         password: str = "",
         database: str | None = None,
+        read_allowlist: Iterable[str] | None = None,
     ) -> None:
+        normalized_allowlist = normalize_pi_read_allowlist(read_allowlist)
         self._owns_driver = driver is None
         if driver is None:
             if not uri:
@@ -866,6 +880,11 @@ class PiNeo4jStore:
             driver = GraphDatabase.driver(uri, auth=(user, password))
         self._driver = driver
         self._database = database or None
+        self._read_allowlist = normalized_allowlist
+
+    def _require_read_enabled(self, project: str) -> None:
+        if not self._read_allowlist or project not in self._read_allowlist:
+            raise PiStoreError("pi project not enabled")
 
     def close(self) -> None:
         if self._owns_driver:
@@ -1876,6 +1895,8 @@ class PiNeo4jStore:
         version_key: str = "",
         generation: int = 0,
     ) -> list[PiFactCandidate]:
+        project_name = require_non_empty(str(project or ""), "project")
+        self._require_read_enabled(project_name)
         terms = [
             public_safe_text(term, max_chars=120)
             for term in str(query or "").lower().split()
@@ -1884,7 +1905,7 @@ class PiNeo4jStore:
         if as_of is not None:
             as_of = require_non_empty(str(as_of), "as_of")
         payload = {
-            "project": require_non_empty(str(project or ""), "project"),
+            "project": project_name,
             "terms": terms,
             "terms_empty": not terms,
             "as_of": as_of,
@@ -2159,6 +2180,13 @@ class PiNeo4jStore:
 
     @staticmethod
     def _validate_timeline_scope(tx: Any, payload: dict[str, Any], *, required: bool = False) -> None:
+        guard = tx.run(_TIMELINE_SCOPE_GUARD, payload).single()
+        if guard is None or _field(guard, "invalid", None) is None or _field(guard, "invalid"):
+            raise PiStoreError("pi timeline version provenance unavailable")
+        if "event_ids" in payload:
+            event_guard = tx.run(_TIMELINE_EVENT_SCOPE_GUARD, payload).single()
+            if event_guard is None or _field(event_guard, "invalid", None) is None or _field(event_guard, "invalid"):
+                raise PiStoreError("pi timeline version provenance unavailable")
         rows = list(tx.run(_TIMELINE_SCOPE, payload))
         if required and not rows:
             raise PiStoreError("pi timeline unavailable")
@@ -2375,9 +2403,11 @@ class PiNeo4jStore:
         generation: int = 0,
         exact: bool = False,
     ) -> tuple[PiEventCandidate, ...]:
+        project_name = require_non_empty(str(project or ""), "project")
+        self._require_read_enabled(project_name)
         bounded = max(1, min(int(limit), 100))
         payload = {
-            "project": require_non_empty(str(project or ""), "project"),
+            "project": project_name,
             **_version_scope(version_key, generation),
             "q": str(query or "") if exact else str(query or "").strip().lower(),
             "exact": bool(exact),
