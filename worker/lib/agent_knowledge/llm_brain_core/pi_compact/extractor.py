@@ -2144,7 +2144,7 @@ def _parse_and_build_items(
                 evidence=evidence,
             )
         )
-    facts: list[ExtractedFact] = []
+    facts_by_id: dict[str, ExtractedFact] = {}
     for item in value["facts"]:
         evidence = _resolve_evidence(item["evidence"], records, spans, base_intervals)
         asserted_at, timestamp_quality = _source_time(evidence)
@@ -2167,28 +2167,34 @@ def _parse_and_build_items(
             object_entity_key=object_entity_key,
             fact_text=fact_text,
         )
-        facts.append(
-            ExtractedFact(
-                fact_id=fact_id,
-                slot_key=slot_key,
-                subject_key=subject_key,
-                predicate=predicate,
-                object_value=object_value,
-                object_entity_key=object_entity_key,
-                fact_text=fact_text,
-                slot_cardinality=_safe_text(item["slot_cardinality"], "slot_cardinality"),
-                state_change=contract.normalize_state_change(
-                    _safe_text(item["state_change"], "state_change")
-                ),
-                prior_value_hint=_safe_optional_text(
-                    item["prior_value_hint"], "prior_value_hint"
-                ),
-                asserted_at=asserted_at,
-                timestamp_quality=timestamp_quality,  # type: ignore[arg-type]
-                evidence=evidence,
-            )
+        fact = ExtractedFact(
+            fact_id=fact_id,
+            slot_key=slot_key,
+            subject_key=subject_key,
+            predicate=predicate,
+            object_value=object_value,
+            object_entity_key=object_entity_key,
+            fact_text=fact_text,
+            slot_cardinality=_safe_text(item["slot_cardinality"], "slot_cardinality"),
+            state_change=contract.normalize_state_change(
+                _safe_text(item["state_change"], "state_change")
+            ),
+            prior_value_hint=_safe_optional_text(
+                item["prior_value_hint"], "prior_value_hint"
+            ),
+            asserted_at=asserted_at,
+            timestamp_quality=timestamp_quality,  # type: ignore[arg-type]
+            evidence=evidence,
         )
-    return (entities, facts)
+        # The deterministic identity ignores the untrusted LLM fact_id, so
+        # repeated assertions of the same semantic fact inside one window
+        # collapse to one fact (evidence merged, source time recomputed)
+        # instead of failing the whole window as a duplicate identity.
+        existing_fact = facts_by_id.get(fact_id)
+        facts_by_id[fact_id] = (
+            fact if existing_fact is None else _merge_fact_pair(existing_fact, fact)
+        )
+    return (entities, list(facts_by_id.values()))
 
 
 def _merge_subwindow_outputs(
@@ -2218,27 +2224,32 @@ def _merge_subwindow_outputs(
     facts_by_id: dict[str, ExtractedFact] = {}
     for fact in (*left[1], *right[1]):
         existing_fact = facts_by_id.get(fact.fact_id)
-        if existing_fact is None:
-            facts_by_id[fact.fact_id] = fact
-            continue
-        merged_evidence = _merge_evidence_refs(existing_fact.evidence, fact.evidence)
-        asserted_at, timestamp_quality = _source_time(merged_evidence)
-        facts_by_id[fact.fact_id] = ExtractedFact(
-            fact_id=existing_fact.fact_id,
-            slot_key=existing_fact.slot_key,
-            subject_key=existing_fact.subject_key,
-            predicate=existing_fact.predicate,
-            object_value=existing_fact.object_value,
-            object_entity_key=existing_fact.object_entity_key,
-            fact_text=existing_fact.fact_text,
-            slot_cardinality=existing_fact.slot_cardinality,
-            state_change=existing_fact.state_change,
-            prior_value_hint=existing_fact.prior_value_hint or fact.prior_value_hint,
-            asserted_at=asserted_at,
-            timestamp_quality=timestamp_quality,  # type: ignore[arg-type]
-            evidence=merged_evidence,
+        facts_by_id[fact.fact_id] = (
+            fact if existing_fact is None else _merge_fact_pair(existing_fact, fact)
         )
     return (list(entities_by_key.values()), list(facts_by_id.values()))
+
+
+def _merge_fact_pair(existing_fact: ExtractedFact, fact: ExtractedFact) -> ExtractedFact:
+    """Merge two assertions of one semantic fact (same deterministic id)."""
+
+    merged_evidence = _merge_evidence_refs(existing_fact.evidence, fact.evidence)
+    asserted_at, timestamp_quality = _source_time(merged_evidence)
+    return ExtractedFact(
+        fact_id=existing_fact.fact_id,
+        slot_key=existing_fact.slot_key,
+        subject_key=existing_fact.subject_key,
+        predicate=existing_fact.predicate,
+        object_value=existing_fact.object_value,
+        object_entity_key=existing_fact.object_entity_key,
+        fact_text=existing_fact.fact_text,
+        slot_cardinality=existing_fact.slot_cardinality,
+        state_change=existing_fact.state_change,
+        prior_value_hint=existing_fact.prior_value_hint or fact.prior_value_hint,
+        asserted_at=asserted_at,
+        timestamp_quality=timestamp_quality,  # type: ignore[arg-type]
+        evidence=merged_evidence,
+    )
 
 
 def extract_window(
