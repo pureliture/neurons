@@ -521,6 +521,12 @@ def test_pipeline_fails_closed_without_writing_when_rpc_truncation_or_json_exhau
         assert diag["reason_code"] == expected_reason
         assert diag["detail_kind"] == expected_detail
         assert diag["top_frame"].startswith("extractor.py:")
+        if expected_reason == SafeReasonCode.PI_RPC_INVALID_JSON.value:
+            assert diag["json_diag"]["length_bucket"] == "65_256"
+            assert diag["json_diag"]["leading_char_class"] == "{"
+            assert diag["json_diag"]["trailing_char_class"] == "punct"
+            assert diag["json_diag"]["brace_balanced"] is False
+            assert diag["json_diag"]["stages"]["looks_truncated"] is True
 
 
 def test_pipeline_recovers_stop_reason_length_via_split_and_fails_closed_on_half_failure(monkeypatch):
@@ -623,3 +629,101 @@ def test_pipeline_recovers_stop_reason_length_via_split_and_fails_closed_on_half
     )
     assert nosplit_report["status"] == "failed"
     assert no_split_client.calls == 3
+
+
+def test_pipeline_json_preamble_recovery_and_safe_malformed_diagnostics(monkeypatch):
+    monkeypatch.setattr("agent_knowledge.llm_brain_core.pi_compact.extractor.time.sleep", lambda _s: None)
+
+    class _PreambleJsonClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def prompt(self, _message: str) -> str:
+            self.calls += 1
+            return (
+                '<think>Evaluating "context" and {"entities":[]}</think>\n'
+                'Note: skipped "irrelevant" items.\n'
+                + json.dumps(
+                    {
+                        "entities": [
+                            {
+                                "canonical_key": "entity-0",
+                                "name": "Entity 0",
+                                "entity_type": "concept",
+                                "summary": "summary 0",
+                                "evidence": [{"source_ordinal": 0, "exact_quote": "PI_EVIDENCE_0"}],
+                            }
+                        ],
+                        "facts": [
+                            {
+                                "fact_id": "fact-0",
+                                "slot_key": "slot-0",
+                                "subject_key": "entity-0",
+                                "predicate": "records",
+                                "object_value": "PI_EVIDENCE_0",
+                                "object_entity_key": None,
+                                "fact_text": "records PI_EVIDENCE_0",
+                                "slot_cardinality": "single",
+                                "state_change": "asserted",
+                                "prior_value_hint": None,
+                                "evidence": [{"source_ordinal": 0, "exact_quote": "PI_EVIDENCE_0"}],
+                            }
+                        ],
+                    },
+                    ensure_ascii=True,
+                )
+                + '\nFooter: "complete".'
+            )
+
+    pg_ok, store_ok, _ = pilot_runner._runtime()
+    ok_client = _PreambleJsonClient()
+    ok_report = pilot_runner._run(
+        pilot_runner._snapshot((pilot_runner._record(0),), revision="pilot-rev-json-preamble-ok"),
+        pg_ok,
+        store_ok,
+        ok_client,
+    )
+    assert ok_report["status"] == "ok"
+    assert ok_report["counts"]["windows_promoted"] == 1
+    assert ok_client.calls == 1
+    assert pg_ok.commit_calls == 1
+
+    class _LeakyMalformedClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def prompt(self, _message: str) -> str:
+            self.calls += 1
+            return (
+                'Draft SECRET_BODY_TOKEN_XYZ /Users/alice/raw.jsonl: '
+                '{"entities":[],"facts":[]} '
+                'Revised: {"entities":[{"k":"v"}],"facts":[]}'
+            )
+
+    pg_fail, store_fail, _ = pilot_runner._runtime()
+    fail_client = _LeakyMalformedClient()
+    fail_report = pilot_runner._run(
+        pilot_runner._snapshot((pilot_runner._record(0),), revision="pilot-rev-json-malformed-diag"),
+        pg_fail,
+        store_fail,
+        fail_client,
+    )
+    assert fail_report["status"] == "failed"
+    assert fail_report["reason_code"] == SafeReasonCode.PI_RPC_INVALID_JSON.value
+    assert fail_client.calls == 3
+    assert pg_fail.outputs == {}
+    assert pg_fail.commit_calls == 0
+    diag = fail_report["error_diagnostics"]
+    assert diag["detail_kind"] == "pi_rpc_json_malformed"
+    json_diag = diag["json_diag"]
+    assert json_diag["length_bucket"] == "65_256"
+    assert json_diag["leading_char_class"] == "x"
+    assert json_diag["trailing_char_class"] == "}"
+    assert json_diag["balanced_brace_count"] == 2
+    assert json_diag["parsed_object_count"] == 2
+    assert json_diag["schema_object_count"] == 2
+    assert json_diag["brace_balanced"] is True
+    assert all(isinstance(v, bool) for v in json_diag["stages"].values())
+    serialized = _dump(fail_report)
+    assert "SECRET_BODY_TOKEN_XYZ" not in serialized
+    assert "/Users/alice" not in serialized

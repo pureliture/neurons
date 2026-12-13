@@ -345,3 +345,80 @@ def test_safe_diagnostics_preserve_couch_feed_reasons_and_allowlisted_details():
         assert "secret-key-value" not in repr(bad_diag)
         if bad_exc.detail_kind == secret_detail:
             assert "detail_kind" not in bad_diag
+
+
+def test_safe_diagnostics_sanitize_json_diag_strictly():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core.pi_compact.extractor import PiRpcError
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiStoreError
+
+    raw_diag = {
+        "length_bucket": "257_1024",
+        "leading_char_class": "x",
+        "trailing_char_class": "}",
+        "balanced_brace_count": 2,
+        "parsed_object_count": 2,
+        "schema_object_count": 1,
+        "unclosed_brace_depth": 0,
+        "brace_balanced": True,
+        "raw_body_snippet": "SECRET_RAW_TOKEN /Users/alice/private.jsonl",
+        "stages": {
+            "direct_parse": False,
+            "looks_truncated": False,
+            "secret_stage": True,
+            "top_level_balanced": "not-a-bool",
+        },
+    }
+    exc = PiRpcError(
+        "secret-raw-message",
+        reason_code=ps.SafeReasonCode.PI_RPC_INVALID_JSON.value,
+        detail_kind="pi_rpc_json_malformed",
+        json_diag=raw_diag,
+    )
+    diag = ps.extract_safe_error_diagnostics(exc)
+    gap = ps.build_safe_gap_diagnostic(exc, stage="extract")
+    for container in (diag, gap):
+        assert "json_diag" in container
+        sanitized = container["json_diag"]
+        assert sanitized == {
+            "length_bucket": "257_1024",
+            "leading_char_class": "x",
+            "trailing_char_class": "}",
+            "balanced_brace_count": 2,
+            "parsed_object_count": 2,
+            "schema_object_count": 1,
+            "unclosed_brace_depth": 0,
+            "brace_balanced": True,
+            "stages": {
+                "direct_parse": False,
+                "looks_truncated": False,
+            },
+        }
+        assert "SECRET_RAW_TOKEN" not in repr(container)
+        assert "/Users/alice" not in repr(container)
+
+    non_json_exc = PiRpcError(
+        "truncated",
+        reason_code=ps.SafeReasonCode.PI_RPC_TRUNCATED.value,
+        detail_kind="pi_rpc_stop_reason_length",
+        json_diag=raw_diag,
+    )
+    assert "json_diag" not in ps.build_safe_gap_diagnostic(non_json_exc, stage="extract")
+
+    bad_types_exc = PiRpcError(
+        "malformed",
+        reason_code=ps.SafeReasonCode.PI_RPC_INVALID_JSON.value,
+        detail_kind="pi_rpc_json_malformed",
+        json_diag={
+            "length_bucket": "raw-secret-bucket",
+            "leading_char_class": "SECRET",
+            "balanced_brace_count": True,
+            "parsed_object_count": -1,
+            "brace_balanced": 1,
+            "stages": {"direct_parse": 1},
+        },
+    )
+    assert "json_diag" not in ps.build_safe_gap_diagnostic(bad_types_exc, stage="extract")
+    assert "json_diag" not in ps.build_safe_gap_diagnostic(
+        PiStoreError("x", detail_kind="support_scope_mismatch"), stage="graph_stage"
+    )

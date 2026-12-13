@@ -202,6 +202,7 @@ class PiRpcError(RuntimeError):
         detail_kind: str = "",
         expected_count: int | None = None,
         actual_count: int | None = None,
+        json_diag: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code or _pi_rpc_reason(message)
@@ -209,6 +210,7 @@ class PiRpcError(RuntimeError):
         self.detail_kind = detail_kind
         self.expected_count = expected_count
         self.actual_count = actual_count
+        self.json_diag = dict(json_diag) if isinstance(json_diag, Mapping) else None
 
 
 @runtime_checkable
@@ -851,23 +853,68 @@ class PiRpcClient:
             proc.wait()
 
 
-_FENCED_JSON_BLOCK_RE = re.compile(
-    r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```",
+_FENCED_BLOCK_RE = re.compile(
+    r"(`{3,}|~{3,})[A-Za-z0-9_+-]*[ \t]*(?:\r?\n)?(.*?)(?:\r?\n)?[ \t]*\1",
     re.DOTALL,
 )
-_INLINE_FENCED_JSON_BLOCK_RE = re.compile(
-    r"```(?:[A-Za-z0-9_+-]+[ \t]*)?(\{.*?\})[ \t]*```",
-    re.DOTALL,
+_OPENING_FENCE_RE = re.compile(r"(`{3,}|~{3,})[A-Za-z0-9_+-]*[ \t]*(?:\r?\n)?")
+_XML_JSON_BLOCK_RE = re.compile(
+    r"<(json|output|response|result)\b[^>]*>(.*?)</\1>",
+    re.DOTALL | re.IGNORECASE,
 )
+_LEADING_THINKING_RE = re.compile(
+    r"^\s*<(think|thought|reasoning)\b[^>]*>.*?</\1>\s*",
+    re.DOTALL | re.IGNORECASE,
+)
+_TRAILING_THINKING_RE = re.compile(
+    r"\s*<(think|thought|reasoning)\b[^>]*>.*?</\1>\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+_EDGE_CHAR_CLASSES: frozenset[str] = frozenset({"{", "}", "[", "]", "`", '"', "'", "<", ">"})
+
+
+def _is_schema_dict(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and isinstance(value.get("entities"), list)
+        and isinstance(value.get("facts"), list)
+    )
+
+
+def _is_strict_schema_dict(value: Any) -> bool:
+    return _is_schema_dict(value) and set(value.keys()) == {"entities", "facts"}
+
+
+def _merge_parsed_schema_objects(objects: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    entities: list[Any] = []
+    facts: list[Any] = []
+    for obj in objects:
+        entities.extend(obj["entities"])
+        facts.extend(obj["facts"])
+    return {"entities": entities, "facts": facts}
+
+
+def _strip_edge_thinking_blocks(text: str) -> tuple[str, bool]:
+    current = text
+    changed = False
+    while True:
+        updated = _LEADING_THINKING_RE.sub("", current, count=1)
+        updated = _TRAILING_THINKING_RE.sub("", updated, count=1)
+        if updated == current:
+            break
+        current = updated
+        changed = True
+    return (current.strip(), changed)
 
 
 def _repair_safe_json_syntax(text: str) -> str | None:
     """Repair only non-structural JSON syntax errors without closing truncated data.
 
     Escapes invalid backslashes and unescaped ASCII control characters inside
-    already-closed JSON string literals, and strips trailing commas directly
-    preceding ``}`` or ``]``. Returns None if any string is unclosed or no change
-    is needed.
+    already-closed JSON string literals, strips non-string JSONC comments (failing
+    closed on unclosed ``/*``), and strips trailing commas directly preceding
+    ``}`` or ``]``. Returns None if any string or block comment is unclosed or
+    no change is needed.
     """
     string_repaired: list[str] = []
     in_string = False
@@ -921,11 +968,51 @@ def _repair_safe_json_syntax(text: str) -> str | None:
         return None
 
     stage1 = "".join(string_repaired)
+    comment_stripped: list[str] = []
+    in_string = False
+    escaped = False
+    pos = 0
+    stage1_len = len(stage1)
+    while pos < stage1_len:
+        ch = stage1[pos]
+        if in_string:
+            comment_stripped.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            pos += 1
+            continue
+        if ch == '"':
+            in_string = True
+            comment_stripped.append(ch)
+            pos += 1
+            continue
+        if ch == "/" and pos + 1 < stage1_len:
+            next_ch = stage1[pos + 1]
+            if next_ch == "/":
+                pos += 2
+                while pos < stage1_len and stage1[pos] != "\n":
+                    pos += 1
+                continue
+            if next_ch == "*":
+                close_idx = stage1.find("*/", pos + 2)
+                if close_idx < 0:
+                    return None
+                comment_stripped.append(" ")
+                pos = close_idx + 2
+                continue
+        comment_stripped.append(ch)
+        pos += 1
+
+    stage2 = "".join(comment_stripped)
     comma_repaired: list[str] = []
     in_string = False
     escaped = False
-    stage1_len = len(stage1)
-    for pos, ch in enumerate(stage1):
+    stage2_len = len(stage2)
+    for idx, ch in enumerate(stage2):
         if in_string:
             comma_repaired.append(ch)
             if escaped:
@@ -940,10 +1027,10 @@ def _repair_safe_json_syntax(text: str) -> str | None:
             comma_repaired.append(ch)
             continue
         if ch == ",":
-            look = pos + 1
-            while look < stage1_len and stage1[look] in " \t\r\n":
+            look = idx + 1
+            while look < stage2_len and stage2[look] in " \t\r\n":
                 look += 1
-            if look < stage1_len and stage1[look] in "}]":
+            if look < stage2_len and stage2[look] in "}]":
                 continue
         comma_repaired.append(ch)
     result = "".join(comma_repaired)
@@ -983,10 +1070,59 @@ def _try_load_json_dict(candidate: str) -> dict[str, Any] | None:
     return None
 
 
-def _extract_top_level_json_objects(text: str) -> tuple[list[dict[str, Any]], bool]:
+def _try_load_json_array_wrapper(candidate: str) -> dict[str, Any] | None:
+    """Decode a top-level array wrapping one schema object or strict schema parts."""
+    text = candidate.strip()
+    if not text or not text.startswith("["):
+        return None
+    variants = [text]
+    repaired = _repair_safe_json_syntax(text)
+    if repaired is not None:
+        variants.append(repaired)
+    for variant in variants:
+        try:
+            decoded = json.loads(variant)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(decoded, list) or not decoded:
+            continue
+        if len(decoded) == 1 and _is_schema_dict(decoded[0]):
+            return decoded[0]
+        if len(decoded) >= 2 and all(_is_strict_schema_dict(item) for item in decoded):
+            return _merge_parsed_schema_objects(decoded)
+    return None
+
+
+def _extract_fenced_and_xml_candidates(text: str) -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        item = raw.strip()
+        if item and item not in seen:
+            seen.add(item)
+            candidates.append(item)
+
+    for match in _FENCED_BLOCK_RE.finditer(text):
+        _add(match.group(2))
+    for match in _XML_JSON_BLOCK_RE.finditer(text):
+        _add(match.group(2))
+    open_match = _OPENING_FENCE_RE.search(text)
+    if open_match is not None:
+        marker = open_match.group(1)
+        close_pos = text.rfind(marker, open_match.end())
+        if close_pos > open_match.end():
+            _add(text[open_match.end() : close_pos])
+    return candidates
+
+
+def _extract_top_level_json_objects(
+    text: str,
+) -> tuple[list[dict[str, Any]], list[tuple[int, int]], bool]:
     """Scan ``text`` at brace depth 0 for complete top-level JSON objects."""
     decoder = json.JSONDecoder()
     objects: list[dict[str, Any]] = []
+    spans: list[tuple[int, int]] = []
     depth = 0
     in_string = False
     escaped = False
@@ -1018,6 +1154,7 @@ def _extract_top_level_json_objects(text: str) -> tuple[list[dict[str, Any]], bo
                 else:
                     if isinstance(decoded, dict):
                         objects.append(decoded)
+                        spans.append((index, end_index))
                     index = end_index
                     continue
             else:
@@ -1027,20 +1164,213 @@ def _extract_top_level_json_objects(text: str) -> tuple[list[dict[str, Any]], bo
                 depth -= 1
                 if depth == 0 and obj_start is not None:
                     repaired_obj = _try_load_json_dict(text[obj_start : index + 1])
-                    obj_start = None
                     if isinstance(repaired_obj, dict):
                         objects.append(repaired_obj)
+                        spans.append((obj_start, index + 1))
+                    obj_start = None
             else:
-                return ([], False)
+                return ([], [], False)
         index += 1
-    return (objects, depth == 0 and not in_string)
+    return (objects, spans, depth == 0 and not in_string)
 
 
 def _looks_like_truncated_json(text: str) -> bool:
     stack: list[str] = []
     in_string = False
     escaped = False
-    saw_structure = False
+    saw_container = False
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            index += 1
+            continue
+        if ch == "/" and index + 1 < length:
+            next_ch = text[index + 1]
+            if next_ch == "/":
+                nl = text.find("\n", index + 2)
+                index = length if nl < 0 else nl + 1
+                continue
+            if next_ch == "*":
+                close_idx = text.find("*/", index + 2)
+                if close_idx < 0:
+                    return saw_container
+                index = close_idx + 2
+                continue
+        if ch == '"':
+            if saw_container or text[:index].strip() == "":
+                in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+            saw_container = True
+        elif ch == "}":
+            if stack and stack[-1] == "{":
+                stack.pop()
+            elif not saw_container:
+                index += 1
+                continue
+            else:
+                remainder = text[index + 1 :]
+                if "{" in remainder or "[" in remainder:
+                    stack.clear()
+                    saw_container = False
+                else:
+                    return False
+        elif ch == "]":
+            if stack and stack[-1] == "[":
+                stack.pop()
+            elif not saw_container:
+                index += 1
+                continue
+            else:
+                remainder = text[index + 1 :]
+                if "{" in remainder or "[" in remainder:
+                    stack.clear()
+                    saw_container = False
+                else:
+                    return False
+        index += 1
+    if stack:
+        return True
+    if in_string and (saw_container or text.lstrip().startswith('"')):
+        return True
+    if saw_container and text.rstrip().endswith((",", ":")):
+        return True
+    return False
+
+
+def _has_open_container_before(head: str) -> bool:
+    stack: list[str] = []
+    for ch in head:
+        if ch in "{[":
+            stack.append(ch)
+        elif ch == "}":
+            if stack and stack[-1] == "{":
+                stack.pop()
+        elif ch == "]":
+            if stack and stack[-1] == "[":
+                stack.pop()
+    return bool(stack)
+
+
+def _is_safe_tail_after_object(tail: str) -> bool:
+    tail_clean = tail.strip()
+    if not tail_clean:
+        return True
+    if "{" in tail_clean or "[" in tail_clean:
+        return False
+    if tail_clean.startswith((",", ":")) or tail_clean.endswith((",", ":")):
+        return False
+    return not _looks_like_truncated_json(tail_clean)
+
+
+def _find_isolated_schema_object(text: str) -> dict[str, Any] | None:
+    """Locate one strict schema object surrounded by non-JSON prose (even with stray quotes)."""
+    decoder = json.JSONDecoder()
+    found: list[tuple[int, int, dict[str, Any]]] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] != "{":
+            index += 1
+            continue
+        candidate_end: int | None = None
+        candidate_obj: dict[str, Any] | None = None
+        try:
+            decoded, end_index = decoder.raw_decode(text, index)
+        except json.JSONDecodeError:
+            depth = 0
+            in_str = False
+            esc = False
+            scan = index
+            while scan < length:
+                ch = text[scan]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                else:
+                    if ch == '"':
+                        in_str = True
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth == 0:
+                            repaired = _try_load_json_dict(text[index : scan + 1])
+                            if isinstance(repaired, dict):
+                                candidate_obj = repaired
+                                candidate_end = scan + 1
+                            break
+                scan += 1
+        else:
+            if isinstance(decoded, dict):
+                candidate_obj = decoded
+                candidate_end = end_index
+        if candidate_obj is not None and candidate_end is not None and _is_strict_schema_dict(candidate_obj):
+            found.append((index, candidate_end, candidate_obj))
+            index = candidate_end
+            continue
+        index += 1
+    if len(found) != 1:
+        return None
+    pos, end_pos, obj = found[0]
+    if _has_open_container_before(text[:pos]):
+        return None
+    if not _is_safe_tail_after_object(text[end_pos:]):
+        return None
+    return obj
+
+
+def _json_length_bucket(length: int) -> str:
+    if length <= 0:
+        return "0"
+    if length <= 64:
+        return "1_64"
+    if length <= 256:
+        return "65_256"
+    if length <= 1024:
+        return "257_1024"
+    if length <= 4096:
+        return "1025_4096"
+    if length <= 16384:
+        return "4097_16384"
+    if length <= 65536:
+        return "16385_65536"
+    return "65537_plus"
+
+
+def _classify_json_edge_char(text: str, *, end: bool = False) -> str:
+    if not text:
+        return "none"
+    ch = text[-1] if end else text[0]
+    if ch in _EDGE_CHAR_CLASSES:
+        return ch
+    if ch in ".!?:,;":
+        return "punct"
+    if ch.isdigit():
+        return "digit"
+    if ch.isalpha():
+        return "x"
+    return "other"
+
+
+def _analyze_brace_balance(text: str) -> tuple[int, int, bool]:
+    depth = 0
+    balanced_count = 0
+    in_string = False
+    escaped = False
+    underflow = False
     for ch in text:
         if in_string:
             if escaped:
@@ -1052,91 +1382,201 @@ def _looks_like_truncated_json(text: str) -> bool:
             continue
         if ch == '"':
             in_string = True
-            saw_structure = True
-        elif ch in "{[":
-            stack.append(ch)
-            saw_structure = True
+        elif ch == "{":
+            depth += 1
         elif ch == "}":
-            if stack and stack[-1] == "{":
-                stack.pop()
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    balanced_count += 1
             else:
-                return False
-        elif ch == "]":
-            if stack and stack[-1] == "[":
-                stack.pop()
-            else:
-                return False
-    if in_string or stack:
-        return True
-    if saw_structure and text.rstrip().endswith((",", ":")):
-        return True
-    return False
+                underflow = True
+    return (balanced_count, depth, depth == 0 and not in_string and not underflow)
+
+
+def _build_json_failure_diag(
+    *,
+    raw_stripped: str,
+    working: str,
+    parsed_object_count: int,
+    schema_object_count: int,
+    stages: Mapping[str, bool],
+) -> dict[str, Any]:
+    balanced_count, unclosed_depth, brace_balanced = _analyze_brace_balance(working)
+    return {
+        "length_bucket": _json_length_bucket(len(raw_stripped)),
+        "leading_char_class": _classify_json_edge_char(raw_stripped, end=False),
+        "trailing_char_class": _classify_json_edge_char(raw_stripped, end=True),
+        "balanced_brace_count": balanced_count,
+        "parsed_object_count": max(0, int(parsed_object_count)),
+        "schema_object_count": max(0, int(schema_object_count)),
+        "unclosed_brace_depth": unclosed_depth,
+        "brace_balanced": brace_balanced,
+        "stages": dict(stages),
+    }
+
+
+def _dedupe_schema_dicts(dicts: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    unique: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in dicts:
+        canonical = json.dumps(item, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        if canonical not in seen:
+            seen.add(canonical)
+            unique.append(item)
+    return unique
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
     stripped = text.strip().lstrip("\ufeff").strip()
+    stages: dict[str, bool] = {
+        "direct_parse": False,
+        "syntax_repair_changed": False,
+        "thinking_stripped": False,
+        "fenced_block_found": False,
+        "fenced_block_parsed": False,
+        "outer_span_attempted": False,
+        "outer_span_parsed": False,
+        "top_level_balanced": False,
+        "top_level_object_found": False,
+        "multi_object_merged": False,
+        "array_wrapper_parsed": False,
+        "preamble_scan_matched": False,
+        "looks_truncated": False,
+    }
     if not stripped:
         raise PiRpcError(
             "pi rpc response contained no JSON object",
             reason_code=SafeReasonCode.PI_RPC_INVALID_JSON.value,
             detail_kind="pi_rpc_json_empty",
+            json_diag=_build_json_failure_diag(
+                raw_stripped="",
+                working="",
+                parsed_object_count=0,
+                schema_object_count=0,
+                stages=stages,
+            ),
         )
+
     direct = _try_load_json_dict(stripped)
     if direct is not None:
         return direct
 
-    fenced_candidates: list[str] = []
-    for match in _FENCED_JSON_BLOCK_RE.finditer(stripped):
-        fenced_candidates.append(match.group(1).strip())
-    for match in _INLINE_FENCED_JSON_BLOCK_RE.finditer(stripped):
-        fenced_candidates.append(match.group(1).strip())
-    if stripped.startswith("```"):
-        lines = stripped.splitlines()
-        if lines and lines[0].strip().startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-            fenced_candidates.append("\n".join(lines).strip())
+    working, thinking_stripped = _strip_edge_thinking_blocks(stripped)
+    stages["thinking_stripped"] = thinking_stripped
+    if not working:
+        stages["looks_truncated"] = _looks_like_truncated_json(stripped)
+        raise PiRpcError(
+            "pi rpc response was not a JSON object",
+            reason_code=SafeReasonCode.PI_RPC_INVALID_JSON.value,
+            detail_kind="pi_rpc_json_malformed",
+            json_diag=_build_json_failure_diag(
+                raw_stripped=stripped,
+                working="",
+                parsed_object_count=0,
+                schema_object_count=0,
+                stages=stages,
+            ),
+        )
+
+    if thinking_stripped:
+        post_think = _try_load_json_dict(working)
+        if post_think is not None:
+            return post_think
+
+    stages["syntax_repair_changed"] = _repair_safe_json_syntax(working) is not None
+
+    direct_array = _try_load_json_array_wrapper(working)
+    if direct_array is not None:
+        return direct_array
+
+    fenced_candidates = _extract_fenced_and_xml_candidates(working)
+    stages["fenced_block_found"] = bool(fenced_candidates)
     fenced_dicts: list[dict[str, Any]] = []
     for candidate in fenced_candidates:
-        if not candidate:
-            continue
-        value = _try_load_json_dict(candidate)
+        value = _try_load_json_dict(candidate) or _try_load_json_array_wrapper(candidate)
         if isinstance(value, dict):
             fenced_dicts.append(value)
     if fenced_dicts:
-        for item in fenced_dicts:
-            if "entities" in item and "facts" in item:
-                return item
-        return fenced_dicts[0]
+        stages["fenced_block_parsed"] = True
+        schema_fenced = _dedupe_schema_dicts(
+            [item for item in fenced_dicts if _is_schema_dict(item)]
+        )
+        if len(schema_fenced) == 1:
+            return schema_fenced[0]
+        if not schema_fenced and len(fenced_dicts) == 1:
+            return fenced_dicts[0]
 
-    start, end = stripped.find("{"), stripped.rfind("}")
-    if start >= 0 and end > start:
-        tail = stripped[end + 1 :]
-        if "{" not in tail and '"' not in tail:
-            span_value = _try_load_json_dict(stripped[start : end + 1])
-            if isinstance(span_value, dict):
-                return span_value
+    parsed_object_count = len(fenced_dicts)
+    schema_object_count = len(
+        _dedupe_schema_dicts([item for item in fenced_dicts if _is_schema_dict(item)])
+    )
 
-    top_objects, balanced = _extract_top_level_json_objects(stripped)
+    start, end = working.find("{"), working.rfind("}")
+    if start >= 0 and end > start and _is_safe_tail_after_object(working[end + 1 :]):
+        stages["outer_span_attempted"] = True
+        span_value = _try_load_json_dict(working[start : end + 1])
+        if isinstance(span_value, dict):
+            stages["outer_span_parsed"] = True
+            return span_value
+
+    top_objects, top_spans, balanced = _extract_top_level_json_objects(working)
+    stages["top_level_balanced"] = balanced
+    stages["top_level_object_found"] = bool(top_objects)
+    top_schema_all = [item for item in top_objects if _is_schema_dict(item)]
+    parsed_object_count = max(parsed_object_count, len(top_objects))
+    schema_object_count = max(
+        schema_object_count, len(_dedupe_schema_dicts(top_schema_all))
+    )
     if balanced and top_objects:
-        if len(top_objects) == 1:
-            return top_objects[0]
-        schema_objects = [
-            item for item in top_objects if "entities" in item and "facts" in item
-        ]
-        if len(schema_objects) == 1:
-            return schema_objects[0]
+        tail_after_top = working[top_spans[-1][1] :].strip()
+        tail_ok = (
+            not tail_after_top.startswith((",", ":"))
+            and not tail_after_top.endswith((",", ":"))
+            and not _looks_like_truncated_json(tail_after_top)
+        )
+        if tail_ok:
+            if len(top_objects) == 1:
+                return top_objects[0]
+            unique_schema = _dedupe_schema_dicts(top_schema_all)
+            if len(top_schema_all) == 1:
+                return top_schema_all[0]
+            if len(unique_schema) == 1 and len(top_schema_all) == len(top_objects):
+                return unique_schema[0]
+            if (
+                len(top_schema_all) == len(top_objects)
+                and all(_is_strict_schema_dict(item) for item in top_objects)
+                and not working[: top_spans[0][0]].strip()
+                and not working[top_spans[-1][1] :].strip()
+                and all(
+                    working[prev[1] : curr[0]].strip() in {"", ","}
+                    for prev, curr in zip(top_spans, top_spans[1:])
+                )
+            ):
+                stages["multi_object_merged"] = True
+                return _merge_parsed_schema_objects(top_objects)
 
+    isolated = _find_isolated_schema_object(working)
+    if isolated is not None:
+        stages["preamble_scan_matched"] = True
+        return isolated
+
+    looks_truncated = _looks_like_truncated_json(working)
+    stages["looks_truncated"] = looks_truncated
     detail_kind = (
-        "pi_rpc_json_truncated"
-        if _looks_like_truncated_json(stripped)
-        else "pi_rpc_json_malformed"
+        "pi_rpc_json_truncated" if looks_truncated else "pi_rpc_json_malformed"
     )
     raise PiRpcError(
         "pi rpc response was not a JSON object",
         reason_code=SafeReasonCode.PI_RPC_INVALID_JSON.value,
         detail_kind=detail_kind,
+        json_diag=_build_json_failure_diag(
+            raw_stripped=stripped,
+            working=working,
+            parsed_object_count=parsed_object_count,
+            schema_object_count=schema_object_count,
+            stages=stages,
+        ),
     )
 
 
