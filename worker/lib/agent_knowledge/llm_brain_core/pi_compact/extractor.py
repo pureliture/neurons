@@ -21,7 +21,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from ...public_safe_util import (
@@ -912,6 +912,7 @@ def extract_window(
     operation_kind: str,
     correction_id: str | None = None,
     max_truncation_retries: int = 1,
+    before_retry: Callable[[], None] | None = None,
 ) -> ExtractionResult:
     """Extract one bounded window with one Pi request and verify its evidence.
 
@@ -944,6 +945,8 @@ def extract_window(
     retries = max(0, int(max_truncation_retries))
     raw_text = ""
     for attempt in range(retries + 1):
+        if attempt > 0 and before_retry is not None:
+            before_retry()
         try:
             raw_text = client.prompt(
                 _build_prompt(

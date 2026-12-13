@@ -848,14 +848,17 @@ def test_extract_window_retries_truncation_once_with_compact_prompt() -> None:
         ]
     )
     window = _window(_record(4, "alpha beta"))
+    retry_calls: list[int] = []
     result = extract_window(
         window,  # type: ignore[arg-type]
         client=client,
         extractor_version="extractor-v1",
         prompt_version="prompt-v1",
         operation_kind="initial",
+        before_retry=lambda: retry_calls.append(1),
     )
     assert result.window_id
+    assert retry_calls == [1]
     assert len(client.messages) == 2
     assert "Previous response was truncated" not in client.messages[0]
     assert "Previous response was truncated" in client.messages[1]

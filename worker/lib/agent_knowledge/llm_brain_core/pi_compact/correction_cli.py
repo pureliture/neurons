@@ -876,6 +876,7 @@ def run_pi_window_pipeline(
                     prompt_version=prompt_version,
                     operation_kind=operation_kind,
                     correction_id=correction_id,
+                    before_retry=lambda: pg.renew_fenced_pi_lease(lease, ttl_seconds),
                 )
                 counts["model_calls"] += 1
                 pg.renew_fenced_pi_lease(lease, ttl_seconds)
