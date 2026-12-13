@@ -28,6 +28,7 @@ from .couchdb_feed import (
     CouchFeedError,
     CouchSessionCandidate,
     FeedCursor,
+    FeedRetryLater,
     FeedSelection,
     build_source_snapshot,
     is_ordinal_anomaly_error,
@@ -41,6 +42,11 @@ from .correction_cli import (
     DEFAULT_TTL_SECONDS,
     PI_PIPELINE_SCHEMA_VERSION,
     run_pi_window_pipeline,
+)
+from .dead_letter import (
+    DEFAULT_MAX_DEAD_LETTER_ATTEMPTS,
+    DeadLetterLedger,
+    reprocess_dead_letter,
 )
 from .report import aggregate_pi_run_report
 from .models import stable_pi_version_key
@@ -337,21 +343,61 @@ def run_couchdb_pi_backfill(
     prompt_version: str = DEFAULT_PROMPT_VERSION,
     fail_fast: bool = False,
     ordinal_retry_limit: int = DEFAULT_ORDINAL_RETRY_LIMIT,
+    pi_scan_index: bool | None = None,
+    dead_letter_path: str = "",
+    dead_letter_max_attempts: int = DEFAULT_MAX_DEAD_LETTER_ATTEMPTS,
+    dead_letter_reprocess: bool = False,
 ) -> dict[str, Any]:
-    """Run Pi extraction plus timeline projection for eligible CouchDB sessions."""
+    """Run Pi extraction plus timeline projection for eligible CouchDB sessions.
 
-    selection: FeedSelection = iter_eligible_session_candidates(
-        source_store,
-        project=project,
-        provider=provider,
-        limit=limit,
-        cursor=cursor,
-        excluded_session_hashes=excluded_session_hashes,
-        allowlist_session_hashes=allowlist_session_hashes,
-        require_tool_evidence=require_tool_evidence,
-        scan_limit=scan_limit,
-        ordinal_retry_limit=ordinal_retry_limit,
+    ``pi_scan_index`` selects the forced-index keyset enumeration (``None``
+    defers to ``PI_SCAN_INDEX_ENABLED``); flag off keeps the legacy path.
+    When ``dead_letter_path`` is set, ``retry_later`` quarantines are recorded
+    into the durable dead-letter ledger at that path.  With
+    ``dead_letter_reprocess`` the selection input is the ledger alone
+    (eligible unresolved entries, exact allowlist lookup) instead of the
+    cursor scan; recovered candidates stay unresolved until the pipeline
+    actually graph-promotes them.
+    """
+
+    dead_letter: DeadLetterLedger | None = (
+        DeadLetterLedger.load(
+            dead_letter_path, max_attempts=dead_letter_max_attempts
+        )
+        if str(dead_letter_path or "").strip()
+        else None
     )
+    dead_letter_reprocess_result = None
+    if (
+        dead_letter is not None
+        and dead_letter_reprocess
+        and not allowlist_session_hashes
+        and not dry_run_select
+        and dead_letter.eligible_entries()
+    ):
+        dead_letter_reprocess_result = reprocess_dead_letter(
+            source_store,
+            dead_letter,
+            ordinal_retry_limit=ordinal_retry_limit,
+            project=project,
+            provider=provider,
+            require_tool_evidence=require_tool_evidence,
+        )
+        selection = dead_letter_reprocess_result.selection
+    else:
+        selection = iter_eligible_session_candidates(
+            source_store,
+            project=project,
+            provider=provider,
+            limit=limit,
+            cursor=cursor,
+            excluded_session_hashes=excluded_session_hashes,
+            allowlist_session_hashes=allowlist_session_hashes,
+            require_tool_evidence=require_tool_evidence,
+            scan_limit=scan_limit,
+            ordinal_retry_limit=ordinal_retry_limit,
+            pi_scan_index=pi_scan_index,
+        )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
     if selection.exclusion_reason_counts is None:
         exclusions = Counter(item.reason_code for item in selection.exclusions)
@@ -365,6 +411,10 @@ def run_couchdb_pi_backfill(
     scan_barrier = _selection_scan_barrier(selection, exclusions)
     scan_barrier_reason = _scan_barrier_reason(selection, exclusions)
     retry_later_items = tuple(getattr(selection, "retry_later", ()) or ())
+    if dead_letter is not None and dead_letter_reprocess_result is None:
+        # Reprocess rounds already recorded their own attempts; recording the
+        # same selection.retry_later again would double-count them.
+        dead_letter.record(retry_later_items)
     retry_later_reasons = _retry_later_reason_counts(selection)
     ordinal_retry_recoveries = int(getattr(selection, "ordinal_retry_recoveries", 0) or 0)
     cursor_migration = _cursor_migration_payload(selection)
@@ -431,8 +481,18 @@ def run_couchdb_pi_backfill(
             report["reason_code"] = REASON_ORDINAL_RETRY_LATER
         if cursor_migration:
             report["cursor_migration"] = cursor_migration
+        if dead_letter is not None:
+            # Dry-run is read-only: the in-memory record above feeds counts
+            # only; the ledger file is never written in this mode.
+            report["dead_letter"] = {
+                "enabled": True,
+                "reprocess": bool(dead_letter_reprocess_result),
+                **dead_letter.summary(),
+            }
         return report
     sessions: list[dict[str, Any]] = []
+    promoted_dead_letter_hashes: list[str] = []
+    pipeline_retry_later: list[FeedRetryLater] = []
     timeline_gaps: list[str] = []
     timeline_diag: list[dict[str, Any]] = []
     timeline_events = 0
@@ -468,6 +528,7 @@ def run_couchdb_pi_backfill(
                             "gaps": (),
                         }
                     )
+                    promoted_dead_letter_hashes.append(candidate.session_id_hash)
                     continue
             except Exception:
                 pass
@@ -475,6 +536,19 @@ def run_couchdb_pi_backfill(
             snapshot = build_source_snapshot(candidate)
         except CouchFeedError as exc:
             if is_ordinal_anomaly_error(exc):
+                pipeline_retry_later.append(
+                    FeedRetryLater(
+                        session_id_hash=candidate.session_id_hash,
+                        project=candidate.project,
+                        provider=candidate.provider,
+                        reason_code=exc.reason_code,
+                        detail_kind=exc.detail_kind,
+                        expected_count=exc.expected_count,
+                        actual_count=exc.actual_count,
+                        retry_attempts=exc.retry_attempts,
+                        last_confirmed_bookmark_present=exc.last_confirmed_bookmark_present,
+                    )
+                )
                 sessions.append(
                     {
                         "status": "retry_later",
@@ -544,6 +618,8 @@ def run_couchdb_pi_backfill(
                 report["promotion_stage"] = "pg_only"
             elif status in ("ok", "duplicate") and not has_blocked_operations:
                 report["promotion_stage"] = "graph_promoted"
+        if str(report.get("promotion_stage") or "") == "graph_promoted":
+            promoted_dead_letter_hashes.append(candidate.session_id_hash)
         sessions.append(report)
         if fail_fast and str(report.get("status") or "") in _FAIL_FAST_STOP_STATUSES:
             stopped_on_first_failure = True
@@ -555,6 +631,15 @@ def run_couchdb_pi_backfill(
             if fail_fast:
                 stopped_on_first_failure = True
                 break
+
+    if dead_letter is not None:
+        if pipeline_retry_later:
+            dead_letter.record(pipeline_retry_later)
+        if promoted_dead_letter_hashes:
+            # Resolution is gated on the pipeline's actual graph promotion,
+            # never on feed candidacy alone.
+            dead_letter.mark_graph_promoted(promoted_dead_letter_hashes)
+        dead_letter.save(dead_letter_path)
 
     aggregate = aggregate_pi_run_report(sessions)
     result = aggregate.to_dict(
@@ -613,6 +698,12 @@ def run_couchdb_pi_backfill(
         if not retry_later_items or hold_cursor_key < selection_cursor_key:
             next_cursor = hold_cursor
             cursor_advance = min(cursor_advance, hold_index) if retry_later_items else hold_index
+    if dead_letter_reprocess_result is not None:
+        # Ledger-driven reprocess is an exact allowlist selection scattered
+        # across key order; its next_cursor must never advance the scan
+        # cursor over unexamined sessions.
+        next_cursor = FeedCursor.from_token(cursor)
+        cursor_advance = 0
     result["scheduler"] = {
         "persistent_cursor_enabled": bool(next_cursor.token()),
         "scope_ref": "",
@@ -633,6 +724,12 @@ def run_couchdb_pi_backfill(
             result["reason_code"] = scan_barrier_reason or "pi_scan_barrier"
     elif retry_later_items and "reason_code" not in result:
         result["reason_code"] = REASON_ORDINAL_RETRY_LATER
+    if dead_letter is not None:
+        result["dead_letter"] = {
+            "enabled": True,
+            "reprocess": bool(dead_letter_reprocess_result),
+            **dead_letter.summary(),
+        }
     result["pi"]["timeline"] = {
         "events": timeline_events,
         "gaps": sorted(set(timeline_gaps)),

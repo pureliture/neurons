@@ -3666,3 +3666,402 @@ def test_completeness_verifier_detects_missing_pg_only_retry_later_and_count_onl
         completeness.PgVectorStore = orig_pg_cls  # type: ignore[assignment]
         completeness.PiPgAuthorityAdapter = orig_adapter_cls  # type: ignore[assignment]
         completeness.PiNeo4jStore = orig_neo4j_cls  # type: ignore[assignment]
+
+
+def _dead_letter_bad_store() -> tuple[InMemoryCouchDBSourceStore, str]:
+    """Session whose v1+v2 chunks regress ordinals (bounded-retry quarantine)."""
+
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash("codex:mixed-v1-v2")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash("/private/mixed-v1-v2.jsonl"),
+            )
+        )
+    )
+    v1_turns = [("user", "hello"), ("assistant", "v1 reply")]
+    store.put(
+        build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_1_v1",
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                turn_start_index=1,
+                turn_end_index=len(v1_turns),
+                text=_chunk_body(session_hash, 1, v1_turns),
+            )
+        )
+    )
+    v2_body = (
+        "---\n"
+        "schema_version: agent_knowledge_document.v2\n"
+        "result_type: conversation_chunk\n"
+        "turn_start_index: 3\n"
+        "turn_end_index: 4\n"
+        "part_index: 1\n"
+        "part_count: 1\n"
+        "---\n"
+        "# Conversation Chunk\n"
+        "## Transcript\n"
+        '{"type":"response_item","timestamp":"2026-01-01T00:01:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"again"}]}}\n'
+    )
+    store.put(
+        build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_2_v2",
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                turn_start_index=3,
+                turn_end_index=4,
+                text=v2_body,
+            )
+        )
+    )
+    return store, session_hash
+
+
+def test_dead_letter_ledger_records_reprocesses_and_resolves_only_on_graph_promotion(
+    tmp_path,
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DEAD_LETTER_OUTCOME_CANDIDATE_RECOVERED,
+        DeadLetterLedger,
+        reprocess_dead_letter,
+    )
+
+    bad_store, bad_hash = _dead_letter_bad_store()
+    selection = iter_eligible_session_candidates(
+        bad_store, allowlist_session_hashes=[bad_hash], limit=10
+    )
+    assert len(selection.retry_later) == 1
+
+    ledger = DeadLetterLedger(
+        max_attempts=5, clock=lambda: "2026-12-14T00:00:00Z"
+    )
+    (entry,) = ledger.record(selection.retry_later)
+    assert entry.attempt_count == 1
+    assert entry.state == "quarantined"
+    assert entry.ordinal_retry_attempts == 2
+    assert entry.first_seen_at == entry.last_attempt_at == "2026-12-14T00:00:00Z"
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+    assert ledger.summary() == {
+        "entries": 1,
+        "quarantined": 1,
+        "exhausted": 0,
+        "resolved": 0,
+        "unresolved_total": 1,
+    }
+    assert bad_hash not in repr(entry)
+
+    still_bad = reprocess_dead_letter(
+        bad_store, ledger, now="2026-12-14T01:00:00Z"
+    )
+    assert still_bad.candidates == ()
+    assert still_bad.attempted_session_hashes == (bad_hash,)
+    assert still_bad.recovered_session_hashes == ()
+    assert ledger.get(bad_hash).attempt_count == 2
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+
+    good_store, good_hash = _store_with_session(label="mixed-v1-v2")
+    assert good_hash == bad_hash
+    recovered = reprocess_dead_letter(
+        good_store, ledger, now="2026-12-14T02:00:00Z"
+    )
+    assert len(recovered.candidates) == 1
+    assert recovered.recovered_session_hashes == (bad_hash,)
+    entry = ledger.get(bad_hash)
+    assert entry.attempt_count == 3
+    assert entry.last_outcome == DEAD_LETTER_OUTCOME_CANDIDATE_RECOVERED
+    # Candidate recovery alone never resolves the entry.
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+    assert ledger.mark_graph_promoted(()) == ()
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+
+    (resolved,) = ledger.mark_graph_promoted(
+        [bad_hash], now="2026-12-14T03:00:00Z"
+    )
+    assert resolved.state == "resolved"
+    assert resolved.resolved_at == "2026-12-14T03:00:00Z"
+    assert ledger.unresolved_session_hashes() == ()
+    assert ledger.eligible_entries() == ()
+
+    path = tmp_path / "dead-letter.json"
+    ledger.save(path)
+    loaded = DeadLetterLedger.load(path, max_attempts=5)
+    assert loaded.get(bad_hash).state == "resolved"
+    assert loaded.unresolved_session_hashes() == ()
+    assert loaded.summary()["resolved"] == 1
+
+
+def test_dead_letter_attempt_cap_exhausts_and_blocks_further_reprocess() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import FeedRetryLater
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterLedger,
+        reprocess_dead_letter,
+    )
+
+    bad_store, bad_hash = _dead_letter_bad_store()
+    item = FeedRetryLater(
+        session_id_hash=bad_hash,
+        project="neurons",
+        provider="codex",
+        reason_code="role_structure_missing",
+        detail_kind="feed_snapshot_ordinal_regressed",
+        retry_attempts=2,
+    )
+    ledger = DeadLetterLedger(max_attempts=2)
+    ledger.record([item])
+    assert ledger.get(bad_hash).state == "quarantined"
+
+    capped = reprocess_dead_letter(bad_store, ledger)
+    assert capped.candidates == ()
+    entry = ledger.get(bad_hash)
+    assert entry.attempt_count == 2
+    assert entry.state == "exhausted"
+    assert entry.unresolved is True
+
+    # At the cap the entry is never attempted again, even on a fixed store.
+    good_store, _ = _store_with_session(label="mixed-v1-v2")
+    blocked = reprocess_dead_letter(good_store, ledger)
+    assert blocked.attempted_session_hashes == ()
+    assert blocked.candidates == ()
+    assert blocked.exhausted_session_hashes == (bad_hash,)
+    assert ledger.get(bad_hash).attempt_count == 2
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+
+
+def test_completeness_reconciles_dead_letter_ledger_and_mismatch() -> None:
+    from types import SimpleNamespace
+
+    from agent_knowledge.llm_brain_core.pi_compact import completeness
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterEntry,
+        DeadLetterLedger,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+
+    s_complete = _hash("dl-complete")
+    s_dl = _hash("dl-quarantined")
+    version_key = stable_pi_version_key(
+        completeness.DEFAULT_EXTRACTOR_VERSION,
+        completeness.DEFAULT_PROMPT_VERSION,
+    )
+
+    class _Pg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(
+                active_version_key=version_key, generation=1
+            )
+
+        def summarize_pi_session_completeness(self, project, **_k):
+            return {
+                sid: {
+                    "committed_ops": 1,
+                    "promoted_ops": 1,
+                    "unpromoted_ops": 0,
+                    "inflight_actions": 0,
+                }
+                for sid in (s_complete, s_dl)
+            }
+
+    class _Neo:
+        def summarize_pi_session_completeness(self, project, **_k):
+            return {
+                sid: {
+                    "promoted_ops": 1,
+                    "staged_ops": 0,
+                    "timeline_promoted": True,
+                    "timeline_source_hash": "",
+                }
+                for sid in (s_complete, s_dl)
+            }
+
+    def _verify(**kwargs):
+        return completeness.verify_pi_completeness(
+            project="neurons",
+            target_session_hashes=[s_complete, s_dl],
+            pg=_Pg(),
+            store=_Neo(),
+            **kwargs,
+        )
+
+    # PG/Neo4j claim both promoted, but the ledger still holds s_dl unresolved.
+    ledger = DeadLetterLedger(
+        [DeadLetterEntry(session_id_hash=s_dl, state="quarantined")]
+    )
+    blocked = _verify(dead_letter_entries=ledger)
+    assert blocked["complete"] is False
+    assert blocked["counts"]["graph_promoted_complete"] == 1
+    assert blocked["counts"]["dead_letter_unresolved"] == 1
+    assert blocked["counts"]["retry_later"] == 1
+    assert "dead_letter_sessions_remain" in blocked["reason_codes"]
+    assert s_dl not in json.dumps(blocked, sort_keys=True)
+
+    resolved = _verify(
+        dead_letter_entries=[
+            DeadLetterEntry(session_id_hash=s_dl, state="resolved")
+        ]
+    )
+    assert resolved["complete"] is True
+    assert resolved["counts"]["dead_letter_resolved"] == 1
+    assert resolved["counts"]["dead_letter_unresolved"] == 0
+
+    # Explicit retry_later input disagreeing with the ledger is a mismatch.
+    mismatch = _verify(
+        retry_later_session_hashes=[s_complete],
+        dead_letter_entries=ledger.entries(),
+    )
+    assert mismatch["complete"] is False
+    assert "dead_letter_ledger_mismatch" in mismatch["reason_codes"]
+
+
+def test_backfill_dead_letter_records_and_reprocess_resolves_on_graph_promotion(
+    tmp_path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterLedger,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+
+    bad_store, bad_hash = _dead_letter_bad_store()
+    good_store, good_hash = _store_with_session(label="mixed-v1-v2")
+    assert good_hash == bad_hash
+    version = stable_pi_version_key(
+        couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+        couchdb_backfill.DEFAULT_PROMPT_VERSION,
+    )
+
+    class _FakePg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(
+                project=project,
+                active_version_key=version,
+                write_version_key=version,
+                generation=1,
+            )
+
+        def acquire_fenced_pi_lease(self, project, sid, *_a, **_k):
+            return {"project": project, "session_id_hash": sid}
+
+        def find_fenced_timeline_receipt(self, lease):
+            return _hash("win"), _hash("op")
+
+        def fenced_promoted_pi_support_ordinals(self, *_a, **_k):
+            return {1, 2}
+
+        def begin_fenced_pi_graph_action(self, *_a, phase="", action_id="", **_k):
+            return {"phase": phase, "action_id": action_id}
+
+        def finish_fenced_pi_graph_action(self, *_a, **_k):
+            return None
+
+    class _FakeTimelineStore:
+        def reconcile_session_action(self, *_a, **_k):
+            return True
+
+        def session_timeline_is_current(self, *_a, **_k):
+            return False
+
+        def stage_session_timeline(self, *_a, **_k):
+            pass
+
+        def promote_session_timeline(self, *_a, **_k):
+            pass
+
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **_k: {
+            "status": "ok",
+            "pg_committed": True,
+            "promotion_stage": "graph_promoted",
+            "counts": {"windows_promoted": 1, "windows_blocked": 0},
+            "gaps": (),
+            "skipped_operations": [],
+        },
+    )
+    ledger_path = str(tmp_path / "dead-letter.json")
+
+    first = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=bad_store,
+        pg=_FakePg(),
+        store=_FakeTimelineStore(),
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+    )
+    assert first["dead_letter"]["unresolved_total"] == 1
+    assert first["pi"]["session_counts"]["retry_later"] == 1
+    assert bad_hash not in json.dumps(first, sort_keys=True)
+    loaded = DeadLetterLedger.load(ledger_path)
+    assert loaded.unresolved_session_hashes() == (bad_hash,)
+    assert loaded.get(bad_hash).attempt_count == 1
+
+    second = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=good_store,
+        pg=_FakePg(),
+        store=_FakeTimelineStore(),
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+        dead_letter_reprocess=True,
+    )
+    assert second["dead_letter"]["reprocess"] is True
+    assert second["dead_letter"]["resolved"] == 1
+    assert second["dead_letter"]["unresolved_total"] == 0
+    assert second["pi"]["session_counts"]["graph_promoted"] == 1
+    assert second["scheduler"]["cursor_advance"] == 0
+    reloaded = DeadLetterLedger.load(ledger_path)
+    assert reloaded.get(bad_hash).state == "resolved"
+    assert reloaded.unresolved_session_hashes() == ()
+
+
+def test_backfill_pi_scan_index_passthrough_dry_run_matches_legacy() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+
+    store, _hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "bf-idx-a"},
+            {"project": "neurons", "label": "bf-idx-b"},
+        ]
+    )
+    legacy = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=store,
+        pg=None,
+        store=None,
+        client=None,
+        dry_run_select=True,
+        pi_scan_index=False,
+        project="neurons",
+    )
+    indexed_store = _IndexedScanStore(store)
+    indexed = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=indexed_store,
+        pg=None,
+        store=None,
+        client=None,
+        dry_run_select=True,
+        pi_scan_index=True,
+        project="neurons",
+    )
+    assert indexed["selection"]["selection_digest"] == legacy["selection"][
+        "selection_digest"
+    ]
+    assert indexed["selection"]["next_cursor"] == legacy["selection"]["next_cursor"]
+    assert indexed_store.legacy_calls == 0
+    assert len(indexed_store.explain_calls) == 1
+    call = indexed_store.iter_calls[0]
+    assert call["use_index"] == ["_design/pi_scan", "pi_scan_session"]
+    assert call["allow_fallback"] is False
+    assert "pi_scan_project_key" in call["fields"]
