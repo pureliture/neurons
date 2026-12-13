@@ -200,6 +200,33 @@ class RawArchiveIngressControllerTest {
     }
 
     @Test
+    void workerRetryAfterHeaderIsPreserved() throws Exception {
+        byte[] body = "hello".getBytes(StandardCharsets.UTF_8);
+        worker.nextStatus = 503;
+        worker.nextRetryAfter = 5;
+        mockMvc.perform(validRequest(body, 5))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(header().string("Retry-After", "5"));
+        worker.nextStatus = 409;
+        worker.nextRetryAfter = 10;
+        mockMvc.perform(validRequest(body, 5))
+            .andExpect(status().isConflict())
+            .andExpect(header().string("Retry-After", "10"));
+    }
+
+    @Test
+    void invalidWorkerRetryAfterIsNotForwarded() throws Exception {
+        byte[] body = "hello".getBytes(StandardCharsets.UTF_8);
+        worker.nextStatus = 503;
+        for (Integer bad : new Integer[] {-3, 0, null}) {
+            worker.nextRetryAfter = bad;
+            mockMvc.perform(validRequest(body, 5))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().doesNotExist("Retry-After"));
+        }
+    }
+
+    @Test
     void workerFailureIs503() throws Exception {
         worker.failure = new IOException("worker down");
         mockMvc.perform(validRequest("hello".getBytes(StandardCharsets.UTF_8), 5))
@@ -254,6 +281,7 @@ class RawArchiveIngressControllerTest {
         int nextStatus = 201;
         Boolean snapshotCreated;
         String nextReason;
+        Integer nextRetryAfter;
         IOException failure;
         int calls;
         String consumed = "";
@@ -267,7 +295,7 @@ class RawArchiveIngressControllerTest {
                 throw failure;
             }
             consumed = new String(body.readAllBytes(), StandardCharsets.UTF_8);
-            return new Result(nextStatus, snapshotCreated, nextReason);
+            return new Result(nextStatus, snapshotCreated, nextReason, nextRetryAfter);
         }
     }
 }

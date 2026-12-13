@@ -8,15 +8,20 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import http.server
+import io
 import os
+import socket
 import threading
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
 from agent_knowledge.raw_archive import (
+    DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MEDIA_TYPE,
     KNOWN_PROVIDERS,
     PROVIDER_CONSTRAINT_MIGRATION_SQL,
@@ -31,6 +36,7 @@ from agent_knowledge.raw_archive import (
     S3ObjectStore,
     SourceIdentity,
     SourceSnapshot,
+    STREAM_CHUNK_BYTES,
     collect,
     object_key,
     sha256_hex,
@@ -133,7 +139,9 @@ def test_snapshot_rejects_negative_size_and_naive_time() -> None:
 class _Handler(http.server.BaseHTTPRequestHandler):
     recorded: list[dict] = []
     canned: dict[str, int] = {}
-
+    queued: dict[str, list[int]] = {}
+    get_bodies: list[bytes] = []
+    drop_put: bool = False
     def _handle(self, method: str) -> None:
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
@@ -145,9 +153,24 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 "body": body,
             }
         )
-        self.send_response(type(self).canned.get(method, 200))
-        self.send_header("Content-Length", "0")
+        if method == "PUT" and type(self).drop_put:
+            self.close_connection = True
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.connection.close()
+            return
+        queued = type(self).queued.get(method)
+        status = queued.pop(0) if queued else type(self).canned.get(method, 200)
+        response_body = b""
+        if method == "GET" and type(self).get_bodies:
+            response_body = type(self).get_bodies.pop(0)
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
+        if response_body:
+            self.wfile.write(response_body)
 
     def do_PUT(self) -> None:  # noqa: N802
         self._handle("PUT")
@@ -166,6 +189,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 def fake_s3():
     _Handler.recorded = []
     _Handler.canned = {}
+    _Handler.queued = {}
+    _Handler.drop_put = False
+    _Handler.get_bodies = []
     server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -183,10 +209,190 @@ def _client(server) -> S3ObjectStore:
         secret_key="SK",
     )
 
+def _reference_canonical_query(pairs: list[tuple[str, str]]) -> str:
+    """테스트 독립 참조: RFC3986 인코딩 후 키·값 정렬, 빈 값은 `k=`."""
+    encoded = sorted(
+        (
+            urllib.parse.quote(k, safe="-_.~"),
+            urllib.parse.quote(v, safe="-_.~"),
+        )
+        for k, v in pairs
+    )
+    return "&".join(f"{k}={v}" for k, v in encoded)
+
+
+def _reference_signature(call: dict) -> str:
+    """기록된 요청에서 Authorization 서명을 AWS 규칙으로 독립 재계산한다."""
+    headers = call["headers"]
+    auth_parts = dict(
+        part.strip().split("=", 1)
+        for part in headers["authorization"].split(" ", 1)[1].split(", ")
+    )
+    signed_names = auth_parts["SignedHeaders"].split(";")
+    parsed = urllib.parse.urlsplit(call["path"])
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    canonical = "\n".join(
+        [
+            call["method"],
+            parsed.path,
+            _reference_canonical_query(pairs),
+            "".join(f"{n}:{headers[n].strip()}\n" for n in signed_names),
+            ";".join(signed_names),
+            headers["x-amz-content-sha256"],
+        ]
+    )
+    amz_date = headers["x-amz-date"]
+    date_stamp = amz_date[:8]
+    scope = f"{date_stamp}/us-east-1/s3/aws4_request"
+    to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            scope,
+            hashlib.sha256(canonical.encode()).hexdigest(),
+        ]
+    )
+    key = ("AWS4SK").encode()
+    for part in (date_stamp, "us-east-1", "s3", "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+
+
+def _assert_signature_matches_reference(call: dict) -> None:
+    auth_parts = dict(
+        part.strip().split("=", 1)
+        for part in call["headers"]["authorization"].split(" ", 1)[1].split(", ")
+    )
+    assert auth_parts["Signature"] == _reference_signature(call)
+
+
+def _list_xml(
+    *,
+    truncated: bool,
+    token: str = "",
+    keys: tuple[str, ...] = (),
+    namespace: str = "http://s3.amazonaws.com/doc/2009-10-26/",
+) -> bytes:
+    from xml.sax.saxutils import escape
+
+    contents = "".join(
+        f"<Contents><Key>{escape(k)}</Key><Size>3</Size>"
+        "<LastModified>2026-12-03T01:00:00Z</LastModified></Contents>"
+        for k in keys
+    )
+    token_xml = f"<NextContinuationToken>{escape(token)}</NextContinuationToken>" if token else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        f'<ListBucketResult xmlns="{namespace}">'
+        f"<IsTruncated>{str(truncated).lower()}</IsTruncated>{token_xml}{contents}"
+        "</ListBucketResult>"
+    ).encode()
+
+
+def test_canonical_query_sorts_encodes_and_keeps_empty_values() -> None:
+    pairs = [("b", "2"), ("a", ""), ("b", "1"), ("a", "x y/z=")]
+    assert S3ObjectStore._canonical_query(pairs) == _reference_canonical_query(pairs)
+    assert S3ObjectStore._canonical_query(pairs) == "a=&a=x%20y%2Fz%3D&b=1&b=2"
+    assert S3ObjectStore._canonical_query(None) == ""
+
+
+def test_s3_list_sigv4_matches_reference_and_encodes_continuation_token(fake_s3) -> None:
+    server, handler = fake_s3
+    token = "tok=/+ a&b=c~d"
+    handler.get_bodies = [
+        _list_xml(truncated=True, token=token),
+        _list_xml(truncated=False, keys=("raw/sha256/ab/abcd",)),
+    ]
+    found = _client(server).list_objects()
+    assert [o.key for o in found] == ["raw/sha256/ab/abcd"]
+    assert len(handler.recorded) == 2
+    expected = [
+        _reference_canonical_query(
+            [("list-type", "2"), ("prefix", "raw/sha256/"), ("max-keys", "1000")]
+        ),
+        _reference_canonical_query(
+            [
+                ("list-type", "2"),
+                ("prefix", "raw/sha256/"),
+                ("max-keys", "1000"),
+                ("continuation-token", token),
+            ]
+        ),
+    ]
+    assert expected[0] == "list-type=2&max-keys=1000&prefix=raw%2Fsha256%2F"
+    for call, expected_query in zip(handler.recorded, expected, strict=True):
+        assert call["method"] == "GET"
+        assert call["path"] == f"/raw-archive?{expected_query}"
+        if "continuation-token" in expected_query:
+            assert "tok%3D%2F%2B%20a%26b%3Dc~d" in call["path"]
+        _assert_signature_matches_reference(call)
+
+
+@pytest.mark.parametrize(
+    "namespace",
+    [
+        "http://s3.amazonaws.com/doc/2006-03-01/",
+        "http://s3.amazonaws.com/doc/2009-10-26/",
+    ],
+)
+def test_s3_list_parses_regardless_of_namespace(fake_s3, namespace: str) -> None:
+    server, handler = fake_s3
+    keys = ("raw/sha256/ab/abcd", "raw/sha256/cd/1234")
+    handler.get_bodies = [_list_xml(truncated=False, keys=keys, namespace=namespace)]
+    found = _client(server).list_objects()
+    assert [o.key for o in found] == list(keys)
+    assert [o.size_bytes for o in found] == [3, 3]
+    expected_lm = datetime(2026, 12, 3, 1, 0, tzinfo=timezone.utc)
+    assert [o.last_modified for o in found] == [expected_lm, expected_lm]
+
+
+def test_s3_list_paginates_full_page_then_continuation(fake_s3) -> None:
+    server, handler = fake_s3
+    ns = "http://s3.amazonaws.com/doc/2006-03-01/"
+    first_page = tuple(f"raw/sha256/ab/{i:064d}" for i in range(1000))
+    second_page = ("raw/sha256/zz/last1", "raw/sha256/zz/last2")
+    handler.get_bodies = [
+        _list_xml(truncated=True, token="next-page", keys=first_page, namespace=ns),
+        _list_xml(truncated=False, keys=second_page, namespace=ns),
+    ]
+    found = _client(server).list_objects()
+    assert len(found) == 1002
+    assert [o.key for o in found[:2]] == list(first_page[:2])
+    assert [o.key for o in found[-2:]] == list(second_page)
+    assert len(handler.recorded) == 2
+    assert "max-keys=1000" in handler.recorded[0]["path"]
+    assert "continuation-token=next-page" in handler.recorded[1]["path"]
+
+
+def test_s3_list_malformed_xml_raises_parse_error(fake_s3) -> None:
+    import xml.etree.ElementTree as ET
+
+    server, handler = fake_s3
+    handler.get_bodies = [b"<ListBucketResult><Contents>"]
+    with pytest.raises(ET.ParseError):
+        _client(server).list_objects()
+
+
+def test_s3_put_get_head_signatures_match_reference(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 404, "PUT": 200, "GET": 200}
+    client = _client(server)
+    assert client.put_if_absent("raw/sha256/ab/abcd", b"hello") is True
+    assert client.get("raw/sha256/ab/abcd") == b""
+    handler.canned = {"HEAD": 200}
+    assert client.exists("raw/sha256/ab/abcd") is True
+    by_method = {c["method"]: c for c in handler.recorded}
+    assert set(by_method) == {"HEAD", "PUT", "GET"}
+    for call in by_method.values():
+        assert "?" not in call["path"]
+        _assert_signature_matches_reference(call)
+
 
 def test_s3_put_uses_conditional_header_and_sigv4(fake_s3) -> None:
     server, handler = fake_s3
+    handler.canned = {"HEAD": 404}
     assert _client(server).put_if_absent("raw/sha256/ab/abcd", b"hello") is True
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT"]
     call = handler.recorded[-1]
     assert call["method"] == "PUT"
     assert call["path"] == "/raw-archive/raw/sha256/ab/abcd"
@@ -223,8 +429,42 @@ def test_s3_ensure_bucket_raises_on_unexpected_head_status(fake_s3) -> None:
 
 def test_s3_precondition_failure_means_already_present(fake_s3) -> None:
     server, handler = fake_s3
-    handler.canned = {"PUT": 412}
+    handler.canned = {"HEAD": 404, "PUT": 412}
     assert _client(server).put_if_absent("k", b"x") is False
+
+
+def test_s3_put_if_absent_existing_object_skips_put_large_body(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 200}
+    large = b"x" * (12 * 1024 * 1024)
+    assert _client(server).put_if_absent("k", large) is False
+    assert [c["method"] for c in handler.recorded] == ["HEAD"]
+
+
+def test_s3_put_if_absent_absent_puts_once(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 404, "PUT": 200}
+    assert _client(server).put_if_absent("k", b"hello") is True
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT"]
+    assert handler.recorded[-1]["body"] == b"hello"
+
+
+def test_s3_put_if_absent_put_connection_error_recovers_via_head(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.queued = {"HEAD": [404, 200]}
+    handler.drop_put = True
+    large = b"y" * (12 * 1024 * 1024)
+    assert _client(server).put_if_absent("k", large) is False
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "HEAD"]
+
+
+def test_s3_put_if_absent_put_connection_error_propagates_when_absent(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.queued = {"HEAD": [404, 404]}
+    handler.drop_put = True
+    with pytest.raises(RawArchiveError):
+        _client(server).put_if_absent("k", b"x")
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "HEAD"]
 
 
 def test_s3_head_404_and_403_mean_absent(fake_s3) -> None:
@@ -237,6 +477,131 @@ def test_s3_head_404_and_403_mean_absent(fake_s3) -> None:
     handler.canned = {"HEAD": 200}
     assert client.exists("k") is True
 
+# ---------------------------------------------------------- S3 스트리밍 PUT
+
+
+class _StatefulS3Handler(http.server.BaseHTTPRequestHandler):
+    """객체를 실제로 저장하는 가짜 S3. Content-Length를 다 받지 못한 PUT은 저장하지 않는다."""
+
+    objects: dict[str, bytes] = {}
+    recorded: list[dict] = []
+
+    def _key(self) -> str:
+        return self.path.split("/", 2)[-1].split("?", 1)[0]
+
+    def _reply(self, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        type(self).recorded.append({"method": "HEAD", "path": self.path, "headers": {}})
+        self._reply(200 if self._key() in type(self).objects else 404)
+
+    def do_PUT(self) -> None:  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        body = b""
+        while len(body) < length:
+            chunk = self.rfile.read(min(65536, length - len(body)))
+            if not chunk:
+                break
+            body += chunk
+        type(self).recorded.append(
+            {"method": "PUT", "path": self.path,
+             "headers": {k.lower(): v for k, v in self.headers.items()},
+             "complete": len(body) == length}
+        )
+        if len(body) == length:
+            type(self).objects[self._key()] = body
+            self._reply(200)
+        else:
+            self._reply(400)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        type(self).recorded.append({"method": "DELETE", "path": self.path, "headers": {}})
+        type(self).objects.pop(self._key(), None)
+        self._reply(200)
+
+    def log_message(self, fmt: str, *args) -> None:
+        return
+
+
+@pytest.fixture()
+def stateful_s3():
+    _StatefulS3Handler.objects = {}
+    _StatefulS3Handler.recorded = []
+    server = http.server.HTTPServer(("127.0.0.1", 0), _StatefulS3Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server, _StatefulS3Handler
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class _RecordingStream(io.BytesIO):
+    def __init__(self, data: bytes) -> None:
+        super().__init__(data)
+        self.read_sizes: list[int] = []
+
+    def read(self, n: int = -1) -> bytes:
+        self.read_sizes.append(n)
+        return super().read(n)
+
+
+def test_s3_stream_put_reads_in_chunks_and_stores_exact_bytes(stateful_s3) -> None:
+    server, handler = stateful_s3
+    data = bytes(range(256)) * (10 * 1024) + b"tail"
+    stream = _RecordingStream(data)
+    created = _client(server).put_if_absent_stream(
+        "raw/sha256/ab/" + "ab" * 32, lambda: stream,
+        size_bytes=len(data), payload_sha256=sha256_hex(data),
+    )
+    assert created is True
+    assert stream.read_sizes and max(stream.read_sizes) <= STREAM_CHUNK_BYTES
+    assert len(stream.read_sizes) > 1
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT"]
+    put = handler.recorded[-1]
+    assert put["complete"] is True
+    assert put["headers"]["content-length"] == str(len(data))
+    assert put["headers"]["x-amz-content-sha256"] == sha256_hex(data)
+    assert list(handler.objects.values()) == [data]
+
+
+def test_s3_stream_put_hash_mismatch_deletes_object(stateful_s3) -> None:
+    server, handler = stateful_s3
+    data = b"x" * 100
+    with pytest.raises(RawArchiveError, match="content_sha256 mismatch"):
+        _client(server).put_if_absent_stream(
+            "k", lambda: io.BytesIO(data),
+            size_bytes=len(data), payload_sha256=sha256_hex(b"different"),
+        )
+    assert handler.objects == {}
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "DELETE"]
+
+
+def test_s3_stream_put_oversized_stream_aborts_without_object(stateful_s3) -> None:
+    server, handler = stateful_s3
+    with pytest.raises(RawArchiveError, match="exceeds expected size"):
+        _client(server).put_if_absent_stream(
+            "k", lambda: io.BytesIO(b"x" * 100),
+            size_bytes=10, payload_sha256=sha256_hex(b"x" * 10),
+        )
+    assert handler.objects == {}
+
+
+def test_s3_stream_put_existing_object_never_opens_stream(stateful_s3) -> None:
+    server, handler = stateful_s3
+    handler.objects["k"] = b"already there"
+
+    def _boom():
+        raise AssertionError("stream must not be opened for an existing object")
+
+    assert _client(server).put_if_absent_stream(
+        "k", _boom, size_bytes=3, payload_sha256=sha256_hex(b"new")
+    ) is False
+    assert [c["method"] for c in handler.recorded] == ["HEAD"]
+
 
 # ---------------------------------------------------------------- 수집기
 
@@ -245,7 +610,12 @@ class _RecordingObjects:
     def __init__(self) -> None:
         self.put: list[tuple[str, bytes]] = []
 
-    def put_if_absent(self, key: str, data: bytes, *, media_type: str = DEFAULT_MEDIA_TYPE) -> bool:
+    def put_if_absent_stream(self, key, open_stream, *, size_bytes, payload_sha256,
+                             media_type=DEFAULT_MEDIA_TYPE) -> bool:
+        with open_stream() as stream:
+            data = stream.read()
+        assert len(data) == size_bytes
+        assert sha256_hex(data) == payload_sha256
         self.put.append((key, data))
         return True
 
@@ -311,6 +681,43 @@ def test_collector_error_is_raised_in_strict_mode(tmp_path: Path) -> None:
         collect(files=[("claude", path)], objects=_RecordingObjects(), store=_RecordingStore(),
                 machine_id="m1", home=tmp_path, now=FIXED_NOW,
                 max_file_bytes=1024, strict=True)
+
+
+def test_collect_streams_large_file_to_s3(tmp_path: Path, stateful_s3) -> None:
+    server, handler = stateful_s3
+    data = bytes(range(256)) * (10 * 1024) + b"tail"
+    path = _write(tmp_path / ".claude/projects/p/s1.jsonl", data)
+    store = _RecordingStore()
+
+    outcome = collect(
+        files=[("claude", path)], objects=_client(server), store=store,
+        machine_id="m1", home=tmp_path, now=FIXED_NOW,
+    )
+
+    digest = sha256_hex(data)
+    assert outcome.failed == 0
+    assert outcome.objects_created == 1
+    assert outcome.bytes_read == len(data)
+    assert handler.objects == {object_key(digest): data}
+    snap = store.snapshots[0]
+    assert snap.content_sha256 == digest and snap.size_bytes == len(data)
+
+
+def test_collect_aborts_when_read_grows_past_limit(tmp_path: Path, monkeypatch) -> None:
+    path = _write(tmp_path / ".claude/projects/p/s1.jsonl", b"small")
+    objects = _RecordingObjects()
+
+    def _growing_open(self, mode="rb", *args, **kwargs):  # noqa: ANN001 - Path.open 대체
+        return io.BytesIO(b"x" * 4096)
+
+    monkeypatch.setattr(Path, "open", _growing_open)
+    outcome = collect(
+        files=[("claude", path)], objects=objects, store=_RecordingStore(),
+        machine_id="m1", home=tmp_path, now=FIXED_NOW, max_file_bytes=1024,
+    )
+    assert outcome.failed == 1
+    assert objects.put == []
+    assert "file too large" in outcome.errors[0][1]
 
 
 # ---------------------------------------------------------------- PostgreSQL
@@ -607,3 +1014,94 @@ def test_cli_rejects_missing_configuration(tmp_path: Path, capsys) -> None:
     rc = main(["--provider", "claude", "--machine-id", "m1", "--home", str(tmp_path)])
     assert rc == 2
     assert "missing configuration" in capsys.readouterr().err
+
+
+def test_default_max_file_bytes_is_256_mib() -> None:
+    assert DEFAULT_MAX_FILE_BYTES == 256 * 1024 * 1024
+
+
+def _install_collect_main_fakes(monkeypatch: pytest.MonkeyPatch, captured: dict) -> None:
+    import agent_knowledge.raw_archive as ra
+
+    class _FakeS3:
+        def __init__(self, *args: object, timeout_seconds: float = 120.0) -> None:
+            captured["s3_timeout"] = timeout_seconds
+
+        def ensure_bucket(self) -> None:
+            return None
+
+    class _FakeStore:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        def ensure_schema(self) -> None:
+            return None
+
+    def _fake_collect(**kwargs: object) -> CollectOutcome:
+        captured["collect_kwargs"] = kwargs
+        return CollectOutcome()
+
+    monkeypatch.setattr(ra, "S3ObjectStore", _FakeS3)
+    monkeypatch.setattr(ra, "ArchiveStore", _FakeStore)
+    monkeypatch.setattr(ra, "collect", _fake_collect)
+    monkeypatch.setenv("RAW_ARCHIVE_S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("RAW_ARCHIVE_S3_SECRET_KEY", "sk")
+
+
+def _collect_main_argv(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "--provider", "claude", "--machine-id", "m1", "--home", str(tmp_path),
+        "--limit", "1", "--endpoint", "http://s3.invalid", "--bucket", "b",
+        "--dsn", "dsn", *extra,
+    ]
+
+
+def test_cli_env_max_file_bytes_and_s3_timeout_are_passed_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_knowledge.raw_archive import main
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    captured: dict = {}
+    _install_collect_main_fakes(monkeypatch, captured)
+    monkeypatch.setenv("RAW_ARCHIVE_MAX_FILE_BYTES", "12345")
+    monkeypatch.setenv("RAW_ARCHIVE_S3_TIMEOUT", "33.5")
+    assert main(_collect_main_argv(tmp_path)) == 0
+    assert captured["collect_kwargs"]["max_file_bytes"] == 12345
+    assert captured["s3_timeout"] == 33.5
+
+
+def test_cli_flags_override_env_max_file_bytes_and_s3_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_knowledge.raw_archive import main
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    captured: dict = {}
+    _install_collect_main_fakes(monkeypatch, captured)
+    monkeypatch.setenv("RAW_ARCHIVE_MAX_FILE_BYTES", "12345")
+    monkeypatch.setenv("RAW_ARCHIVE_S3_TIMEOUT", "33.5")
+    rc = main(_collect_main_argv(
+        tmp_path, "--max-file-bytes", "6789", "--s3-timeout", "12.25"))
+    assert rc == 0
+    assert captured["collect_kwargs"]["max_file_bytes"] == 6789
+    assert captured["s3_timeout"] == 12.25
+
+
+@pytest.mark.parametrize(
+    "extra,message",
+    [
+        (["--max-file-bytes", "0"], "--max-file-bytes"),
+        (["--s3-timeout", "0"], "--s3-timeout"),
+        (["--s3-timeout", "-1"], "--s3-timeout"),
+    ],
+)
+def test_cli_rejects_nonpositive_max_file_bytes_and_s3_timeout(
+    tmp_path: Path, capsys, extra: list[str], message: str
+) -> None:
+    from agent_knowledge.raw_archive import main
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    rc = main(_collect_main_argv(tmp_path, *extra))
+    assert rc == 2
+    assert message in capsys.readouterr().err

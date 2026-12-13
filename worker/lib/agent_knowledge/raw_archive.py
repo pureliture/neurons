@@ -28,13 +28,15 @@ import errno
 import hashlib
 import math
 import os
+import sys
 import hmac
 import http.client
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 KNOWN_PROVIDERS = frozenset(
     {
@@ -51,9 +53,14 @@ KNOWN_PROVIDERS = frozenset(
     }
 )
 DEFAULT_MEDIA_TYPE = "application/octet-stream"
-DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024
+DEFAULT_MAX_FILE_BYTES = 256 * 1024 * 1024
 DEFAULT_INTENT_LEASE_SECONDS = 300
 
+#: 스트리밍 읽기·전송 청크 크기. 전체 body를 메모리에 올리지 않기 위한 상한이다.
+STREAM_CHUNK_BYTES = 1024 * 1024
+
+#: S3 단일 PUT 상한(5GiB). 이보다 크면 스트리밍 단일 PUT을 쓰지 않는다.
+_S3_SINGLE_PUT_MAX_BYTES = 5 * 1024 * 1024 * 1024
 _PROVIDER_LIST = ", ".join(f"'{p}'" for p in sorted(KNOWN_PROVIDERS))
 
 
@@ -63,6 +70,13 @@ class RawArchiveError(Exception):
 
 class CollectorError(RawArchiveError):
     """수집 계약 위반."""
+
+class _StreamVerificationError(RawArchiveError):
+    """스트림이 선언 크기·해시와 어긋났다. complete_body_sent 면 서버에 완전한 body 가 닿았다."""
+
+    def __init__(self, message: str, *, complete_body_sent: bool) -> None:
+        super().__init__(message)
+        self.complete_body_sent = complete_body_sent
 
 
 def sha256_hex(data: bytes) -> str:
@@ -180,7 +194,8 @@ class IntentKey:
         return object_key(self.content_sha256)
 
     def lock_seed(self) -> str:
-        return "\x00".join(
+        # NUL은 PostgreSQL text 파라미터로 전달할 수 없으므로 unit separator를 쓴다.
+        return "\x1f".join(
             ("raw-archive-intent", self.machine_id, self.provider, self.source_id, self.content_sha256)
         )
 
@@ -240,7 +255,10 @@ class StoredObject:
 class S3ObjectStore:
     """S3 프로토콜 클라이언트. 표준 라이브러리만 쓴다(boto3 미설치 환경).
 
-    `put_if_absent` 는 `If-None-Match: *` 를 보낸다. 서버가 무시해도 결과는 같다 —
+    `put_if_absent` 는 먼저 HEAD 로 존재를 확인하고, 없으면 `If-None-Match: *`
+    조건부 PUT 을 보낸다. 존재하는 객체에 대용량 조건부 PUT 을 보내면
+    SeaweedFS(4.56)가 412 대신 연결을 끊으므로(ECONNRESET), HEAD 선확인이
+    멱등 성공 경로를 지킨다. 서버가 조건부 PUT 을 무시해도 결과는 같다 —
     키가 내용 해시라 같은 키에 다른 바이트가 올 수 없다.
     """
 
@@ -251,7 +269,7 @@ class S3ObjectStore:
         access_key: str,
         secret_key: str,
         region: str = "us-east-1",
-        timeout_seconds: int = 120,
+        timeout_seconds: float = 120.0,
     ) -> None:
         self.endpoint = endpoint
         self.bucket = bucket
@@ -268,9 +286,39 @@ class S3ObjectStore:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         return host, port, parsed.scheme == "https"
 
+    @staticmethod
+    def _canonical_query(
+        query: dict[str, str] | Iterable[tuple[str, str]] | None = None,
+    ) -> str:
+        """SigV4 canonical query string. 전송 query 와 서명 canonical 이 같은 문자열이어야 한다.
+
+        AWS 규칙: 키·값을 RFC3986 인코딩(unreserved `A-Za-z0-9-_.~` 만 그대로,
+        공백은 `+` 가 아닌 `%20`), 인코딩된 키로 정렬하고 같은 키면 인코딩된
+        값으로 정렬, 빈 값도 `k=` 로 쓴다. `urlencode` 는 입력 순서를 유지하고
+        공백을 `+` 로 바꿔 canonical 과 어긋난다.
+        """
+        if not query:
+            return ""
+        items = query.items() if isinstance(query, dict) else query
+        encoded = [
+            (
+                urllib.parse.quote(str(key), safe="-_.~"),
+                urllib.parse.quote(str(value), safe="-_.~"),
+            )
+            for key, value in items
+        ]
+        encoded.sort(key=lambda pair: (pair[0], pair[1]))
+        return "&".join(f"{key}={value}" for key, value in encoded)
+
     def _signed(
-        self, method: str, path: str, payload_hash: str, extra: dict[str, str], query: str = ""
+        self,
+        method: str,
+        path: str,
+        payload_hash: str,
+        extra: dict[str, str],
+        query: dict[str, str] | Iterable[tuple[str, str]] | None = None,
     ) -> dict[str, str]:
+        canonical_query = self._canonical_query(query)
         host, port, _ = self._parts()
         host_header = f"{host}:{port}"
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -291,7 +339,7 @@ class S3ObjectStore:
             [
                 method,
                 path,
-                query,
+                canonical_query,
                 "".join(f"{n}:{headers[n].strip()}\n" for n in names),
                 ";".join(names),
                 payload_hash,
@@ -320,15 +368,27 @@ class S3ObjectStore:
         return sent
 
     def _send(
-        self, method: str, path: str, body: bytes, extra: dict[str, str] | None = None, query: str = ""
+        self,
+        method: str,
+        path: str,
+        body: bytes,
+        extra: dict[str, str] | None = None,
+        query: dict[str, str] | Iterable[tuple[str, str]] | None = None,
     ) -> tuple[int, bytes]:
         host, port, use_tls = self._parts()
+        # 전송 query 와 서명 canonical query 는 같은 헬퍼 산출물 하나만 쓴다.
+        canonical_query = self._canonical_query(query)
         headers = self._signed(method, path, sha256_hex(body), extra or {}, query=query)
         headers["Content-Length"] = str(len(body))
         conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
         conn = conn_cls(host, port, timeout=self.timeout_seconds)
         try:
-            conn.request(method, f"{path}?{query}" if query else path, body=body, headers=headers)
+            conn.request(
+                method,
+                f"{path}?{canonical_query}" if canonical_query else path,
+                body=body,
+                headers=headers,
+            )
             resp = conn.getresponse()
             return resp.status, resp.read()
         except OSError as exc:
@@ -341,10 +401,132 @@ class S3ObjectStore:
         return "/" + "/".join(urllib.parse.quote(s, safe="-_.~") for s in segments)
 
     def put_if_absent(self, key: str, data: bytes, *, media_type: str = DEFAULT_MEDIA_TYPE) -> bool:
-        status, body = self._send(
-            "PUT", self._object_path(key), data, {"if-none-match": "*", "content-type": media_type}
-        )
+        if self.exists(key):
+            return False
+        try:
+            status, body = self._send(
+                "PUT", self._object_path(key), data, {"if-none-match": "*", "content-type": media_type}
+            )
+        except (OSError, RawArchiveError):
+            # PUT 전송 중 연결이 끊겼을 수 있다. 객체가 실제로 들어갔으면
+            # 멱등 성공으로 처리하고, 아니면 원래 오류를 그대로 전파한다.
+            try:
+                if self.exists(key):
+                    return False
+            except (OSError, RawArchiveError):
+                pass
+            raise
         if status in (200, 201, 204):
+            return True
+        if status in (409, 412):
+            return False
+        raise RawArchiveError(f"PUT {key} failed: status={status} body={body[:200]!r}")
+
+    def _send_stream_put(
+        self,
+        path: str,
+        stream: BinaryIO,
+        *,
+        size_bytes: int,
+        payload_sha256: str,
+        extra: dict[str, str],
+    ) -> tuple[int, bytes, str]:
+        """파일형 stream을 고정 청크로 보내고 실제 전송분 해시를 돌려준다.
+
+        Content-Length와 SigV4 payload 해시(내용 해시)를 PUT 전에 알므로
+        단일 PUT으로 충분하다 — multipart 가 필요 없다.
+        """
+        host, port, use_tls = self._parts()
+        headers = self._signed("PUT", path, payload_sha256, extra)
+        headers["Content-Length"] = str(size_bytes)
+        conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
+        conn = conn_cls(host, port, timeout=self.timeout_seconds)
+        hasher = hashlib.sha256()
+        sent = 0
+        try:
+            conn.putrequest("PUT", path)
+            for name, value in headers.items():
+                if name.lower() != "host":  # putrequest 가 이미 넣었다
+                    conn.putheader(name, value)
+            conn.endheaders()
+            while True:
+                chunk = stream.read(STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if sent + len(chunk) > size_bytes:
+                    raise _StreamVerificationError(
+                        f"stream exceeds expected size {size_bytes} for {path}",
+                        complete_body_sent=sent == size_bytes,
+                    )
+                hasher.update(chunk)
+                conn.send(chunk)
+                sent += len(chunk)
+            if sent != size_bytes:
+                raise _StreamVerificationError(
+                    f"stream ended early: {sent} < {size_bytes} for {path}",
+                    complete_body_sent=False,
+                )
+            resp = conn.getresponse()
+            return resp.status, resp.read(), hasher.hexdigest()
+        except _StreamVerificationError:
+            raise
+        except OSError as exc:
+            raise RawArchiveError(f"PUT {path} failed: {exc}") from exc
+        finally:
+            conn.close()
+
+    def put_if_absent_stream(
+        self,
+        key: str,
+        open_stream: Callable[[], BinaryIO],
+        *,
+        size_bytes: int,
+        payload_sha256: str,
+        media_type: str = DEFAULT_MEDIA_TYPE,
+    ) -> bool:
+        """스트림을 청크 단위로 PUT 한다. 전체 body를 메모리에 올리지 않는다.
+
+        `open_stream` 은 HEAD 선확인을 통과할 때만 호출된다. 전송 중 해시·크기가
+        선언과 어긋나 서버에 완전한 body 가 닿았으면 그 객체를 삭제하고 실패한다.
+        """
+        if size_bytes < 0 or size_bytes > _S3_SINGLE_PUT_MAX_BYTES:
+            raise RawArchiveError(f"stream size out of single-PUT range: {size_bytes}")
+        if self.exists(key):
+            return False
+        try:
+            with open_stream() as stream:
+                status, body, actual_sha256 = self._send_stream_put(
+                    self._object_path(key),
+                    stream,
+                    size_bytes=size_bytes,
+                    payload_sha256=payload_sha256,
+                    extra={"if-none-match": "*", "content-type": media_type},
+                )
+        except _StreamVerificationError as exc:
+            if exc.complete_body_sent:
+                try:
+                    self.delete(key)
+                except (OSError, RawArchiveError):
+                    pass
+            raise RawArchiveError(str(exc)) from exc
+        except (OSError, RawArchiveError):
+            # PUT 전송 중 연결이 끊겼을 수 있다 (put_if_absent 와 같은 복구).
+            try:
+                if self.exists(key):
+                    return False
+            except (OSError, RawArchiveError):
+                pass
+            raise
+        if status in (200, 201, 204):
+            if actual_sha256 != payload_sha256:
+                try:
+                    self.delete(key)
+                except (OSError, RawArchiveError):
+                    pass
+                raise RawArchiveError(
+                    f"content_sha256 mismatch for {key}: "
+                    f"expected={payload_sha256} actual={actual_sha256}"
+                )
             return True
         if status in (409, 412):
             return False
@@ -381,33 +563,40 @@ class S3ObjectStore:
             params = {"list-type": "2", "prefix": prefix, "max-keys": "1000"}
             if token:
                 params["continuation-token"] = token
-            query = urllib.parse.urlencode(params)
-            status, body = self._send("GET", path, b"", query=query)
+            status, body = self._send("GET", path, b"", query=params)
             if status != 200:
                 raise RawArchiveError(f"LIST {prefix} failed: status={status} body={body[:200]!r}")
             root = ET.fromstring(body)
-            ns = {"s3": "http://s3.amazonaws.com/doc/2009-10-26/"}
 
-            def text(tag: str, el=root) -> str:
-                found_el = el.find(f"s3:{tag}", ns)
-                return found_el.text if found_el is not None and found_el.text else ""
+            def local_name(tag: object) -> str:
+                # S3 호환 서버마다 기본 네임스페이스가 다르다(예: 2006-03-01,
+                # 2009-10-26). 태그 전체가 아니라 localname으로만 찾는다.
+                return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
 
-            for contents in root.findall("s3:Contents", ns):
-                lm_raw = contents.findtext("s3:LastModified", default="", namespaces=ns)
+            def child_text(el: ET.Element, name: str) -> str:
+                for child in el:
+                    if local_name(child.tag) == name:
+                        return child.text if child.text else ""
+                return ""
+
+            for contents in root:
+                if local_name(contents.tag) != "Contents":
+                    continue
+                lm_raw = child_text(contents, "LastModified")
                 last_modified = None
                 if lm_raw:
                     parsed = datetime.datetime.fromisoformat(lm_raw.replace("Z", "+00:00"))
                     last_modified = parsed if parsed.tzinfo else parsed.replace(tzinfo=datetime.timezone.utc)
                 found.append(
                     StoredObject(
-                        key=contents.findtext("s3:Key", default="", namespaces=ns),
-                        size_bytes=int(contents.findtext("s3:Size", default="0", namespaces=ns) or 0),
+                        key=child_text(contents, "Key"),
+                        size_bytes=int(child_text(contents, "Size") or 0),
                         last_modified=last_modified,
                     )
                 )
-            if text("IsTruncated").lower() != "true":
+            if child_text(root, "IsTruncated").lower() != "true":
                 return found
-            token = text("NextContinuationToken")
+            token = child_text(root, "NextContinuationToken")
             if not token:
                 raise RawArchiveError(f"LIST {prefix} truncated without continuation token")
 
@@ -814,6 +1003,56 @@ class ArchiveStore:
         finally:
             conn.close()
 
+    def refresh_committed_snapshot(
+        self, key: IntentKey, snapshot: SourceSnapshot
+    ) -> RecordResult:
+        """이미 committed 된 intent의 재전송을 최신 snapshot과 대조한다.
+
+        최신 snapshot이 같은 내용이면 ``snapshot_created=False`` 로 둔다.
+        A→B→A처럼 최신이 다른 내용이면 ``_observe_source_cur`` 규칙대로
+        새 revision을 만들고(A가 rev3), intent 행의 revision/
+        snapshot_created도 마지막 결과로 갱신한다. 같은 트랜잭션에서
+        intent 잠금 → fingerprint 잠금 순서로 묶어 ``commit_intent`` 와
+        잠금 순서가 어긋나지 않는다.
+        """
+        if snapshot.content_sha256 != key.content_sha256:
+            raise RawArchiveError("snapshot content_sha256 does not match intent key")
+        where = "machine_id = %s AND provider = %s AND source_id = %s AND content_sha256 = %s"
+        key_params = (key.machine_id, key.provider, key.source_id, key.content_sha256)
+        conn = self._connect()
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        (key.lock_seed(),),
+                    )
+                    cur.execute(
+                        f"SELECT status FROM raw_archive_intent WHERE {where}",
+                        key_params,
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        raise RawArchiveError(f"intent not found: {key.content_sha256}")
+                    if row[0] != "committed":
+                        raise RawArchiveError(
+                            f"intent not committed: status={row[0]} sha256={key.content_sha256}"
+                        )
+                    result = self._observe_source_cur(cur, snapshot)
+                    cur.execute(
+                        "UPDATE raw_archive_intent SET "
+                        "snapshot_created = %s, revision = %s, lease_expires_at = NULL, "
+                        f"updated_at = now() WHERE {where} AND status = 'committed'",
+                        (result.snapshot_created, result.revision, *key_params),
+                    )
+                    if cur.rowcount != 1:
+                        raise RawArchiveError(
+                            f"intent refresh lost race: sha256={key.content_sha256}"
+                        )
+                    return result
+        finally:
+            conn.close()
+
     def mark_intent_failed(self, key: IntentKey, *, now: datetime.datetime) -> bool:
         conn = self._connect()
         try:
@@ -913,23 +1152,62 @@ class ArchiveStore:
 # --------------------------------------------------------------- intent ingest
 
 
-def _snapshot_for_intent(record: IntentRecord) -> SourceSnapshot:
-    """intent 만으로 복구 snapshot 을 만든다.
+def _intent_snapshot(
+    key: IntentKey,
+    size_bytes: int,
+    at: datetime.datetime,
+    snapshot: SourceSnapshot | None = None,
+) -> SourceSnapshot:
+    """intent 신원과 일치하는 기본 snapshot. 명시 snapshot이 있으면 그대로 쓴다.
 
-    source_path 자리에 source_id(locator hash) 가 들어간다. 실제 경로는
-    ingress 계약에 없으므로, 복구된 snapshot 의 신원은 이 대용 경로로 고정된다.
+    기본값은 ``source_path=key.source_id`` 로 고정한다 — ingest·복구
+    (reconcile)·재전송 새로고침이 같은 fingerprint를 쓰게 하는 유일한
+    규칙이다. 실제 경로는 ingress 계약에 없으므로 이 대용이 신원이다.
     """
+    if snapshot is not None:
+        return snapshot
     return SourceSnapshot(
         identity=SourceIdentity(
-            provider=record.key.provider,
-            machine_id=record.key.machine_id,
-            source_path=record.key.source_id,
+            provider=key.provider,
+            machine_id=key.machine_id,
+            source_path=key.source_id,
         ),
-        content_sha256=record.key.content_sha256,
-        size_bytes=record.size_bytes,
-        observed_at=record.created_at,
+        content_sha256=key.content_sha256,
+        size_bytes=size_bytes,
+        observed_at=at,
         revision=1,
     )
+
+
+def _validate_ingest_snapshot(
+    key: IntentKey, size_bytes: int, snapshot: SourceSnapshot | None
+) -> None:
+    if snapshot is None:
+        return
+    if snapshot.content_sha256 != key.content_sha256 or snapshot.size_bytes != size_bytes:
+        raise RawArchiveError("snapshot does not match intent key/data")
+    if (
+        snapshot.identity.provider != key.provider
+        or snapshot.identity.machine_id != key.machine_id
+    ):
+        raise RawArchiveError("snapshot identity does not match intent key")
+
+
+def _committed_replay(store, key: IntentKey, snapshot: SourceSnapshot) -> IngestResult:
+    """committed intent 재전송: 최신 snapshot과 대조해 A→B→A를 보존한다."""
+    result = store.refresh_committed_snapshot(key, snapshot)
+    return IngestResult(
+        status_code=201 if result.snapshot_created else 200,
+        snapshot_created=result.snapshot_created,
+        object_created=result.object_created,
+        revision=result.revision,
+        intent_status="committed",
+    )
+
+
+def _snapshot_for_intent(record: IntentRecord) -> SourceSnapshot:
+    """intent 만으로 복구 snapshot 을 만든다(`_intent_snapshot` 기본 규칙)."""
+    return _intent_snapshot(record.key, record.size_bytes, record.created_at)
 
 
 def ingest_raw_archive(
@@ -958,23 +1236,11 @@ def ingest_raw_archive(
         raise RawArchiveError(
             f"content_sha256 mismatch: key={key.content_sha256} actual={sha256_hex(data)}"
         )
-    if snapshot is not None:
-        if snapshot.content_sha256 != key.content_sha256 or snapshot.size_bytes != len(data):
-            raise RawArchiveError("snapshot does not match intent key/data")
-        if (
-            snapshot.identity.provider != key.provider
-            or snapshot.identity.machine_id != key.machine_id
-        ):
-            raise RawArchiveError("snapshot identity does not match intent key")
+    _validate_ingest_snapshot(key, len(data), snapshot)
+    to_record = _intent_snapshot(key, len(data), clock, snapshot)
     claim = store.claim_intent(key, len(data), now=clock, lease_seconds=lease_seconds)
     if claim.outcome == "committed":
-        return IngestResult(
-            status_code=200,
-            snapshot_created=False,
-            object_created=False,
-            revision=claim.record.revision,
-            intent_status="committed",
-        )
+        return _committed_replay(store, key, to_record)
     if claim.outcome == "in_progress":
         raise IntentInProgress(key, claim.retry_after_seconds)
     if claim.record.size_bytes != len(data):
@@ -987,15 +1253,60 @@ def ingest_raw_archive(
         object_created = objects.put_if_absent(
             key.object_key, data, media_type=DEFAULT_MEDIA_TYPE
         )
-    to_record = snapshot or SourceSnapshot(
-        identity=SourceIdentity(
-            provider=key.provider, machine_id=key.machine_id, source_path=key.source_id
-        ),
-        content_sha256=key.content_sha256,
-        size_bytes=len(data),
-        observed_at=clock,
-        revision=1,
+    result = store.commit_intent(key, to_record)
+    return IngestResult(
+        status_code=201,
+        snapshot_created=result.snapshot_created,
+        object_created=object_created,
+        revision=result.revision,
+        intent_status="committed",
     )
+
+
+def ingest_raw_archive_file(
+    *,
+    key: IntentKey,
+    path: Path,
+    size_bytes: int,
+    objects,
+    store,
+    snapshot: SourceSnapshot | None = None,
+    now: datetime.datetime | None = None,
+    lease_seconds: int = DEFAULT_INTENT_LEASE_SECONDS,
+) -> IngestResult:
+    """``ingest_raw_archive`` 의 파일형 버전. 본문을 메모리에 올리지 않는다.
+
+    호출자는 ``path`` 의 크기·해시를 ``key`` 와 이미 대조한 뒤 넘긴다
+    (HTTP 수신 경로는 임시 파일을 흘려쓰며 검증한다). 순서는 동일하다:
+    claim → (회수+객체 존재 시 PUT 생략) stream PUT → commit. S3 성공 후
+    PG 실패로 pending이 남으면 lease 만료 뒤 재시도가 PG만 기록하고,
+    reconcile도 같은 pending을 복구한다.
+    """
+    clock = now or datetime.datetime.now(datetime.timezone.utc)
+    if clock.tzinfo is None:
+        raise RawArchiveError("now must be timezone-aware")
+    if size_bytes < 0:
+        raise RawArchiveError("size_bytes must be >= 0")
+    _validate_ingest_snapshot(key, size_bytes, snapshot)
+    to_record = _intent_snapshot(key, size_bytes, clock, snapshot)
+    claim = store.claim_intent(key, size_bytes, now=clock, lease_seconds=lease_seconds)
+    if claim.outcome == "committed":
+        return _committed_replay(store, key, to_record)
+    if claim.outcome == "in_progress":
+        raise IntentInProgress(key, claim.retry_after_seconds)
+    if claim.record.size_bytes != size_bytes:
+        raise RawArchiveError("intent size mismatch")
+    object_created = False
+    if claim.reclaimed and objects.exists(key.object_key):
+        pass
+    else:
+        object_created = objects.put_if_absent_stream(
+            key.object_key,
+            lambda: Path(path).open("rb"),
+            size_bytes=size_bytes,
+            payload_sha256=key.content_sha256,
+            media_type=DEFAULT_MEDIA_TYPE,
+        )
     result = store.commit_intent(key, to_record)
     return IngestResult(
         status_code=201,
@@ -1158,11 +1469,14 @@ def discover_source_files(
                 return
 
 
-def _read_exact(path: Path, max_bytes: int) -> tuple[bytes, os.stat_result]:
-    """바이트와 그 바이트를 읽을 때의 stat 을 함께 돌려준다.
+def _hash_source_file(
+    path: Path, max_bytes: int, chunk_bytes: int = STREAM_CHUNK_BYTES
+) -> tuple[str, int, os.stat_result]:
+    """청크 단위로 읽으며 (내용 해시, 크기, 읽기 전 stat) 을 돌려준다.
 
-    읽은 뒤에 다시 stat 하면 그 사이 파일이 바뀌었을 때 해시는 옛 바이트, mtime 은
-    새 시각이 되어 서로 맞지 않는 기록이 남는다.
+    상한을 넘는 바이트가 읽히면 즉시 중단한다 — 파일이 읽는 동안 커져도
+    상한 초과분은 보관소에 닿지 않는다. 읽은 뒤 stat 이 바뀌었으면 신원·시각이
+    어긋난 기록을 남기지 않도록 거부한다.
     """
     try:
         stat = path.stat()
@@ -1170,12 +1484,43 @@ def _read_exact(path: Path, max_bytes: int) -> tuple[bytes, os.stat_result]:
         raise CollectorError(f"stat failed: {exc}") from exc
     if stat.st_size > max_bytes:
         raise CollectorError(f"file too large: {stat.st_size} > {max_bytes}")
+    hasher = hashlib.sha256()
+    total = 0
     try:
-        return path.read_bytes(), stat
+        stream = path.open("rb")
     except OSError as exc:
         if exc.errno == errno.ENOENT:
             raise CollectorError("file disappeared during collection") from exc
         raise CollectorError(f"read failed: {exc}") from exc
+    with stream:
+        try:
+            while True:
+                chunk = stream.read(chunk_bytes)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise CollectorError(f"file too large: {total} > {max_bytes}")
+                hasher.update(chunk)
+        except CollectorError:
+            raise
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise CollectorError("file disappeared during collection") from exc
+            raise CollectorError(f"read failed: {exc}") from exc
+    try:
+        after = path.stat()
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise CollectorError("file disappeared during collection") from exc
+        raise CollectorError(f"stat failed: {exc}") from exc
+    if (after.st_size, after.st_mtime_ns, after.st_ino) != (
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ino,
+    ):
+        raise CollectorError("file changed during collection")
+    return hasher.hexdigest(), total, stat
 
 
 def collect(
@@ -1211,23 +1556,30 @@ def collect(
         # 그것 때문에 소실로 몰지 않는다.
         seen.add(source_fingerprint(provider, machine_id, relative))
         try:
-            data, stat = _read_exact(path, max_file_bytes)
+            digest, size_bytes, stat = _hash_source_file(path, max_file_bytes)
         except CollectorError as exc:
             outcome.errors.append((relative, str(exc)))
             if strict:
                 raise
             continue
 
-        outcome.bytes_read += len(data)
-        digest = sha256_hex(data)
-        obj = RawObject(digest, len(data))
+        outcome.bytes_read += size_bytes
+        obj = RawObject(digest, size_bytes)
         try:
-            if objects.put_if_absent(obj.key, data, media_type=obj.media_type):
+            # 두 번째 패스는 파일형 stream 으로 직접 PUT 한다. 전송분 해시·크기는
+            # put_if_absent_stream 이 선언값과 다시 맞춰 검증한다.
+            if objects.put_if_absent_stream(
+                obj.key,
+                lambda: path.open("rb"),
+                size_bytes=size_bytes,
+                payload_sha256=digest,
+                media_type=obj.media_type,
+            ):
                 outcome.objects_created += 1
             snapshot = SourceSnapshot(
                 identity=SourceIdentity(provider, machine_id, relative, path.stem),
                 content_sha256=digest,
-                size_bytes=len(data),
+                size_bytes=size_bytes,
                 observed_at=clock,
                 revision=1,
                 modified_at=datetime.datetime.fromtimestamp(
@@ -1265,6 +1617,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true", help="파일 목록만 세고 아무것도 쓰지 않는다")
     parser.add_argument("--strict", action="store_true", help="첫 오류에서 멈춘다")
+    parser.add_argument(
+        "--max-file-bytes",
+        type=int,
+        default=env.get("RAW_ARCHIVE_MAX_FILE_BYTES", str(DEFAULT_MAX_FILE_BYTES)),
+        help="파일당 최대 바이트",
+    )
+    parser.add_argument(
+        "--s3-timeout",
+        type=float,
+        default=env.get("RAW_ARCHIVE_S3_TIMEOUT", "120.0"),
+        help="S3 요청 timeout(초)",
+    )
     parser.add_argument("--endpoint", default=env.get("RAW_ARCHIVE_S3_ENDPOINT", ""))
     parser.add_argument("--bucket", default=env.get("RAW_ARCHIVE_S3_BUCKET", ""))
     parser.add_argument("--dsn", default=env.get("RAW_ARCHIVE_PG_DSN", ""))
@@ -1274,6 +1638,13 @@ def main(argv: list[str] | None = None) -> int:
         help="메타데이터 스키마. 없으면 만든다",
     )
     args = parser.parse_args(argv)
+
+    if args.max_file_bytes <= 0:
+        print("--max-file-bytes must be positive", file=sys.stderr)
+        return 2
+    if args.s3_timeout <= 0 or not math.isfinite(args.s3_timeout):
+        print("--s3-timeout must be positive", file=sys.stderr)
+        return 2
 
     home = Path(args.home)
     files = list(discover_source_files(home=home, providers=args.provider, limit=args.limit))
@@ -1294,7 +1665,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     missing = [name for name, value in required.items() if not value]
     if missing:
-        print(f"missing configuration: {', '.join(missing)}", file=__import__("sys").stderr)
+        print(f"missing configuration: {', '.join(missing)}", file=sys.stderr)
         return 2
 
     objects = S3ObjectStore(
@@ -1302,6 +1673,7 @@ def main(argv: list[str] | None = None) -> int:
         args.bucket,
         required["RAW_ARCHIVE_S3_ACCESS_KEY"],
         required["RAW_ARCHIVE_S3_SECRET_KEY"],
+        timeout_seconds=args.s3_timeout,
     )
     objects.ensure_bucket()
     store = ArchiveStore(args.dsn, schema=args.schema)
@@ -1312,6 +1684,7 @@ def main(argv: list[str] | None = None) -> int:
         store=store,
         machine_id=args.machine_id,
         home=home,
+        max_file_bytes=args.max_file_bytes,
         strict=args.strict,
         # --limit 은 부분 스캔이다. 이때 소실 표시를 켜면 안 본 파일이 전부
         # 소실로 몰린다(2026-12-03 에 --limit 1 로 7건이 잘못 표시됐다).
