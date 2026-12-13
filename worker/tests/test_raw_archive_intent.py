@@ -44,6 +44,13 @@ def _key(data: bytes = DATA, *, source_id: str = "src-1") -> IntentKey:
     )
 
 
+def test_lock_seed_is_pg_text_safe_and_stable() -> None:
+    seed = _key().lock_seed()
+    assert "\x00" not in seed
+    assert seed == _key().lock_seed()
+    assert seed != _key(source_id="src-2").lock_seed()
+
+
 def _later(seconds: float) -> datetime.datetime:
     return FIXED_NOW + datetime.timedelta(seconds=seconds)
 
