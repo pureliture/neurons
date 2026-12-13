@@ -13,6 +13,20 @@ Contracts (Astra decision, fail-closed):
 * reprocessing respects a hard attempt cap — exhausted entries stay
   unresolved and are never attempted again (no unbounded retry);
 * unresolved entries always count as incomplete, never as success;
+* automated reprocessing (``dead_letter_auto`` in the backfill lane) is
+  opt-in, off by default, and bounded twice: at most
+  ``dead_letter_auto_max_items`` entries are attempted in one run, and no
+  entry is ever attempted beyond the ledger ``max_attempts`` cap — exhausted
+  entries are never retried;
+* when entries newly become ``exhausted`` in a run, the backfill lane emits
+  exactly one machine-readable log line (state, count, per-reason-code
+  counts; never a session hash) and exposes the exhausted total as
+  ``dead_letter_exhausted`` in the run summary.  An optional exhausted hook
+  callable may additionally receive that line; the default is log-only;
+* the ledger file path is operator-supplied via ``--pi-dead-letter-file``
+  (default empty = ledger disabled, nothing persisted).  Where the file is
+  retained in production (host path, backup, rotation) is a separate ops
+  decision, not defined by this contract;
 * the on-disk ledger is a private ops artifact.  It stores session hashes so
   sessions can be re-selected exactly, but reports/log output must use the
   count-only :meth:`DeadLetterLedger.summary` surface, never entry dumps or
@@ -23,8 +37,10 @@ Contracts (Astra decision, fail-closed):
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -42,6 +58,11 @@ from .couchdb_feed import (
 DEAD_LETTER_SCHEMA_VERSION = "neuron_pi_dead_letter.v1"
 DEFAULT_MAX_DEAD_LETTER_ATTEMPTS = 3
 MAX_DEAD_LETTER_ATTEMPTS = 10
+DEFAULT_DEAD_LETTER_AUTO_MAX_ITEMS = 10
+MAX_DEAD_LETTER_AUTO_MAX_ITEMS = 100
+
+DEAD_LETTER_EXHAUSTED_EVENT = "pi_dead_letter_exhausted"
+DEAD_LETTER_EXHAUSTED_REASON_CODE = "dead_letter_exhausted"
 
 DEAD_LETTER_STATE_QUARANTINED = "quarantined"
 DEAD_LETTER_STATE_EXHAUSTED = "exhausted"
@@ -83,6 +104,87 @@ def normalize_dead_letter_max_attempts(value: int) -> int:
     if value < 1 or value > MAX_DEAD_LETTER_ATTEMPTS:
         raise ValueError("dead_letter_max_attempts must be an integer between 1 and 10")
     return value
+
+
+def normalize_dead_letter_auto_max_items(value: int) -> int:
+    """Validate the per-run auto-reprocess item bound (never unbounded)."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            "dead_letter_auto_max_items must be an integer between 1 and 100"
+        )
+    if value < 1 or value > MAX_DEAD_LETTER_AUTO_MAX_ITEMS:
+        raise ValueError(
+            "dead_letter_auto_max_items must be an integer between 1 and 100"
+        )
+    return value
+
+
+def newly_exhausted_entries(
+    ledger: "DeadLetterLedger",
+    before_exhausted_hashes: Iterable[str],
+) -> tuple["DeadLetterEntry", ...]:
+    """Exhausted entries that were not exhausted before the run."""
+
+    before = {str(item or "") for item in before_exhausted_hashes}
+    return tuple(
+        entry
+        for entry in ledger.exhausted_entries()
+        if entry.session_id_hash not in before
+    )
+
+
+def format_dead_letter_exhausted_event(
+    entries: Iterable["DeadLetterEntry"],
+) -> str | None:
+    """One machine-readable exhausted log line: state/count/reason codes only.
+
+    Never carries a session hash or any per-session identity.
+    """
+
+    exhausted = [
+        entry for entry in entries if entry.state == DEAD_LETTER_STATE_EXHAUSTED
+    ]
+    if not exhausted:
+        return None
+    reason_counts: Counter[str] = Counter(
+        str(entry.reason_code or DEAD_LETTER_EXHAUSTED_REASON_CODE)
+        for entry in exhausted
+    )
+    return json.dumps(
+        {
+            "event": DEAD_LETTER_EXHAUSTED_EVENT,
+            "state": DEAD_LETTER_STATE_EXHAUSTED,
+            "count": len(exhausted),
+            "reason_codes": dict(sorted(reason_counts.items())),
+        },
+        sort_keys=True,
+    )
+
+
+def emit_dead_letter_exhausted_event(
+    ledger: "DeadLetterLedger",
+    before_exhausted_hashes: Iterable[str],
+    *,
+    hook: Callable[[str], None] | None = None,
+    log: logging.Logger | None = None,
+) -> str | None:
+    """Emit the exhausted event once for newly exhausted entries, if any.
+
+    Default surface is a single ``logging`` line; ``hook`` (webhook/command
+    style caller code) additionally receives the same line when supplied.
+    Returns the emitted line, or ``None`` when nothing newly exhausted.
+    """
+
+    line = format_dead_letter_exhausted_event(
+        newly_exhausted_entries(ledger, before_exhausted_hashes)
+    )
+    if line is None:
+        return None
+    (log or logging.getLogger(__name__)).info(line)
+    if hook is not None:
+        hook(line)
+    return line
 
 
 @dataclass(frozen=True)
@@ -351,6 +453,16 @@ class DeadLetterLedger:
             if entry.attempt_count < self._max_attempts
         )
 
+    def exhausted_entries(self) -> tuple[DeadLetterEntry, ...]:
+        return tuple(
+            entry
+            for entry in self._entries.values()
+            if entry.state == DEAD_LETTER_STATE_EXHAUSTED
+        )
+
+    def exhausted_session_hashes(self) -> tuple[str, ...]:
+        return tuple(entry.session_id_hash for entry in self.exhausted_entries())
+
     def summary(self) -> dict[str, int]:
         """Count-only report surface; never carries individual hashes."""
 
@@ -424,6 +536,9 @@ class DeadLetterLedger:
             payload.get("entries"), list
         ):
             raise ValueError("dead letter ledger file shape invalid")
+        schema_version = payload.get("schema_version")
+        if schema_version is not None and schema_version != DEAD_LETTER_SCHEMA_VERSION:
+            raise ValueError("dead letter ledger file shape invalid")
         effective_max = max_attempts
         if effective_max is None:
             file_max = payload.get("max_attempts")
@@ -432,7 +547,12 @@ class DeadLetterLedger:
                 if isinstance(file_max, int) and not isinstance(file_max, bool)
                 else DEFAULT_MAX_DEAD_LETTER_ATTEMPTS
             )
-        entries = [DeadLetterEntry.from_dict(item) for item in payload["entries"]]
+        try:
+            entries = [DeadLetterEntry.from_dict(item) for item in payload["entries"]]
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError("dead letter ledger entry invalid") from exc
+        if len({entry.session_id_hash for entry in entries}) != len(entries):
+            raise ValueError("dead letter ledger entry invalid")
         ledger = cls(entries, max_attempts=effective_max, clock=clock)
         # Re-derive exhausted state under the effective cap so a lowered cap
         # cannot resurrect exhausted entries into the eligible set.
@@ -469,18 +589,24 @@ def reprocess_dead_letter(
     provider: str = "",
     require_tool_evidence: bool = False,
     now: str | None = None,
+    max_items: int | None = None,
 ) -> DeadLetterReprocessResult:
     """Reprocess only sessions held in ``ledger`` (eligible entries).
 
     Selection is an exact allowlist lookup over the ledger's eligible hashes;
     no cursor scan is performed and the ledger is the sole input.  Each
-    eligible entry consumes exactly one attempt.  Candidates recovered here
-    stay unresolved until :meth:`DeadLetterLedger.mark_graph_promoted` is
-    called with independently confirmed graph-promotion evidence.
+    attempted entry consumes exactly one attempt; entries beyond
+    ``max_items`` (the per-run auto bound, 1-100) are left untouched, and
+    entries at the ledger attempt cap are never attempted.  Candidates
+    recovered here stay unresolved until
+    :meth:`DeadLetterLedger.mark_graph_promoted` is called with independently
+    confirmed graph-promotion evidence.
     """
 
     retry_limit = normalize_ordinal_retry_limit(ordinal_retry_limit)
     eligible = ledger.eligible_entries()
+    if max_items is not None:
+        eligible = eligible[: normalize_dead_letter_auto_max_items(max_items)]
     if not eligible:
         return DeadLetterReprocessResult(
             exhausted_session_hashes=tuple(
@@ -557,6 +683,8 @@ def reprocess_dead_letter(
 
 
 __all__ = [
+    "DEAD_LETTER_EXHAUSTED_EVENT",
+    "DEAD_LETTER_EXHAUSTED_REASON_CODE",
     "DEAD_LETTER_OUTCOME_CANDIDATE_RECOVERED",
     "DEAD_LETTER_OUTCOME_EXCLUDED",
     "DEAD_LETTER_OUTCOME_GRAPH_PROMOTED",
@@ -566,11 +694,17 @@ __all__ = [
     "DEAD_LETTER_STATE_EXHAUSTED",
     "DEAD_LETTER_STATE_QUARANTINED",
     "DEAD_LETTER_STATE_RESOLVED",
+    "DEFAULT_DEAD_LETTER_AUTO_MAX_ITEMS",
     "DEFAULT_MAX_DEAD_LETTER_ATTEMPTS",
     "MAX_DEAD_LETTER_ATTEMPTS",
+    "MAX_DEAD_LETTER_AUTO_MAX_ITEMS",
     "DeadLetterEntry",
     "DeadLetterLedger",
     "DeadLetterReprocessResult",
+    "emit_dead_letter_exhausted_event",
+    "format_dead_letter_exhausted_event",
+    "newly_exhausted_entries",
+    "normalize_dead_letter_auto_max_items",
     "normalize_dead_letter_max_attempts",
     "reprocess_dead_letter",
 ]

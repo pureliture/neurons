@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
 from uuid import uuid4
 
@@ -44,8 +44,12 @@ from .correction_cli import (
     run_pi_window_pipeline,
 )
 from .dead_letter import (
+    DEFAULT_DEAD_LETTER_AUTO_MAX_ITEMS,
     DEFAULT_MAX_DEAD_LETTER_ATTEMPTS,
     DeadLetterLedger,
+    emit_dead_letter_exhausted_event,
+    newly_exhausted_entries,
+    normalize_dead_letter_auto_max_items,
     reprocess_dead_letter,
 )
 from .report import aggregate_pi_run_report
@@ -347,6 +351,9 @@ def run_couchdb_pi_backfill(
     dead_letter_path: str = "",
     dead_letter_max_attempts: int = DEFAULT_MAX_DEAD_LETTER_ATTEMPTS,
     dead_letter_reprocess: bool = False,
+    dead_letter_auto: bool = False,
+    dead_letter_auto_max_items: int = DEFAULT_DEAD_LETTER_AUTO_MAX_ITEMS,
+    dead_letter_exhausted_hook: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Run Pi extraction plus timeline projection for eligible CouchDB sessions.
 
@@ -358,8 +365,30 @@ def run_couchdb_pi_backfill(
     (eligible unresolved entries, exact allowlist lookup) instead of the
     cursor scan; recovered candidates stay unresolved until the pipeline
     actually graph-promotes them.
+
+    ``dead_letter_auto`` (default off) is the scheduled-run form of the
+    reprocess selection: at run start, when eligible entries exist, the run
+    attempts at most ``dead_letter_auto_max_items`` of them (each consumes
+    exactly one ledger attempt; the per-entry ``dead_letter_max_attempts``
+    cap still applies and exhausted entries are never attempted) as a
+    ledger-only run with the
+    scan cursor held; with no eligible entries the run is a normal cursor
+    scan.  Auto requires ``dead_letter_path`` (fail-closed) and is ignored
+    under an explicit allowlist and in ``dry_run_select``.  Newly exhausted
+    entries emit one count-only log event (see ``dead_letter`` module) after
+    the ledger is saved, optionally also delivered to
+    ``dead_letter_exhausted_hook``; the run summary always exposes
+    ``dead_letter_exhausted``.  ``retry_later`` outcomes remain unresolved
+    and are never counted as success; only actual graph promotion resolves.
     """
 
+    auto_max_items: int | None = None
+    if dead_letter_auto:
+        if not str(dead_letter_path or "").strip():
+            raise ValueError("dead_letter_auto requires dead_letter_path")
+        auto_max_items = normalize_dead_letter_auto_max_items(
+            dead_letter_auto_max_items
+        )
     dead_letter: DeadLetterLedger | None = (
         DeadLetterLedger.load(
             dead_letter_path, max_attempts=dead_letter_max_attempts
@@ -367,10 +396,13 @@ def run_couchdb_pi_backfill(
         if str(dead_letter_path or "").strip()
         else None
     )
+    before_exhausted_hashes: frozenset[str] = frozenset(
+        dead_letter.exhausted_session_hashes() if dead_letter is not None else ()
+    )
     dead_letter_reprocess_result = None
     if (
         dead_letter is not None
-        and dead_letter_reprocess
+        and (dead_letter_reprocess or dead_letter_auto)
         and not allowlist_session_hashes
         and not dry_run_select
         and dead_letter.eligible_entries()
@@ -382,6 +414,7 @@ def run_couchdb_pi_backfill(
             project=project,
             provider=provider,
             require_tool_evidence=require_tool_evidence,
+            max_items=auto_max_items,
         )
         selection = dead_letter_reprocess_result.selection
     else:
@@ -483,12 +516,26 @@ def run_couchdb_pi_backfill(
             report["cursor_migration"] = cursor_migration
         if dead_letter is not None:
             # Dry-run is read-only: the in-memory record above feeds counts
-            # only; the ledger file is never written in this mode.
+            # only; the ledger file is never written in this mode, and no
+            # exhausted event is emitted for merely projected counts.
             report["dead_letter"] = {
                 "enabled": True,
                 "reprocess": bool(dead_letter_reprocess_result),
+                "auto": bool(dead_letter_auto),
+                "auto_attempted": len(
+                    dead_letter_reprocess_result.attempted_session_hashes
+                )
+                if dead_letter_reprocess_result is not None
+                else 0,
+                "auto_max_items": auto_max_items,
+                "newly_exhausted": len(
+                    newly_exhausted_entries(dead_letter, before_exhausted_hashes)
+                ),
                 **dead_letter.summary(),
             }
+            report["dead_letter_exhausted"] = dead_letter.summary()["exhausted"]
+        else:
+            report["dead_letter_exhausted"] = 0
         return report
     sessions: list[dict[str, Any]] = []
     promoted_dead_letter_hashes: list[str] = []
@@ -632,6 +679,7 @@ def run_couchdb_pi_backfill(
                 stopped_on_first_failure = True
                 break
 
+    dead_letter_newly_exhausted = 0
     if dead_letter is not None:
         if pipeline_retry_later:
             dead_letter.record(pipeline_retry_later)
@@ -640,6 +688,17 @@ def run_couchdb_pi_backfill(
             # never on feed candidacy alone.
             dead_letter.mark_graph_promoted(promoted_dead_letter_hashes)
         dead_letter.save(dead_letter_path)
+        dead_letter_newly_exhausted = len(
+            newly_exhausted_entries(dead_letter, before_exhausted_hashes)
+        )
+        if dead_letter_newly_exhausted:
+            # One count-only line after the ledger is durable; the optional
+            # hook additionally receives the same line (default: log only).
+            emit_dead_letter_exhausted_event(
+                dead_letter,
+                before_exhausted_hashes,
+                hook=dead_letter_exhausted_hook,
+            )
 
     aggregate = aggregate_pi_run_report(sessions)
     result = aggregate.to_dict(
@@ -724,10 +783,21 @@ def run_couchdb_pi_backfill(
             result["reason_code"] = scan_barrier_reason or "pi_scan_barrier"
     elif retry_later_items and "reason_code" not in result:
         result["reason_code"] = REASON_ORDINAL_RETRY_LATER
+    result["dead_letter_exhausted"] = (
+        dead_letter.summary()["exhausted"] if dead_letter is not None else 0
+    )
     if dead_letter is not None:
         result["dead_letter"] = {
             "enabled": True,
             "reprocess": bool(dead_letter_reprocess_result),
+            "auto": bool(dead_letter_auto),
+            "auto_attempted": len(
+                dead_letter_reprocess_result.attempted_session_hashes
+            )
+            if dead_letter_reprocess_result is not None
+            else 0,
+            "auto_max_items": auto_max_items,
+            "newly_exhausted": dead_letter_newly_exhausted,
             **dead_letter.summary(),
         }
     result["pi"]["timeline"] = {
