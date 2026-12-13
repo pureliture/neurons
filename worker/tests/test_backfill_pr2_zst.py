@@ -80,6 +80,55 @@ def _write_zst(path: Path, records: list[dict]) -> None:
     path.write_bytes(zstandard.ZstdCompressor().compress(raw))
 
 
+def _frame(records: list[dict]) -> bytes:
+    raw = ("\n".join(json.dumps(record) for record in records) + "\n").encode("utf-8")
+    return zstandard.ZstdCompressor(write_checksum=True).compress(raw)
+
+
+def test_concatenated_complete_zst_frames_parse(tmp_path):
+    records = _codex_records()
+    zst = tmp_path / "multi.jsonl.zst"
+    zst.write_bytes(_frame(records[:2]) + _frame(records[2:]))
+    assert list(codex.iter_codex_records(zst)) == records
+
+
+def test_truncated_final_zst_frame_fails_closed(tmp_path):
+    records = _codex_records()
+    zst = tmp_path / "trunc.jsonl.zst"
+    # Drop the last 5 bytes of the second frame: the first frame's records
+    # are intact, so a reader that tolerates EOF mid-frame would accept it.
+    zst.write_bytes(_frame(records[:2]) + _frame(records[2:])[:-5])
+    with pytest.raises(ValueError, match="source_parse_failed"):
+        list(codex.iter_codex_records(zst))
+
+
+def test_zst_frame_missing_checksum_fails_closed(tmp_path):
+    records = _codex_records()
+    zst = tmp_path / "trunc4.jsonl.zst"
+    zst.write_bytes(_frame(records[:2]) + _frame(records[2:])[:-4])
+    with pytest.raises(ValueError, match="source_parse_failed"):
+        list(codex.iter_codex_records(zst))
+
+
+def test_empty_zst_file_fails_closed(tmp_path):
+    zst = tmp_path / "empty.jsonl.zst"
+    zst.write_bytes(b"")
+    with pytest.raises(ValueError, match="source_parse_failed"):
+        list(codex.iter_codex_records(zst))
+
+
+def test_zst_many_blank_lines_parse(tmp_path):
+    records = _codex_records()
+    raw = (
+        "\n".join(json.dumps(record) for record in records[:1]).encode("utf-8")
+        + b"\n" * 100_000
+        + ("\n".join(json.dumps(record) for record in records[1:]) + "\n").encode("utf-8")
+    )
+    zst = tmp_path / "blanks.jsonl.zst"
+    zst.write_bytes(zstandard.ZstdCompressor().compress(raw))
+    assert list(codex.iter_codex_records(zst)) == records
+
+
 def _parsed(path: Path, *, project: str = "demo"):
     return parse_transcript_source(
         "codex",
