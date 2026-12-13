@@ -32,6 +32,7 @@ def _expected_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
     statuses = [str(item.get("status") or "failed") for item in sessions]
     healthy_count = sum(1 for status in statuses if status == "ok")
     lease_refused_count = sum(1 for status in statuses if status == "already_running")
+    retry_later_count = sum(1 for status in statuses if status == "retry_later")
     if not statuses:
         status = "failed"
     elif healthy_count == len(statuses):
@@ -56,9 +57,17 @@ def _expected_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
         for key in counts:
             counts[key] += int((item.get("counts") or {}).get(key, 0) or 0)
         gaps.extend(str(value) for value in item.get("gaps", ()) if value)
-        if item.get("status") in {"gap", "failed"} and item.get("reason_code"):
+        if item.get("status") in {"gap", "failed", "retry_later"} and item.get("reason_code"):
             gaps.append(str(item["reason_code"]))
     failures = sum(1 for item_status in statuses if item_status in {"gap", "failed"})
+    pg_only_count = sum(
+        1 for item in sessions if item.get("promotion_stage") == "pg_only"
+    )
+    graph_promoted_count = sum(
+        1
+        for item in sessions
+        if item.get("status") == "ok" and item.get("promotion_stage") != "pg_only"
+    )
     return {
         "schema_version": META["schema_version"],
         "projection_schema_version": META["projection_schema_version"],
@@ -74,7 +83,7 @@ def _expected_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
             "project_ref": META["project_ref"],
             "provider": META["provider"],
         },
-        "selection": {"unresolved_snapshots": failures},
+        "selection": {"unresolved_snapshots": failures + retry_later_count},
         "limit": 0,
         "truncated": False,
         "graph_enabled": True,
@@ -93,7 +102,7 @@ def _expected_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
             "skipped_resumed": 0,
             "skipped_disabled": 0,
             "skipped_inconsistent": 0,
-            "skipped_deferred": 0,
+            "skipped_deferred": retry_later_count,
             "failed": failures,
             "failure_rate": (failures / len(sessions)) if sessions else 0.0,
             "stopped_after_max_projects": False,
@@ -109,10 +118,17 @@ def _expected_report(sessions: list[dict[str, Any]]) -> dict[str, Any]:
             "session_counts": {
                 "total": len(sessions),
                 "healthy": healthy_count,
+                "graph_promoted": graph_promoted_count,
+                "pg_only": pg_only_count,
+                "retry_later": retry_later_count,
                 "lease_refused": lease_refused_count,
                 "failed": failures,
                 "incomplete": (
-                    len(sessions) - healthy_count - lease_refused_count - failures
+                    len(sessions)
+                    - healthy_count
+                    - lease_refused_count
+                    - failures
+                    - retry_later_count
                 ),
             },
             "gaps": sorted(set(gaps)),
@@ -174,6 +190,9 @@ def test_mixed_ok_and_already_running_is_partial_and_counted_separately() -> Non
     assert report["pi"]["session_counts"] == {
         "total": 2,
         "healthy": 1,
+        "graph_promoted": 1,
+        "pg_only": 0,
+        "retry_later": 0,
         "lease_refused": 1,
         "failed": 0,
         "incomplete": 0,
@@ -197,6 +216,9 @@ def test_all_already_running_is_not_ok_or_failed() -> None:
     assert report["pi"]["session_counts"] == {
         "total": 2,
         "healthy": 0,
+        "graph_promoted": 0,
+        "pg_only": 0,
+        "retry_later": 0,
         "lease_refused": 2,
         "failed": 0,
         "incomplete": 0,
@@ -217,6 +239,9 @@ def test_lease_refusal_plus_incomplete_is_failed() -> None:
     assert report["pi"]["session_counts"] == {
         "total": 2,
         "healthy": 0,
+        "graph_promoted": 0,
+        "pg_only": 0,
+        "retry_later": 0,
         "lease_refused": 1,
         "failed": 0,
         "incomplete": 1,
@@ -344,6 +369,74 @@ def test_gap_diagnostics_use_detail_counts_as_deterministic_tie_breakers() -> No
     assert report["pi"]["gap_diagnostics"] == [first, second]
 
 
+def test_retry_later_never_counts_as_healthy_and_pg_only_is_separated_from_graph_promoted() -> None:
+    only_retry_later = aggregate_pi_run_report(
+        [
+            {
+                "status": "retry_later",
+                "reason_code": "feed_ordinal_retry_later",
+                "promotion_stage": "retry_later",
+                "counts": {},
+                "gaps": ["feed_ordinal_retry_later"],
+            }
+        ]
+    ).to_dict(**META)
+    assert only_retry_later["status"] == "failed"
+    assert only_retry_later["canonical_counts"]["eligible_snapshots"] == 0
+    assert only_retry_later["projection"]["skipped_deferred"] == 1
+    assert only_retry_later["selection"] == {"unresolved_snapshots": 1}
+    assert only_retry_later["pi"]["session_counts"] == {
+        "total": 1,
+        "healthy": 0,
+        "graph_promoted": 0,
+        "pg_only": 0,
+        "retry_later": 1,
+        "lease_refused": 0,
+        "failed": 0,
+        "incomplete": 0,
+    }
+
+    mixed = aggregate_pi_run_report(
+        [
+            {
+                "status": "ok",
+                "promotion_stage": "graph_promoted",
+                "counts": {"windows_promoted": 1},
+                "gaps": [],
+            },
+            {
+                "status": "ok",
+                "promotion_stage": "pg_only",
+                "counts": {"windows_blocked": 1, "windows_promoted": 0},
+                "gaps": [],
+            },
+            {
+                "status": "retry_later",
+                "reason_code": "role_structure_missing",
+                "promotion_stage": "retry_later",
+                "counts": {},
+                "gaps": ["feed_ordinal_retry_later"],
+            },
+        ]
+    ).to_dict(**META)
+    assert mixed["status"] == "partial"
+    assert mixed["canonical_counts"]["eligible_snapshots"] == 2
+    assert mixed["projection"]["skipped_deferred"] == 1
+    assert mixed["selection"] == {"unresolved_snapshots": 1}
+    assert mixed["pi"]["session_counts"] == {
+        "total": 3,
+        "healthy": 2,
+        "graph_promoted": 1,
+        "pg_only": 1,
+        "retry_later": 1,
+        "lease_refused": 0,
+        "failed": 0,
+        "incomplete": 0,
+    }
+    assert "feed_ordinal_retry_later" in mixed["pi"]["gaps"]
+    assert "role_structure_missing" in mixed["pi"]["gaps"]
+
+
 def test_gap_diagnostics_key_is_omitted_when_absent() -> None:
     report = aggregate_pi_run_report([
         {"status": "ok", "counts": {}, "gaps": []},
@@ -453,3 +546,71 @@ def test_gap_diagnostics_preserve_dedup_and_sort_json_diag() -> None:
         ]
     ).to_dict(**META)
     assert report["pi"]["gap_diagnostics"] == [first, second]
+
+
+def test_retry_later_never_counts_as_healthy_and_pg_only_is_separated_from_graph_promoted() -> None:
+    only_retry_later = aggregate_pi_run_report(
+        [
+            {
+                "status": "retry_later",
+                "reason_code": "feed_ordinal_retry_later",
+                "promotion_stage": "retry_later",
+                "counts": {},
+                "gaps": ["feed_ordinal_retry_later"],
+            }
+        ]
+    ).to_dict(**META)
+    assert only_retry_later["status"] == "failed"
+    assert only_retry_later["canonical_counts"]["eligible_snapshots"] == 0
+    assert only_retry_later["projection"]["skipped_deferred"] == 1
+    assert only_retry_later["selection"] == {"unresolved_snapshots": 1}
+    assert only_retry_later["pi"]["session_counts"] == {
+        "total": 1,
+        "healthy": 0,
+        "graph_promoted": 0,
+        "pg_only": 0,
+        "retry_later": 1,
+        "lease_refused": 0,
+        "failed": 0,
+        "incomplete": 0,
+    }
+
+    mixed = aggregate_pi_run_report(
+        [
+            {
+                "status": "ok",
+                "promotion_stage": "graph_promoted",
+                "counts": {"windows_promoted": 1},
+                "gaps": [],
+            },
+            {
+                "status": "ok",
+                "promotion_stage": "pg_only",
+                "counts": {"windows_blocked": 1, "windows_promoted": 0},
+                "gaps": [],
+            },
+            {
+                "status": "retry_later",
+                "reason_code": "role_structure_missing",
+                "promotion_stage": "retry_later",
+                "counts": {},
+                "gaps": ["feed_ordinal_retry_later"],
+            },
+        ]
+    ).to_dict(**META)
+    assert mixed["status"] == "partial"
+    assert mixed["canonical_counts"]["eligible_snapshots"] == 2
+    assert mixed["projection"]["skipped_deferred"] == 1
+    assert mixed["selection"] == {"unresolved_snapshots": 1}
+    assert mixed["pi"]["session_counts"] == {
+        "total": 3,
+        "healthy": 2,
+        "graph_promoted": 1,
+        "pg_only": 1,
+        "retry_later": 1,
+        "lease_refused": 0,
+        "failed": 0,
+        "incomplete": 0,
+    }
+    assert "feed_ordinal_retry_later" in mixed["pi"]["gaps"]
+    assert "role_structure_missing" in mixed["pi"]["gaps"]

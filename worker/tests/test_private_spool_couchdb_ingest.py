@@ -12,6 +12,7 @@ from agent_knowledge.couchdb_source.couchdb_http_store import (
 )
 from agent_knowledge.couchdb_source.document_model import (
     SourceDocType,
+    active_source_revision_pointer_doc_id,
     build_conversation_chunk_document,
     build_transcript_session_document,
     conversation_chunk_doc_id,
@@ -32,6 +33,7 @@ from agent_knowledge.session_chunk_storage import (
     split_oversized_utf8,
 )
 from agent_knowledge.session_memory.private_spool_couchdb_ingest import (
+    CHUNK_META_FIELDS,
     CHUNK_QUERY_FIELDS,
     DEFAULT_MAX_BODY_BYTES,
     PRIVATE_SPOOL_SESSION_INDEX,
@@ -50,6 +52,7 @@ from agent_knowledge.session_memory.private_spool_couchdb_ingest import (
     REASON_MULTIPLE_CHUNK_SKIPS,
     REASON_NO_CONVERSATION_CHUNKS,
     REASON_OVERSIZED_HANDLER_FAILED,
+    REASON_ACTIVE_SOURCE_REVISION_PRESENT,
     REASON_OVERSIZED_HANDLER_ROUTED,
     REASON_OVERSIZED_SPLIT_APPLIED,
     REASON_PG_CHUNK_IDENTITY_CONFLICT,
@@ -58,6 +61,7 @@ from agent_knowledge.session_memory.private_spool_couchdb_ingest import (
     REASON_ROLE_LINES_MISSING_INDEXED,
     REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING,
     REASON_SESSION_NOT_FOUND,
+    REASON_SESSION_BODY_BUDGET_EXCEEDED,
     REASON_SESSION_NOT_PRIVATE_SPOOL_ONLY,
     REASON_SESSION_SOURCE_STATUS_EXCLUDED,
     REASON_VERIFIED_LOCATOR_PRESENT,
@@ -996,10 +1000,10 @@ def _make_head_fallback_case(*, label: str, over_head_size, ok_head_size):
 
 
 def test_fallback_head_size_over_cap_skips_get_bounded_and_routes_oversized():
-    # Bounded-GET cap = max_body_bytes (1024) + _DOC_OVERHEAD_BYTES (65_536).
+    # Bounded-GET cap = 6 * max_body_bytes (1024) + _DOC_OVERHEAD_BYTES (65_536).
     result, store, routed_calls, over_doc, ok_doc = _make_head_fallback_case(
         label="fallback-head-over-cap",
-        over_head_size=1024 + 65_536 + 1,
+        over_head_size=6 * 1024 + 65_536 + 1,
         ok_head_size=10,
     )
 
@@ -1605,7 +1609,7 @@ def test_fallback_without_bounded_reader_fails_closed_without_unbounded_get():
 
     class _NoBoundedReaderStore:
         def __init__(self) -> None:
-            self.get_calls = 0
+            self.get_calls: list[str] = []
 
         def iter_by_session(self, *, doc_type, fields=None, **_kwargs):
             if doc_type == SourceDocType.TRANSCRIPT_SESSION:
@@ -1614,9 +1618,9 @@ def test_fallback_without_bounded_reader_fails_closed_without_unbounded_get():
                 raise SourceStoreResponseTooLarge("chunk page exceeded byte budget")
             return [meta_doc]
 
-        def get(self, _doc_id: str):
-            self.get_calls += 1
-            return chunk_doc
+        def get(self, doc_id: str):
+            self.get_calls.append(doc_id)
+            return chunk_doc if doc_id == chunk_doc["_id"] else None
 
     store = _NoBoundedReaderStore()
     assert not hasattr(store, "get_bounded")
@@ -1625,7 +1629,9 @@ def test_fallback_without_bounded_reader_fails_closed_without_unbounded_get():
         source_store=store,
         pg_store=PgVectorStore(connection=_FakePgConnection()),
     )
-    assert store.get_calls == 0
+    # The only permitted unbounded-shape read is the active-source-revision
+    # pointer probe; the chunk body itself must never be fetched via get().
+    assert store.get_calls == [active_source_revision_pointer_doc_id(sid)]
     assert res.status == "rejected"
     assert res.reason_code == REASON_BOUNDED_READER_UNAVAILABLE
     assert res.chunks_rejected == 1
@@ -2053,3 +2059,273 @@ def test_cli_dsn_closes_connection_on_early_returns_and_preserves_injected_pg_st
     assert injected_conn.rollback_count == 0
     assert injected_conn.close_count == 0
     assert injected_conn.closed is False
+
+
+def test_storage_max_bytes_below_four_rejected_at_construction():
+    for bad in (1, 2, 3):
+        with pytest.raises(ValueError, match="storage_max_bytes must be >= 4"):
+            CouchDBPrivateSpoolIngestor(
+                source_store=object(), pg_store=object(), storage_max_bytes=bad
+            )
+    ingestor = CouchDBPrivateSpoolIngestor(
+        source_store=object(), pg_store=object(), storage_max_bytes=4
+    )
+    assert ingestor.storage_max_bytes == 4
+    with pytest.raises(ValueError):
+        CouchDBPrivateSpoolIngestor(
+            source_store=object(), pg_store=object(), max_session_body_bytes=0
+        )
+
+
+def test_nul_body_rejected_as_invalid_text_before_oversized_routing():
+    sid = _sid("nul-before-oversized")
+    body = "user: a\n\nassistant: bad\x00" + ("x" * 64)
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="c_nul", body=body))
+    routed: list[dict] = []
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=PgVectorStore(connection=_FakePgConnection()),
+        max_body_bytes=16,
+        oversized_handler=lambda meta: routed.append(meta) or True,
+    )
+    assert routed == []
+    assert result.status == "rejected"
+    assert result.chunk_outcomes[0].reason_code == REASON_INVALID_TEXT_NUL
+
+
+def test_active_source_revision_pointer_skips_session_without_mutation():
+    sid = _sid("active-pointer-session")
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(
+        _make_chunk_doc(sid, chunk_id="c1", body="user: hi\n\nassistant: hello there")
+    )
+    store.put(
+        {
+            "_id": active_source_revision_pointer_doc_id(sid),
+            "doc_type": SourceDocType.ACTIVE_SOURCE_REVISION,
+            "session_id_hash": sid,
+        }
+    )
+    conn = _FakePgConnection()
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=PgVectorStore(connection=conn),
+    )
+    assert result.status == "skipped"
+    assert result.reason_code == REASON_ACTIVE_SOURCE_REVISION_PRESENT
+    assert result.mutation_performed is False
+    assert conn.rows == {}
+
+
+def test_session_body_budget_exceeded_skips_without_partial_writes():
+    sid = _sid("session-body-budget")
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    body = "user: budget\n\nassistant: " + ("b" * 1000)
+    store.put(_make_chunk_doc(sid, chunk_id="c1", body=body, turn_start_index=1))
+    store.put(_make_chunk_doc(sid, chunk_id="c2", body=body, turn_start_index=2))
+    conn = _FakePgConnection()
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=PgVectorStore(connection=conn),
+        max_session_body_bytes=1500,
+    )
+    assert result.status == "skipped"
+    assert result.reason_code == REASON_SESSION_BODY_BUDGET_EXCEEDED
+    assert result.mutation_performed is False
+    assert conn.rows == {}
+
+
+def test_storage_layout_change_reuses_existing_layout_without_double_write():
+    body = "user: layout\n\nassistant: " + ("abcdefghij" * 20000)
+
+    # Single-row layout (default storage) -> rerun with smaller storage.
+    sid_single = _sid("layout-single-first")
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid_single))
+    store.put(_make_chunk_doc(sid_single, chunk_id="c_big", body=body))
+    conn = _FakePgConnection()
+    pg = PgVectorStore(connection=conn)
+    first = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_single, source_store=store, pg_store=pg
+    )
+    assert first.mutation_performed is True
+    rows_after_first = dict(conn.rows)
+    second = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_single,
+        source_store=store,
+        pg_store=pg,
+        storage_max_bytes=65536,
+    )
+    assert second.status == "skipped_duplicate"
+    assert second.mutation_performed is False
+    assert conn.rows == rows_after_first
+
+    # Split layout (small storage) -> rerun with default storage (single).
+    sid_split = _sid("layout-split-first")
+    store.put(_make_session_doc(sid_split))
+    store.put(_make_chunk_doc(sid_split, chunk_id="c_big", body=body))
+    conn2 = _FakePgConnection()
+    pg2 = PgVectorStore(connection=conn2)
+    first_split = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_split,
+        source_store=store,
+        pg_store=pg2,
+        storage_max_bytes=65536,
+    )
+    assert first_split.chunks_oversized_split == 1
+    rows_after_split = dict(conn2.rows)
+    second_single = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_split, source_store=store, pg_store=pg2
+    )
+    assert second_single.status == "skipped_duplicate"
+    assert second_single.mutation_performed is False
+    assert conn2.rows == rows_after_split
+
+
+def test_split_partial_reuse_propagates_provenance_to_seen_cache():
+    sid = _sid("split-partial-provenance")
+    big_body = "user: split\n\nassistant: " + (
+        "abcdefghij" * ((STORAGE_MAX_BYTES // 10) + 200)
+    )
+    big_hash = sha256_hash(big_body)
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="c_a", body=big_body, turn_start_index=1))
+    store.put(_make_chunk_doc(sid, chunk_id="c_b", body=big_body, turn_start_index=2))
+    conn = _FakePgConnection()
+    pg = PgVectorStore(connection=conn)
+    base_id = derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid,
+        content_hash=big_hash,
+    )
+    piece0 = split_oversized_utf8(big_body, max_bytes=STORAGE_MAX_BYTES)[0]
+    pg.insert_chunk(
+        SessionChunk(
+            chunk_id=derived_chunk_id(base_id, 0),
+            session_id_hash=sid,
+            project="neurons",
+            provider="hermes",
+            content_markdown=piece0,
+            content_hash=sha256_hash(piece0),
+            embedding_model=LOCAL_EMBEDDING_MODEL,
+            source_status="",
+            source_locator_hash="",
+        )
+    )
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid, source_store=store, pg_store=pg
+    )
+    first, second = result.chunk_outcomes
+    assert first.status == "ingested_oversized_split"
+    assert second.status == "skipped_duplicate"
+    assert second.existing_source_status == ""
+    assert second.notes == (REASON_DUPLICATE_PROVENANCE_MISMATCH,)
+
+
+def test_fallback_bounded_cap_allows_json_escaped_body_within_limit():
+    sid = _sid("fallback-escaped-body")
+    body = "user: q\n\nassistant: " + ('"' * 100_000)
+    session_doc = _make_session_doc(sid)
+    chunk_doc = _make_chunk_doc(sid, chunk_id="c_quote", body=body)
+    docs = {session_doc["_id"]: session_doc, chunk_doc["_id"]: chunk_doc}
+
+    class _EscapedFallbackStore:
+        def get(self, doc_id):
+            return docs.get(doc_id)
+
+        def head_document_size(self, doc_id):
+            return len(
+                json.dumps(docs[doc_id], ensure_ascii=False).encode("utf-8")
+            )
+
+        def get_bounded(self, doc_id, *, max_response_bytes):
+            doc = docs[doc_id]
+            serialized = len(
+                json.dumps(doc, ensure_ascii=False).encode("utf-8")
+            )
+            if serialized > max_response_bytes:
+                raise SourceStoreResponseTooLarge("too large")
+            return {k: doc[k] for k in CHUNK_QUERY_FIELDS if k in doc}
+
+        def iter_by_session(self, *, session_id_hash, doc_type, fields, **kwargs):
+            if doc_type == SourceDocType.TRANSCRIPT_SESSION:
+                yield {k: session_doc[k] for k in fields if k in session_doc}
+                return
+            if fields and "body" in fields:
+                raise SourceStoreResponseTooLarge("page too large")
+            yield {k: chunk_doc[k] for k in CHUNK_META_FIELDS if k in chunk_doc}
+
+    conn = _FakePgConnection()
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=_EscapedFallbackStore(),
+        pg_store=PgVectorStore(connection=conn),
+        max_body_bytes=131072,
+    )
+    assert result.status == "ingested"
+    assert result.mutation_performed is True
+    assert len(conn.rows) == 1
+
+
+def test_cli_rollback_failure_reconnects_pg_and_continues(monkeypatch, capsys):
+    sid_bad = _sid("rollback-fail-bad")
+    sid_good = _sid("rollback-fail-good")
+    bad_body = "user: bad\n\nassistant: fails"
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid_bad))
+    store.put(_make_chunk_doc(sid_bad, chunk_id="c_bad", body=bad_body))
+    store.put(_make_session_doc(sid_good))
+    store.put(
+        _make_chunk_doc(
+            sid_good, chunk_id="c_good", body="user: good\n\nassistant: works"
+        )
+    )
+    bad_id = derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid_bad,
+        content_hash=sha256_hash(bad_body),
+    )
+
+    class _RollbackBoomConnection(_FakePgConnection):
+        def rollback(self) -> None:
+            raise RuntimeError("rollback boom")
+
+    conn1 = _RollbackBoomConnection(fail_on_chunk_ids={bad_id})
+    conn2 = _FakePgConnection()
+    conns = [conn1, conn2]
+    connect_calls: list[str] = []
+
+    import psycopg
+
+    def fake_connect(dsn, **kwargs):
+        connect_calls.append(dsn)
+        return conns[min(len(connect_calls) - 1, len(conns) - 1)]
+
+    monkeypatch.setattr(psycopg, "connect", fake_connect)
+    rc = main(
+        [
+            "--session-id-hash",
+            sid_bad,
+            "--session-id-hash",
+            sid_good,
+            "--pg-dsn",
+            "postgresql://unit-test/db",
+        ],
+        source_store=store,
+    )
+    assert rc == 1
+    assert len(connect_calls) == 2
+    assert conn1.close_count >= 1
+    assert len(conn2.rows) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["session_status_counts"] == {"failed": 1, "ingested": 1}

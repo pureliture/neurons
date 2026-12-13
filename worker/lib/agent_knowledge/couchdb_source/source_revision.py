@@ -279,10 +279,16 @@ class SourceResolutionMemo:
         return dropped
 
     def observe_fence(self, session_id_hash: str, fence: str) -> bool:
-        """Drop legacy entries whose update-seq fence moved; empty fence is inert."""
+        """Drop legacy entries not proven current by the update-seq fence.
 
-        if not fence:
-            return False
+        An unreadable fence (empty) drops every legacy entry (``fence`` and
+        ``none`` kinds): without a readable watermark a legacy snapshot can
+        never be proven current, matching the fail-closed path in
+        :meth:`observe_write`. A readable fence drops ``none`` entries and
+        entries whose fence moved. Pointer entries and matching-fence
+        entries are preserved.
+        """
+
         key = str(session_id_hash)
         expected = str(fence)
         dropped = False
@@ -291,7 +297,9 @@ class SourceResolutionMemo:
             if entry is None:
                 continue
             kind, value = entry[0]
-            if kind == "fence" and value != expected:
+            if kind == "pointer":
+                continue
+            if not expected or kind == "none" or value != expected:
                 entries.pop(key, None)
                 dropped = True
         return dropped
@@ -1699,10 +1707,20 @@ def resolve_active_source_revision(
     pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
     if memo is not None and not refresh:
         memo.observe_pointer(session_id_hash, pointer)
+        if pointer is None:
+            memo.observe_fence(
+                session_id_hash,
+                SourceResolutionMemo._source_change_fence(store),
+            )
         cached = memo.get(session_id_hash)
         if cached is not None:
             return cached
     if pointer is None:
+        fence = (
+            SourceResolutionMemo._source_change_fence(store)
+            if memo is not None
+            else ""
+        )
         documents = _load_legacy_documents(
             store=store,
             session_id_hash=session_id_hash,
@@ -1719,10 +1737,10 @@ def resolve_active_source_revision(
             # copy of every body would only double the request's peak heap.
             copy_documents=False,
         )
-        if memo is not None:
-            fence = SourceResolutionMemo._source_change_fence(store)
-            if not fence or SourceResolutionMemo._source_change_fence(store) == fence:
-                memo.remember(resolved, pointer=None, fence=fence)
+        if memo is not None and (
+            SourceResolutionMemo._source_change_fence(store) == fence
+        ):
+            memo.remember(resolved, pointer=None, fence=fence)
         return resolved
 
     parsed_pointer = _parse_pointer(pointer, session_id_hash=session_id_hash)

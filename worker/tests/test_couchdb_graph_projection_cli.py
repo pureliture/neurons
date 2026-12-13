@@ -2323,6 +2323,91 @@ def test_pi_couchdb_defaults_owner_when_pi_owner_omitted(tmp_path, monkeypatch, 
     assert captured["owner"] == "custom-owner"
 
 
+def test_pi_couchdb_dead_letter_auto_flags_plumbed(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+    captured: dict[str, Any] = {}
+
+    def _backfill(**kwargs):
+        captured.update(kwargs)
+        return {"status": "no_work", "dead_letter_exhausted": 0}
+
+    monkeypatch.setattr(couchdb_backfill, "run_couchdb_pi_backfill", _backfill)
+
+    ledger_path = tmp_path / "dead-letter.json"
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-dead-letter-file",
+        str(ledger_path),
+        "--pi-dead-letter-auto",
+        "--pi-dead-letter-auto-max-items",
+        "2",
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+    assert captured["dead_letter_auto"] is True
+    assert captured["dead_letter_auto_max_items"] == 2
+    assert captured["dead_letter_path"] == str(ledger_path)
+    capsys.readouterr()
+
+
+def test_pi_couchdb_dead_letter_auto_requires_file(tmp_path):
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-dead-letter-auto",
+    ]
+    with pytest.raises(SystemExit) as excinfo:
+        couchdb_projection_cli.main(argv)
+    assert excinfo.value.code == 2
+
+
+def test_pi_couchdb_corrupt_dead_letter_fails_closed(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+
+    def _must_not_build(**_kwargs):
+        raise AssertionError("runtime must not be built for a corrupt ledger")
+
+    monkeypatch.setattr(correction_cli, "build_pi_runtime", _must_not_build)
+    monkeypatch.setattr(couchdb_backfill, "run_couchdb_pi_backfill", _must_not_build)
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("source store must not be built")
+        ),
+    )
+
+    corrupt = tmp_path / "dead-letter.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-dead-letter-file",
+        str(corrupt),
+        "--pi-dead-letter-auto",
+    ]
+    assert couchdb_projection_cli.main(argv) == 1
+    err = capsys.readouterr().err
+    payload = json.loads(err)
+    assert payload["status"] == "failed"
+    assert str(corrupt) not in err
+    assert "not json" not in err
+
+
 def _b64_json_payload(value: object) -> str:
     raw = json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii")
@@ -2704,18 +2789,23 @@ def test_pi_couchdb_cli_emits_safe_feed_error_diagnostics(tmp_path, monkeypatch,
     ]
     assert couchdb_projection_cli.main(argv_mixed) == 1
     mixed_out = capsys.readouterr()
-    assert mixed_out.out == ""
-    mixed_report = json.loads(mixed_out.err)
-    assert mixed_report["error_class"] == "CouchFeedError"
-    assert mixed_report["reason_code"] == "role_structure_missing"
-    assert mixed_report["detail_kind"] == "feed_snapshot_ordinal_regressed"
-    assert mixed_report["expected_count"] == 3
-    assert mixed_report["actual_count"] == 2
-    assert mixed_report["top_frame"] == "couchdb_feed.py:build_source_snapshot"
+    assert mixed_out.err == ""
+    mixed_report = json.loads(mixed_out.out)
+    assert mixed_report["status"] == "failed"
+    assert mixed_report["reason_code"] == "feed_ordinal_retry_later"
+    assert mixed_report["pi"]["session_counts"]["retry_later"] == 1
+    assert mixed_report["pi"]["session_counts"]["healthy"] == 0
+    assert mixed_report["pi"]["session_counts"]["graph_promoted"] == 0
     assert mixed_report["raw_paths_printed"] is False
-    assert "/" not in mixed_report["top_frame"]
-    assert "SECRET_CLI_" not in mixed_out.err
-    assert session_hash not in mixed_out.err
+    mixed_diag = mixed_report["pi"]["gap_diagnostics"][0]
+    assert mixed_diag["error_class"] == "CouchFeedError"
+    assert mixed_diag["reason_code"] == "role_structure_missing"
+    assert mixed_diag["detail_kind"] == "feed_snapshot_ordinal_regressed"
+    assert mixed_diag["expected_count"] == 3
+    assert mixed_diag["actual_count"] == 2
+    assert "/" not in mixed_diag.get("top_frame", "")
+    assert "SECRET_CLI_" not in mixed_out.out
+    assert session_hash not in mixed_out.out
 
     # (b) PI_SCAN_INDEX_ENABLED=1 _explain HTTP 400 emits http_status + feed_http_4xx detail_kind.
     http_store = CouchDBHttpSourceStore(

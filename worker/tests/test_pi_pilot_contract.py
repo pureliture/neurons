@@ -62,7 +62,13 @@ def test_canonical_cursor_and_support_identities_are_used():
 
 def test_pi_commands_are_lazy_and_registered(monkeypatch):
     assert cli.COMMAND_HANDLERS["graph-fact-correct"] is not None
+    assert cli.COMMAND_HANDLERS["pi-completeness-verify"] is not None
     assert cli.COMMAND_HANDLERS["pi-pilot"] is not None
+    assert cli.COMMAND_METADATA["pi-completeness-verify"] == {
+        "runtime_category": "read_only",
+        "deletion_candidate": False,
+        "live_mutation_requires_approval": False,
+    }
     seen: list[tuple[str, str]] = []
 
     class _FakeModule:
@@ -75,8 +81,13 @@ def test_pi_commands_are_lazy_and_registered(monkeypatch):
 
     monkeypatch.setattr(cli, "import_module", lambda name, package=None: _FakeModule())
     assert cli.COMMAND_HANDLERS["graph-fact-correct"](["--sentinel"]) == 0
+    assert cli.COMMAND_HANDLERS["pi-completeness-verify"](["--sentinel"]) == 0
     assert cli.COMMAND_HANDLERS["pi-pilot"](["--sentinel"]) == 0
-    assert seen == [("main", "--sentinel"), ("main", "--sentinel")]
+    assert seen == [
+        ("main", "--sentinel"),
+        ("main", "--sentinel"),
+        ("main", "--sentinel"),
+    ]
 
 
 def test_graph_trigger_forwards_pi_flags_and_keeps_side_effect_contract():
@@ -323,7 +334,7 @@ def test_build_pi_runtime_store_is_fail_closed_and_correction_scopes_project(mon
     assert callable(orig_build)
 
 
-def test_duplicate_fact_id_is_rejected_before_pg_save():
+def test_duplicate_fact_id_is_deduped_before_pg_save():
     pg, store, _client = pilot_runner._runtime()
 
     class _DuplicateFactClient(pilot_runner._FixtureClient):
@@ -337,17 +348,18 @@ def test_duplicate_fact_id_is_rejected_before_pg_save():
     )
     report = pilot_runner._run(snapshot, pg, store, _DuplicateFactClient())
 
-    assert report["status"] == "failed"
-    assert report["reason_code"] == "PiStoreError"
-    assert pg.outputs == {}
-    assert pg.operations == {}
-    assert pg.commit_calls == 0
-    assert pg.graph_actions == {}
-    diagnostic = report["error_diagnostics"]
-    assert diagnostic["error_class"] == "PiStoreError"
-    assert diagnostic["stage"] == "validate"
-    assert "/" not in diagnostic["top_frame"]
-    assert "\\" not in diagnostic["top_frame"]
+    # Repeated assertions of one semantic fact inside a window collapse to a
+    # single fact (evidence merged) instead of failing the whole window.
+    assert report["status"] == "ok"
+    assert report["counts"]["windows_promoted"] == 1
+    assert pg.commit_calls == 1
+    saved_facts = []
+    for output in pg.outputs.values():
+        result = output[0] if isinstance(output, tuple) else output
+        saved_facts.extend(getattr(result, "facts", []))
+    saved_ids = [fact.fact_id for fact in saved_facts]
+    assert len(saved_ids) == 2
+    assert len(set(saved_ids)) == len(saved_ids)
 
 
 def test_stage_inflight_action_recovers_without_model_call():
@@ -727,3 +739,97 @@ def test_pipeline_json_preamble_recovery_and_safe_malformed_diagnostics(monkeypa
     serialized = _dump(fail_report)
     assert "SECRET_BODY_TOKEN_XYZ" not in serialized
     assert "/Users/alice" not in serialized
+
+
+def test_completeness_verifier_separates_graph_promoted_pg_only_and_missing_on_pilot_fakes():
+    from agent_knowledge.llm_brain_core.pi_compact.completeness import verify_pi_completeness
+
+    pg, store, client = pilot_runner._runtime()
+    promoted_snapshot = pilot_runner._snapshot(
+        (pilot_runner._record(0), pilot_runner._record(1)),
+        revision="pilot-rev-complete",
+    )
+    promoted_report = pilot_runner._run(promoted_snapshot, pg, store, client)
+    assert promoted_report["status"] == "ok"
+    assert promoted_report["promotion_stage"] == "graph_promoted"
+    assert promoted_report["pg_committed"] is True
+
+    pg_only_session = "sha256:" + "c" * 64
+    pg_only_snapshot = pilot_runner._snapshot(
+        (pilot_runner._record(0), pilot_runner._record(1)),
+        revision="pilot-rev-pg-only",
+    )
+    pg_only_snapshot["attestation"]["session_id_hash"] = pg_only_session
+    pg_only_window = pilot_runner.canonical_window(
+        pilot_runner.slicer.slice_source_stream(
+            records=pilot_runner.load_source_snapshot(pg_only_snapshot)[1],
+            attestation=pilot_runner.load_source_snapshot(pg_only_snapshot)[0],
+            project=pilot_runner._PROJECT,
+            provider=pilot_runner._PROVIDER,
+            session_id_hash=pg_only_session,
+            source_locator_hash=pilot_runner._LOCATOR,
+            redaction_version=pilot_runner._REDACTION_VERSION,
+            committed_cursor=None,
+            budget_bytes=pilot_runner.DEFAULT_BUDGET_BYTES,
+        ).windows[0],
+        project=pilot_runner._PROJECT,
+        session_id_hash=pg_only_session,
+        source_locator_hash=pilot_runner._LOCATOR,
+    )
+    pg_only_lease = pg.acquire_fenced_pi_lease(
+        pilot_runner._PROJECT,
+        pg_only_session,
+        "pilot-worker",
+        pilot_runner.DEFAULT_TTL_SECONDS,
+        version_key=pg.version,
+        generation=pg.generation,
+    )
+    pg_only_op = "sha256:" + "d" * 64
+    pg.outputs[(pg_only_op, pg_only_window.window_id)] = (
+        type(
+            "_Result",
+            (),
+            {"operation_id": pg_only_op, "window_id": pg_only_window.window_id, "entities": (), "facts": ()},
+        )(),
+        "pilot-rev-pg-only",
+    )
+    pg.windows[(pg_only_op, pg_only_window.window_id)] = pg_only_window
+    pg.commit_fenced_pi_window(
+        pg_only_lease, pg_only_window.window_id, pg_only_op, pg_only_window.end_cursor
+    )
+
+    missing_session = "sha256:" + "e" * 64
+
+    complete_only = verify_pi_completeness(
+        project=pilot_runner._PROJECT,
+        target_session_hashes=[pilot_runner._SESSION],
+        pg=pg,
+        store=store,
+        require_timeline=False,
+    )
+    assert complete_only["status"] == "complete"
+    assert complete_only["complete"] is True
+    assert complete_only["counts"]["graph_promoted_complete"] == 1
+    assert complete_only["counts"]["pg_only"] == 0
+
+    mixed = verify_pi_completeness(
+        project=pilot_runner._PROJECT,
+        target_session_hashes=[pilot_runner._SESSION, pg_only_session, missing_session],
+        pg=pg,
+        store=store,
+        require_timeline=False,
+    )
+    assert mixed["status"] == "partial"
+    assert mixed["complete"] is False
+    assert mixed["counts"]["target_sessions"] == 3
+    assert mixed["counts"]["graph_promoted_complete"] == 1
+    assert mixed["counts"]["pg_only"] == 1
+    assert mixed["counts"]["missing_from_pg"] == 1
+    assert mixed["counts"]["missing_from_neo4j"] == 2
+    assert mixed["counts"]["unresolved_total"] == 2
+    assert "pg_only_sessions_remain" in mixed["reason_codes"]
+    assert "missing_from_pg" in mixed["reason_codes"]
+    serialized = _dump(mixed)
+    assert pilot_runner._SESSION not in serialized
+    assert pg_only_session not in serialized
+    assert missing_session not in serialized

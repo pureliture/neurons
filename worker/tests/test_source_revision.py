@@ -1468,6 +1468,80 @@ def test_legacy_metadata_memo_reuses_only_while_fence_is_unchanged() -> None:
     assert store.stream_scans == 6
 
 
+def test_observe_fence_drops_none_and_unreadable_legacy_but_keeps_pointer_and_matching() -> None:
+    store = _FencedStreamStore()
+    sid = _session_id_hash()
+    _seed_session_source(store)
+    resolved = resolve_active_source_revision(store=store, session_id_hash=sid)
+    memo = SourceResolutionMemo()
+
+    memo.remember(resolved, fence="")
+    assert memo.observe_fence(sid, "1-0001") is True
+    assert memo.get(sid) is None
+
+    memo.remember(resolved, fence="1-0001")
+    assert memo.observe_fence(sid, "1-0001") is False
+    assert memo.get(sid) is resolved
+    assert memo.observe_fence(sid, "") is True
+    assert memo.get(sid) is None
+
+    memo.remember(resolved, pointer={"_rev": "3-abc"})
+    assert memo.observe_fence(sid, "") is False
+    assert memo.observe_fence(sid, "2-0002") is False
+    assert memo.get(sid) is resolved
+
+
+def test_active_revision_legacy_memo_reuse_requires_current_fence() -> None:
+    store = _FencedStreamStore()
+    sid = _session_id_hash()
+    _seed_session_source(store)
+    memo = SourceResolutionMemo()
+
+    first = resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo)
+    scans = store.full_scans
+    assert resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo) is first
+    assert store.full_scans == scans
+
+    store.fence = "2-0002"
+    second = resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo)
+    assert second is not first
+    assert store.full_scans > scans
+
+    scans = store.full_scans
+    store.fence = ""
+    third = resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo)
+    assert third is not second
+    assert store.full_scans > scans
+
+
+def test_active_revision_legacy_memo_not_stored_when_fence_moves_during_load() -> None:
+    class MovingFenceStore(_FencedStreamStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.armed = False
+
+        def find_by_session(self, *args, **kwargs):
+            if self.armed:
+                self.armed = False
+                self.fence = "9-9999"
+            return super().find_by_session(*args, **kwargs)
+
+    store = MovingFenceStore()
+    sid = _session_id_hash()
+    _seed_session_source(store)
+    store.armed = True
+    memo = SourceResolutionMemo()
+
+    first = resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo)
+    scans = store.full_scans
+    second = resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo)
+    assert second is not first
+    assert store.full_scans > scans
+    scans = store.full_scans
+    assert resolve_active_source_revision(store=store, session_id_hash=sid, memo=memo) is second
+    assert store.full_scans == scans
+
+
 def test_legacy_metadata_reconstruction_is_bounded(monkeypatch) -> None:
     import threading
     from concurrent.futures import ThreadPoolExecutor

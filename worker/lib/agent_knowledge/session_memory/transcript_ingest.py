@@ -4,26 +4,41 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field, replace
+from importlib import import_module
 from pathlib import Path
 
 from ..ledger import Ledger
 from ..project_scope import canonicalize_project_scope_kind
 from ..redaction import redact_public_ingress_text
-from .private_spool_couchdb_ingest import (
-    DEFAULT_MAX_BODY_BYTES,
-    PRIVATE_SPOOL_SOURCE_STATUS,
-    ROLELESS_BODY_POLICY_EXCLUDE,
-    ROLELESS_BODY_POLICY_INDEX,
-    CouchDBPrivateSpoolIngestor,
-    PrivateSpoolChunkOutcome,
-    PrivateSpoolSessionIngestResult,
-    ingest_private_spool_session_from_couchdb,
-)
 from .tool_evidence_sync import DEFAULT_TRANSCRIPT_TARGET_PROFILE
 from .transcript_chunking import build_transcript_chunks, knowledge_id_for_chunk
 from .transcript_model import TranscriptChunk
 from .transcript_packer import pack_conversation_chunk_document
 from .transcript_parsers import ParsedTranscript, parse_transcript_source
+
+# Intentional re-exports of the sibling private-spool CouchDB body ingest
+# path for compatibility discovery. Resolved lazily (PEP 562) so importing
+# this module does not load the private-spool/CouchDB stack; the first
+# attribute access loads it, mirroring session_memory/__init__.py.
+_LAZY_PRIVATE_SPOOL_REEXPORTS = {
+    "DEFAULT_MAX_BODY_BYTES": ".private_spool_couchdb_ingest",
+    "PRIVATE_SPOOL_SOURCE_STATUS": ".private_spool_couchdb_ingest",
+    "ROLELESS_BODY_POLICY_EXCLUDE": ".private_spool_couchdb_ingest",
+    "ROLELESS_BODY_POLICY_INDEX": ".private_spool_couchdb_ingest",
+    "CouchDBPrivateSpoolIngestor": ".private_spool_couchdb_ingest",
+    "PrivateSpoolChunkOutcome": ".private_spool_couchdb_ingest",
+    "PrivateSpoolSessionIngestResult": ".private_spool_couchdb_ingest",
+    "ingest_private_spool_session_from_couchdb": ".private_spool_couchdb_ingest",
+}
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_PRIVATE_SPOOL_REEXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module_name, __package__), name)
+    globals()[name] = value
+    return value
 
 _SECRET_ASSIGNMENT_RE = re.compile(
     r"(?i)\b[A-Z0-9_]*(?:token|secret|password|api[_-]?key)[A-Z0-9_]*\s*=\s*[^\s,;]+"

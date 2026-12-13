@@ -17,6 +17,7 @@ def test_importing_neuron_cli_does_not_load_llm_brain_runtime():
         "'agent_knowledge.rag_ingress.projection_invalidation_canary', "
         "'agent_knowledge.rag_ingress.temporal_revision_rebuild', "
         "'agent_knowledge.session_memory.candidate_intake_cli', "
+        "'agent_knowledge.session_memory.private_spool_couchdb_ingest', "
         "'graphiti_core', 'neo4j'"
         "))); "
         "assert not loaded, loaded"
@@ -89,3 +90,20 @@ def test_lazy_command_handlers_import_their_targets_only_when_dispatched(monkeyp
         (module_name, "agent_knowledge", attribute, argv)
         for module_name, attribute in expected_targets.values()
     ]
+
+
+def test_importing_transcript_ingest_does_not_load_private_spool_ingest():
+    code = (
+        "import sys; "
+        "import agent_knowledge.session_memory.transcript_ingest as ti; "
+        "assert 'agent_knowledge.session_memory.private_spool_couchdb_ingest' "
+        "not in sys.modules, 'private_spool_couchdb_ingest loaded eagerly'; "
+        "cls = ti.CouchDBPrivateSpoolIngestor; "
+        "assert cls.__name__ == 'CouchDBPrivateSpoolIngestor'; "
+        "assert 'agent_knowledge.session_memory.private_spool_couchdb_ingest' "
+        "in sys.modules"
+    )
+
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+
+    assert result.returncode == 0, result.stderr
