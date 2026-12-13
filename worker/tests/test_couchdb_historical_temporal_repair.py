@@ -920,7 +920,7 @@ def test_candidate_collection_uses_safe_finite_default_for_none(tmp_path):
                 ("project/chats/uppercase.JSONL", False),
                 ("parent/project/chats/nested.jsonl", False),
             ],
-            [("project/chats/linked.jsonl", "project/chats/valid.jsonl", True)],
+            [("project/chats/linked.jsonl", "project/chats/valid.jsonl", False)],
         ),
         (
             "antigravity",
@@ -933,7 +933,7 @@ def test_candidate_collection_uses_safe_finite_default_for_none(tmp_path):
                 (
                     "project/.system_generated/nested/linked.jsonl",
                     "project/.system_generated/nested/valid.jsonl",
-                    True,
+                    False,
                 )
             ],
         ),

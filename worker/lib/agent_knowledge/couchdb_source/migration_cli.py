@@ -128,6 +128,25 @@ def default_source_roots() -> dict[str, Path]:
     }
 
 
+def _has_symlink_component_below(root: Path, path: Path) -> bool:
+    """True if any component of ``path`` at or below ``root`` is a symlink.
+
+    Components above ``root`` are caller-chosen anchors (e.g. a tmp dir under
+    a symlinked ``/var``) and are not inspected; a path outside ``root``
+    fails closed.
+    """
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return True
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            return True
+    return False
+
+
 def enumerate_provider_files(
     provider: str,
     root: Path,
@@ -145,20 +164,24 @@ def enumerate_provider_files(
         return materialize_hermes_fixtures(root, plan, runtime)
     if not root.is_dir():
         return []
+
+    def admitted(p: Path) -> bool:
+        return p.is_file() and not _has_symlink_component_below(root, p)
+
     if provider == "gemini":
-        files = [p for p in root.glob("*/chats/*.jsonl") if p.is_file()]
-        files += [p for p in root.glob("*/chats/*.json") if p.is_file()]
+        files = [p for p in root.glob("*/chats/*.jsonl") if admitted(p)]
+        files += [p for p in root.glob("*/chats/*.json") if admitted(p)]
         return sorted(files)
     if provider == "antigravity":
-        return sorted(p for p in root.glob("**/.system_generated/**/*.jsonl") if p.is_file())
+        return sorted(p for p in root.glob("**/.system_generated/**/*.jsonl") if admitted(p))
     if provider == "grok":
         # Session SoT is updates.jsonl per session directory (see Grok 17-sessions.md).
-        return sorted(p for p in root.glob("**/updates.jsonl") if p.is_file() and not p.is_symlink())
+        return sorted(p for p in root.glob("**/updates.jsonl") if admitted(p))
     if provider == "codex":
-        files = [p for p in root.glob("**/*.jsonl") if p.is_file() and not p.is_symlink()]
-        files += [p for p in root.glob("**/*.jsonl.zst") if p.is_file() and not p.is_symlink()]
+        files = [p for p in root.glob("**/*.jsonl") if admitted(p)]
+        files += [p for p in root.glob("**/*.jsonl.zst") if admitted(p)]
         return sorted(files)
-    return sorted(p for p in root.glob("**/*.jsonl") if p.is_file() and not p.is_symlink())
+    return sorted(p for p in root.glob("**/*.jsonl") if admitted(p))
 
 
 def _source_file_fingerprint(path: Path) -> tuple[int, int, int, int, int] | None:
