@@ -1092,3 +1092,89 @@ def test_projection_cas_retry_re_resolves_the_authoritative_hash() -> None:
     # The retry re-resolved: the newer PROJECTED state survives, not stale PENDING.
     assert state["projection_status"] == dm.ProjectionStatus.PROJECTED
     assert state["projected_source_hash"] == authoritative
+
+
+def test_trusted_coverage_advancing_before_state_read_keeps_newer_projection() -> None:
+    """A concurrent H2 delivery between coverage and state reads must not be downgraded.
+
+    The trusted coverage check used to run before ``store.get(state_id)``, so a
+    delivery committing coverage H2 + PROJECTED/H2 after H1 was read (but before
+    the state read) was overwritten with stale PENDING/H1 without a CAS conflict.
+    """
+    from agent_knowledge.couchdb_source import session_memory_materializer as smm
+
+    store = InMemoryCouchDBSourceStore()
+    stale_hash = dm.sha256_hash("stale-source")
+    newer_hash = dm.sha256_hash("newer-source")
+    manifest = dm.build_coverage_manifest_document(
+        session_id_hash=_sid(),
+        provider="codex",
+        project="neurons",
+        conversation_chunk_count=1,
+        tool_evidence_bundle_count=0,
+        conversation_content_hashes=[dm.sha256_hash("only")],
+        tool_evidence_coverage_hashes=[],
+    )
+    manifest["source_hash"] = stale_hash
+    store.put(manifest)
+    state_id = dm.projection_state_doc_id(_sid())
+    store.put(
+        dm.build_projection_state_document(
+            session_id_hash=_sid(),
+            provider="codex",
+            project="neurons",
+            projection_status=dm.ProjectionStatus.PENDING,
+            source_hash=dm.sha256_hash("older-source"),
+        )
+    )
+
+    original_get = store.get
+    fired = False
+
+    def _get_with_concurrent_delivery(doc_id):
+        nonlocal fired
+        result = original_get(doc_id)
+        if not fired and doc_id == dm.coverage_manifest_doc_id(_sid()):
+            fired = True
+            snapshot = dict(result) if result else result
+            advanced = dict(snapshot)
+            advanced.pop("_rev", None)
+            advanced["source_hash"] = newer_hash
+            store.put(advanced)
+            projected = dict(original_get(state_id))
+            projected.pop("_rev", None)
+            projected.update(
+                {
+                    "projection_status": dm.ProjectionStatus.PROJECTED,
+                    "source_hash": newer_hash,
+                    "projected_source_hash": newer_hash,
+                }
+            )
+            store.put(projected)
+            return snapshot
+        return result
+
+    store.get = _get_with_concurrent_delivery  # type: ignore[method-assign]
+
+    original_resolver = smm._current_session_source_hash
+    smm._current_session_source_hash = (
+        lambda *, session_id_hash, store, memo=None: newer_hash
+    )
+    try:
+        mark_projection_pending_if_source_changed(
+            session_id_hash=_sid(),
+            provider="codex",
+            project="neurons",
+            source_hash=stale_hash,
+            store=store,
+            source_changed=True,
+            source_hash_is_current=True,
+        )
+    finally:
+        smm._current_session_source_hash = original_resolver
+
+    assert fired
+    state = store.get(state_id)
+    assert state["projection_status"] == dm.ProjectionStatus.PROJECTED
+    assert state["source_hash"] == newer_hash
+    assert state["projected_source_hash"] == newer_hash
