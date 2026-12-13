@@ -238,6 +238,24 @@ def test_v2_ordinal_start_treats_legacy_genesis_cursor_as_start() -> None:
     assert [span.source_ordinal for span in normalized.windows[0].target_spans] == [1, 2]
     assert normalized.windows[0].window_id == none_cursor.windows[0].window_id
     assert normalized.windows[0].window_id == start_cursor.windows[0].window_id
+def test_v2_ordinal_start_rejects_pre_stream_cursor_with_history() -> None:
+    records, attestation = _stream([(1, "A"), (2, "B")], start=1)
+    _index_offsets(records)
+
+    history_cursor = _slice(
+        records,
+        attestation,
+        cursor=SourceCursor(0, 1, _hash("previous-prefix", 0)),
+    )
+    wrong_digest_cursor = _slice(
+        records,
+        attestation,
+        cursor=SourceCursor(0, 0, _hash("previous-prefix", 0)),
+    )
+
+    for result in (history_cursor, wrong_digest_cursor):
+        assert result.windows == ()
+        assert result.gaps[0].reason == GapReason.CURSOR_MISMATCH
 
 
 def test_compaction_ranges_are_grouped_when_under_budget() -> None:
