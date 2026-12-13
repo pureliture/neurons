@@ -292,3 +292,101 @@ def test_manifest_builder_excludes_unparseable_sources(tmp_path):
     assert entries == []
     assert excluded == 1
     assert reasons == {"source_parse_failed": 1}
+
+
+# --- PK-503 B-17 regression tests ---
+
+
+def test_b17_failed_fingerprint_does_not_suppress_valid_sibling(tmp_path, monkeypatch):
+    from agent_knowledge.couchdb_source import backfill_control as bc_mod
+
+    root = tmp_path / "sessions"
+    plain = root / "a.jsonl"
+    sibling = root / "b.jsonl.zst"
+    records = _codex_records(session_id="b17-dup-session")
+    _write_plain(plain, records)
+    _write_zst(sibling, records)
+    real_compute = bc_mod.compute_file_sha256
+    failed_once = {"done": False}
+
+    def _flaky_compute(path):
+        if Path(path).name == "a.jsonl" and not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("source removed after planning")
+        return real_compute(path)
+
+    monkeypatch.setattr(bc_mod, "compute_file_sha256", _flaky_compute)
+    entries, excluded, reasons = build_manifest_entries_from_paths(
+        provider="codex",
+        root=root,
+        paths=[plain, sibling],
+        root_alias="codex",
+    )
+    assert failed_once["done"] is True
+    assert len(entries) == 1
+    assert entries[0]["source_files"][0]["relative_path"] == "b.jsonl.zst"
+    assert reasons == {"OSError": 1}
+    assert excluded == 1
+
+
+def test_b17_extract_cwd_from_bytes_joins_concatenated_zstd_frames():
+    line = json.dumps(_codex_records(cwd="/multi/frame-proj")[0]) + "\n"
+    half = len(line) // 2
+    compressor = zstandard.ZstdCompressor()
+    blob = compressor.compress(line[:half].encode("utf-8")) + compressor.compress(
+        line[half:].encode("utf-8")
+    )
+    assert (
+        extract_cwd_from_bytes("codex", blob, suffix=".jsonl.zst") == "/multi/frame-proj"
+    )
+
+
+def test_b17_build_target_manifest_default_alias_matches_runtime_key(tmp_path):
+    from agent_knowledge.couchdb_source import migration_cli as cli_mod
+
+    root = tmp_path / "codexroot"
+    _write_plain(root / "s.jsonl", _codex_records(session_id="b17-alias-1"))
+    out = tmp_path / "manifest-out.json"
+    rc = cli_mod.main(
+        [
+            "--build-target-manifest",
+            str(out),
+            "--provider",
+            "codex",
+            "--source-root",
+            f"codex={root}",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["root_aliases"] == ["codex"]
+    assert payload["entries"][0]["source_files"][0]["root_alias"] == "codex"
+
+
+def test_b17_manifest_write_fchmods_existing_file_before_writing(tmp_path, monkeypatch):
+    import stat
+
+    from agent_knowledge.couchdb_source import migration_cli as cli_mod
+
+    root = tmp_path / "codexroot"
+    _write_plain(root / "s.jsonl", _codex_records(session_id="b17-alias-2"))
+    out = tmp_path / "manifest-out.json"
+    out.write_text("old\n", encoding="utf-8")
+    out.chmod(0o644)
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(json, "dump", _boom)
+    with pytest.raises(RuntimeError, match="write failed"):
+        cli_mod.main(
+            [
+                "--build-target-manifest",
+                str(out),
+                "--provider",
+                "codex",
+                "--source-root",
+                f"codex={root}",
+            ]
+        )
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600

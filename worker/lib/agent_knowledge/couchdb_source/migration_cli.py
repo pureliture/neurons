@@ -315,9 +315,27 @@ def extract_cwd_from_bytes(provider: str, raw_bytes: bytes, *, suffix: str = ".j
         try:
             import zstandard
 
-            raw = zstandard.ZstdDecompressor().decompress(
-                raw_bytes, max_output_size=64 * 1024 * 1024
-            )
+            max_output = 64 * 1024 * 1024
+            decompressor = zstandard.ZstdDecompressor()
+            frame_obj = decompressor.decompressobj()
+            parts: list[bytes] = []
+            total = 0
+            feed = raw_bytes
+            while feed:
+                if frame_obj.eof:
+                    frame_obj = decompressor.decompressobj()
+                piece_input, feed = feed[:8192], feed[8192:]
+                piece = frame_obj.decompress(piece_input)
+                if frame_obj.eof:
+                    feed = frame_obj.unused_data + feed
+                total += len(piece)
+                if total > max_output:
+                    return ""
+                if piece:
+                    parts.append(piece)
+            if not frame_obj.eof:
+                return ""
+            raw = b"".join(parts)
         except Exception:
             return ""
         return _extract_cwd_from_records(_iter_jsonl_bytes(raw, _CWD_SCAN_MAX_LINES))
@@ -1465,7 +1483,7 @@ def main(argv: list[str] | None = None) -> int:
             }, sort_keys=True))
             return 2
         root_path = Path(root)
-        root_alias = args.manifest_root_alias or f"{provider}_root"
+        root_alias = args.manifest_root_alias or provider
         source_paths = enumerate_provider_files(provider, root_path)
         if args.manifest_source_suffix:
             suffixes = tuple(
@@ -1510,10 +1528,14 @@ def main(argv: list[str] | None = None) -> int:
             os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
             0o600,
         )
+        try:
+            os.fchmod(fd, 0o600)
+        except Exception:
+            os.close(fd)
+            raise
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, sort_keys=True, indent=2)
             handle.write("\n")
-        os.chmod(output_path, 0o600)
         print(json.dumps({
             "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
             "status": "ok",
