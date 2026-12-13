@@ -274,7 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.pi_couchdb:
         from .pi_compact.couchdb_backfill import run_couchdb_pi_backfill
-        from .pi_compact.correction_cli import build_pi_runtime
+        from .pi_compact.correction_cli import DEFAULT_OWNER, build_pi_runtime
 
         try:
             source_store = _build_source_store(
@@ -334,7 +334,7 @@ def main(argv: list[str] | None = None) -> int:
                 require_tool_evidence=bool(args.require_tool_evidence),
                 scan_limit=int(args.pi_scan_limit),
                 run_id=str(args.run_id or ""),
-                owner=str(args.pi_owner or ""),
+                owner=str(args.pi_owner or DEFAULT_OWNER),
                 budget_bytes=int(args.pi_budget_bytes),
                 ttl_seconds=int(args.pi_ttl_seconds),
                 extractor_version=str(args.pi_extractor_version),

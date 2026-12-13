@@ -2292,6 +2292,35 @@ def test_pi_couchdb_no_work_exits_zero(tmp_path, monkeypatch, capsys):
     argv = ["--ledger", str(tmp_path / "ledger.sqlite3"), "--pi-couchdb"]
     assert couchdb_projection_cli.main(argv) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "no_work"
+def test_pi_couchdb_defaults_owner_when_pi_owner_omitted(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+    captured: dict[str, Any] = {}
+
+    def _backfill(**kwargs):
+        captured.update(kwargs)
+        return {"status": "no_work"}
+
+    monkeypatch.setattr(couchdb_backfill, "run_couchdb_pi_backfill", _backfill)
+
+    argv = ["--ledger", str(tmp_path / "ledger.sqlite3"), "--pi-couchdb"]
+    assert couchdb_projection_cli.main(argv) == 0
+    assert captured["owner"] == correction_cli.DEFAULT_OWNER
+
+    captured.clear()
+    argv_with_owner = [*argv, "--pi-owner", "custom-owner"]
+    assert couchdb_projection_cli.main(argv_with_owner) == 0
+    assert captured["owner"] == "custom-owner"
 
 
 def _b64_json_payload(value: object) -> str:
