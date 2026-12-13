@@ -3876,7 +3876,8 @@ class PgVectorStore(PiCheckpointStore):
                     # loss with a plain read; this read takes no row lock.
                     cur.execute(
                         """
-                        SELECT worker_id, fencing_token, lease_until
+                        SELECT worker_id, fencing_token,
+                               lease_until > clock_timestamp() AS lease_valid
                           FROM local_embedding_outbox
                          WHERE outbox_id = %s
                            AND status = 'processing'
@@ -3888,24 +3889,14 @@ class PgVectorStore(PiCheckpointStore):
                         return False
                     owner = str(_row_value(row, "worker_id", 0) or "")
                     token = _row_value(row, "fencing_token", 1)
-                    lease_until = _row_value(row, "lease_until", 2)
+                    lease_valid = _row_value(row, "lease_valid", 2)
                     try:
                         token_int = int(token)
                     except (TypeError, ValueError):
                         token_int = -1
                     if owner != worker_id or token_int != int(fencing_token):
                         return False
-                    lease_dt = lease_until
-                    if isinstance(lease_dt, str):
-                        try:
-                            lease_dt = datetime.fromisoformat(lease_dt.replace("Z", "+00:00"))
-                        except ValueError:
-                            return False
-                    if not isinstance(lease_dt, datetime):
-                        return False
-                    if lease_dt.tzinfo is None:
-                        lease_dt = lease_dt.replace(tzinfo=timezone.utc)
-                    if lease_dt <= datetime.now(timezone.utc):
+                    if not lease_valid:
                         return False
                     return None
 
