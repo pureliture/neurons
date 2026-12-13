@@ -41,6 +41,7 @@ from .document_model import (
     coverage_manifest_doc_id,
     observed_time_bounds,
     projection_state_doc_id,
+    retention_manifest_doc_id,
     session_doc_id as session_source_doc_id,
     sha256_hash,
 )
@@ -218,6 +219,7 @@ class _CoverageAggregate:
     chunks: dict[str, dict]
     bundles: dict[str, dict]
     expires_at: float
+    retention_manifest_rev: str = ""
 
 
 _COVERAGE_AGGREGATES: "OrderedDict[str, _CoverageAggregate]" = OrderedDict()
@@ -256,12 +258,24 @@ def _forget_coverage_aggregate(session_id_hash: str) -> None:
         _COVERAGE_AGGREGATES.pop(session_id_hash, None)
 
 
+def _retention_manifest_rev(store: CouchDBSourceStore, session_id_hash: str) -> str:
+    """Revision fence for retention writes against this session's cached aggregate.
+
+    A non-dry ``apply_retention`` always rewrites the retention manifest, so
+    its revision changes when retention may have deleted chunk/bundle tokens
+    the cached aggregate still mirrors (without touching coverage revision).
+    """
+    document = store.get(retention_manifest_doc_id(session_id_hash))
+    return str(document.get("_rev") or "") if document else ""
+
+
 def _remember_coverage_aggregate(
     *,
     session_id_hash: str,
     manifest_rev: str,
     chunks: Iterable[Mapping[str, object]],
     bundles: Iterable[Mapping[str, object]],
+    retention_manifest_rev: str = "",
 ) -> None:
     if not manifest_rev:
         return
@@ -270,6 +284,7 @@ def _remember_coverage_aggregate(
         chunks={str(doc.get("_id") or ""): _coverage_token_record(doc) for doc in chunks},
         bundles={str(doc.get("_id") or ""): _coverage_token_record(doc) for doc in bundles},
         expires_at=time.monotonic() + _COVERAGE_AGGREGATE_TTL_SECONDS,
+        retention_manifest_rev=str(retention_manifest_rev or ""),
     )
     with _COVERAGE_AGGREGATES_LOCK:
         _COVERAGE_AGGREGATES.pop(session_id_hash, None)
@@ -321,6 +336,7 @@ def _apply_coverage_delta(
             _COVERAGE_AGGREGATES.pop(session_id_hash, None)
             return None
         expected_rev = entry.manifest_rev
+        expected_retention_rev = entry.retention_manifest_rev
         chunks = dict(entry.chunks)
         bundles = dict(entry.bundles)
     persisted = store.get(manifest_id)
@@ -331,6 +347,12 @@ def _apply_coverage_delta(
     if store.get(active_source_revision_pointer_doc_id(session_id_hash)) is not None:
         # An activation pins the source set; its coverage identity is
         # different from the legacy aggregate this entry mirrors.
+        _forget_coverage_aggregate_if_rev(session_id_hash, expected_rev)
+        return None
+    if _retention_manifest_rev(store, session_id_hash) != expected_retention_rev:
+        # Retention rewrote its manifest since this aggregate was verified; it
+        # may have deleted cached chunk/bundle documents without touching the
+        # coverage revision. Fall back to the authoritative rebuild.
         _forget_coverage_aggregate_if_rev(session_id_hash, expected_rev)
         return None
     # The authoritative resolver can fingerprint a bodyless bundle by
@@ -426,6 +448,7 @@ def _apply_coverage_delta(
                 chunks=chunks,
                 bundles=bundles,
                 expires_at=time.monotonic() + _COVERAGE_AGGREGATE_TTL_SECONDS,
+                retention_manifest_rev=_retention_manifest_rev(store, session_id_hash),
             )
     return doc
 
@@ -603,6 +626,9 @@ def _rebuild_coverage(
                     manifest_rev=str(persisted.get("_rev") or ""),
                     chunks=snapshot.chunks,
                     bundles=snapshot.bundles,
+                    retention_manifest_rev=_retention_manifest_rev(
+                        store, session_id_hash
+                    ),
                 )
             return current_doc
     raise SourceStoreError("coverage manifest did not converge after concurrent source updates")

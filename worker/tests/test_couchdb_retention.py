@@ -217,3 +217,55 @@ def test_blocked_decision_does_not_delete_even_when_applied():
     retention = store.get(dm.retention_manifest_doc_id(sid))
     assert retention["tier"] == dm.RetentionTier.HOT_FULL
     assert len(store.all_docs()) == before + 1
+
+
+def test_coverage_delta_after_retention_compaction_does_not_count_deleted_docs():
+    """Retention이 지운 chunk/bundle이 이후 delta manifest에 다시 세어지면 안 된다."""
+    from agent_knowledge.couchdb_source import session_memory_materializer as smm
+    from agent_knowledge.couchdb_source.session_memory_materializer import (
+        update_coverage_with_tool_evidence,
+    )
+
+    smm._COVERAGE_AGGREGATES.clear()
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed(store)
+    baseline = update_coverage_with_tool_evidence(session_id_hash=sid, store=store)
+    assert baseline["conversation_chunk_count"] == 2
+    assert baseline["tool_evidence_bundle_count"] == 1
+
+    decision = plan_retention(
+        RetentionInput(
+            session_id_hash=sid,
+            age_days=120,
+            projection_status=dm.ProjectionStatus.PROJECTED,
+            cold_archive_ref="archive://2025/codex/s1",
+        ),
+        policy=POLICY,
+    )
+    result = apply_retention(decision=decision, store=store, dry_run=False)
+    assert result["compacted"] is True
+    assert store.find_by_session(
+        session_id_hash=sid, doc_type=dm.SourceDocType.CONVERSATION_CHUNK
+    ) == []
+
+    appended = dm.build_conversation_chunk_document(
+        chunk=TranscriptChunk.from_text(
+            chunk_id="chunk_new",
+            session_id_hash=sid,
+            provider="codex",
+            project="neurons",
+            turn_start_index=2,
+            turn_end_index=2,
+            text="new",
+        )
+    )
+    store.put(appended)
+    coverage = update_coverage_with_tool_evidence(
+        session_id_hash=sid, store=store, appended_documents=[appended]
+    )
+    assert coverage["conversation_chunk_count"] == 1
+    assert coverage["tool_evidence_bundle_count"] == 0
+    # The post-retention coverage must equal the authoritative whole-session rebuild.
+    smm._COVERAGE_AGGREGATES.clear()
+    full = update_coverage_with_tool_evidence(session_id_hash=sid, store=store)
+    assert full["source_hash"] == coverage["source_hash"]
