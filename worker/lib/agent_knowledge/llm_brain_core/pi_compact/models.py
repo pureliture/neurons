@@ -545,6 +545,36 @@ def stable_operation_id(
     )
 
 
+def stable_fact_id(
+    *,
+    slot_key: str,
+    subject_key: str,
+    predicate: str,
+    object_value: str | None = None,
+    object_entity_key: str | None = None,
+    fact_text: str,
+) -> str:
+    """Deterministic semantic fact identity independent of untrusted LLM fact_id."""
+    require_non_empty(slot_key, "slot_key")
+    require_non_empty(subject_key, "subject_key")
+    require_non_empty(predicate, "predicate")
+    require_non_empty(fact_text, "fact_text")
+    _require_optional_str(object_value, "object_value")
+    _require_optional_str(object_entity_key, "object_entity_key")
+    digest = hash_payload(
+        [
+            "pi_fact.v1",
+            slot_key,
+            subject_key,
+            predicate,
+            object_value or "",
+            object_entity_key or "",
+            fact_text,
+        ]
+    ).split(":", 1)[1]
+    return f"pi_fact:{digest}"
+
+
 @dataclass(frozen=True)
 class PiGraphAction:
     """Admitted graph action ticket binding PG admission to the Neo4j witness."""
@@ -581,6 +611,7 @@ __all__ = [
     "SourceStreamAttestation",
     "TimestampQuality",
     "WindowLease",
+    "stable_fact_id",
     "stable_operation_id",
     "stable_window_id",
 ]

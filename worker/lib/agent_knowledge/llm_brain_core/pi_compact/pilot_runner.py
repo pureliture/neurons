@@ -186,10 +186,10 @@ class _FixtureClient:
                     {
                         "fact_id": "pi_fact:"
                         + hashlib.sha256(f"{window_id}:{ordinal}".encode("utf-8")).hexdigest()[:12],
-                        "slot_key": "pi_slot",
+                        "slot_key": f"pi_slot:{ordinal}",
                         "subject_key": "pi_subject:" + digest,
                         "predicate": "records",
-                        "object_value": "pi_value",
+                        "object_value": f"pi_value:{ordinal}",
                         "object_entity_key": None,
                         "fact_text": "synthetic pi fact",
                         "slot_cardinality": "one",
@@ -388,7 +388,13 @@ def case_correction_reverify() -> dict[str, Any]:
     ]
     if not old_supports:
         return _report("correction_reverify", status="failed", reason="pilot_support_missing")
-    fact_id = "pi_fact:" + hashlib.sha256(f"{window_id}:0".encode("utf-8")).hexdigest()[:12]
+    version_key = stable_pi_version_key(DEFAULT_EXTRACTOR_VERSION, DEFAULT_PROMPT_VERSION)
+    candidates = store.query_fact_candidates(
+        _PROJECT, "pi", version_key=version_key, generation=1,
+    )
+    if not candidates:
+        return _report("correction_reverify", status="failed", reason="pilot_fact_missing")
+    fact_id = candidates[0].fact_id
     corrected = run_graph_fact_correction(
         project=_PROJECT,
         fact_id=fact_id,

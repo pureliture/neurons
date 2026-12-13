@@ -378,6 +378,46 @@ _FACT_PROJECTION_FIELDS = (
     "fact_text", "search_text", "slot_cardinality", "state_change", "prior_value_hint", "asserted_at", "timestamp_quality",
 )
 _ENTITY_PROJECTION_FIELDS = ("canonical_key", "name", "entity_type", "summary")
+_FACT_MERGE_REQUIRED_FIELDS = ("slot_key", "subject_key", "predicate", "fact_text")
+_FACT_MERGE_OBJECT_FIELDS = ("object_value", "object_entity_key")
+
+
+def _fact_content_matches(
+    existing_fact: Any,
+    incoming_fact: Mapping[str, Any],
+    payload: Mapping[str, Any],
+) -> bool:
+    """Return True only when an existing promoted PiFact matches every content field."""
+    if existing_fact is None:
+        return False
+    if (
+        _field(existing_fact, "project") != payload["project"]
+        or _field(existing_fact, "version_key") != payload["version_key"]
+        or _field(existing_fact, "fact_id") != incoming_fact["fact_id"]
+    ):
+        return False
+    if _field(existing_fact, "status") != "PROMOTED":
+        return False
+    for name in _FACT_MERGE_REQUIRED_FIELDS:
+        existing = _field(existing_fact, name)
+        incoming = incoming_fact.get(name)
+        if (
+            not isinstance(existing, str)
+            or not existing
+            or not isinstance(incoming, str)
+            or existing != incoming
+        ):
+            return False
+    for name in _FACT_MERGE_OBJECT_FIELDS:
+        existing = _field(existing_fact, name)
+        incoming = incoming_fact.get(name)
+        if existing is not None and not isinstance(existing, str):
+            return False
+        if incoming is not None and not isinstance(incoming, str):
+            return False
+        if (existing or "") != (incoming or ""):
+            return False
+    return True
 
 
 def _correction_carryover_permitted(owning_supports: Sequence[Any], correction_id: str) -> bool:
@@ -502,7 +542,7 @@ RETURN l.serial AS serial
 
 _FACT_IDENTITY_OWNER = """
 MATCH (f:PiFact {project:$project, version_key:$version_key, fact_id:$fact_id})
-RETURN f.operation_id AS owning_operation
+RETURN f.operation_id AS owning_operation, f AS fact
 """
 
 _FACT_EXISTING_SUPPORT_IDS = """
@@ -635,6 +675,7 @@ WHERE ($include_historical OR f.currentness IN ['current','conflict'])
 WITH f, o
 OPTIONAL MATCH (f)<-[:SUPPORTS]-(candidate:PiSupport)
 WHERE candidate.active=true AND candidate.disputed=false
+  AND candidate.operation_id=o.operation_id
 WITH f, o, collect(candidate.support_id) AS support_ids
 RETURN f AS fact, o AS operation, o.window_id AS window_id, o.lease_epoch AS lease_epoch,
        o.session_id_hash AS session_id_hash, o.provider AS provider,
@@ -775,10 +816,11 @@ _TIMELINE_SUPPORT_IDS = """
 MATCH (e:PiEvent {project:$project, version_key:$version_key, session_id_hash:$session_id_hash})
 WHERE e.role IN ['prompt','response'] AND e.status IN ['STAGED','PROMOTED']
 MATCH (o:PiOperation {project:$project, version_key:$version_key, session_id_hash:$session_id_hash, status:'PROMOTED'})
-MATCH (f:PiFact {project:$project, version_key:$version_key, operation_id:o.operation_id})
-WHERE f.currentness IN ['current','conflict']
-MATCH (candidate:PiSupport)-[:SUPPORTS]->(f)
-WHERE candidate.source_ordinal=e.ordinal AND candidate.active=true AND candidate.disputed=false
+MATCH (candidate:PiSupport {project:$project, version_key:$version_key,
+        session_id_hash:$session_id_hash, operation_id:o.operation_id,
+        source_ordinal:e.ordinal, active:true, disputed:false})
+        -[:SUPPORTS]->(f:PiFact {project:$project, version_key:$version_key})
+WHERE f.status='PROMOTED' AND f.currentness IN ['current','conflict']
 RETURN DISTINCT candidate.support_id AS support_id
 """
 
@@ -789,8 +831,7 @@ OPTIONAL MATCH (su:PiSupport {project:$project, version_key:$version_key,
         session_id_hash:$session_id_hash, source_ordinal:e.ordinal, active:true, disputed:false})
         -[:SUPPORTS]->(f:PiFact {project:$project, version_key:$version_key})
 WHERE su.support_id IN $support_ids AND su.fact_id=f.fact_id AND coalesce(su.entity_key,'')=''
-  AND su.operation_id=f.operation_id AND su.window_id=f.window_id
-  AND f.currentness IN ['current','conflict']
+  AND f.status='PROMOTED' AND f.currentness IN ['current','conflict']
 WITH e, f ORDER BY f.asserted_at ASC, f.fact_id ASC
 WITH e, collect(DISTINCT f.fact_id) AS fact_ids, collect(DISTINCT f.fact_text) AS fact_texts
 SET e.fact_ids=fact_ids, e.fact_texts=fact_texts,
@@ -833,8 +874,10 @@ _EVENT_FACT_SUPPORT_ROWS = """
 MATCH (f:PiFact {project:$project, version_key:$version_key})
 WHERE f.fact_id IN $fact_ids AND f.status='PROMOTED' AND f.currentness IN ['current','conflict']
 MATCH (s:PiSupport)-[:SUPPORTS]->(f)
-WHERE s.project=$project AND s.session_id_hash=$session_id_hash
+WHERE s.project=$project AND s.version_key=$version_key
+  AND s.session_id_hash=$session_id_hash
   AND s.source_ordinal=$ordinal AND s.active=true AND s.disputed=false
+MATCH (o:PiOperation {project:$project, version_key:$version_key, operation_id:s.operation_id, status:'PROMOTED'})
 RETURN s.support_id AS support_id, f AS fact
 """
 
@@ -1539,12 +1582,15 @@ class PiNeo4jStore:
             verifier = getattr(pg, "verify_fenced_pi_graph_stage", None)
             if not callable(verifier) or not verifier(payload):
                 raise PiStoreError("pi graph stage receipt or payload mismatch")
+        facts_by_id = {row["fact_id"]: row for row in payload.get("facts", ())}
+        merged_fact_ids: set[str] = set()
         for fact_id in sorted(fact_ids):
             owners = list(tx.run(_FACT_IDENTITY_OWNER, {**payload, "fact_id": fact_id}))
             if len(owners) > 1:
                 raise PiStoreError("pi fact identity is ambiguous")
             if owners and _field(owners[0], "owning_operation") != payload["operation_id"]:
                 old_operation = _field(owners[0], "owning_operation")
+                existing_fact = _field(owners[0], "fact")
                 old_ids = [row["support_id"] for row in tx.run(_FACT_EXISTING_SUPPORT_IDS, {**payload, "fact_id": fact_id})]
                 # PiFact identity is project/version/fact scoped across sessions;
                 # validate the existing owner's supports in that owner scope while
@@ -1601,7 +1647,24 @@ class PiNeo4jStore:
                         )
                     )
                 if not disputed_replacement and not carryover:
-                    raise PiFactOwnershipConflictError("pi fact already belongs to another operation")
+                    live_owning_ids = [
+                        canonical_support_id(_field(s, "support_id"))
+                        for s in owning_supports
+                        if _field(s, "active") is True and _field(s, "disputed") is False
+                    ]
+                    can_merge = (
+                        payload["operation_kind"] != "correction"
+                        and bool(live_owning_ids)
+                        and _fact_content_matches(existing_fact, facts_by_id[fact_id], payload)
+                    )
+                    if can_merge:
+                        if pg is not None:
+                            PiNeo4jStore._validated_supports(
+                                tx, owner_scope, live_owning_ids, pg=pg, allow_unpromoted=True,
+                            )
+                        merged_fact_ids.add(fact_id)
+                    else:
+                        raise PiFactOwnershipConflictError("pi fact already belongs to another operation")
         for row in supports:
             locked = tx.run(_LOCK_SUPPORT, {**payload, "row": row}).single()
             stored = _field(locked, "support") if locked is not None else None
@@ -1629,8 +1692,9 @@ class PiNeo4jStore:
         tx.run(_STAGE_OPERATION, payload)
         if payload["entities"]:
             tx.run(_STAGE_ENTITIES, payload)
-        if payload["facts"]:
-            tx.run(_STAGE_FACTS, payload)
+        new_facts = [row for row in payload["facts"] if row["fact_id"] not in merged_fact_ids]
+        if new_facts:
+            tx.run(_STAGE_FACTS, {**payload, "facts": new_facts})
         if payload["fact_supports"]:
             tx.run(_STAGE_FACT_SUPPORTS, payload)
         if payload["entity_supports"]:
@@ -2062,7 +2126,10 @@ class PiNeo4jStore:
             supports.append(support)
             triples.append((_field(support, "window_id"), _field(support, "operation_id"), sid))
         if pg is not None:
-            verified = pg.verify_fenced_pi_supports(
+            verifier = getattr(pg, "verify_fenced_pi_supports", None)
+            if not callable(verifier):
+                raise PiStoreError("pi support receipt authority unavailable")
+            verified = verifier(
                 payload["project"], triples, version_key=payload["version_key"],
                 generation=payload["generation"], session_id_hash=payload.get("session_id_hash"),
                 allow_disputed=allow_disputed,
@@ -2480,9 +2547,7 @@ class PiNeo4jStore:
                 _require_scope(fact, scoped)
                 support = by_id[sid]
                 if (_field(support, "fact_id") != _field(fact, "fact_id")
-                        or _field(support, "entity_key")
-                        or _field(support, "operation_id") != _field(fact, "operation_id")
-                        or _field(support, "window_id") != _field(fact, "window_id")):
+                        or _field(support, "entity_key")):
                     raise PiStoreError("pi event support target mismatch")
                 fact_id = str(_field(fact, "fact_id") or "")
                 live_facts[fact_id] = fact

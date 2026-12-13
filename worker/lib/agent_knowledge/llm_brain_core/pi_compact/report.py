@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
 import json
+import re
 from typing import Any
 
 PI_RUN_COUNT_KEYS: tuple[str, ...] = (
@@ -44,6 +46,7 @@ class PiRunReport:
     healthy: int
     lease_refused: int
     gap_diagnostics: tuple[dict[str, Any], ...] = ()
+    skipped_operations: tuple[dict[str, Any], ...] = ()
 
     @property
     def status(self) -> str:
@@ -141,7 +144,39 @@ class PiRunReport:
         }
         if self.gap_diagnostics:
             data["pi"]["gap_diagnostics"] = [dict(item) for item in self.gap_diagnostics]
+        if self.skipped_operations:
+            data["pi"]["skipped_operations"] = [
+                {
+                    "session_ref": item["session_ref"],
+                    "operations": [dict(op) for op in item["operations"]],
+                }
+                for item in self.skipped_operations
+            ]
         return data
+
+
+_SAFE_SKIP_STAGES = frozenset({"resume_stage", "graph_stage"})
+_SAFE_REF_RE = re.compile(r"^ref:[0-9a-f]{24}$")
+_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _safe_ref(value: str) -> str:
+    if _SAFE_REF_RE.fullmatch(value):
+        return value
+    if not value:
+        return "ref:unknown"
+    return "ref:" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:24]
+
+
+def _safe_skip_session_ref(item: Mapping[str, Any]) -> str:
+    ref = str(item.get("session_ref") or "").strip()
+    if ref and not _SHA256_RE.fullmatch(ref):
+        if _SAFE_REF_RE.fullmatch(ref) or (len(ref) <= 20 and ref.endswith("…")):
+            return ref
+        return _safe_ref(ref)
+    source = item.get("source")
+    raw_session = str(source.get("session_id_hash") or "") if isinstance(source, Mapping) else ""
+    return _safe_ref(raw_session or ref)
 
 
 def _gap_diagnostic_key(item: Mapping[str, Any]) -> tuple[str, str, str, str, int, str, int, int]:
@@ -177,6 +212,7 @@ def aggregate_pi_run_report(
     gaps: list[str] = []
     diagnostics: list[dict[str, Any]] = []
     seen_diagnostics: set[str] = set()
+    skipped_by_session: dict[str, dict[tuple[str, str, str, str], dict[str, str]]] = {}
     for item in sessions:
         for key in PI_RUN_COUNT_KEYS:
             counts[key] += int((item.get("counts") or {}).get(key, 0) or 0)
@@ -190,7 +226,39 @@ def aggregate_pi_run_report(
             if fingerprint not in seen_diagnostics:
                 seen_diagnostics.add(fingerprint)
                 diagnostics.append(rendered)
+        raw_skips = item.get("skipped_operations")
+        if isinstance(raw_skips, Sequence) and not isinstance(raw_skips, (str, bytes, bytearray)):
+            session_ref = _safe_skip_session_ref(item)
+            bucket = skipped_by_session.setdefault(session_ref, {})
+            for op in raw_skips:
+                if not isinstance(op, Mapping):
+                    continue
+                op_ref = _safe_ref(str(op.get("operation_ref") or ""))
+                win_ref = _safe_ref(str(op.get("window_ref") or ""))
+                stage = str(op.get("stage") or "")
+                safe_stage = stage if stage in _SAFE_SKIP_STAGES else "graph_stage"
+                reason = str(op.get("reason_code") or "")
+                safe_reason = (
+                    reason
+                    if reason == "PiFactOwnershipConflictError"
+                    else "PiFactOwnershipConflictError"
+                )
+                op_key = (op_ref, win_ref, safe_stage, safe_reason)
+                bucket[op_key] = {
+                    "operation_ref": op_ref,
+                    "window_ref": win_ref,
+                    "stage": safe_stage,
+                    "reason_code": safe_reason,
+                }
     diagnostics.sort(key=_gap_diagnostic_key)
+    skipped_operations = [
+        {
+            "session_ref": session_ref,
+            "operations": [bucket[key] for key in sorted(bucket)],
+        }
+        for session_ref, bucket in sorted(skipped_by_session.items())
+        if bucket
+    ]
     return PiRunReport(
         sessions=tuple(sessions),
         counts=counts,
@@ -199,4 +267,5 @@ def aggregate_pi_run_report(
         healthy=healthy,
         lease_refused=lease_refused,
         gap_diagnostics=tuple(diagnostics),
+        skipped_operations=tuple(skipped_operations),
     )

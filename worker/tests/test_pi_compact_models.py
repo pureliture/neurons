@@ -18,6 +18,7 @@ from agent_knowledge.llm_brain_core.pi_compact.models import (
     SourceSpan,
     SourceStreamAttestation,
     WindowLease,
+    stable_fact_id,
     stable_operation_id,
     stable_pi_version_key,
     stable_window_id,
@@ -348,3 +349,54 @@ def test_pi_version_namespace_is_stable_and_unambiguous() -> None:
         stable_pi_version_key("pi-window.v1", "")
     with pytest.raises(ValueError):
         stable_pi_version_key("  ", "pi-graph.v1")
+
+
+def test_stable_fact_id_is_deterministic_semantic_and_opaque() -> None:
+    from agent_knowledge.public_safe_util import OPAQUE_ID_RE
+
+    base = stable_fact_id(
+        slot_key="slot-1",
+        subject_key="subj-1",
+        predicate="decided",
+        object_value="sqlite",
+        object_entity_key=None,
+        fact_text="Use sqlite for local state",
+    )
+    assert base.startswith("pi_fact:")
+    assert OPAQUE_ID_RE.fullmatch(base)
+    assert base == stable_fact_id(
+        slot_key="slot-1",
+        subject_key="subj-1",
+        predicate="decided",
+        object_value="sqlite",
+        object_entity_key="",
+        fact_text="Use sqlite for local state",
+    )
+    assert base != stable_fact_id(
+        slot_key="slot-2", subject_key="subj-1", predicate="decided",
+        object_value="sqlite", object_entity_key=None, fact_text="Use sqlite for local state",
+    )
+    assert base != stable_fact_id(
+        slot_key="slot-1", subject_key="subj-2", predicate="decided",
+        object_value="sqlite", object_entity_key=None, fact_text="Use sqlite for local state",
+    )
+    assert base != stable_fact_id(
+        slot_key="slot-1", subject_key="subj-1", predicate="prefers",
+        object_value="sqlite", object_entity_key=None, fact_text="Use sqlite for local state",
+    )
+    assert base != stable_fact_id(
+        slot_key="slot-1", subject_key="subj-1", predicate="decided",
+        object_value="postgres", object_entity_key=None, fact_text="Use sqlite for local state",
+    )
+    assert base != stable_fact_id(
+        slot_key="slot-1", subject_key="subj-1", predicate="decided",
+        object_value="sqlite", object_entity_key="ent-1", fact_text="Use sqlite for local state",
+    )
+    assert base != stable_fact_id(
+        slot_key="slot-1", subject_key="subj-1", predicate="decided",
+        object_value="sqlite", object_entity_key=None, fact_text="Different text",
+    )
+    with pytest.raises(ValueError):
+        stable_fact_id(
+            slot_key=" ", subject_key="subj-1", predicate="decided", fact_text="text",
+        )

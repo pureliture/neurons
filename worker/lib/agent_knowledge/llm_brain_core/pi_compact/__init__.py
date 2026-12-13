@@ -31,6 +31,7 @@ from .models import (
     SourceStreamAttestation,
     TimestampQuality,
     WindowLease,
+    stable_fact_id,
     stable_operation_id,
     stable_window_id,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "SourceStreamAttestation",
     "TimestampQuality",
     "WindowLease",
+    "stable_fact_id",
     "stable_operation_id",
     "stable_window_id",
 ]
