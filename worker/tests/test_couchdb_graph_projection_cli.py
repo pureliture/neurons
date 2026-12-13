@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Any
 
 from agent_knowledge.couchdb_source import document_model as dm
+from agent_knowledge.couchdb_source.couchdb_http_store import (
+    DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS,
+    CouchDBHttpSourceStore,
+)
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.couchdb_source.source_revision import LEGACY_SOURCE_SCAN_PAGE_SIZE
 from agent_knowledge.ledger import Ledger
@@ -2384,3 +2388,75 @@ def test_pi_couchdb_invalid_cursor_still_exits_one(
     assert error_report["status"] == "failed"
     assert error_report["reason_code"]
     assert cursor_token not in captured.err
+
+
+def test_couchdb_request_timeout_option_forwarded_to_source_store(tmp_path, monkeypatch):
+    default_store = couchdb_projection_cli._build_source_store(
+        couchdb_url="http://couch.test:5984",
+        couchdb_db="transcript_source",
+        couchdb_user="",
+        couchdb_password_env="COUCHDB_PASSWORD",
+    )
+    assert isinstance(default_store, CouchDBHttpSourceStore)
+    assert default_store.request_timeout_seconds == DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS == 30.0
+
+    custom_store = couchdb_projection_cli._build_source_store(
+        couchdb_url="http://couch.test:5984",
+        couchdb_db="transcript_source",
+        couchdb_user="",
+        couchdb_password_env="COUCHDB_PASSWORD",
+        request_timeout_seconds=75.5,
+    )
+    assert custom_store.request_timeout_seconds == 75.5
+
+    recorded_timeouts: list[float] = []
+    mem_store = InMemoryCouchDBSourceStore()
+
+    def _spy_build_source_store(**kwargs):
+        recorded_timeouts.append(kwargs["request_timeout_seconds"])
+        return mem_store
+
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", _spy_build_source_store)
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "build_graph_adapter_from_env",
+        lambda **_kwargs: _EntityFlagFakeGraph(),
+    )
+
+    base_argv = ["--ledger", str(tmp_path / "ledger.sqlite3")]
+    assert couchdb_projection_cli.main(base_argv) == 0
+    assert couchdb_projection_cli.main([*base_argv, "--couchdb-request-timeout-sec", "75.5"]) == 0
+    assert couchdb_projection_cli.main([*base_argv, "--pi-couchdb", "--dry-run-select"]) == 0
+    assert (
+        couchdb_projection_cli.main(
+            [*base_argv, "--pi-couchdb", "--dry-run-select", "--couchdb-request-timeout-sec", "90"]
+        )
+        == 0
+    )
+    assert recorded_timeouts == [30.0, 75.5, 30.0, 90.0]
+
+
+@pytest.mark.parametrize("bad_cli_value", ["0", "-5", "nan", "inf", "-inf", "not-a-number"])
+def test_couchdb_request_timeout_option_rejects_non_positive_values(tmp_path, bad_cli_value):
+    with pytest.raises(SystemExit) as raised:
+        couchdb_projection_cli.main(
+            [
+                "--ledger",
+                str(tmp_path / "ledger.sqlite3"),
+                "--couchdb-request-timeout-sec",
+                bad_cli_value,
+            ]
+        )
+    assert raised.value.code == 2
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -1.0, float("nan"), float("inf"), True])
+def test_build_source_store_rejects_non_positive_timeout(bad_timeout):
+    with pytest.raises(ValueError, match="request_timeout_seconds"):
+        couchdb_projection_cli._build_source_store(
+            couchdb_url="http://couch.test:5984",
+            couchdb_db="transcript_source",
+            couchdb_user="",
+            couchdb_password_env="COUCHDB_PASSWORD",
+            request_timeout_seconds=bad_timeout,
+        )
