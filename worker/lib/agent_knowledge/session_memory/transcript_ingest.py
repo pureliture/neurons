@@ -9,6 +9,16 @@ from pathlib import Path
 from ..ledger import Ledger
 from ..project_scope import canonicalize_project_scope_kind
 from ..redaction import redact_public_ingress_text
+from .private_spool_couchdb_ingest import (
+    DEFAULT_MAX_BODY_BYTES,
+    PRIVATE_SPOOL_SOURCE_STATUS,
+    ROLELESS_BODY_POLICY_EXCLUDE,
+    ROLELESS_BODY_POLICY_INDEX,
+    CouchDBPrivateSpoolIngestor,
+    PrivateSpoolChunkOutcome,
+    PrivateSpoolSessionIngestResult,
+    ingest_private_spool_session_from_couchdb,
+)
 from .tool_evidence_sync import DEFAULT_TRANSCRIPT_TARGET_PROFILE
 from .transcript_chunking import build_transcript_chunks, knowledge_id_for_chunk
 from .transcript_model import TranscriptChunk
@@ -290,3 +300,27 @@ def _quarantine(spool, claimed: Path, failure: dict) -> None:
         spool.quarantine_with_failure(claimed, failure)
     else:
         spool.quarantine(claimed)
+
+
+# Verified-source ingest symbols plus intentional re-exports of the sibling
+# private-spool CouchDB body ingest path for compatibility discovery.
+__all__ = [
+    "DEFAULT_MAX_BODY_BYTES",
+    "DEFAULT_TRANSCRIPT_TARGET_PROFILE",
+    "PRIVATE_SPOOL_SOURCE_STATUS",
+    "ParsedTranscript",
+    "ROLELESS_BODY_POLICY_EXCLUDE",
+    "ROLELESS_BODY_POLICY_INDEX",
+    "CouchDBPrivateSpoolIngestor",
+    "PrivateSpoolChunkOutcome",
+    "PrivateSpoolSessionIngestResult",
+    "TranscriptChunk",
+    "TranscriptIngestResult",
+    "TranscriptIngestWorker",
+    "build_transcript_chunks",
+    "ingest_private_spool_session_from_couchdb",
+    "knowledge_id_for_chunk",
+    "pack_conversation_chunk_document",
+    "parse_transcript_source",
+    "validate_transcript_ingest_request",
+]

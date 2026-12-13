@@ -165,6 +165,8 @@ CREATE TABLE IF NOT EXISTS session_memory_chunks (
     -- legacy/backfilled rows may not carry it. It must never default to NOW(),
     -- because that would masquerade ingestion time as observation time (age bug).
     observed_at TIMESTAMPTZ,
+    source_status VARCHAR(64) NOT NULL DEFAULT '',
+    source_locator_hash VARCHAR(71) NOT NULL DEFAULT '',
     CONSTRAINT chk_session_chunks_emb_state CHECK (embedding_state IN ('pending', 'ready', 'stale', 'failed')),
     CONSTRAINT chk_session_chunks_emb_revision CHECK (embedding_revision >= 1)
 );
@@ -191,6 +193,12 @@ ALTER TABLE session_memory_chunks
 -- missing value means "unknown age", never "now".
 ALTER TABLE session_memory_chunks
     ADD COLUMN IF NOT EXISTS observed_at TIMESTAMPTZ;
+-- Additive upgrade: record source provenance explicitly without fabricating
+-- verified locators (e.g. 'source_locator_private_spool_only' with empty locator hash).
+ALTER TABLE session_memory_chunks
+    ADD COLUMN IF NOT EXISTS source_status VARCHAR(64) NOT NULL DEFAULT '';
+ALTER TABLE session_memory_chunks
+    ADD COLUMN IF NOT EXISTS source_locator_hash VARCHAR(71) NOT NULL DEFAULT '';
 
 -- Indexes for session_memory_chunks
 CREATE INDEX IF NOT EXISTS idx_session_chunks_lookup 

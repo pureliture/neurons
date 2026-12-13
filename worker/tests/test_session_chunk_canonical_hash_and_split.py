@@ -550,3 +550,53 @@ def test_oversized_local_fallback_checks_egress_policy_before_segment_split():
     with pytest.raises(ValueError, match="secret egress policy"):
         projector.project(target_profile="session-memory", document=document)
     assert store.rows == {}
+
+
+def test_insert_preserves_private_spool_provenance_and_rejects_raw_locator_path():
+    import pytest
+
+    conn = FakeConnection()
+    store = PgVectorStore(connection=conn)
+    chunk = SessionChunk(
+        chunk_id="prov-root",
+        session_id_hash="sha256:" + "a" * 64,
+        project="canonical-split-test",
+        provider="hermes",
+        content_markdown="user: hi\n\nassistant: ok",
+        source_status="source_locator_private_spool_only",
+        source_locator_hash="",
+    )
+    assert store.insert_chunk(chunk) == "prov-root"
+    assert conn.chunk_values["prov-root"][15] == "source_locator_private_spool_only"
+    assert conn.chunk_values["prov-root"][16] == ""
+
+    body = "p" * (DEFAULT_MAX_BYTES + 128)
+    pieces = split_oversized_utf8(body, max_bytes=DEFAULT_MAX_BYTES)
+    store.insert_chunk(
+        SessionChunk(
+            chunk_id="prov-split",
+            session_id_hash="sha256:" + "a" * 64,
+            project="canonical-split-test",
+            provider="hermes",
+            content_markdown=body,
+            source_status="source_locator_private_spool_only",
+            source_locator_hash="",
+        )
+    )
+    for index in range(len(pieces)):
+        part_row = conn.chunk_values[derived_chunk_id("prov-split", index)]
+        assert part_row[15] == "source_locator_private_spool_only"
+        assert part_row[16] == ""
+
+    with pytest.raises(ValueError, match="source_locator_hash"):
+        store.insert_chunk(
+            SessionChunk(
+                chunk_id="bad-locator",
+                session_id_hash="sha256:" + "a" * 64,
+                project="canonical-split-test",
+                provider="hermes",
+                content_markdown="user: hi",
+                source_status="source_locator_private_spool_only",
+                source_locator_hash="/Users/private/raw.jsonl",
+            )
+        )

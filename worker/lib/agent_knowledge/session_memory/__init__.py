@@ -8,6 +8,7 @@ from importlib import import_module
 
 _EXPORT_MODULES = {
     "BrainReadModel": ".brain_query",
+    "CouchDBPrivateSpoolIngestor": ".private_spool_couchdb_ingest",
     "CurationService": ".curation",
     "FakeMemoryMiner": ".memory_miner",
     "GC_BACKUP_SCHEMA_VERSION": ".gc_backup",
@@ -32,6 +33,8 @@ _EXPORT_MODULES = {
     "PROJECT_MEMORY_DATASET_ROLE": ".memory_regeneration",
     "ProjectChunkGroup": ".memory_regeneration",
     "ProjectMemoryRegenerationRunner": ".memory_regeneration",
+    "PrivateSpoolChunkOutcome": ".private_spool_couchdb_ingest",
+    "PrivateSpoolSessionIngestResult": ".private_spool_couchdb_ingest",
     "RetiredIndexBridgeMemoryCardProjectionClient": ".index_projection",
     "SESSION_MEMORY_DATASET_ROLE": ".memory_regeneration",
     "SessionMemoryGcConfig": ".session_memory_gc",
@@ -67,6 +70,7 @@ _EXPORT_MODULES = {
     "filter_active_native_memory": ".native_memory_recall",
     "human_approve_memory_card_candidate": ".memory_promotion",
     "human_reject_memory_card_candidate": ".memory_promotion",
+    "ingest_private_spool_session_from_couchdb": ".private_spool_couchdb_ingest",
     "inventory_fixture_sources": ".backfill",
     "list_gc_backups": ".gc_backup",
     "mark_candidate_needs_review": ".memory_promotion",

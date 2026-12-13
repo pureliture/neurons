@@ -84,3 +84,44 @@ def test_page_stops_on_empty_result():
 
     assert list(store.iter_by_type("transcript_session", use_index="by_session_doc_type", limit=0)) == []
     assert len(recorder.calls) == 1
+
+
+@pytest.mark.parametrize("use_index", ["by_session_doc_type", ["_design/session", "by_session_doc_type"]])
+def test_iter_by_session_pins_index_and_skips_cache_when_body_projected(use_index):
+    recorder = _Recorder({"docs": [{"_id": "conversation_chunk:1", "body": "user: hi"}], "bookmark": ""})
+    store = _store(recorder)
+
+    rows = list(
+        store.iter_by_session(
+            session_id_hash="abc123",
+            doc_type="conversation_chunk",
+            fields=["_id", "body"],
+            use_index=use_index,
+            allow_fallback=False,
+            page_size=4,
+        )
+    )
+
+    assert rows == [{"_id": "conversation_chunk:1", "body": "user: hi"}]
+    body = recorder.calls[0]["body"]
+    assert body["use_index"] == use_index
+    assert body["allow_fallback"] is False
+    assert body["selector"] == {"session_id_hash": "abc123", "doc_type": "conversation_chunk"}
+    assert body["fields"] == ["_id", "body"]
+    assert "sort" not in body
+    assert store._session_query_cache == {}
+
+
+def test_iter_by_session_rejects_disabled_fallback_without_index():
+    recorder = _Recorder({"docs": [], "bookmark": ""})
+    store = _store(recorder)
+
+    with pytest.raises(ValueError, match="allow_fallback=False requires use_index"):
+        list(
+            store.iter_by_session(
+                session_id_hash="abc123",
+                doc_type="conversation_chunk",
+                allow_fallback=False,
+            )
+        )
+    assert recorder.calls == []

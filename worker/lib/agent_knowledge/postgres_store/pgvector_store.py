@@ -87,6 +87,10 @@ _TRANSIENT_LOCAL_OUTBOX_ERRORS = frozenset(
     }
 )
 _LOGGER = logging.getLogger(__name__)
+SESSION_MEMORY_CHUNK_PROVENANCE_COLUMNS: tuple[str, ...] = (
+    "source_status",
+    "source_locator_hash",
+)
 SESSION_MEMORY_CHUNK_CONTENT_HASH_CORRECTED_EVENT = "session_memory_chunk_content_hash_corrected"
 _SESSION_HASH_CORRECTIONS_LOCK = threading.Lock()
 _SESSION_HASH_CORRECTIONS = 0
@@ -223,6 +227,8 @@ class SessionChunk:
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     observed_at: datetime | None = None
+    source_status: str = ""
+    source_locator_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -438,6 +444,34 @@ class PgVectorStore(PiCheckpointStore):
         with self._scope(write=True) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql or self.schema_sql())
+
+    def missing_session_chunk_provenance_columns(
+        self,
+        *,
+        conn: Any | None = None,
+    ) -> list[str]:
+        """Return required session_memory_chunks provenance columns missing in current_schema()."""
+
+        required = list(SESSION_MEMORY_CHUNK_PROVENANCE_COLUMNS)
+        with self._scope(conn=conn, write=False) as active_conn:
+            with active_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'session_memory_chunks'
+                      AND column_name = ANY(%s)
+                    """,
+                    (required,),
+                )
+                rows = cur.fetchall() or []
+        present = {
+            str(row.get("column_name") if isinstance(row, Mapping) else row[0])
+            for row in rows
+            if row
+        }
+        return [col for col in required if col not in present]
 
     def set_local_guc(self, name: str, val: str, *, conn: Any | None = None) -> None:
         """Set a transaction-local pgvector GUC using a strict name allowlist."""
@@ -1102,7 +1136,9 @@ class PgVectorStore(PiCheckpointStore):
                 embedding_revision = EXCLUDED.embedding_revision,
                 embedding = EXCLUDED.embedding,
                 updated_at = EXCLUDED.updated_at,
-                observed_at = COALESCE(EXCLUDED.observed_at, session_memory_chunks.observed_at)
+                observed_at = COALESCE(EXCLUDED.observed_at, session_memory_chunks.observed_at),
+                source_status = CASE WHEN EXCLUDED.source_status <> '' THEN EXCLUDED.source_status ELSE session_memory_chunks.source_status END,
+                source_locator_hash = CASE WHEN EXCLUDED.source_locator_hash <> '' THEN EXCLUDED.source_locator_hash ELSE session_memory_chunks.source_locator_hash END
         """
         with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
             for stored_chunk in storage_chunks:
@@ -1122,6 +1158,8 @@ class PgVectorStore(PiCheckpointStore):
                     stored_chunk.created_at,
                     stored_chunk.updated_at,
                     stored_chunk.observed_at,
+                    stored_chunk.source_status,
+                    stored_chunk.source_locator_hash,
                 )
                 with db.cursor() as cur:
                     cur.execute(
@@ -1130,10 +1168,10 @@ class PgVectorStore(PiCheckpointStore):
                             chunk_id, session_id_hash, project, provider, chunk_index,
                             content_markdown, token_count, content_hash, embedding_model,
                             embedding_state, embedding_revision, embedding, created_at, updated_at,
-                            observed_at
+                            observed_at, source_status, source_locator_hash
                         ) VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                            %s::halfvec, %s, %s, %s
+                            %s::halfvec, %s, %s, %s, %s, %s
                         )
                         {conflict_clause}
                         """,
@@ -1180,7 +1218,8 @@ class PgVectorStore(PiCheckpointStore):
                     SELECT chunk_id, session_id_hash, project, provider, chunk_index,
                            content_markdown, token_count, content_hash, embedding_model,
                            embedding_state, embedding_revision, embedding,
-                           created_at, updated_at, observed_at
+                           created_at, updated_at, observed_at,
+                           source_status, source_locator_hash
                       FROM session_memory_chunks
                      WHERE chunk_id = %s
                     """,
@@ -1212,7 +1251,8 @@ class PgVectorStore(PiCheckpointStore):
                         SELECT chunk_id, session_id_hash, project, provider, chunk_index,
                                content_markdown, token_count, content_hash, embedding_model,
                                embedding_state, embedding_revision, embedding,
-                               created_at, updated_at, observed_at
+                               created_at, updated_at, observed_at,
+                               source_status, source_locator_hash
                           FROM session_memory_chunks
                          WHERE chunk_id = ANY(%s)
                         """,
@@ -1246,7 +1286,8 @@ class PgVectorStore(PiCheckpointStore):
                     SELECT chunk_id, session_id_hash, project, provider, chunk_index,
                            content_markdown, token_count, content_hash, embedding_model,
                            embedding_state, embedding_revision, embedding,
-                           created_at, updated_at, observed_at
+                           created_at, updated_at, observed_at,
+                           source_status, source_locator_hash
                       FROM session_memory_chunks
                    WHERE project = %s AND chunk_id LIKE %s ESCAPE '\\'
                    ORDER BY chunk_id
@@ -1378,7 +1419,8 @@ class PgVectorStore(PiCheckpointStore):
                     SELECT chunk_id, session_id_hash, project, provider, chunk_index,
                            content_markdown, token_count, content_hash, embedding_model,
                            embedding_state, embedding_revision, embedding,
-                           created_at, updated_at, observed_at
+                           created_at, updated_at, observed_at,
+                           source_status, source_locator_hash
                       FROM session_memory_chunks
                      WHERE session_id_hash = %s
                        AND project = %s
@@ -3197,7 +3239,8 @@ class PgVectorStore(PiCheckpointStore):
                     SELECT chunk_id, session_id_hash, project, provider, chunk_index,
                            content_markdown, token_count, content_hash, embedding_model,
                            embedding_state, embedding_revision, embedding,
-                           created_at, updated_at, observed_at
+                           created_at, updated_at, observed_at,
+                           source_status, source_locator_hash
                       FROM session_memory_chunks
                      WHERE session_id_hash = %s
                        AND project = %s
@@ -3484,7 +3527,9 @@ class PgVectorStore(PiCheckpointStore):
                 token_count = EXCLUDED.token_count,
                 content_hash = EXCLUDED.content_hash,
                 updated_at = EXCLUDED.updated_at,
-                observed_at = COALESCE(EXCLUDED.observed_at, session_memory_chunks.observed_at)
+                observed_at = COALESCE(EXCLUDED.observed_at, session_memory_chunks.observed_at),
+                source_status = CASE WHEN EXCLUDED.source_status <> '' THEN EXCLUDED.source_status ELSE session_memory_chunks.source_status END,
+                source_locator_hash = CASE WHEN EXCLUDED.source_locator_hash <> '' THEN EXCLUDED.source_locator_hash ELSE session_memory_chunks.source_locator_hash END
             """
         )
         with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
@@ -3523,6 +3568,8 @@ class PgVectorStore(PiCheckpointStore):
                     stored_chunk.created_at,
                     stored_chunk.updated_at,
                     stored_chunk.observed_at,
+                    stored_chunk.source_status,
+                    stored_chunk.source_locator_hash,
                 )
                 with db.cursor() as cur:
                     cur.execute(
@@ -3531,10 +3578,10 @@ class PgVectorStore(PiCheckpointStore):
                             chunk_id, session_id_hash, project, provider, chunk_index,
                             content_markdown, token_count, content_hash, embedding_model,
                             embedding_state, embedding_revision, embedding, created_at, updated_at,
-                            observed_at
+                            observed_at, source_status, source_locator_hash
                         ) VALUES (
                             %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                            %s::halfvec, %s, %s, %s
+                            %s::halfvec, %s, %s, %s, %s, %s
                         )
                         {conflict_clause}
                         """,
@@ -6025,6 +6072,18 @@ class PgVectorStore(PiCheckpointStore):
             _validate_vector(chunk.embedding)
         if chunk.embedding_state not in {"pending", "ready", "stale", "failed"}:
             raise ValueError(f"Invalid embedding_state: {chunk.embedding_state}")
+        if (
+            not isinstance(chunk.source_status, str)
+            or "\x00" in chunk.source_status
+            or len(chunk.source_status) > 64
+        ):
+            raise ValueError("Invalid source_status")
+        if not isinstance(chunk.source_locator_hash, str) or "\x00" in chunk.source_locator_hash:
+            raise ValueError("Invalid source_locator_hash")
+        if chunk.source_locator_hash and not re.fullmatch(
+            r"sha256:[0-9a-f]{64}", chunk.source_locator_hash
+        ):
+            raise ValueError("source_locator_hash must be empty or 'sha256:<hex>'")
         content_hash = _session_content_hash(chunk.content_markdown)
         if chunk.content_hash and chunk.content_hash != content_hash:
             global _SESSION_HASH_CORRECTIONS
@@ -6383,6 +6442,8 @@ def _chunk_from_row(row: Any) -> SessionChunk:
         created_at=_as_aware_datetime(_row_value(row, "created_at", 12)),
         updated_at=_as_aware_datetime(_row_value(row, "updated_at", 13)),
         observed_at=_as_optional_datetime(_row_value(row, "observed_at", 14)),
+        source_status=str(_row_value(row, "source_status", 15, default="") or ""),
+        source_locator_hash=str(_row_value(row, "source_locator_hash", 16, default="") or ""),
     )
 
 
@@ -6507,6 +6568,7 @@ def _version_tuple(version: str) -> tuple[int, ...]:
 __all__ = [
     "MemoryCard",
     "MemoryEdge",
+    "SESSION_MEMORY_CHUNK_PROVENANCE_COLUMNS",
     "SessionChunk",
     "SessionChunkMeta",
     "OutboxJob",

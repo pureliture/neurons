@@ -184,6 +184,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "couchdb-historical-temporal-repair": historical_temporal_repair.main,
     "couchdb-temporal-revision-rebuild": _lazy_handler(".rag_ingress.temporal_revision_rebuild"),
     "couchdb-temporal-evidence-inventory": temporal_evidence_inventory.main,
+    "couchdb-private-spool-ingest": _lazy_handler(".session_memory.private_spool_couchdb_ingest"),
     "transcript-migration": migration_cli.main,
     "pg-graph-project": _lazy_handler(".postgres_store.graph_projection_cli"),
     "pg-graph-replay-missing": _lazy_handler(".postgres_store.graph_replay_cli"),
@@ -287,6 +288,11 @@ COMMAND_METADATA: dict[str, dict[str, object]] = {
         "runtime_category": "read_only",
         "deletion_candidate": False,
         "live_mutation_requires_approval": False,
+    },
+    "couchdb-private-spool-ingest": {
+        "runtime_category": "human_gated_additive_repair",
+        "deletion_candidate": False,
+        "live_mutation_requires_approval": True,
     },
 }
 

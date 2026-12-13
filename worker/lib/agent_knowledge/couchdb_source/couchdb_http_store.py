@@ -243,6 +243,42 @@ class CouchDBHttpSourceStore:
             return urlsplit(path).path == f"/{self.db}/_find"
         return False
 
+    def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict | None = None,
+        max_response_bytes: int | None = None,
+    ) -> ProxyResponse:
+        headers = {"Accept": "application/json"}
+        body = b""
+        if json_body is not None:
+            body = json.dumps(json_body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if self.auth_header:
+            headers["Authorization"] = self.auth_header
+        timeout_seconds = self.request_timeout_seconds
+        if self.deadline_monotonic is not None:
+            remaining = self.deadline_monotonic - time.monotonic()
+            if remaining <= 0:
+                raise CouchDBError("operation deadline exceeded")
+            timeout_seconds = min(timeout_seconds, remaining)
+        if self.transport is _urllib_transport:
+            # The default urllib transport reads at most cap + 1 bytes. An
+            # injected transport is a test seam and may allocate its response
+            # before returning; the post-return check below is not a hard
+            # allocation bound for arbitrary injected transports.
+            return self.transport(
+                method,
+                self.base_url + path,
+                headers,
+                body,
+                timeout_seconds=timeout_seconds,
+                max_response_bytes=max_response_bytes,
+            )
+        return self.transport(method, self.base_url + path, headers, body)
+
     def _request(
         self,
         method: str,
@@ -251,41 +287,19 @@ class CouchDBHttpSourceStore:
         json_body: dict | None = None,
         max_response_bytes: int | None = None,
     ) -> tuple[int, dict]:
-        headers = {"Accept": "application/json"}
-        body = b""
-        if json_body is not None:
-            body = json.dumps(json_body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        if self.auth_header:
-            headers["Authorization"] = self.auth_header
         max_retries = (
             self.readonly_request_max_retries
             if self._is_readonly_request(method, path)
             else 0
         )
         for attempt in range(max_retries + 1):
-            timeout_seconds = self.request_timeout_seconds
-            if self.deadline_monotonic is not None:
-                remaining = self.deadline_monotonic - time.monotonic()
-                if remaining <= 0:
-                    raise CouchDBError("operation deadline exceeded")
-                timeout_seconds = min(timeout_seconds, remaining)
             try:
-                if self.transport is _urllib_transport:
-                    # The default urllib transport reads at most cap + 1 bytes. An
-                    # injected transport is a test seam and may allocate its response
-                    # before returning; the post-return check below is not a hard
-                    # allocation bound for arbitrary injected transports.
-                    response = self.transport(
-                        method,
-                        self.base_url + path,
-                        headers,
-                        body,
-                        timeout_seconds=timeout_seconds,
-                        max_response_bytes=max_response_bytes,
-                    )
-                else:
-                    response = self.transport(method, self.base_url + path, headers, body)
+                response = self._send(
+                    method,
+                    path,
+                    json_body=json_body,
+                    max_response_bytes=max_response_bytes,
+                )
                 break
             except Exception as exc:
                 if attempt >= max_retries or not _is_retryable_connection_error(exc):
@@ -557,6 +571,33 @@ class CouchDBHttpSourceStore:
             raise CouchDBError("bounded GET returned an invalid document")
         return payload
 
+    def head_document_size(self, doc_id: str) -> int | None:
+        """Return the document's ``Content-Length`` via HEAD, else ``None``.
+
+        Fail-open by contract: transport errors, non-200 statuses, and a
+        missing/invalid/negative ``Content-Length`` all yield ``None`` so
+        callers fall back to the existing bounded-GET path. The value is the
+        whole serialized document size, not the body size alone.
+        """
+
+        try:
+            response = self._send("HEAD", self._doc_path(doc_id))
+        except Exception:
+            return None
+        if response.status_code != 200:
+            return None
+        headers = response.headers or {}
+        raw = next(
+            (value for key, value in headers.items() if key.lower() == "content-length"),
+            None,
+        )
+        if raw is None:
+            return None
+        try:
+            size = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return None
+        return size if size >= 0 else None
 
     def open_document_spool(
         self,
@@ -1374,6 +1415,8 @@ class CouchDBHttpSourceStore:
         selector: dict | None = None,
         page_size: int = SESSION_QUERY_MAX_PAGE_SIZE,
         max_page_bytes: int = 524288,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ) -> Iterator[dict]:
         """Yield a bounded session-scoped query; projected pages are fenced and reused."""
 
@@ -1381,6 +1424,8 @@ class CouchDBHttpSourceStore:
             raise ValueError("session query requires exact session and document type")
         if max_page_bytes < 1:
             raise ValueError("session query byte limit must be positive")
+        if not allow_fallback and not use_index:
+            raise ValueError("allow_fallback=False requires use_index")
         extra_selector = dict(selector or {})
         if "session_id_hash" in extra_selector or "doc_type" in extra_selector:
             raise ValueError("session query selector cannot override its scope")
@@ -1391,9 +1436,9 @@ class CouchDBHttpSourceStore:
         }
         size = min(SESSION_QUERY_MAX_PAGE_SIZE, max(1, int(page_size)))
         normalized_fields = list(fields) if fields else None
-        # A projected page is small enough to retain; a full-body scan keeps the
-        # original streaming behaviour and never enters the shared page cache.
-        cacheable = bool(normalized_fields)
+        # A projected metadata page is small enough to retain; body-carrying
+        # reads and full-document scans stream without entering the shared cache.
+        cacheable = bool(normalized_fields) and "body" not in normalized_fields
         cache_key = (
             self.base_url,
             self.db,
@@ -1401,6 +1446,8 @@ class CouchDBHttpSourceStore:
             doc_type,
             _session_query_digest(normalized_fields),
             _session_query_digest(extra_selector),
+            _session_query_digest(use_index),
+            bool(allow_fallback),
             size,
             max_page_bytes,
         )
@@ -1443,6 +1490,9 @@ class CouchDBHttpSourceStore:
                 }
                 if normalized_fields:
                     body["fields"] = list(normalized_fields)
+                if use_index:
+                    body["use_index"] = use_index
+                    body["allow_fallback"] = bool(allow_fallback)
                 if bookmark:
                     body["bookmark"] = bookmark
                 status, payload = self._request(
