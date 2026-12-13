@@ -6,7 +6,7 @@ import argparse
 import importlib
 import json
 import os
-from typing import Any, Sequence
+from typing import Sequence
 
 from .auto_review_loop import (
     DEFAULT_ALLOWED_CARD_TYPES,
