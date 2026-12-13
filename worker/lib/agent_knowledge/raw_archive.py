@@ -1303,6 +1303,7 @@ def ingest_raw_archive(
     store,
     snapshot: SourceSnapshot | None = None,
     now: datetime.datetime | None = None,
+    observed_at: datetime.datetime | None = None,
     lease_seconds: int = DEFAULT_INTENT_LEASE_SECONDS,
 ) -> IngestResult:
     """intent(pending) → S3 put-if-absent → committed 순서를 실행한다.
@@ -1316,12 +1317,16 @@ def ingest_raw_archive(
     """
     clock = now or datetime.datetime.now(datetime.timezone.utc)
     _require_timezone_aware(clock, "now")
+    if observed_at is not None:
+        _require_timezone_aware(observed_at, "observed_at")
     if sha256_hex(data) != key.content_sha256:
         raise RawArchiveError(
             f"content_sha256 mismatch: key={key.content_sha256} actual={sha256_hex(data)}"
         )
     _validate_ingest_snapshot(key, len(data), snapshot)
-    to_record = _intent_snapshot(key, len(data), clock, snapshot)
+    # lease 시계(clock)와 snapshot 관측 시각을 분리한다: 관측 시각으로 lease를
+    # 만들면 같은 헤더 재전송이 영원히 409가 된다.
+    to_record = _intent_snapshot(key, len(data), observed_at or clock, snapshot)
     claim = store.claim_intent(key, len(data), now=clock, lease_seconds=lease_seconds)
     if claim.outcome == "committed":
         return _committed_replay(store, key, to_record)
@@ -1356,6 +1361,7 @@ def ingest_raw_archive_file(
     store,
     snapshot: SourceSnapshot | None = None,
     now: datetime.datetime | None = None,
+    observed_at: datetime.datetime | None = None,
     lease_seconds: int = DEFAULT_INTENT_LEASE_SECONDS,
 ) -> IngestResult:
     """``ingest_raw_archive`` 의 파일형 버전. 본문을 메모리에 올리지 않는다.
@@ -1368,10 +1374,12 @@ def ingest_raw_archive_file(
     """
     clock = now or datetime.datetime.now(datetime.timezone.utc)
     _require_timezone_aware(clock, "now")
+    if observed_at is not None:
+        _require_timezone_aware(observed_at, "observed_at")
     if size_bytes < 0:
         raise RawArchiveError("size_bytes must be >= 0")
     _validate_ingest_snapshot(key, size_bytes, snapshot)
-    to_record = _intent_snapshot(key, size_bytes, clock, snapshot)
+    to_record = _intent_snapshot(key, size_bytes, observed_at or clock, snapshot)
     claim = store.claim_intent(key, size_bytes, now=clock, lease_seconds=lease_seconds)
     if claim.outcome == "committed":
         return _committed_replay(store, key, to_record)
