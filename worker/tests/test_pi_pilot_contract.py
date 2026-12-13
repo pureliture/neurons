@@ -179,6 +179,28 @@ def test_backfill_defaults_defer_to_canonical_constants() -> None:
     assert params["budget_bytes"].default is None
     assert params["ttl_seconds"].default is None
 
+def test_backfill_omitted_budgets_forward_canonical_defaults(tmp_path, monkeypatch) -> None:
+    source = tmp_path / "source.jsonl"
+    source.write_text(
+        json.dumps({"kind": "pi_source_snapshot", "project": "p"}) + "\n", encoding="utf-8"
+    )
+    captured: dict = {}
+
+    def fake_pipeline(**kwargs):
+        captured.update(kwargs)
+        return {"status": "ok", "counts": {"windows_promoted": 1}}
+
+    monkeypatch.setattr(correction_cli, "run_pi_window_pipeline", fake_pipeline)
+    monkeypatch.setattr(correction_cli, "load_source_snapshot", lambda snapshot: (object(), ()))
+
+    report = couchdb_projection_cli.run_pi_backfill(
+        pi_source_jsonl=source, project="p", pg=object(), store=object(), client=object(),
+    )
+
+    assert report["status"] == "ok"
+    assert captured["budget_bytes"] == correction_cli.DEFAULT_BUDGET_BYTES
+    assert captured["ttl_seconds"] == correction_cli.DEFAULT_TTL_SECONDS
+
 
 def test_correction_cli_forwards_pi_version_arguments(monkeypatch):
     captured = {}
