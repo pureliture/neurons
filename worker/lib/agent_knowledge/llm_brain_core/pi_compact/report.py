@@ -144,14 +144,22 @@ class PiRunReport:
         return data
 
 
-def _gap_diagnostic_key(item: Mapping[str, Any]) -> tuple[str, str, str, str, int]:
+def _gap_diagnostic_key(item: Mapping[str, Any]) -> tuple[str, str, str, str, int, str, int, int]:
     http_status = item.get("http_status")
+
+    def count_value(name: str) -> int:
+        value = item.get(name)
+        return value if type(value) is int and value >= 0 else -1
+
     return (
         str(item.get("reason_code") or ""),
         str(item.get("error_class") or ""),
         str(item.get("stage") or ""),
         str(item.get("top_frame") or ""),
         int(http_status) if isinstance(http_status, int) and not isinstance(http_status, bool) else 0,
+        str(item.get("detail_kind") or ""),
+        count_value("expected_count"),
+        count_value("actual_count"),
     )
 
 

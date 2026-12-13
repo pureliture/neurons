@@ -322,6 +322,28 @@ def test_gap_diagnostics_are_aggregated_sorted_and_deduplicated() -> None:
     )
 
 
+def test_gap_diagnostics_use_detail_counts_as_deterministic_tie_breakers() -> None:
+    base = {
+        "reason_code": "PiStoreError",
+        "error_class": "PiStoreError",
+        "stage": "graph_stage",
+        "top_frame": "neo4j_store.py:_validated_supports",
+        "detail_kind": "support_operation_mismatch",
+        "expected_count": 3,
+    }
+    first = {**base, "actual_count": 1}
+    second = {**base, "actual_count": 2}
+    sessions = [
+        {"status": "failed", "counts": {}, "gaps": [], "error_diagnostics": second},
+        {"status": "failed", "counts": {}, "gaps": [], "error_diagnostics": first},
+        {"status": "failed", "counts": {}, "gaps": [], "error_diagnostics": dict(first)},
+    ]
+
+    report = aggregate_pi_run_report(sessions).to_dict(**META)
+
+    assert report["pi"]["gap_diagnostics"] == [first, second]
+
+
 def test_gap_diagnostics_key_is_omitted_when_absent() -> None:
     report = aggregate_pi_run_report([
         {"status": "ok", "counts": {}, "gaps": []},

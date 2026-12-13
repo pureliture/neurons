@@ -144,3 +144,59 @@ def test_safe_gap_diagnostic_preserves_explicit_reason_codes():
     )
     assert pipeline["reason_code"] == "pi_pipeline_error"
     assert pipeline["stage"] == "pipeline"
+
+
+def test_safe_gap_diagnostic_passes_only_allowlisted_count_kind_details():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiStoreError
+
+    exc = PiStoreError(
+        "synthetic",
+        detail_kind="support_rows_count_mismatch",
+        expected_count=2,
+        actual_count=1,
+    )
+    diagnostic = ps.build_safe_gap_diagnostic(exc, stage="graph_stage")
+    assert diagnostic["detail_kind"] == "support_rows_count_mismatch"
+    assert diagnostic["expected_count"] == 2
+    assert diagnostic["actual_count"] == 1
+
+    secret = "sha256:" + "7" * 64
+    cases = (
+        (
+            PiStoreError("synthetic", detail_kind=secret, expected_count=123, actual_count=456),
+            None,
+        ),
+        (
+            PiStoreError("synthetic", detail_kind="support_scope_mismatch", expected_count=True, actual_count=-2),
+            "support_scope_mismatch",
+        ),
+        (
+            PiStoreError("synthetic"),
+            None,
+        ),
+    )
+    for exc, expected_kind in cases:
+        diagnostic = ps.build_safe_gap_diagnostic(exc, stage="graph_stage")
+        assert diagnostic.get("detail_kind") == expected_kind
+        assert secret not in repr(diagnostic)
+        assert "expected_count" not in diagnostic
+        assert "actual_count" not in diagnostic
+
+
+def test_safe_gap_diagnostic_rejects_non_integer_counts_without_leaking_values():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiStoreError
+
+    leaked = "sha256:" + "8" * 64
+    exc = PiStoreError(
+        "synthetic",
+        detail_kind="support_operation_mismatch",
+        expected_count=leaked,
+        actual_count=1.5,
+    )
+    diagnostic = ps.build_safe_gap_diagnostic(exc, stage="graph_stage")
+    assert diagnostic["detail_kind"] == "support_operation_mismatch"
+    assert "expected_count" not in diagnostic
+    assert "actual_count" not in diagnostic
+    assert leaked not in repr(diagnostic)

@@ -19,6 +19,7 @@ from agent_knowledge.llm_brain_core.pi_compact.adapter import (
 )
 from agent_knowledge.llm_brain_core.pi_compact.correction import correct_fact
 from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
+    PiFactOwnershipConflictError,
     PiNeo4jStore,
     PiOperationStateError,
     PiPublicSafeError,
@@ -29,6 +30,7 @@ from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
 )
 from agent_knowledge.llm_brain_core.pi_compact.models import PiGraphAction, stable_pi_version_key
 from agent_knowledge.postgres_store.pgvector_store import pi_support_id
+from agent_knowledge.public_safe_util import build_safe_gap_diagnostic, extract_safe_top_frame
 
 _PROJECT = "neurons"
 _WINDOW = "sha256:" + "a" * 64
@@ -60,6 +62,8 @@ class _Tx:
 
     def run(self, cypher: str, params: dict | None = None) -> _Result:
         self._driver.calls.append((cypher, dict(params or {})))
+        if "MATCH (n {project:$project})" in cypher and "AS invalid" in cypher:
+            return _Result([{"invalid": getattr(self._driver, "scope_invalid", 0)}])
         if "AS invalid" in cypher:
             return _Result([{"invalid": 0}])
         if "SHOW CONSTRAINTS" in cypher:
@@ -103,10 +107,21 @@ class _Tx:
                         fact = candidate["fact"]
                         operation = {"project": _PROJECT, "version_key": _VERSION_KEY,
                                      "generation": _GENERATION, "session_id_hash": _SESSION,
-                                     "window_id": _WINDOW, "operation_id": _OP_ID}
-                        scoped = {**support, **operation, "support_id": canonical,
+                                     "window_id": _WINDOW, "operation_id": _OP_ID,
+                                     **candidate.get("operation", {})}
+                        scoped = {"project": _PROJECT, "version_key": _VERSION_KEY,
+                                  "session_id_hash": operation["session_id_hash"],
+                                  "window_id": operation["window_id"],
+                                  "operation_id": operation["operation_id"],
+                                  **support, "support_id": canonical,
                                   "fact_id": fact["fact_id"], "entity_key": "", "active": True, "disputed": False}
-                        records.append({"support_id": sid, "support": scoped, "operation": operation, "targets": [fact]})
+                        targets = list(candidate.get("targets", (fact,)))
+                        if any(scoped[name] != (params or {}).get(name) for name in ("project", "version_key")):
+                            scoped = None
+                            operation = None
+                            targets = []
+                        records.append({"support_id": sid, "support": scoped, "operation": operation,
+                                        "targets": targets})
             return _Result(records)
         if "RETURN f AS fact, o AS operation" in cypher:
             rows = []
@@ -305,6 +320,77 @@ class _StagePg(_ActionTicketPg):
         return True
 
 
+class _NoCrossSessionTransferPg(_StagePg):
+    def verify_fenced_fact_supersession(self, **kwargs):
+        pytest.fail("cross-session fact must not reach PG transfer verification")
+
+
+_OTHER_SESSION = "sha256:" + "b3" * 32
+_OLD_OPERATION = "sha256:" + "e" * 64
+_OLD_WINDOW = "sha256:" + "6" * 64
+_CORRECTION_ID = "pi-correction:" + "4" * 64
+
+
+class _CollisionDriver(_FakeDriver):
+    def __init__(
+        self,
+        *,
+        support: dict | None = None,
+        operation: dict | None = None,
+        targets: tuple[dict, ...] | None = None,
+    ) -> None:
+        fact = {
+            **_fact().__dict__,
+            "project": _PROJECT,
+            "version_key": _VERSION_KEY,
+            "operation_id": _OLD_OPERATION,
+        }
+        stored_support = {
+            "support_id": _SUPPORT,
+            "source_ordinal": 3,
+            "redacted_utf8_start": 10,
+            "redacted_utf8_end": 22,
+            "quote_sha256": _QUOTE_SHA,
+            "observed_at": _AT_09,
+            "timestamp_quality": "exact_turn_ts",
+            **(support or {}),
+        }
+        stored_operation = {
+            "operation_id": _OLD_OPERATION,
+            "session_id_hash": _SESSION,
+            "window_id": _OLD_WINDOW,
+            **(operation or {}),
+        }
+        candidate = {"fact": fact, "supports": (stored_support,), "operation": stored_operation}
+        if targets is not None:
+            candidate["targets"] = targets
+        super().__init__(candidates=(candidate,))
+
+    def response(self, cypher: str) -> list[dict]:
+        if "RETURN f.operation_id AS owning_operation" in cypher:
+            return [{"owning_operation": _OLD_OPERATION}]
+        if "MATCH (f)<-[:SUPPORTS]-(s:PiSupport)" in cypher:
+            return [{"support_id": _SUPPORT}]
+        return super().response(cypher)
+
+
+def _cross_session_result(*, operation_kind: str) -> SimpleNamespace:
+    result = _result(_fact(evidence=(_evidence(),)))
+    result.entities = ()
+    result.operation_kind = operation_kind
+    if operation_kind == "correction":
+        result.correction_id = _CORRECTION_ID
+    return result
+
+
+def _cross_session_lease_window() -> tuple[SimpleNamespace, SimpleNamespace]:
+    lease = _lease()
+    lease.session_id_hash = _OTHER_SESSION
+    window = _window()
+    window.session_id_hash = _OTHER_SESSION
+    return lease, window
+
+
 def test_stage_requires_pg_receipt_authority() -> None:
     driver = _FakeDriver()
     with pytest.raises(PiStoreError, match="receipt authority unavailable"):
@@ -387,6 +473,169 @@ def test_stage_uses_version_scoped_fact_entity_and_support_identity() -> None:
         for cypher, params in driver.calls
         if "$version_key" in cypher
     )
+
+
+@pytest.mark.parametrize("operation_kind", ["window", "correction"])
+def test_cross_session_fact_collision_raises_ownership_conflict(operation_kind: str) -> None:
+    driver = _CollisionDriver()
+    lease, window = _cross_session_lease_window()
+    ticket = _ticket(session_id_hash=_OTHER_SESSION)
+
+    with pytest.raises(PiFactOwnershipConflictError, match="already belongs to another operation") as excinfo:
+        PiNeo4jStore(driver=driver).stage_operation(
+            lease, window, _cross_session_result(operation_kind=operation_kind),
+            pg=_NoCrossSessionTransferPg(), ticket=ticket,
+        )
+
+    assert extract_safe_top_frame(excinfo.value) == "neo4j_store.py:_stage_tx"
+
+
+def test_cross_session_fact_collision_marks_correction_replacement_blocked() -> None:
+    driver = _CollisionDriver()
+    lease, window = _cross_session_lease_window()
+
+    assert PiNeo4jStore(driver=driver).correction_replacement_is_blocked(
+        project=_PROJECT, lease=lease, window=window,
+        result=_cross_session_result(operation_kind="correction"),
+        superseded_window_ids=(_OLD_WINDOW,),
+    ) is True
+    assert driver.writes == 0
+
+
+def _validation_payload(session_id_hash: str) -> dict:
+    return {
+        "project": _PROJECT,
+        "version_key": _VERSION_KEY,
+        "generation": _GENERATION,
+        "session_id_hash": session_id_hash,
+    }
+
+
+def test_missing_versioned_support_is_blocked_by_stage_scope_guard() -> None:
+    driver = _CollisionDriver()
+    driver.scope_invalid = 1
+    lease, window = _cross_session_lease_window()
+
+    with pytest.raises(PiStoreError, match="legacy graph version provenance unavailable") as excinfo:
+        PiNeo4jStore(driver=driver).stage_operation(
+            lease, window, _cross_session_result(operation_kind="window"),
+            pg=_StagePg(), ticket=_ticket(session_id_hash=_OTHER_SESSION),
+        )
+
+    assert extract_safe_top_frame(excinfo.value) == "neo4j_store.py:_stage_tx"
+    assert not any("RETURN sid AS support_id" in cypher for cypher, _ in driver.calls)
+
+
+def test_missing_support_row_fails_closed_with_count_only_diagnostic_detail() -> None:
+    driver = _CollisionDriver(support={"version_key": None})
+
+    with pytest.raises(PiStoreError, match="pi graph provenance unavailable") as excinfo:
+        PiNeo4jStore._validated_supports(
+            _Tx(driver), _validation_payload(_SESSION), (_SUPPORT,),
+        )
+
+    assert type(excinfo.value) is PiStoreError
+    assert extract_safe_top_frame(excinfo.value) == "neo4j_store.py:_require_scope"
+    assert excinfo.value.detail_kind == "support_node_missing"
+    assert excinfo.value.expected_count == 1
+    assert excinfo.value.actual_count == 0
+
+
+@pytest.mark.parametrize(
+    ("collision_kwargs", "message", "detail_kind", "expected_count", "actual_count"),
+    [
+        (
+            {"operation": {"generation": _GENERATION + 1}},
+            "pi support operation generation mismatch",
+            "operation_generation_mismatch",
+            1,
+            0,
+        ),
+        (
+            {"targets": ()},
+            "pi support target identity unavailable",
+            "support_target_count_mismatch",
+            1,
+            0,
+        ),
+        (
+            {"support": {"operation_id": "sha256:" + "f" * 64}},
+            "pi support operation mismatch",
+            "support_operation_mismatch",
+            3,
+            2,
+        ),
+    ],
+)
+def test_corrupted_cross_session_owner_support_still_fails_closed(
+    collision_kwargs: dict,
+    message: str,
+    detail_kind: str,
+    expected_count: int,
+    actual_count: int,
+) -> None:
+    driver = _CollisionDriver(**collision_kwargs)
+    lease, window = _cross_session_lease_window()
+
+    with pytest.raises(PiStoreError, match=message) as excinfo:
+        PiNeo4jStore(driver=driver).stage_operation(
+            lease, window, _cross_session_result(operation_kind="window"),
+            pg=_StagePg(), ticket=_ticket(session_id_hash=_OTHER_SESSION),
+        )
+
+    assert type(excinfo.value) is PiStoreError
+    assert extract_safe_top_frame(excinfo.value) == "neo4j_store.py:_validated_supports"
+    assert excinfo.value.detail_kind == detail_kind
+    assert excinfo.value.expected_count == expected_count
+    assert excinfo.value.actual_count == actual_count
+
+
+def test_scoped_validated_supports_still_rejects_cross_session_support() -> None:
+    driver = _CollisionDriver()
+    store = PiNeo4jStore(driver=driver)
+
+    with pytest.raises(PiStoreError, match="pi support operation mismatch") as excinfo:
+        with store._session() as session:
+            session.execute_read(
+                lambda tx: PiNeo4jStore._validated_supports(
+                    tx, _validation_payload(_OTHER_SESSION), (_SUPPORT,),
+                )
+            )
+
+    assert extract_safe_top_frame(excinfo.value) == "neo4j_store.py:_validated_supports"
+    assert excinfo.value.detail_kind == "support_session_mismatch"
+    assert excinfo.value.expected_count == 1
+    assert excinfo.value.actual_count == 0
+
+
+@pytest.mark.parametrize("verified", [set(), {_SUPPORT, _OLD_OPERATION}])
+def test_pg_receipt_set_mismatch_reports_counts_without_hashes_or_values(verified: set[str]) -> None:
+    class _MismatchedReceiptPg:
+        def verify_fenced_pi_supports(self, *args, **kwargs):
+            return verified
+
+    driver = _CollisionDriver()
+    store = PiNeo4jStore(driver=driver)
+
+    with pytest.raises(PiStoreError, match="pi committed support receipt mismatch") as excinfo:
+        with store._session() as session:
+            session.execute_read(
+                lambda tx: PiNeo4jStore._validated_supports(
+                    tx, _validation_payload(_SESSION), (_SUPPORT,), pg=_MismatchedReceiptPg(),
+                )
+            )
+
+    assert excinfo.value.detail_kind == "pg_receipt_support_set_mismatch"
+    assert excinfo.value.expected_count == 0
+    assert excinfo.value.actual_count == 1
+    rendered = (
+        repr(excinfo.value)
+        + repr(excinfo.value.__dict__)
+        + repr(build_safe_gap_diagnostic(excinfo.value, stage="graph_promote"))
+    )
+    assert _SUPPORT not in rendered
+    assert _SESSION not in rendered
+    assert _OLD_OPERATION not in rendered
 
 
 def test_stale_epoch_promotion_writes_nothing() -> None:

@@ -603,6 +603,26 @@ _KNOWN_REASON_CODES: frozenset[str] = frozenset(
 _KNOWN_ERROR_CLASSES: frozenset[str] = frozenset(
     member.value for member in SafeErrorClass if member is not SafeErrorClass.UNCLASSIFIED_ERROR
 )
+_SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
+    {
+        "support_rows_count_mismatch",
+        "support_node_missing",
+        "support_scope_mismatch",
+        "operation_node_missing",
+        "operation_scope_mismatch",
+        "operation_generation_mismatch",
+        "support_session_mismatch",
+        "support_operation_mismatch",
+        "support_id_mismatch",
+        "support_target_count_mismatch",
+        "target_node_missing",
+        "target_scope_mismatch",
+        "support_target_mismatch",
+        "pg_receipt_support_set_mismatch",
+    }
+)
+
+
 _MRO_FALLBACK_ERROR_CLASSES: frozenset[str] = frozenset(
     {
         "ClientError",
@@ -848,6 +868,13 @@ def build_safe_gap_diagnostic(
         diagnostic["top_frame"] = top_frame
     if isinstance(http_status, int) and 100 <= http_status <= 599:
         diagnostic["http_status"] = http_status
+    detail_kind = getattr(exc, "detail_kind", None)
+    if isinstance(detail_kind, str) and detail_kind in _SAFE_DETAIL_KINDS:
+        diagnostic["detail_kind"] = detail_kind
+        for key in ("expected_count", "actual_count"):
+            value = getattr(exc, key, None)
+            if type(value) is int and value >= 0:
+                diagnostic[key] = value
     if stage in _SAFE_PI_STAGES:
         diagnostic["stage"] = stage
     return diagnostic
