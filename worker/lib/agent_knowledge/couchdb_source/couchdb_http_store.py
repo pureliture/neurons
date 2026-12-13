@@ -1030,6 +1030,7 @@ class CouchDBHttpSourceStore:
         selector: dict | None = None,
         limit: int = 0,
         page_size: int = 10000,
+        sort: list | None = None,
         use_index: str | list[str] = "",
         allow_fallback: bool = True,
     ) -> Iterator[dict]:
@@ -1048,6 +1049,8 @@ class CouchDBHttpSourceStore:
             body: dict = {"selector": selector, "limit": page_limit}
             if fields:
                 body["fields"] = fields
+            if sort:
+                body["sort"] = sort
             if use_index:
                 body["use_index"] = use_index
                 body["allow_fallback"] = bool(allow_fallback)
@@ -1091,6 +1094,7 @@ class CouchDBHttpSourceStore:
         selector: dict | None = None,
         limit: int = 0,
         page_size: int = 10000,
+        sort: list | None = None,
         use_index: str | list[str] = "",
         allow_fallback: bool = True,
     ) -> list[dict]:
@@ -1101,6 +1105,7 @@ class CouchDBHttpSourceStore:
                 selector=selector,
                 limit=limit,
                 page_size=page_size,
+                sort=sort,
                 use_index=use_index,
                 allow_fallback=allow_fallback,
             )
@@ -1115,19 +1120,23 @@ class CouchDBHttpSourceStore:
         index_name: str,
         index_design_document: str,
         allow_fallback: bool,
+        sort: list | None = None,
     ) -> dict:
         """Return CouchDB Mango's selected plan without mutating index state."""
 
+        body: dict = {
+            "selector": selector,
+            "fields": fields,
+            "limit": int(limit),
+            "use_index": [index_design_document, index_name],
+            "allow_fallback": bool(allow_fallback),
+        }
+        if sort:
+            body["sort"] = sort
         status, payload = self._request(
             "POST",
             f"/{self.db}/_explain",
-            json_body={
-                "selector": selector,
-                "fields": fields,
-                "limit": int(limit),
-                "use_index": [index_design_document, index_name],
-                "allow_fallback": bool(allow_fallback),
-            },
+            json_body=body,
         )
         if status != 200:
             raise CouchDBError(f"_explain failed: HTTP {status}", status_code=status)

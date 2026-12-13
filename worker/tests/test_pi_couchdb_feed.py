@@ -1589,3 +1589,509 @@ def test_allowlist_cursor_resume_uses_normalized_project_key_order() -> None:
         allowlist_session_hashes=allowlist,
     )
     assert [item.session_id_hash for item in second.candidates] == [target_hash]
+
+# --- Pi scan index path (PI_SCAN_INDEX_ENABLED) -----------------------------
+
+from agent_knowledge.couchdb_source.document_model import (
+    cursor_key_digest as _dm_cursor_key_digest,
+    pi_scan_position_keys,
+    session_doc_id,
+)
+from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+    CouchFeedError,
+    _normalized_project_key,
+    _pi_scan_index_selectors,
+    _scan_position_values,
+)
+
+
+class _IndexedScanStore:
+    """InMemory-backed proxy honoring Mango selector/sort/use_index + _explain."""
+
+    def __init__(self, inner, *, plan: str = "ok", reverse: bool = False) -> None:
+        self._inner = inner
+        self.plan = plan
+        self.reverse = reverse
+        self.iter_calls: list[dict] = []
+        self.explain_calls: list[dict] = []
+        self.yielded = 0
+        self.legacy_calls = 0
+
+    def iter_by_type(self, doc_type, **kwargs):
+        self.iter_calls.append({"doc_type": doc_type, **kwargs})
+        if not kwargs.get("use_index"):
+            self.legacy_calls += 1
+        documents = list(self._inner.iter_by_type(doc_type, **kwargs))
+        if self.reverse:
+            documents.reverse()
+        for doc in documents:
+            self.yielded += 1
+            yield doc
+
+    def explain_find(self, **kwargs):
+        self.explain_calls.append(kwargs)
+        if self.plan == "raise":
+            raise RuntimeError("index unavailable")
+        index = {
+            "type": "json",
+            "name": "pi_scan_session",
+            "ddoc": "_design/pi_scan",
+            "def": {
+                "fields": [
+                    {"doc_type": "asc"},
+                    {"pi_scan_project_key": "asc"},
+                    {"pi_scan_session_key": "asc"},
+                ]
+            },
+        }
+        if self.plan == "wrong":
+            index = {**index, "name": "by_type"}
+        elif self.plan == "partial":
+            index = {
+                **index,
+                "def": {
+                    **index["def"],
+                    "partial_filter_selector": {"doc_type": "transcript_session"},
+                },
+            }
+        return {"index": index}
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _indexed_fixture(specs: list[dict]) -> tuple[InMemoryCouchDBSourceStore, dict[str, str]]:
+    store = InMemoryCouchDBSourceStore()
+    hashes: dict[str, str] = {}
+    for spec in specs:
+        other, session_hash = _store_with_session(**spec)
+        _copy_store_documents(store, other)
+        hashes[spec["label"]] = session_hash
+    return store, hashes
+
+
+def _label_with_key(
+    project: str,
+    predicate,
+    prefix: str,
+) -> tuple[str, str]:
+    for index in range(10000):
+        label = f"{prefix}-{index}"
+        session_hash = _hash(f"codex:{label}")
+        if predicate(_scan_order(project, session_hash)):
+            return label, session_hash
+    raise AssertionError("no label satisfies the scan-key predicate")
+
+
+def _session_only_document(
+    *, project: str, label: str, session_hash: str
+) -> dict:
+    return build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=session_hash,
+            provider="codex",
+            project=project,
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:10:00Z",
+            source_locator_hash=_hash(f"/private/{label}.jsonl"),
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:10:00Z",
+        )
+    )
+
+
+def test_pi_scan_digest_has_single_implementation_and_token_format_unchanged() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import _cursor_key_digest
+
+    assert _cursor_key_digest is _dm_cursor_key_digest
+    valid_hash = _hash("digest-fixture")
+    for project, session_hash in [
+        ("neurons", valid_hash),
+        ("other-project", "not-a-hash"),
+        ("", ""),
+    ]:
+        assert pi_scan_position_keys(project, session_hash) == _scan_position_values(
+            project, session_hash
+        )
+    cursor = FeedCursor.from_scan_position("neurons", valid_hash)
+    decoded = json.loads(base64.urlsafe_b64decode(cursor.token()).decode("utf-8"))
+    assert decoded == [
+        "pi-couchdb-feed-cursor.v2",
+        _dm_cursor_key_digest("project", "neurons"),
+        valid_hash,
+    ]
+    assert FeedCursor.from_token(cursor.token()) == cursor
+
+
+def test_build_transcript_session_document_adds_pi_scan_keys_keeping_source_hash() -> None:
+    source_hash = _hash("origin-source")
+    session_hash = _hash("codex:builder-check")
+    session = TranscriptSession(
+        session_id_hash=session_hash,
+        provider="codex",
+        project="neurons",
+        started_at="2026-01-01T00:00:00Z",
+        source_hash=source_hash,
+        source_locator_hash=_hash("/private/builder.jsonl"),
+    )
+
+    document = build_transcript_session_document(session=session)
+
+    assert document["source_hash"] == source_hash
+    assert document["_id"] == session_doc_id(session_hash)
+    assert (
+        document["pi_scan_project_key"],
+        document["pi_scan_session_key"],
+    ) == pi_scan_position_keys(document["project"], session_hash)
+    assert (
+        document["pi_scan_project_key"],
+        document["pi_scan_session_key"],
+    ) == _scan_position_values(document["project"], session_hash)
+
+
+def test_pi_scan_index_selectors_split_cursor_range_and_scope() -> None:
+    base = {"doc_type": {"$eq": "transcript_session"}}
+    assert _pi_scan_index_selectors(
+        cursor_project="", cursor_session="", scope_project=""
+    ) == [{**base, "pi_scan_project_key": {"$gt": ""}}]
+
+    cursor_project = _normalized_project_key("neurons")
+    cursor_session = _hash("cursor-session")
+    assert _pi_scan_index_selectors(
+        cursor_project=cursor_project,
+        cursor_session=cursor_session,
+        scope_project="",
+    ) == [
+        {
+            **base,
+            "pi_scan_project_key": {"$eq": cursor_project},
+            "pi_scan_session_key": {"$gt": cursor_session},
+        },
+        {**base, "pi_scan_project_key": {"$gt": cursor_project}},
+    ]
+    assert _pi_scan_index_selectors(
+        cursor_project=cursor_project,
+        cursor_session=cursor_session,
+        scope_project="neurons",
+    ) == [
+        {
+            **base,
+            "pi_scan_project_key": {"$eq": cursor_project},
+            "pi_scan_session_key": {"$gt": cursor_session},
+        }
+    ]
+    small_project, large_project = sorted(
+        ("neurons", "other-project"), key=_normalized_project_key
+    )
+    assert (
+        _pi_scan_index_selectors(
+            cursor_project=_normalized_project_key(large_project),
+            cursor_session=cursor_session,
+            scope_project=small_project,
+        )
+        == []
+    )
+    assert _pi_scan_index_selectors(
+        cursor_project="", cursor_session="", scope_project="neurons"
+    ) == [{**base, "pi_scan_project_key": {"$eq": cursor_project}}]
+
+
+def test_pi_scan_index_selection_matches_legacy_selection() -> None:
+    store, hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "idx-a"},
+            {"project": "other-project", "label": "idx-b"},
+            {"project": "neurons", "label": "idx-c"},
+            {
+                "project": "neurons",
+                "label": "idx-t",
+                "source_status": "abandoned",
+            },
+        ]
+    )
+    indexed_store = _IndexedScanStore(store)
+
+    legacy = iter_eligible_session_candidates(store, limit=10)
+    indexed = iter_eligible_session_candidates(
+        indexed_store, limit=10, pi_scan_index=True
+    )
+
+    assert [item.session_id_hash for item in indexed.candidates] == [
+        item.session_id_hash for item in legacy.candidates
+    ]
+    assert {item.session_id_hash for item in indexed.candidates} == {
+        hashes["idx-a"],
+        hashes["idx-b"],
+        hashes["idx-c"],
+    }
+    assert indexed.next_cursor.token() == legacy.next_cursor.token()
+    assert indexed.exclusions == legacy.exclusions
+    assert indexed.scanned_sessions == legacy.scanned_sessions == 3
+    assert indexed.truncated == legacy.truncated is False
+    assert indexed.scan_truncated is False
+    assert indexed_store.legacy_calls == 0
+    assert len(indexed_store.explain_calls) == 1
+    explain_kwargs = indexed_store.explain_calls[0]
+    assert explain_kwargs["index_name"] == "pi_scan_session"
+    assert explain_kwargs["index_design_document"] == "_design/pi_scan"
+    assert explain_kwargs["allow_fallback"] is False
+    call = indexed_store.iter_calls[0]
+    assert call["use_index"] == ["_design/pi_scan", "pi_scan_session"]
+    assert call["allow_fallback"] is False
+    assert call["sort"] == [
+        {"pi_scan_project_key": "asc"},
+        {"pi_scan_session_key": "asc"},
+    ]
+    assert "pi_scan_project_key" in call["fields"]
+
+
+def test_pi_scan_index_resumes_from_cursor_without_replaying_consumed_prefix() -> None:
+    store, hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": f"walk-{index}"}
+            for index in range(3)
+        ]
+    )
+    expected = sorted(hashes.values())
+    seen: list[str] = []
+    token = ""
+    for page_index in range(3):
+        indexed_store = _IndexedScanStore(store)
+        page = iter_eligible_session_candidates(
+            indexed_store, limit=1, cursor=token, pi_scan_index=True
+        )
+        assert len(page.candidates) == 1
+        assert indexed_store.yielded == 1
+        assert indexed_store.legacy_calls == 0
+        # Each page stops inside its first query: page 0 seeks the range,
+        # resumed pages seek the cursor bucket and never reach the range query.
+        assert len(indexed_store.iter_calls) == 1
+        seen.append(page.candidates[0].session_id_hash)
+        token = page.next_cursor.token()
+    assert seen == expected
+
+    final_store = _IndexedScanStore(store)
+    final = iter_eligible_session_candidates(
+        final_store, cursor=token, pi_scan_index=True
+    )
+    assert final.candidates == ()
+
+
+def test_pi_scan_index_scan_cap_truncates_and_resumes_like_legacy() -> None:
+    store, hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": f"cap-{index}"}
+            for index in range(4)
+        ]
+    )
+    expected = sorted(hashes.values())
+
+    legacy_first = iter_eligible_session_candidates(store, limit=10, scan_limit=2)
+    indexed_store = _IndexedScanStore(store)
+    indexed_first = iter_eligible_session_candidates(
+        indexed_store, limit=10, scan_limit=2, pi_scan_index=True
+    )
+
+    assert [c.session_id_hash for c in indexed_first.candidates] == expected[:2]
+    assert indexed_first.next_cursor.token() == legacy_first.next_cursor.token()
+    assert indexed_first.scanned_sessions == legacy_first.scanned_sessions == 2
+    assert indexed_first.scan_truncated is True
+    assert indexed_first.truncated is True
+
+    indexed_second = iter_eligible_session_candidates(
+        _IndexedScanStore(store),
+        limit=10,
+        scan_limit=2,
+        cursor=indexed_first.next_cursor.token(),
+        pi_scan_index=True,
+    )
+    assert [c.session_id_hash for c in indexed_second.candidates] == expected[2:]
+    assert indexed_second.scan_truncated is False
+
+
+def test_pi_scan_index_barrier_never_consumes_past_first_defect() -> None:
+    store, hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "barrier-a"},
+            {"project": "neurons", "label": "barrier-b"},
+        ]
+    )
+    valid_hashes = sorted(hashes.values())
+    first_key = _scan_order("neurons", valid_hashes[0])
+    second_key = _scan_order("neurons", valid_hashes[1])
+    barrier_label, barrier_hash = _label_with_key(
+        "neurons", lambda key: first_key < key < second_key, "barrier-defect"
+    )
+    store.put(
+        _session_only_document(
+            project="neurons", label=barrier_label, session_hash=barrier_hash
+        )
+    )
+
+    legacy = iter_eligible_session_candidates(store, limit=10)
+    indexed_store = _IndexedScanStore(store)
+    indexed = iter_eligible_session_candidates(
+        indexed_store, limit=10, pi_scan_index=True
+    )
+
+    assert [c.session_id_hash for c in indexed.candidates] == [valid_hashes[0]]
+    assert indexed.next_cursor.token() == legacy.next_cursor.token()
+    assert indexed.exclusions == legacy.exclusions
+    assert indexed.scan_barrier is True
+    assert indexed.truncated is True
+    # Streamed, not collected + rescanned: the valid document behind the
+    # barrier is never pulled from the store.
+    assert indexed.scanned_sessions == 2
+    assert indexed_store.yielded == 2
+    assert len(indexed_store.iter_calls) == 1
+    assert indexed_store.legacy_calls == 0
+
+
+@pytest.mark.parametrize("plan", ["raise", "wrong", "partial", "missing"])
+def test_pi_scan_index_fail_closed_without_index_preflight(plan: str) -> None:
+    store, _hashes = _indexed_fixture([{"project": "neurons", "label": "fc-a"}])
+    indexed_store = _IndexedScanStore(store, plan=plan)
+    if plan == "missing":
+        indexed_store.explain_find = None  # type: ignore[method-assign]
+
+    with pytest.raises(CouchFeedError) as excinfo:
+        iter_eligible_session_candidates(
+            indexed_store, limit=10, pi_scan_index=True
+        )
+
+    assert excinfo.value.reason_code == "pi_scan_index_unavailable"
+    # Fail-closed: no indexed query issued and no silent legacy fallback.
+    assert indexed_store.iter_calls == []
+    assert indexed_store.legacy_calls == 0
+
+
+def test_pi_scan_index_flag_sources_env_and_parameter_override(monkeypatch) -> None:
+    store, _hashes = _indexed_fixture([{"project": "neurons", "label": "env-a"}])
+
+    monkeypatch.setenv("PI_SCAN_INDEX_ENABLED", "1")
+    env_store = _IndexedScanStore(store)
+    iter_eligible_session_candidates(env_store, limit=10)
+    assert env_store.legacy_calls == 0
+    assert len(env_store.explain_calls) == 1
+
+    forced_store = _IndexedScanStore(store)
+    iter_eligible_session_candidates(forced_store, limit=10, pi_scan_index=True)
+    assert forced_store.legacy_calls == 0
+
+    legacy_store = _IndexedScanStore(store)
+    iter_eligible_session_candidates(legacy_store, limit=10, pi_scan_index=False)
+    assert legacy_store.explain_calls == []
+    assert legacy_store.legacy_calls >= 1
+
+    monkeypatch.setenv("PI_SCAN_INDEX_ENABLED", "0")
+    off_store = _IndexedScanStore(store)
+    iter_eligible_session_candidates(off_store, limit=10)
+    assert off_store.explain_calls == []
+    assert off_store.legacy_calls >= 1
+
+
+def test_pi_scan_index_allowlist_keeps_exact_path() -> None:
+    store, hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "allow-a"},
+            {"project": "neurons", "label": "allow-b"},
+        ]
+    )
+    indexed_store = _IndexedScanStore(store)
+
+    selection = iter_eligible_session_candidates(
+        indexed_store,
+        limit=10,
+        allowlist_session_hashes=[hashes["allow-b"]],
+        pi_scan_index=True,
+    )
+
+    assert [c.session_id_hash for c in selection.candidates] == [hashes["allow-b"]]
+    assert indexed_store.explain_calls == []
+    assert indexed_store.iter_calls == []
+
+
+def test_pi_scan_index_skips_documents_missing_backfilled_keys() -> None:
+    store, hashes = _indexed_fixture([{"project": "neurons", "label": "backfill-a"}])
+    normal_key = _scan_order("neurons", hashes["backfill-a"])
+    late_label, late_hash = _label_with_key(
+        "neurons", lambda key: key > normal_key, "backfill-late"
+    )
+    other, _late = _store_with_session(project="neurons", label=late_label)
+    _copy_store_documents(store, other)
+    session_doc_id_value = session_doc_id(late_hash)
+    stripped = {
+        key: value
+        for key, value in store._docs[session_doc_id_value].items()
+        if not key.startswith("pi_scan_")
+    }
+    store._docs[session_doc_id_value] = stripped
+
+    legacy = iter_eligible_session_candidates(store, limit=10)
+    indexed = iter_eligible_session_candidates(
+        _IndexedScanStore(store), limit=10, pi_scan_index=True
+    )
+
+    assert {c.session_id_hash for c in legacy.candidates} == {
+        hashes["backfill-a"],
+        late_hash,
+    }
+    assert [c.session_id_hash for c in indexed.candidates] == [hashes["backfill-a"]]
+
+
+def test_pi_scan_index_scoped_project_seeks_single_bucket() -> None:
+    store, hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "scope-a"},
+            {"project": "other-project", "label": "scope-b"},
+        ]
+    )
+    indexed_store = _IndexedScanStore(store)
+
+    indexed = iter_eligible_session_candidates(
+        indexed_store, project="neurons", limit=10, pi_scan_index=True
+    )
+
+    assert [c.session_id_hash for c in indexed.candidates] == [hashes["scope-a"]]
+    assert len(indexed_store.iter_calls) == 1
+    selector = indexed_store.iter_calls[0]["selector"]
+    assert selector["pi_scan_project_key"] == {
+        "$eq": _normalized_project_key("neurons")
+    }
+    assert "pi_scan_session_key" not in selector
+
+    small_project, large_project = sorted(
+        ("neurons", "other-project"), key=_normalized_project_key
+    )
+    behind_cursor = FeedCursor.from_wire_keys(
+        _normalized_project_key(large_project), _hash("behind-cursor")
+    ).token()
+    behind_store = _IndexedScanStore(store)
+    behind = iter_eligible_session_candidates(
+        behind_store,
+        project=small_project,
+        cursor=behind_cursor,
+        limit=10,
+        pi_scan_index=True,
+    )
+    assert behind.candidates == ()
+    assert behind.scanned_sessions == 0
+    assert behind.next_cursor.token() == behind_cursor
+    assert behind_store.iter_calls == []
+
+
+def test_pi_scan_index_order_violation_fails_closed() -> None:
+    store, _hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": f"order-{index}"}
+            for index in range(3)
+        ]
+    )
+    indexed_store = _IndexedScanStore(store, reverse=True)
+
+    with pytest.raises(CouchFeedError) as excinfo:
+        iter_eligible_session_candidates(
+            indexed_store, limit=10, pi_scan_index=True
+        )
+
+    assert excinfo.value.reason_code == "pi_scan_index_order_violation"

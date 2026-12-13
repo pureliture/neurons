@@ -87,7 +87,12 @@ is deliberate leak protection.  This O(store) transport cost is acceptable at
 pilot scale, but the correct long-term direction is a dedicated design decision
 between an application-side normalized-position index and raw-order scanning
 with encoded-only public positions.  Do not treat the scan limit as proof of
-bounded network or indexing cost.
+bounded network or indexing cost.  When ``PI_SCAN_INDEX_ENABLED`` (or the
+``pi_scan_index`` parameter) is set and no allowlist is given, the feed instead
+streams the persisted ``pi_scan_*`` keys through the forced
+``pi_scan_session`` Mango index in cursor order and stops pulling as soon as
+the consumed prefix ends; a missing index or a failed ``_explain`` preflight
+fails closed rather than falling back to the full scan.
 
 No source text, quote, path, or credential is included in a result, an
 exception, or a reason code.  Raw text stays in ``redacted_text`` fields that
@@ -100,6 +105,7 @@ import base64
 import hashlib
 import heapq
 import json
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -108,6 +114,8 @@ from typing import Any
 
 from ...couchdb_source.document_model import (
     SourceDocType,
+    cursor_key_digest as _cursor_key_digest,
+    pi_scan_position_keys,
     sha256_hash,
 )
 from ...session_memory.transcript_model import REDACTION_VERSION
@@ -323,21 +331,11 @@ class FeedExclusion:
 
 
 _CURSOR_TOKEN_VERSION = "pi-couchdb-feed-cursor.v2"
-_CURSOR_KEY_DOMAIN = "pi-couchdb-feed-cursor-key.v1"
 PI_CURSOR_LEGACY_SCAN_RESTART = "pi_cursor_legacy_scan_restart"
 PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE = (
     "Legacy Pi cursor accepted, but it cannot be honored positionally "
     "because scan ordering changed; the scan restarts from the beginning."
 )
-
-
-def _cursor_key_digest(component: str, value: str) -> str:
-    material = json.dumps(
-        [_CURSOR_KEY_DOMAIN, component, value],
-        ensure_ascii=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return "sha256:" + hashlib.sha256(material).hexdigest()
 
 
 def _normalized_project_key(project: str) -> str:
@@ -352,10 +350,7 @@ def _normalized_session_key(session_id_hash: str) -> str:
 
 
 def _scan_position_values(project: str, session_id_hash: str) -> tuple[str, str]:
-    return (
-        _normalized_project_key(project),
-        _normalized_session_key(session_id_hash),
-    )
+    return pi_scan_position_keys(project, session_id_hash)
 
 
 def _scan_position_key(document: Mapping[str, Any]) -> tuple[str, str]:
@@ -363,6 +358,158 @@ def _scan_position_key(document: Mapping[str, Any]) -> tuple[str, str]:
         str(document.get("project") or ""),
         str(document.get("session_id_hash") or ""),
     )
+
+
+PI_SCAN_INDEX_ENABLED_ENV = "PI_SCAN_INDEX_ENABLED"
+PI_SCAN_INDEX_NAME = "pi_scan_session"
+PI_SCAN_INDEX_DESIGN_DOCUMENT = "_design/pi_scan"
+PI_SCAN_INDEX_PAGE_SIZE = 256
+PI_SCAN_INDEX_UNAVAILABLE = "pi_scan_index_unavailable"
+PI_SCAN_INDEX_FIELDS = (
+    "_id",
+    "doc_type",
+    "pi_scan_project_key",
+    "pi_scan_session_key",
+    "project",
+    "provider",
+    "session_id_hash",
+    "source_status",
+    "source_snapshot_schema_version",
+    "source_snapshot_origin_id",
+    "source_locator_hash",
+    "content_hash",
+    "observed_at_start",
+    "observed_at_end",
+)
+PI_SCAN_INDEX_SORT = (
+    {"pi_scan_project_key": "asc"},
+    {"pi_scan_session_key": "asc"},
+)
+
+
+def _pi_scan_index_enabled() -> bool:
+    return str(os.environ.get(PI_SCAN_INDEX_ENABLED_ENV) or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _pi_scan_index_selectors(
+    *,
+    cursor_project: str,
+    cursor_session: str,
+    scope_project: str,
+) -> list[dict]:
+    """Mango selectors covering ``(project_key, session_key) > cursor``.
+
+    The tuple range is split into the cursor bucket (same project key,
+    greater session key) and the range bucket (greater project key), each in
+    index order; the buckets are disjoint and concatenated in that order.
+    With a project scope the query seeks the scoped bucket directly, and a
+    scope bucket entirely behind the cursor yields no selector at all.
+    """
+
+    base = {"doc_type": {"$eq": SourceDocType.TRANSCRIPT_SESSION}}
+    if scope_project:
+        scoped_key = _normalized_project_key(scope_project)
+        if cursor_project and scoped_key < cursor_project:
+            return []
+        selector = {**base, "pi_scan_project_key": {"$eq": scoped_key}}
+        if cursor_project and scoped_key == cursor_project:
+            selector["pi_scan_session_key"] = {"$gt": cursor_session}
+        return [selector]
+    if cursor_project:
+        return [
+            {
+                **base,
+                "pi_scan_project_key": {"$eq": cursor_project},
+                "pi_scan_session_key": {"$gt": cursor_session},
+            },
+            {**base, "pi_scan_project_key": {"$gt": cursor_project}},
+        ]
+    return [{**base, "pi_scan_project_key": {"$gt": ""}}]
+
+
+def _pi_scan_index_field_names(index: Mapping[str, Any]) -> set[str]:
+    names: set[str] = set()
+    definition = index.get("def")
+    fields = definition.get("fields") if isinstance(definition, Mapping) else None
+    if isinstance(fields, list):
+        for field in fields:
+            if isinstance(field, str):
+                names.add(field)
+            elif isinstance(field, Mapping):
+                names.update(str(name) for name in field)
+    return names
+
+
+def _require_pi_scan_index(store: Any, selectors: list[dict]) -> None:
+    """Fail-closed ``_explain`` preflight for the forced Pi scan index.
+
+    Any missing method, transport failure, or plan that does not select the
+    exact non-partial ``pi_scan_session`` JSON index raises instead of
+    letting the caller silently fall back to the unbounded legacy scan.
+    """
+
+    explain = getattr(store, "explain_find", None)
+    if not callable(explain):
+        raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
+    for selector in selectors:
+        try:
+            payload = explain(
+                selector=dict(selector),
+                fields=list(PI_SCAN_INDEX_FIELDS),
+                limit=PI_SCAN_INDEX_PAGE_SIZE,
+                index_name=PI_SCAN_INDEX_NAME,
+                index_design_document=PI_SCAN_INDEX_DESIGN_DOCUMENT,
+                allow_fallback=False,
+                sort=[dict(item) for item in PI_SCAN_INDEX_SORT],
+            )
+        except CouchFeedError:
+            raise
+        except Exception as exc:
+            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE) from exc
+        index = payload.get("index") if isinstance(payload, Mapping) else None
+        if not isinstance(index, Mapping):
+            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
+        if (
+            str(index.get("type") or "") != "json"
+            or str(index.get("name") or "") != PI_SCAN_INDEX_NAME
+            or str(index.get("ddoc") or "") != PI_SCAN_INDEX_DESIGN_DOCUMENT
+        ):
+            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
+        if not {
+            "doc_type",
+            "pi_scan_project_key",
+            "pi_scan_session_key",
+        }.issubset(_pi_scan_index_field_names(index)):
+            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
+        definition = index.get("def")
+        partial_filter_selector = (
+            definition.get("partial_filter_selector")
+            if isinstance(definition, Mapping)
+            else index.get("partial_filter_selector")
+        )
+        if partial_filter_selector:
+            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
+
+
+def _pi_scan_document_key(document: Mapping[str, Any]) -> tuple[str, str]:
+    """Stored scan key of an indexed document, cross-checked against its fields."""
+
+    computed = _scan_position_values(
+        str(document.get("project") or ""),
+        str(document.get("session_id_hash") or ""),
+    )
+    stored_project = str(document.get("pi_scan_project_key") or "")
+    stored_session = str(document.get("pi_scan_session_key") or "")
+    if stored_project and stored_session:
+        if (stored_project, stored_session) != computed:
+            raise CouchFeedError("pi_scan_index_key_mismatch")
+        return (stored_project, stored_session)
+    return computed
 
 
 def _metadata_exclusion_reason(
@@ -915,6 +1062,7 @@ def iter_eligible_session_candidates(
     allowlist_session_hashes: Iterable[str] = (),
     require_tool_evidence: bool = False,
     scan_limit: int = 0,
+    pi_scan_index: bool | None = None,
 ) -> FeedSelection:
     """Select CouchDB sessions in deterministic normalized-key order.
 
@@ -924,6 +1072,14 @@ def iter_eligible_session_candidates(
     so callers can refuse to treat coverage as complete.  ``scanned_sessions``
     is the number admitted to that bounded window, not the number of store
     documents transported while establishing deterministic order.
+    With ``pi_scan_index`` enabled (or ``PI_SCAN_INDEX_ENABLED`` set; the
+    parameter wins) and no allowlist, selection instead streams documents in
+    persisted ``pi_scan_*`` index order from the cursor range, stops pulling
+    at the candidate limit, the scan cap, or the first barrier, and advances
+    the cursor only over the consumed prefix.  A missing index or failed
+    ``_explain`` preflight raises ``pi_scan_index_unavailable`` fail-closed;
+    there is no silent fallback to the full scan.  ``scanned_sessions`` then
+    counts budgeted documents actually consumed.
 
     The resume cursor advances only through the examined prefix of candidates
     and terminal exclusions.  A transient or repairable exclusion is a
@@ -964,6 +1120,21 @@ def iter_eligible_session_candidates(
     scan_cap = max(0, int(scan_limit or 0))
     last = FeedCursor.from_wire_keys(position.project, position.session_id_hash)
     position_key = (position.project, position.session_id_hash)
+    index_enabled = (
+        _pi_scan_index_enabled() if pi_scan_index is None else bool(pi_scan_index)
+    )
+    # The allowlist path is already an exact lookup; the index stream only
+    # replaces the unbounded non-allowlist enumeration.
+    use_index_path = index_enabled and not allowlist
+    pi_scan_selectors = (
+        _pi_scan_index_selectors(
+            cursor_project=position.project,
+            cursor_session=position.session_id_hash,
+            scope_project=scope_project,
+        )
+        if use_index_path
+        else []
+    )
 
     def make_documents() -> Iterable[Mapping[str, Any]]:
         if allowlist:
@@ -1052,24 +1223,139 @@ def iter_eligible_session_candidates(
             budgeted_scan_total += 1
             yield document
 
-    scan_documents = scan_budgeted_documents()
-    if scan_cap:
-        selected_scan_documents = heapq.nsmallest(
-            scan_cap,
-            scan_documents,
-            key=scan_sort_key,
+    def indexed_classify(
+        document: Mapping[str, Any],
+    ) -> tuple[str, tuple[str, str], str, str]:
+        """Classify one streamed document exactly like ``scan_budgeted_documents``."""
+
+        if not isinstance(document, Mapping) or _is_revision_copy(document):
+            return ("skip", ("", ""), "", "")
+        session_hash = str(document.get("session_id_hash") or "")
+        session_project = str(document.get("project") or "")
+        session_provider = str(document.get("provider") or "")
+        if scope_project and session_project != scope_project:
+            return ("skip", ("", ""), session_provider, "")
+        if scope_provider and session_provider != scope_provider:
+            return ("skip", ("", ""), session_provider, "")
+        key = _pi_scan_document_key(document)
+        if (position.project or position.session_id_hash) and key <= position_key:
+            return ("skip", key, session_provider, "")
+        metadata_reason = _metadata_exclusion_reason(
+            document,
+            excluded_session_keys=excluded,
+            allowlist_session_keys=allowlist,
         )
-        scan_truncated = budgeted_scan_total > scan_cap
+        if metadata_reason and metadata_reason in _TERMINAL_EXCLUSION_REASONS:
+            return ("terminal", key, session_provider, metadata_reason)
+        return ("budgeted", key, session_provider, metadata_reason)
+
+    def indexed_stream_documents() -> Iterable[Mapping[str, Any]]:
+        previous_key: tuple[str, str] | None = None
+        for selector in pi_scan_selectors:
+            try:
+                iterator = store.iter_by_type(
+                    SourceDocType.TRANSCRIPT_SESSION,
+                    fields=list(PI_SCAN_INDEX_FIELDS),
+                    selector=selector,
+                    page_size=PI_SCAN_INDEX_PAGE_SIZE,
+                    sort=[dict(item) for item in PI_SCAN_INDEX_SORT],
+                    use_index=[PI_SCAN_INDEX_DESIGN_DOCUMENT, PI_SCAN_INDEX_NAME],
+                    allow_fallback=False,
+                )
+            except CouchFeedError:
+                raise
+            except Exception as exc:
+                raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE) from exc
+            try:
+                for document in iterator:
+                    if isinstance(document, Mapping):
+                        key = _pi_scan_document_key(document)
+                        if previous_key is not None and key < previous_key:
+                            raise CouchFeedError("pi_scan_index_order_violation")
+                        previous_key = key
+                    yield document
+            except CouchFeedError:
+                raise
+            except Exception as exc:
+                raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE) from exc
+
+    def indexed_budgeted_documents() -> Iterable[Mapping[str, Any]]:
+        nonlocal budgeted_scan_total, terminal_scan_exclusions, terminal_scan_max_key
+        nonlocal truncated, scan_truncated, last, cursor_positions_advanced
+        stream = iter(indexed_stream_documents())
+
+        def peek_budgeted_exists() -> bool:
+            for document in stream:
+                kind, _key, _provider, _reason = indexed_classify(document)
+                if kind == "budgeted":
+                    return True
+            return False
+
+        for document in stream:
+            kind, key, session_provider, metadata_reason = indexed_classify(document)
+            if kind == "skip":
+                continue
+            if kind == "terminal":
+                # Consumed terminal exclusions advance the cursor as the
+                # stream passes them; nothing past the stop point is counted
+                # or advanced over (no terminal watermark rescan).
+                terminal_scan_exclusions += 1
+                terminal_scan_counts[metadata_reason] = (
+                    terminal_scan_counts.get(metadata_reason, 0) + 1
+                )
+                if terminal_scan_max_key is None or key > terminal_scan_max_key:
+                    terminal_scan_max_key = key
+                if len(terminal_scan_documents) < _EXCLUSION_REPORT_LIMIT:
+                    terminal_scan_documents.append(
+                        {
+                            "project": key[0],
+                            "provider": session_provider,
+                            "session_id_hash": key[1],
+                            "source_status": str(document.get("source_status") or ""),
+                            "reason_code": metadata_reason,
+                        }
+                    )
+                if key > (last.project, last.session_id_hash):
+                    cursor_positions_advanced += 1
+                    last = FeedCursor.from_wire_keys(key[0], key[1])
+                continue
+            budgeted_scan_total += 1
+            if scan_cap and budgeted_scan_total >= scan_cap:
+                # limit+1 detection: one budgeted lookahead decides
+                # scan_truncated before the capped document is yielded; the
+                # lookahead itself is never consumed or counted.
+                scan_truncated = peek_budgeted_exists()
+                if scan_truncated:
+                    truncated = True
+                yield document
+                return
+            yield document
+
+    if use_index_path:
+        # Fail-closed preflight before any query: a missing index raises here
+        # instead of degrading into the unbounded legacy full scan.
+        _require_pi_scan_index(store, pi_scan_selectors)
+        collected = indexed_budgeted_documents()
+        scan_window_end = ("", "")
     else:
-        selected_scan_documents = list(scan_documents)
-    scanned = len(selected_scan_documents)
-    truncated = scan_truncated
-    scan_window_end = max(
-        (_scan_position_key(document) for document in selected_scan_documents),
-        default=("", ""),
-    )
-    collected: list[Mapping[str, Any]] = list(selected_scan_documents)
-    collected.sort(key=scan_sort_key)
+        scan_documents = scan_budgeted_documents()
+        if scan_cap:
+            selected_scan_documents = heapq.nsmallest(
+                scan_cap,
+                scan_documents,
+                key=scan_sort_key,
+            )
+            scan_truncated = budgeted_scan_total > scan_cap
+        else:
+            selected_scan_documents = list(scan_documents)
+        scanned = len(selected_scan_documents)
+        truncated = scan_truncated
+        scan_window_end = max(
+            (_scan_position_key(document) for document in selected_scan_documents),
+            default=("", ""),
+        )
+        collected = list(selected_scan_documents)
+        collected.sort(key=scan_sort_key)
     scan_barrier_key: tuple[str, str] | None = None
     scan_barrier_reason_code = ""
     candidate_limit_key: tuple[str, str] | None = None
@@ -1305,6 +1591,42 @@ def iter_eligible_session_candidates(
                     greatest = key
         return greatest, count, reason_counts
 
+    if use_index_path:
+        # Indexed streaming already advanced ``last`` over exactly the
+        # consumed terminal prefix; there is no watermark rescan to bound.
+        indexed_exclusion_counts = dict(terminal_scan_counts)
+        for reason, count in validation_exclusion_counts.items():
+            indexed_exclusion_counts[reason] = (
+                indexed_exclusion_counts.get(reason, 0) + count
+            )
+        indexed_exclusions = sorted(
+            [
+                FeedExclusion(
+                    session_id_hash=str(item["session_id_hash"]),
+                    project=str(item["project"]),
+                    reason_code=str(item["reason_code"]),
+                )
+                for item in terminal_scan_documents
+            ]
+            + validation_exclusions,
+            key=lambda item: (item.project, item.session_id_hash, item.reason_code),
+        )[:_EXCLUSION_REPORT_LIMIT]
+        return FeedSelection(
+            candidates=tuple(candidates),
+            exclusions=tuple(indexed_exclusions),
+            next_cursor=last,
+            truncated=truncated or scan_truncated,
+            scanned_sessions=budgeted_scan_total,
+            scan_truncated=scan_truncated,
+            excluded_sessions_total=terminal_scan_exclusions
+            + validation_exclusions_total,
+            exclusion_reason_counts=tuple(sorted(indexed_exclusion_counts.items())),
+            cursor_advance_count=cursor_positions_advanced,
+            cursor_migration_reason=cursor_migration_reason,
+            scan_barrier=scan_barrier_key is not None,
+            scan_barrier_reason_code=scan_barrier_reason_code,
+        )
+
     terminal_watermark_key = terminal_scan_max_key
     terminal_watermark_count = terminal_scan_exclusions
     processed_terminal_counts = dict(terminal_scan_counts)
@@ -1495,6 +1817,9 @@ def load_candidate_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, An
 
 __all__ = [
     "COUCHDB_FEED_SCHEMA_VERSION",
+    "PI_SCAN_INDEX_DESIGN_DOCUMENT",
+    "PI_SCAN_INDEX_ENABLED_ENV",
+    "PI_SCAN_INDEX_NAME",
     "PI_CURSOR_LEGACY_SCAN_RESTART",
     "PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE",
     "CouchFeedError",
