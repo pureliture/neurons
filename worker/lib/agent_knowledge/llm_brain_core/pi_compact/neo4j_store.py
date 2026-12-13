@@ -103,6 +103,8 @@ class StoredSupportRef(EvidenceRef):
     """Canonical evidence locator plus the derived id used by PG gates."""
 
     support_id: str
+    window_id: str = ""
+    operation_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -666,21 +668,19 @@ SET o.status='PROMOTED'
 """
 
 _QUERY_CANDIDATES = """
-MATCH (o:PiOperation {project:$project, version_key:$version_key, status:'PROMOTED'})
-WHERE ($session_filter = '' OR o.session_id_hash = $session_filter)
-MATCH (f:PiFact {project:$project, version_key:$version_key, operation_id:o.operation_id})
+MATCH (candidate:PiSupport {project:$project, version_key:$version_key, active:true, disputed:false})
+WHERE candidate.fact_id <> ''
+MATCH (o:PiOperation {project:$project, version_key:$version_key, operation_id:candidate.operation_id, status:'PROMOTED'})
+WHERE ($session_filter = '' OR candidate.session_id_hash = $session_filter)
+MATCH (f:PiFact {project:$project, version_key:$version_key, fact_id:candidate.fact_id})
 WHERE ($include_historical OR f.currentness IN ['current','conflict'])
   AND ($as_of IS NULL OR (f.asserted_at <> '' AND f.asserted_at <= $as_of))
   AND ($terms_empty OR any(term IN $terms WHERE f.search_text CONTAINS term))
-WITH f, o
-OPTIONAL MATCH (f)<-[:SUPPORTS]-(candidate:PiSupport)
-WHERE candidate.active=true AND candidate.disputed=false
-  AND candidate.operation_id=o.operation_id
 WITH f, o, collect(candidate.support_id) AS support_ids
 RETURN f AS fact, o AS operation, o.window_id AS window_id, o.lease_epoch AS lease_epoch,
        o.session_id_hash AS session_id_hash, o.provider AS provider,
        o.source_hash AS source_hash, support_ids
-ORDER BY f.asserted_at DESC, f.fact_id
+ORDER BY f.asserted_at DESC, f.fact_id, o.operation_id
 LIMIT $limit
 """
 
@@ -880,6 +880,24 @@ WHERE s.project=$project AND s.version_key=$version_key
   AND s.source_ordinal=$ordinal AND s.active=true AND s.disputed=false
 MATCH (o:PiOperation {project:$project, version_key:$version_key, operation_id:s.operation_id, status:'PROMOTED'})
 RETURN s.support_id AS support_id, f AS fact
+"""
+
+_SESSION_OPERATION_COMPLETENESS = """
+MATCH (o:PiOperation {project:$project, version_key:$version_key})
+WHERE o.generation=$generation
+  AND ($sessions IS NULL OR o.session_id_hash IN $sessions)
+RETURN o.session_id_hash AS session_id_hash,
+       count(CASE WHEN o.status='PROMOTED' THEN 1 END) AS promoted_ops,
+       count(CASE WHEN o.status='STAGED' THEN 1 END) AS staged_ops
+"""
+
+_SESSION_TIMELINE_COMPLETENESS = """
+MATCH (s:PiSession {project:$project, version_key:$version_key})
+WHERE s.generation=$generation
+  AND ($sessions IS NULL OR s.session_id_hash IN $sessions)
+RETURN s.session_id_hash AS session_id_hash,
+       s.status AS status,
+       coalesce(s.source_hash, '') AS source_hash
 """
 
 
@@ -1659,11 +1677,20 @@ class PiNeo4jStore:
                         and _fact_content_matches(existing_fact, facts_by_id[fact_id], payload)
                     )
                     if can_merge:
-                        if pg is not None:
-                            PiNeo4jStore._validated_supports(
-                                tx, owner_scope, live_owning_ids, pg=pg, allow_unpromoted=True,
-                            )
-                        merged_fact_ids.add(fact_id)
+                        # A fact that is no longer current/conflict (e.g.
+                        # history after A -> B -> A) must not be silently
+                        # support-merged: merged facts skip staging, so
+                        # promotion never recomputes their source-time
+                        # currentness. Leave it in new_facts instead; the
+                        # identity MERGE re-stages it under this operation
+                        # with the new asserted_at, and promotion decides
+                        # currentness against the slot's current facts.
+                        if str(_field(existing_fact, "currentness") or "") in ("current", "conflict"):
+                            if pg is not None:
+                                PiNeo4jStore._validated_supports(
+                                    tx, owner_scope, live_owning_ids, pg=pg, allow_unpromoted=True,
+                                )
+                            merged_fact_ids.add(fact_id)
                     else:
                         raise PiFactOwnershipConflictError("pi fact already belongs to another operation")
         for row in supports:
@@ -1941,6 +1968,8 @@ class PiNeo4jStore:
                     observed_at=observed,
                     timestamp_quality=support_quality,
                     support_id=canonical_support_id(_field(item, "support_id")),
+                    window_id=str(_field(item, "window_id") or ""),
+                    operation_id=str(_field(item, "operation_id") or ""),
                 )
             )
         quality = str(_field(node, "timestamp_quality") or "missing")
@@ -1949,7 +1978,11 @@ class PiNeo4jStore:
             asserted = None
         return PiFactCandidate(
             fact_id=str(_field(node, "fact_id") or ""),
-            operation_id=str(_field(node, "operation_id") or ""),
+            operation_id=str(
+                _field(_field(row, "operation"), "operation_id")
+                or _field(node, "operation_id")
+                or ""
+            ),
             window_id=str(_field(row, "window_id") or ""),
             subject_key=str(_field(node, "subject_key") or ""),
             predicate=str(_field(node, "predicate") or ""),
@@ -1977,7 +2010,12 @@ class PiNeo4jStore:
         guard = tx.run(_FACT_SCOPE_GUARD, payload).single()
         if guard is None or _field(guard, "invalid", None) is None or _field(guard, "invalid"):
             raise PiStoreError("pi fact version provenance unavailable")
-        candidates = []
+        # Rows are grouped per (fact, supporting operation). Merge rows of
+        # one fact back into a single candidate, combining the live
+        # supports of every supporting operation that matches the session
+        # scope; prefer the fact-owning operation as provenance when present.
+        merged_rows: dict[str, dict[str, Any]] = {}
+        ordered_fact_ids: list[str] = []
         for raw in tx.run(_QUERY_CANDIDATES, payload):
             row = dict(raw)
             _require_scope(row.get("fact"), payload)
@@ -1988,12 +2026,37 @@ class PiNeo4jStore:
             supports = PiNeo4jStore._validated_supports(tx, scoped, row.get("support_ids", ()))
             if any(_field(s, "fact_id") != _field(row["fact"], "fact_id") or _field(s, "entity_key") for s in supports):
                 raise PiStoreError("pi fact support target mismatch")
-            if any(_field(s, "operation_id") != _field(row["fact"], "operation_id") for s in supports):
-                raise PiStoreError("pi fact operation mismatch")
-            row["supports"] = [s for s in supports if _field(s, "active") and not _field(s, "disputed")]
+            live = [s for s in supports if _field(s, "active") and not _field(s, "disputed")]
             row["generation"] = payload["generation"]
-            candidates.append(PiNeo4jStore._candidate_from_row(row))
-        return candidates
+            fact_id = str(_field(row["fact"], "fact_id") or "")
+            existing = merged_rows.get(fact_id)
+            if existing is None:
+                row["supports"] = list(live)
+                merged_rows[fact_id] = row
+                ordered_fact_ids.append(fact_id)
+                continue
+            seen = {
+                canonical_support_id(_field(s, "support_id"))
+                for s in existing["supports"]
+            }
+            for support in live:
+                sid = canonical_support_id(_field(support, "support_id"))
+                if sid not in seen:
+                    existing["supports"].append(support)
+                    seen.add(sid)
+            owner_operation_id = str(_field(row["fact"], "operation_id") or "")
+            row_operation_id = str(_field(row.get("operation"), "operation_id") or "")
+            existing_operation_id = str(
+                _field(existing.get("operation"), "operation_id") or ""
+            )
+            if row_operation_id == owner_operation_id and existing_operation_id != owner_operation_id:
+                for key in ("operation", "window_id", "lease_epoch", "session_id_hash", "provider", "source_hash"):
+                    if key in row:
+                        existing[key] = row[key]
+        return [
+            PiNeo4jStore._candidate_from_row(merged_rows[fact_id])
+            for fact_id in ordered_fact_ids
+        ]
 
     def query_fact_candidates(
         self,
@@ -2622,3 +2685,65 @@ class PiNeo4jStore:
                 "fact_text_by_id": row.get("live_fact_text_by_id", ()),
             }))
         return tuple(events)
+
+    def summarize_pi_session_completeness(
+        self,
+        project: str,
+        *,
+        version_key: str,
+        generation: int,
+        session_id_hashes: Sequence[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Read-only per-session Neo4j operation and timeline promotion status."""
+
+        project_name = require_non_empty(str(project or ""), "project")
+        scoped_sessions: list[str] | None = None
+        if session_id_hashes is not None:
+            scoped_sessions = list(
+                dict.fromkeys(
+                    require_sha256(str(item), "session_id_hash")
+                    for item in session_id_hashes
+                )
+            )
+            if not scoped_sessions:
+                return {}
+        payload = {
+            "project": project_name,
+            **_version_scope(version_key, generation),
+            "sessions": scoped_sessions,
+        }
+
+        def read_summary(tx: Any) -> tuple[list[Any], list[Any]]:
+            op_rows = [dict(row) for row in tx.run(_SESSION_OPERATION_COMPLETENESS, payload)]
+            tl_rows = [dict(row) for row in tx.run(_SESSION_TIMELINE_COMPLETENESS, payload)]
+            return op_rows, tl_rows
+
+        with self._session() as session:
+            op_rows, tl_rows = session.execute_read(read_summary)
+        summary: dict[str, dict[str, Any]] = {}
+        for row in op_rows:
+            sid = str(_field(row, "session_id_hash", "") or "")
+            if not sid:
+                continue
+            summary[sid] = {
+                "promoted_ops": int(_field(row, "promoted_ops", 0) or 0),
+                "staged_ops": int(_field(row, "staged_ops", 0) or 0),
+                "timeline_promoted": False,
+                "timeline_source_hash": "",
+            }
+        for row in tl_rows:
+            sid = str(_field(row, "session_id_hash", "") or "")
+            if not sid:
+                continue
+            entry = summary.setdefault(
+                sid,
+                {
+                    "promoted_ops": 0,
+                    "staged_ops": 0,
+                    "timeline_promoted": False,
+                    "timeline_source_hash": "",
+                },
+            )
+            entry["timeline_promoted"] = str(_field(row, "status", "") or "") == "PROMOTED"
+            entry["timeline_source_hash"] = str(_field(row, "source_hash", "") or "")
+        return summary

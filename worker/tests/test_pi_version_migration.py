@@ -1242,11 +1242,17 @@ class _FakeDdlDriver:
         if "owningConstraint IS NOT NULL" in cypher and "SHOW INDEXES" in cypher:
             counts = {spec.count_key: 0 for spec in PI_IDENTITY_CONSTRAINT_SPECS}
             for spec in PI_IDENTITY_CONSTRAINT_SPECS:
-                c = self.constraints.get(spec.name)
-                if c is not None:
-                    idx = self.indexes.get(c["ownedIndex"])
-                    if idx is not None and idx["state"] == "ONLINE":
-                        counts[spec.count_key] = 1
+                # ONLINE backing indexes are counted by label/properties,
+                # regardless of the constraint's name.
+                for c in self.constraints.values():
+                    if (
+                        c.get("labelsOrTypes") == [spec.label]
+                        and list(c.get("properties") or ()) == list(spec.properties)
+                    ):
+                        idx = self.indexes.get(c["ownedIndex"])
+                        if idx is not None and idx["state"] == "ONLINE":
+                            counts[spec.count_key] = 1
+                        break
             if self.offline_key:
                 counts[self.offline_key] = 0
             return [counts]
@@ -1263,7 +1269,12 @@ class _FakeDdlDriver:
         if cypher.startswith("CREATE CONSTRAINT "):
             self.ddl_statements.append(cypher)
             for spec in PI_IDENTITY_CONSTRAINT_SPECS:
-                if spec.cypher == cypher and spec.name not in self.constraints:
+                equivalent_exists = any(
+                    c.get("labelsOrTypes") == [spec.label]
+                    and list(c.get("properties") or ()) == list(spec.properties)
+                    for c in self.constraints.values()
+                )
+                if spec.cypher == cypher and spec.name not in self.constraints and not equivalent_exists:
                     idx_name = f"idx_{spec.name}"
                     self.constraints[spec.name] = {
                         "name": spec.name,
@@ -1375,6 +1386,46 @@ def test_identity_constraint_ddl_aborts_on_active_pg_lease() -> None:
     with pytest.raises(PiMigrationError, match="active lease"):
         apply_pi_identity_constraints(graph, pg=_ActiveLeasePg(), execute=True)
     assert driver.ddl_statements == []
+
+
+def test_identity_constraint_ddl_accepts_equivalent_constraint_under_other_name() -> None:
+    driver = _FakeDdlDriver()
+    for spec in PI_IDENTITY_CONSTRAINT_SPECS:
+        name = f"pi_test_{spec.count_key}"
+        idx_name = f"idx_{name}"
+        driver.constraints[name] = {
+            "name": name,
+            "type": "UNIQUENESS",
+            "entityType": "NODE",
+            "labelsOrTypes": [spec.label],
+            "properties": list(spec.properties),
+            "ownedIndex": idx_name,
+            "options": {},
+            "createStatement": "CREATE CONSTRAINT pi_test_... IF NOT EXISTS ...",
+        }
+        driver.indexes[idx_name] = {
+            "name": idx_name,
+            "type": "RANGE",
+            "state": "ONLINE",
+            "entityType": "NODE",
+            "labelsOrTypes": [spec.label],
+            "properties": list(spec.properties),
+            "owningConstraint": name,
+            "options": {},
+            "createStatement": "",
+        }
+    graph = PiNeo4jStore(driver=driver)
+
+    audit = audit_pi_identity_constraints(graph)
+    assert audit["passed"] is True
+    assert {entry["constraint_status"] for entry in audit["labels"]} == {"present"}
+
+    applied = apply_pi_identity_constraints(graph, execute=True)
+    assert applied["status"] == "applied"
+    assert all(value == 1 for value in applied["online_counts"].values())
+    # Equivalent constraints already existed under different names, so no
+    # new constraint is created under the spec names.
+    assert not any(spec.name in driver.constraints for spec in PI_IDENTITY_CONSTRAINT_SPECS)
 
 
 def test_identity_constraint_ddl_aborts_when_online_verification_fails() -> None:

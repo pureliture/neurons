@@ -653,6 +653,7 @@ def run_pi_window_pipeline(
         "raw_paths_printed": False,
     }
     verified_support_count = 0
+    pg_committed = False
     stage = "load_source"
     try:
         attestation, records = load_source_snapshot(snapshot)
@@ -735,6 +736,8 @@ def run_pi_window_pipeline(
         stage = "resume_stage"
         filtered_window_handled = False
         prior_entries: tuple[Any, ...] = tuple(pg.load_fenced_unpromoted_pi_operations(lease) or ())
+        if prior_entries:
+            pg_committed = True
         rejected_replacements: set[tuple[str, str]] = set()
         for entry in prior_entries:
             stage = "resume_stage"
@@ -881,6 +884,7 @@ def run_pi_window_pipeline(
             # re-committing or re-staging.
             receipt_entry = pg.load_fenced_committed_pi_receipt(lease, window.window_id, operation_id)
             if receipt_entry is not None:
+                pg_committed = True
                 receipt_epoch = int(_field(receipt_entry, "lease_epoch"))
                 receipt_lease = {**lease, "lease_epoch": receipt_epoch}
                 receipt_window = _field(receipt_entry, "window")
@@ -939,6 +943,7 @@ def run_pi_window_pipeline(
                 lease, window.window_id, operation_id, new_cursor,
                 tuple(superseded_window_ids),
             )
+            pg_committed = True
             lease["committed_cursor"] = new_cursor
             lease["prefix_digest"] = new_cursor.prefix_digest
             stage = "graph_stage"
@@ -976,6 +981,20 @@ def run_pi_window_pipeline(
         report["error_diagnostics"] = build_safe_gap_diagnostic(
             exc, reason_code=report["reason_code"], stage=stage
         )
+    finally:
+        report["pg_committed"] = pg_committed
+        promoted_total = counts["windows_promoted"] + counts["windows_resumed"]
+        if report["status"] == "ok":
+            if counts["windows_blocked"] == 0 and not skipped_operations:
+                report["promotion_stage"] = "graph_promoted"
+            elif promoted_total == 0:
+                report["promotion_stage"] = "pg_only"
+            else:
+                report["promotion_stage"] = "partial_graph"
+        elif pg_committed and promoted_total == 0:
+            report["promotion_stage"] = "pg_only"
+        else:
+            report["promotion_stage"] = "none"
     return report
 
 

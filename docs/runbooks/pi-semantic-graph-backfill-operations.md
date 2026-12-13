@@ -132,6 +132,15 @@
 - 동일 source window와 extractor/prompt version의 재시도는 기존 operation을 재사용해야 한다. source revision 또는 추출 계약이 달라진 재처리는 새 manifest/run-id로 분리하고 이전 결과를 덮어쓰지 않는다.
 - 중복 방지는 PG의 lease/checkpoint와 안정 operation/window identity, Neo4j `MERGE`가 같은 계약을 따르는지로 입증한다. 단순 완료 count나 같은 run 이름만으로 중복 방지를 주장하지 않는다.
 
+### Pi 데드레터 자동 재처리 (계약)
+
+- 대상: `retry_later` 격리 세션의 영속 원장(`DeadLetterLedger`, 상태 `quarantined|exhausted|resolved`). 원장은 `--pi-dead-letter-file <path>`로 명시한 경로에만 기록한다. **기본값은 빈 값(원장 비활성)** 이며, 기본 영속 경로는 코드에 없다. 운영 보관 위치(호스트 경로, 백업, 보존 기간)는 **별도 운영 결정 사항**이며 이 계약은 그 위치를 정하지 않는다. 원장 파일은 private ops artifact로 취급하고 보고서·로그에 경로·해시를 출력하지 않는다(건수만 출력).
+- 자동 재처리는 기본 off다. 스케줄 실행에 `--pi-dead-letter-auto`를 명시한 경우에만, 실행 시작 시 eligible(`quarantined`이고 시도 상한 미만) 항목을 `--pi-dead-letter-auto-max-items`(기본 10, 범위 1–100) 상한 내에서 자동 재처리한다. eligible이 있으면 해당 실행은 원장 전용 실행이 되고 cursor는 전진하지 않으며, 없으면 평소 cursor scan으로 진행한다. `--pi-dead-letter-file` 없는 `--pi-dead-letter-auto`는 거부(fail-closed)하고, `--dry-run-select`와 명시 allowlist에서는 자동 재처리를 하지 않는다.
+- 상한은 이중이다: 한 실행에서 시도하는 항목 수(`--pi-dead-letter-auto-max-items`)와 항목별 전체 시도 횟수(`--pi-dead-letter-max-attempts`, 기본 3, 범위 1–10). 시도 1회마다 원장 attempt가 정확히 1 증가하고, 상한에 도달한 `exhausted` 항목은 이후 어떤 실행에서도 재시도하지 않는다.
+- 승격 규칙: feed에서 후보가 회복돼도 원장은 `resolved`가 되지 않는다. 실제 그래프 촉진(graph promotion)이 파이프라인에서 확인될 때만(`mark_graph_promoted`) 해소되며, `retry_later` 결과는 성공으로 집계하지 않고 항상 미완료로 남는다.
+- 소진 알림: 항목이 새로 `exhausted`가 되면 원장 저장 후 기계 판독 가능한 로그 1줄(`pi_dead_letter_exhausted` 이벤트: 상태·건수·사유 코드별 건수만, 해시 없음)을 남기고, 실행 요약에 `dead_letter_exhausted` 총건수와 이번 실행의 `dead_letter.newly_exhausted`를 노출한다. webhook/명령 훅은 라이브러리 훅(`dead_letter_exhausted_hook`)으로만 제공하며 CLI 기본값은 로그 이벤트만이다. `--dry-run-select`에서는 이벤트를 발행하지 않는다.
+- 손상된 원장 파일(JSON 손상, 잘못된 entry/해시, 중복 항목, schema 불일치)은 fail-closed로 실행을 중단한다. 원장을 비우거나 재생성해 우회하지 않는다.
+
 ## 7. Monitoring 및 수용 기준
 
 ### 실행 중 확인
@@ -175,7 +184,7 @@
 1. 모델 호출과 추가 backfill을 멈춘다. graph-trigger replicas는 0으로 유지한다.
 2. run을 `stopped/partial`로 표시하고 마지막으로 확인된 manifest, checkpoint cursor, committed/promoted windows와 불명 상태를 보존한다. checkpoint를 초기화하거나 파일·노드를 일괄 삭제하지 않는다.
 3. 아직 조회 cutover 전이면 `LLM_BRAIN_PI_GRAPH_PROJECTS=""` 또는 `LLM_BRAIN_PI_GRAPH_ENABLED=false`로 Pi 결과 노출을 계속 막는다. 재시도는 PG/Neo4j 상태를 먼저 읽고 안정 operation으로 복구한다.
-4. cutover 후 문제가 나면 **즉시 노출 rollback**으로 `LLM_BRAIN_PI_GRAPH_PROJECTS`에서 해당 project를 제거(또는 빈 값/`LLM_BRAIN_PI_GRAPH_ENABLED=false` 설정)해 배포·데이터 변경 없이 deny-by-default를 재활성화하고 **검증된 비-Episodic 기존 조회 경로**로 되돌린다. 코드 롤백이 필요할 때는 먼저 환경변수 allowlist를 비운 뒤 롤백한다(allowlist가 남아 있는 상태에서 gate PR을 롤백하면 타 project 노출이 다시 열린다). 그런 경로가 없으면 Pi 의미 검색을 unavailable로 표시하고 추정 답을 내지 않는다.
+4. cutover 후 문제가 나면 **즉시 노출 rollback**으로 `LLM_BRAIN_PI_GRAPH_PROJECTS`에서 해당 project를 제거(또는 빈 값/`LLM_BRAIN_PI_GRAPH_ENABLED=false` 설정)해 배포·데이터 변경 없이 deny-by-default를 재활성화하고 **검증된 비-Episodic 기존 조회 경로**로 되돌린다. 코드 롤백이 필요할 때는 롤백 전에 반드시 `LLM_BRAIN_PI_GRAPH_ENABLED=false`를 적용하고 실제 Pi 조회가 차단됨을 확인한 뒤 롤백한다. 빈 allowlist만으로는 부족하다. gate 도입 이전 코드는 `LLM_BRAIN_PI_GRAPH_PROJECTS`를 읽지 않아(현행 `runtime_graph.py`에서만 읽음) allowlist를 비워도 `LLM_BRAIN_PI_GRAPH_ENABLED=true`이면 전 project에 Pi adapter가 선택된다. 그런 경로가 없으면 Pi 의미 검색을 unavailable로 표시하고 추정 답을 내지 않는다.
 5. DDL rollback이 필요하면 모든 writer를 fence한 상태에서 10개 composite constraint(`pi_event_identity`, `pi_session_identity`, `pi_entity_identity`, `pi_fact_identity`, `pi_support_identity`, `pi_operation_identity`, `pi_event_fence_identity`, `pi_timeline_fence_identity`, `pi_support_fence_identity`, `pi_operation_fence_identity`)를 역순으로 `DROP CONSTRAINT`하고 `identity_schema_inventory()` fingerprint가 사전 기준선으로 복귀했는지 확인한다. 단, v1/v2 중복 논리 ID가 이미 공존하면 구 `(project, fact_id)` 제약을 재성립시키기 위해 노드를 삭제하지 않는다.
 6. 공유 Neo4j 전체를 pre-run backup으로 복원하지 않는다. 동시 writer의 새 데이터를 잃을 수 있다. Pi 전용 공간의 run-owned 데이터만 정리할 수 있는 소유권·참조 검증(`pi_version_migration` strip 경로 등)과 별도 승인이 확인될 때만 삭제한다. 그렇지 않으면 읽기만 차단하고 데이터를 격리 보존한다.
 7. restore가 불가피하면 모든 writer를 동결하고 정확한 target fingerprint 및 복원 시점의 손실 범위를 확인한 별도 승인 절차로 수행한다. 현재 턴에서 restore/삭제는 실행하지 않는다.

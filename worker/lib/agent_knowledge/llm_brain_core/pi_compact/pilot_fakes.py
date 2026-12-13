@@ -333,6 +333,62 @@ class _FakePg:
                 accepted.add(support_id)
         return accepted
 
+    def summarize_pi_session_completeness(
+        self,
+        project: str,
+        *,
+        version_key: str,
+        generation: int,
+        session_id_hashes: Sequence[str] | None = None,
+    ) -> dict[str, dict[str, int]]:
+        if version_key != self.version or generation != self.generation:
+            raise RuntimeError("version unavailable")
+        scoped = set(session_id_hashes) if session_id_hashes is not None else None
+        if scoped is not None and not scoped:
+            return {}
+        summary: dict[str, dict[str, int]] = {}
+        op_sessions: dict[tuple[str, str], str] = {}
+        for (op_project, window_id, operation_id), row in self.operations.items():
+            if op_project != project:
+                continue
+            if row.get("state", "committed") != "committed":
+                continue
+            sid = str(row.get("session_id_hash") or "")
+            if not sid:
+                continue
+            op_sessions[(window_id, operation_id)] = sid
+            if scoped is not None and sid not in scoped:
+                continue
+            entry = summary.setdefault(
+                sid,
+                {
+                    "committed_ops": 0,
+                    "promoted_ops": 0,
+                    "unpromoted_ops": 0,
+                    "inflight_actions": 0,
+                },
+            )
+            entry["committed_ops"] += 1
+            if row.get("promoted"):
+                entry["promoted_ops"] += 1
+            else:
+                entry["unpromoted_ops"] += 1
+        for (window_id, operation_id, _phase), _action_id in self.graph_actions.items():
+            sid = op_sessions.get((window_id, operation_id), "")
+            if not sid or (scoped is not None and sid not in scoped):
+                continue
+            entry = summary.setdefault(
+                sid,
+                {
+                    "committed_ops": 0,
+                    "promoted_ops": 0,
+                    "unpromoted_ops": 0,
+                    "inflight_actions": 0,
+                },
+            )
+            entry["inflight_actions"] += 1
+        return summary
+
 
 class _Result:
     def __init__(self, records: list[Any]) -> None:
@@ -383,6 +439,7 @@ class _FakeDriver:
         self.facts: dict[tuple[str, str], dict[str, Any]] = {}
         self.entities: dict[tuple[str, str], dict[str, Any]] = {}
         self.supports: dict[str, dict[str, Any]] = {}
+        self.sessions: dict[tuple[str, str], dict[str, Any]] = {}
         self.witnesses: dict[tuple[str, str], dict[str, Any]] = {}
         self.writes = 0
         self.reads = 0
@@ -471,17 +528,12 @@ class _FakeDriver:
                     if support.get("project") == project and support.get("operation_id") == operation_id]
         if "RETURN f AS fact, o AS operation" in cypher:
             rows: list[dict[str, Any]] = []
+            session_filter = str(params.get("session_filter") or "")
             for (op_project, fact_id), fact in self.facts.items():
-                operation_id = str(fact.get("operation_id") or "")
                 if op_project != project:
                     continue
-                if self.operations.get((project, operation_id)) != "PROMOTED":
-                    continue
                 currentness = str(fact.get("currentness") or "")
-                if (
-                    not currentness
-                    and self.operations.get((project, operation_id)) == "PROMOTED"
-                ):
+                if not currentness:
                     currentness = "current"
                 if not params.get("include_historical") and currentness not in {"current", "conflict"}:
                     continue
@@ -492,27 +544,39 @@ class _FakeDriver:
                 terms = list(params.get("terms") or ())
                 if terms and not any(term in str(fact.get("search_text") or "").lower() for term in terms):
                     continue
-                supports = [
-                    dict(support)
+                # Support-based discovery: one row per supporting operation
+                # whose operation is promoted and whose support session is
+                # inside the requested session scope.
+                matching = [
+                    support
                     for support in self.supports.values()
                     if str(support.get("fact_id") or "") == fact_id
-                    and str(support.get("operation_id") or "") == operation_id
                     and support.get("active") is True
                     and support.get("disputed") is False
+                    and self.operations.get((project, str(support.get("operation_id") or ""))) == "PROMOTED"
+                    and (not session_filter or str(support.get("session_id_hash") or "") == session_filter)
                 ]
-                operation = self.operation_nodes.get((project, operation_id))
-                if operation is None:
-                    continue
-                rows.append(
-                    {
-                        "fact": dict(fact),
-                        "operation": dict(operation),
-                        "window_id": str(fact.get("window_id") or ""),
-                        "lease_epoch": self.epochs.get((project, operation_id), 0),
-                        "session_id_hash": operation["session_id_hash"],
-                        "support_ids": [s["support_id"] for s in supports],
-                    }
-                )
+                for operation_id in sorted({str(s.get("operation_id") or "") for s in matching}):
+                    operation = self.operation_nodes.get((project, operation_id))
+                    if operation is None:
+                        continue
+                    rows.append(
+                        {
+                            "fact": dict(fact),
+                            "operation": dict(operation),
+                            "window_id": str(operation.get("window_id") or ""),
+                            "lease_epoch": self.epochs.get((project, operation_id), 0),
+                            "session_id_hash": operation["session_id_hash"],
+                            "provider": operation.get("provider", ""),
+                            "source_hash": operation.get("source_hash", ""),
+                            "support_ids": [
+                                s["support_id"] for s in matching
+                                if str(s.get("operation_id") or "") == operation_id
+                            ],
+                        }
+                    )
+            rows.sort(key=lambda r: (str(r["fact"].get("fact_id") or ""), str(r["operation"].get("operation_id") or "")))
+            rows.sort(key=lambda r: str(r["fact"].get("asserted_at") or ""), reverse=True)
             return rows[: int(params.get("limit") or 50)]
         if "RETURN o.status AS status" in cypher:
             key = (project, str(params.get("operation_id") or ""))
@@ -607,4 +671,78 @@ class _FakeDriver:
                 if str(support.get("window_id") or "") in stale:
                     support["active"] = False
             return []
+        if "SET s.provider=$provider" in cypher:
+            sid = str(params.get("session_id_hash") or "")
+            self.sessions[(project, sid)] = {
+                "project": project,
+                "version_key": str(params.get("version_key") or ""),
+                "generation": params.get("generation"),
+                "session_id_hash": sid,
+                "provider": str(params.get("provider") or ""),
+                "source_hash": str(params.get("source_hash") or ""),
+                "source_locator_hash": str(params.get("source_locator_hash") or ""),
+                "status": "STAGED",
+            }
+            return []
+        if "SET s.status='PROMOTED', s.promoted_at=$now" in cypher:
+            sid = str(params.get("session_id_hash") or "")
+            session_node = self.sessions.get((project, sid))
+            if session_node is not None and session_node.get("generation") == params.get("generation"):
+                session_node["status"] = "PROMOTED"
+                session_node["promoted_at"] = params.get("now")
+            return []
+        if "RETURN count(s) AS current" in cypher:
+            sid = str(params.get("session_id_hash") or "")
+            session_node = self.sessions.get((project, sid))
+            is_current = (
+                session_node is not None
+                and session_node.get("version_key") == params.get("version_key")
+                and session_node.get("generation") == params.get("generation")
+                and session_node.get("source_hash") == params.get("source_hash")
+                and session_node.get("status") == "PROMOTED"
+            )
+            return [{"current": 1 if is_current else 0}]
+        if "AS promoted_ops" in cypher:
+            version_key = str(params.get("version_key") or "")
+            generation = params.get("generation")
+            scoped = set(params["sessions"]) if params.get("sessions") is not None else None
+            counts_by_session: dict[str, dict[str, int]] = {}
+            for (op_project, _op_id), node in self.operation_nodes.items():
+                if op_project != project:
+                    continue
+                if node.get("version_key") != version_key or node.get("generation") != generation:
+                    continue
+                sid = str(node.get("session_id_hash") or "")
+                if not sid or (scoped is not None and sid not in scoped):
+                    continue
+                bucket = counts_by_session.setdefault(sid, {"promoted_ops": 0, "staged_ops": 0})
+                status = str(node.get("status") or "")
+                if status == "PROMOTED":
+                    bucket["promoted_ops"] += 1
+                elif status == "STAGED":
+                    bucket["staged_ops"] += 1
+            return [
+                {"session_id_hash": sid, **counts}
+                for sid, counts in sorted(counts_by_session.items())
+            ]
+        if "coalesce(s.source_hash, '') AS source_hash" in cypher:
+            version_key = str(params.get("version_key") or "")
+            generation = params.get("generation")
+            scoped = set(params["sessions"]) if params.get("sessions") is not None else None
+            rows: list[dict[str, Any]] = []
+            for (sess_project, sid), node in sorted(self.sessions.items()):
+                if sess_project != project:
+                    continue
+                if node.get("version_key") != version_key or node.get("generation") != generation:
+                    continue
+                if scoped is not None and sid not in scoped:
+                    continue
+                rows.append(
+                    {
+                        "session_id_hash": sid,
+                        "status": str(node.get("status") or ""),
+                        "source_hash": str(node.get("source_hash") or ""),
+                    }
+                )
+            return rows
         return []
