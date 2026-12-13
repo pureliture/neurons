@@ -132,3 +132,66 @@ def test_stale_fencing_token_is_ownership_loss(outbox_store):
         lease_seconds=30,
     )
     assert result is False
+
+
+# --- PK-503 B-19 regression tests (offline fake cursor) ---
+
+
+class _B19FakeCursor:
+    def __init__(self, rows):
+        self._rows = list(rows)
+        self.executed: list[str] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def execute(self, sql, _params=None):
+        self.executed.append(sql)
+
+    def fetchone(self):
+        return self._rows.pop(0)
+
+
+class _B19FakeDB:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def cursor(self):
+        return self._cursor
+
+
+def _b19_renew_with_fallback_row(row):
+    from contextlib import contextmanager
+
+    store = PgVectorStore.__new__(PgVectorStore)
+    cursor = _B19FakeCursor([None, row])
+
+    @contextmanager
+    def _fake_scope(*, write=False):
+        yield _B19FakeDB(cursor)
+
+    store._scope = _fake_scope
+    result = store.renew_local_outbox_lease(
+        outbox_id=11,
+        worker_id="worker_a",
+        fencing_token=7,
+        lease_seconds=30,
+    )
+    return result, cursor.executed
+
+
+def test_b19_contended_valid_lease_uses_db_clock_not_app_clock():
+    # DB boolean True means lease_until > clock_timestamp() on the PG clock,
+    # even though the app clock may be ahead (no lease datetime is returned).
+    result, executed = _b19_renew_with_fallback_row(("worker_a", 7, True))
+    assert "lease_until > clock_timestamp()" in executed[-1]
+    assert result is None
+
+
+def test_b19_contended_expired_lease_is_ownership_loss():
+    result, executed = _b19_renew_with_fallback_row(("worker_a", 7, False))
+    assert "lease_until > clock_timestamp()" in executed[-1]
+    assert result is False
