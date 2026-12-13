@@ -92,30 +92,55 @@ def _iter_codex_zstd_records(path: Path) -> Iterator[dict]:
             raise ValueError("source_parse_failed: non_object_record")
         return record
 
+    def emit_lines(piece: bytes) -> Iterator[dict]:
+        # Scan with an offset and compact once per piece so a chunk full of
+        # blank lines does not copy the remaining buffer for every line.
+        nonlocal pending
+        pending += piece
+        start = 0
+        while (newline := pending.find(b"\n", start)) >= 0:
+            raw_line = pending[start:newline]
+            start = newline + 1
+            record = decode_line(raw_line)
+            if record:
+                yield record
+        pending = pending[start:]
+        if len(pending) > CODEX_ZST_MAX_LINE_BYTES:
+            raise ValueError("source_parse_failed: line_size_exceeded")
+
     try:
         with path.open("rb") as handle:
+            # ``stream_reader.read`` can return EOF inside an incomplete final
+            # frame without raising, so drive ``decompressobj`` directly and
+            # require the last frame to reach its end-of-frame marker.
             decompressor = zstandard.ZstdDecompressor()
-            with decompressor.stream_reader(
-                handle, read_across_frames=True, closefd=False
-            ) as reader:
-                while chunk := reader.read(CODEX_ZST_READ_CHUNK_BYTES):
-                    decompressed_bytes += len(chunk)
+            frame_obj = decompressor.decompressobj()
+            while compressed := handle.read(CODEX_ZST_READ_CHUNK_BYTES):
+                feed = compressed
+                while feed:
+                    if frame_obj.eof:
+                        frame_obj = decompressor.decompressobj()
+                    # Feed bounded slices: this backend's decompressobj has
+                    # no max-output parameter, so slice size bounds the
+                    # decompressed piece materialised per call.
+                    slice_, feed = feed[:8192], feed[8192:]
+                    piece = frame_obj.decompress(slice_)
+                    if frame_obj.eof:
+                        feed = frame_obj.unused_data + feed
+                    if not piece:
+                        continue
+                    decompressed_bytes += len(piece)
                     if decompressed_bytes > CODEX_ZST_MAX_DECOMPRESSED_BYTES:
                         raise ValueError("source_parse_failed: decompressed_size_exceeded")
                     if decompressed_bytes > ratio_floor * CODEX_ZST_MAX_COMPRESSION_RATIO:
                         raise ValueError("source_parse_failed: compression_ratio_exceeded")
-                    pending += chunk
-                    if len(pending) > CODEX_ZST_MAX_LINE_BYTES and b"\n" not in pending:
-                        raise ValueError("source_parse_failed: line_size_exceeded")
-                    while (newline := pending.find(b"\n")) >= 0:
-                        raw_line, pending = pending[:newline], pending[newline + 1 :]
-                        record = decode_line(raw_line)
-                        if record:
-                            yield record
-                if pending:
-                    record = decode_line(pending)
-                    if record:
-                        yield record
+                    yield from emit_lines(piece)
+            if not frame_obj.eof:
+                raise ValueError("source_parse_failed: zstd_frame_incomplete")
+            if pending:
+                record = decode_line(pending)
+                if record:
+                    yield record
     except zstandard.ZstdError as exc:
         raise ValueError("source_parse_failed: zstd_frame_invalid") from exc
     except OSError as exc:
