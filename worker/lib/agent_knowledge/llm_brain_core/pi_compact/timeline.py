@@ -118,7 +118,16 @@ def _bounded(value: Any, *, limit: int = _MAX_SUMMARY_CHARS) -> str:
 
 
 _WORK_TEXT_LIMIT = 2048
-_WORK_WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'`]+")
+# Quoted paths may contain spaces, so a quoted alternative must consume the
+# whole quoted path before the unquoted one stops at the first space and
+# leaks the tail.  There is deliberately no preceding-character restriction:
+# the public-safe gate rejects a drive path even when a letter is glued to
+# it, so the sanitizer must match it there too.
+_WORK_WINDOWS_PATH_RE = re.compile(
+    r'"[A-Za-z]:\\[^"\n]*"'
+    r"|[A-Za-z]:\\[^\s\"'`]+"
+    r"|'[A-Za-z]:\\[^'\n]*'"
+)
 _WORK_RAW_TRANSCRIPT_RE = re.compile(r"\braw[ _-]transcript\b", re.IGNORECASE)
 
 
