@@ -429,8 +429,18 @@ def test_s3_ensure_bucket_raises_on_unexpected_head_status(fake_s3) -> None:
 
 def test_s3_precondition_failure_means_already_present(fake_s3) -> None:
     server, handler = fake_s3
-    handler.canned = {"HEAD": 404, "PUT": 412}
+    handler.queued = {"HEAD": [404, 200]}
+    handler.canned = {"PUT": 412}
     assert _client(server).put_if_absent("k", b"x") is False
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "HEAD"]
+
+
+def test_s3_precondition_failure_unconfirmed_raises(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 404, "PUT": 412}
+    with pytest.raises(RawArchiveError, match="412"):
+        _client(server).put_if_absent("k", b"x")
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "HEAD"]
 
 
 def test_s3_put_if_absent_existing_object_skips_put_large_body(fake_s3) -> None:
@@ -601,6 +611,30 @@ def test_s3_stream_put_existing_object_never_opens_stream(stateful_s3) -> None:
         "k", _boom, size_bytes=3, payload_sha256=sha256_hex(b"new")
     ) is False
     assert [c["method"] for c in handler.recorded] == ["HEAD"]
+
+
+def test_s3_stream_put_409_confirmed_present_returns_false(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.queued = {"HEAD": [404, 200]}
+    handler.canned = {"PUT": 409}
+    data = b"x" * 100
+    assert _client(server).put_if_absent_stream(
+        "k", lambda: io.BytesIO(data),
+        size_bytes=len(data), payload_sha256=sha256_hex(data),
+    ) is False
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "HEAD"]
+
+
+def test_s3_stream_put_409_unconfirmed_absence_raises(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 404, "PUT": 409}
+    data = b"x" * 100
+    with pytest.raises(RawArchiveError, match="409"):
+        _client(server).put_if_absent_stream(
+            "k", lambda: io.BytesIO(data),
+            size_bytes=len(data), payload_sha256=sha256_hex(data),
+        )
+    assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "HEAD"]
 
 
 # ---------------------------------------------------------------- 수집기

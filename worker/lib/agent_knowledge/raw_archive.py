@@ -419,7 +419,14 @@ class S3ObjectStore:
         if status in (200, 201, 204):
             return True
         if status in (409, 412):
-            return False
+            # 조건부 PUT 거절은 객체 존재를 보장하지 않는다 (동시 삭제 등).
+            # 존재를 확인했을 때만 중복으로 보고, 아니면 재시도 가능 실패로 남긴다.
+            if self.exists(key):
+                return False
+            raise RawArchiveError(
+                f"PUT {key} failed: status={status} (object existence unconfirmed) "
+                f"body={body[:200]!r}"
+            )
         raise RawArchiveError(f"PUT {key} failed: status={status} body={body[:200]!r}")
 
     def _send_stream_put(
@@ -529,7 +536,14 @@ class S3ObjectStore:
                 )
             return True
         if status in (409, 412):
-            return False
+            # 조건부 PUT 거절은 객체 존재를 보장하지 않는다 (동시 삭제 등).
+            # 존재를 확인했을 때만 중복으로 보고, 아니면 재시도 가능 실패로 남긴다.
+            if self.exists(key):
+                return False
+            raise RawArchiveError(
+                f"PUT {key} failed: status={status} (object existence unconfirmed) "
+                f"body={body[:200]!r}"
+            )
         raise RawArchiveError(f"PUT {key} failed: status={status} body={body[:200]!r}")
 
     def get(self, key: str) -> bytes:
