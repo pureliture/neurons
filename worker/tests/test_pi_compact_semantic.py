@@ -22,6 +22,7 @@ from agent_knowledge.llm_brain_core.pi_compact.extractor import (
     PiRpcError,
     _child_env,
     _DEFAULT_TIMEOUT_SECONDS,
+    _parse_json_object,
     extract_window,
 )
 from agent_knowledge.llm_brain_core.pi_compact.correction_cli import (
@@ -996,3 +997,409 @@ def test_extract_window_derives_deterministic_semantic_fact_id_ignoring_llm_id()
         _run(payload_secret)
     assert str(exc.value) == "pi rpc output failed public safety gate"
     assert "s3cr3t" not in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [
+            {
+                "id": "pi-extract-1",
+                "type": "response",
+                "command": "prompt",
+                "success": True,
+                "data": {"disposition": "started"},
+            },
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {
+                    "type": "done",
+                    "reason": "length",
+                    "content": [{"type": "text", "text": "partial-done-leak"}],
+                },
+            },
+            {"type": "agent_settled", "aborted": False},
+        ],
+        [
+            {
+                "id": "pi-extract-1",
+                "type": "response",
+                "command": "prompt",
+                "success": True,
+                "data": {"disposition": "started"},
+            },
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "done", "reason": "max_tokens"},
+            },
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "partial-after-max-tokens"}],
+                },
+            },
+            {"type": "agent_settled", "aborted": False},
+        ],
+        [
+            {
+                "id": "pi-extract-1",
+                "type": "response",
+                "command": "prompt",
+                "success": True,
+                "data": {"disposition": "started"},
+            },
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {
+                    "type": "text_delta",
+                    "delta": "partial",
+                    "finish_reason": "length",
+                    "content": [{"type": "text", "text": "partial-finish-reason"}],
+                },
+            },
+            {"type": "agent_settled", "aborted": False},
+        ],
+        [
+            {
+                "id": "pi-extract-1",
+                "type": "response",
+                "command": "prompt",
+                "success": True,
+                "data": {"disposition": "started"},
+            },
+            {
+                "type": "message_update",
+                "assistantMessageEvent": {
+                    "type": "done",
+                    "message": {
+                        "stopReason": "max_output_tokens",
+                        "content": [{"type": "text", "text": "partial-nested-max-output"}],
+                    },
+                },
+            },
+            {"type": "agent_settled", "aborted": False},
+        ],
+        [
+            {
+                "id": "pi-extract-1",
+                "type": "response",
+                "command": "prompt",
+                "success": True,
+                "data": {"disposition": "started"},
+            },
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "finish_reason": "length",
+                    "content": [{"type": "text", "text": "partial-message-end-finish"}],
+                },
+            },
+            {"type": "agent_settled", "aborted": False},
+        ],
+        [
+            {
+                "id": "pi-extract-1",
+                "type": "response",
+                "command": "prompt",
+                "success": True,
+                "data": {"disposition": "started"},
+            },
+            {
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "max_tokens",
+                    "content": [{"type": "text", "text": "partial-stop-max-tokens"}],
+                },
+            },
+            {"type": "agent_settled", "aborted": False},
+        ],
+    ],
+)
+def test_rpc_client_rejects_all_truncation_signals_without_returning_partial_text(
+    records: list[dict],
+) -> None:
+    err = _reason_for_records(records)
+    assert err.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+    assert err.detail_kind == "pi_rpc_stop_reason_length"
+    assert "partial-" not in str(err)
+
+
+def test_rpc_client_rejects_missing_message_end_after_content_update() -> None:
+    records = [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "message",
+                "content": [{"type": "text", "text": '{"entities":[],"facts":['}],
+            },
+        },
+        {"type": "agent_settled", "aborted": False},
+    ]
+    err = _reason_for_records(records)
+    assert err.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+    assert err.detail_kind == "pi_rpc_missing_message_end"
+
+
+def test_rpc_client_enforces_output_and_stream_byte_caps() -> None:
+    oversized = '{"entities":[],"facts":[],"pad":"' + ("x" * 200) + '"}'
+    records = [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": oversized}],
+            },
+        },
+        {"type": "agent_settled", "aborted": False},
+    ]
+    with pytest.raises(PiRpcError) as out_exc:
+        _prompt_with(_FakeProc(records), max_output_bytes=64)
+    assert out_exc.value.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+    assert out_exc.value.detail_kind == "pi_rpc_output_cap_exceeded"
+    assert out_exc.value.expected_count == 64
+    assert (out_exc.value.actual_count or 0) > 64
+
+    with pytest.raises(PiRpcError) as stream_exc:
+        _prompt_with(_FakeProc(records), max_stream_bytes=120)
+    assert stream_exc.value.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+    assert stream_exc.value.detail_kind == "pi_rpc_stream_cap_exceeded"
+    assert stream_exc.value.expected_count == 120
+    assert (stream_exc.value.actual_count or 0) > 120
+
+
+def test_rpc_client_enforces_stream_idle_timeout_and_terminates_proc() -> None:
+    import subprocess
+    import threading
+
+    class _BlockingStdout:
+        def __init__(self, first_line: str, release: threading.Event) -> None:
+            self._lines = [first_line]
+            self._release = release
+
+        def __iter__(self):
+            yield self._lines[0]
+            self._release.wait(timeout=5)
+
+    class _BlockingProc:
+        def __init__(self) -> None:
+            self.pid = 999999
+            self.stdin = _FakeStdin()
+            self._release = threading.Event()
+            ack = json.dumps(
+                {
+                    "id": "pi-extract-1",
+                    "type": "response",
+                    "command": "prompt",
+                    "success": True,
+                    "data": {"disposition": "started"},
+                }
+            ) + "\n"
+            self.stdout = _BlockingStdout(ack, self._release)
+            self.killed = False
+            self.wait_calls = 0
+
+        def poll(self):
+            return 0 if self.killed else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_calls += 1
+            if not self.killed and timeout == 5:
+                raise subprocess.TimeoutExpired("pi", 5)
+            return 0
+
+        def kill(self) -> None:
+            self.killed = True
+            self._release.set()
+
+    proc = _BlockingProc()
+    with (
+        patch(
+            "agent_knowledge.llm_brain_core.pi_compact.extractor.subprocess.Popen",
+            return_value=proc,
+        ),
+        patch(
+            "agent_knowledge.llm_brain_core.pi_compact.extractor.os.killpg",
+            side_effect=ProcessLookupError,
+        ),
+    ):
+        with pytest.raises(PiRpcError) as exc:
+            PiRpcClient(
+                timeout_seconds=5.0,
+                stream_idle_timeout_seconds=0.05,
+            ).prompt("synthetic prompt")
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_TIMEOUT.value
+    assert exc.value.detail_kind == "pi_rpc_stream_idle_timeout"
+    assert proc.killed is True
+
+
+def test_parse_json_object_handles_fences_prose_and_rejects_truncated_nested() -> None:
+    fenced = (
+        "Here is the extraction output:\n"
+        "```json\n"
+        '{"entities":[],"facts":[]}\n'
+        "```\n"
+        "Summary complete."
+    )
+    assert _parse_json_object(fenced) == {"entities": [], "facts": []}
+
+    prose_with_braces = (
+        'Note {ignored prose} before payload: {"entities":[],"facts":[]} trailing {tag}'
+    )
+    assert _parse_json_object(prose_with_braces) == {"entities": [], "facts": []}
+
+    with pytest.raises(PiRpcError) as empty_exc:
+        _parse_json_object("   \n ")
+    assert empty_exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
+    assert empty_exc.value.detail_kind == "pi_rpc_json_empty"
+
+    truncated = (
+        '{"entities":[{"source_ordinal":4,"exact_quote":"alpha"}],'
+        '"facts":[{"fact_id":'
+    )
+    with pytest.raises(PiRpcError) as trunc_exc:
+        _parse_json_object(truncated)
+    assert trunc_exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
+    assert trunc_exc.value.detail_kind == "pi_rpc_json_truncated"
+
+    with pytest.raises(PiRpcError) as mal_exc:
+        _parse_json_object("plain prose without any json object")
+    assert mal_exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
+    assert mal_exc.value.detail_kind == "pi_rpc_json_malformed"
+
+
+def test_extract_window_retries_truncation_and_invalid_json_with_backoff() -> None:
+    window = _window(_record(4, "alpha beta"))
+
+    # 1) Two truncations followed by success uses escalating compact prompts and exponential backoff.
+    sleeps: list[float] = []
+    renewals: list[int] = []
+    trunc_client = _ScriptedPromptClient(
+        [
+            PiRpcError("pi rpc assistant response truncated"),
+            PiRpcError("pi rpc assistant response truncated"),
+            json.dumps(_payload(), ensure_ascii=True),
+        ]
+    )
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=trunc_client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        max_truncation_retries=2,
+        retry_backoff_seconds=0.5,
+        before_retry=lambda: renewals.append(1),
+        sleep=sleeps.append,
+    )
+    assert result.window_id
+    assert len(trunc_client.messages) == 3
+    assert sleeps == [0.5, 1.0]
+    assert renewals == [1, 1]
+    assert "Previous response was truncated at the output token limit." in trunc_client.messages[1]
+    assert "Previous response was truncated at the output token limit again." in trunc_client.messages[2]
+    assert "no markdown fences" in trunc_client.messages[2]
+
+    # 2) Invalid / truncated JSON is retried up to max_invalid_json_retries and recovers.
+    json_sleeps: list[float] = []
+    json_renewals: list[int] = []
+    json_client = _ScriptedPromptClient(
+        [
+            '{"entities":[{"source_ordinal":4,"exact_quote":"alpha"}],"facts":[{"fact_id":',
+            "not valid json",
+            json.dumps(_payload(), ensure_ascii=True),
+        ]
+    )
+    recovered = extract_window(
+        window,  # type: ignore[arg-type]
+        client=json_client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        max_invalid_json_retries=2,
+        retry_backoff_seconds=0.25,
+        before_retry=lambda: json_renewals.append(1),
+        sleep=json_sleeps.append,
+    )
+    assert recovered.window_id
+    assert len(json_client.messages) == 3
+    assert json_sleeps == [0.25, 0.5]
+    assert json_renewals == [1, 1]
+    assert "Previous response was not valid JSON." not in json_client.messages[0]
+    assert "Previous response was not valid JSON." in json_client.messages[1]
+    assert "Previous response was not valid JSON." in json_client.messages[2]
+
+    # 3) Exhausting invalid JSON retries fails closed with PI_RPC_INVALID_JSON.
+    exhausted_client = _ScriptedPromptClient(["bad", "bad", "bad"])
+    with pytest.raises(PiRpcError) as exhausted_exc:
+        extract_window(
+            window,  # type: ignore[arg-type]
+            client=exhausted_client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            max_invalid_json_retries=2,
+            retry_backoff_seconds=0.0,
+        )
+    assert exhausted_exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
+    assert exhausted_exc.value.detail_kind == "pi_rpc_json_malformed"
+    assert len(exhausted_client.messages) == 3
+
+    zero_retry_client = _ScriptedPromptClient(["bad"])
+    with pytest.raises(PiRpcError) as zero_exc:
+        extract_window(
+            window,  # type: ignore[arg-type]
+            client=zero_retry_client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            max_invalid_json_retries=0,
+            retry_backoff_seconds=0.0,
+        )
+    assert zero_exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
+    assert len(zero_retry_client.messages) == 1
+
+    # 4) Schema / evidence validation errors remain non-retryable.
+    bad_schema_client = _ScriptedPromptClient(['{"entities":[],"facts":"invalid"}'])
+    with pytest.raises(PiRpcError) as schema_exc:
+        extract_window(
+            window,  # type: ignore[arg-type]
+            client=bad_schema_client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            retry_backoff_seconds=0.0,
+        )
+    assert schema_exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+    assert len(bad_schema_client.messages) == 1
+
+    bad_evidence_payload = _payload(quote="Outside", ordinal=99)
+    bad_evidence_client = _ScriptedPromptClient([json.dumps(bad_evidence_payload)])
+    with pytest.raises(PiRpcError) as ev_exc:
+        extract_window(
+            window,  # type: ignore[arg-type]
+            client=bad_evidence_client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            retry_backoff_seconds=0.0,
+        )
+    assert ev_exc.value.reason_code == SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value
+    assert len(bad_evidence_client.messages) == 1
