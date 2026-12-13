@@ -1161,6 +1161,20 @@ def test_discover_rejects_unknown_provider(tmp_path: Path) -> None:
         list(discover_source_files(home=tmp_path, providers=["not-a-provider"]))
 
 
+def test_discover_empty_provider_selection_yields_nothing(tmp_path: Path) -> None:
+    from agent_knowledge.raw_archive import discover_source_files
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    assert list(discover_source_files(home=tmp_path, providers=[])) == []
+
+
+def test_discover_limit_zero_yields_nothing(tmp_path: Path) -> None:
+    from agent_knowledge.raw_archive import discover_source_files
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    assert list(discover_source_files(home=tmp_path, providers=["claude"], limit=0)) == []
+
+
 def test_discover_hermes_without_manifest_raises(tmp_path: Path) -> None:
     from agent_knowledge.raw_archive import discover_source_files
 
@@ -1189,6 +1203,74 @@ def test_discover_passes_hermes_manifest(tmp_path: Path, monkeypatch) -> None:
     ) == []
     assert captured["provider"] == "hermes"
     assert captured["hermes_manifest"] is manifest
+
+
+def test_connect_closes_connection_when_schema_init_fails(monkeypatch) -> None:
+    import psycopg
+
+    closed = False
+
+    class _BadCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, *args: object, **kwargs: object) -> None:
+            raise RuntimeError("set failed")
+
+    class _FakeConn:
+        def cursor(self):
+            return _BadCursor()
+
+        def commit(self) -> None:
+            return None
+
+        def close(self) -> None:
+            nonlocal closed
+            closed = True
+
+    monkeypatch.setattr(psycopg, "connect", lambda dsn: _FakeConn())
+    store = ArchiveStore("dsn", schema="raw_archive")
+    with pytest.raises(RuntimeError, match="set failed"):
+        store._connect()
+    assert closed
+
+
+def test_collect_error_reason_has_no_absolute_path(tmp_path: Path) -> None:
+    gone = tmp_path / ".claude" / "projects" / "p" / "gone.jsonl"
+    outcome = collect(
+        files=[("claude", gone)], objects=_RecordingObjects(),
+        store=_RecordingStore(), machine_id="m1", home=tmp_path, now=FIXED_NOW,
+    )
+    assert outcome.failed == 1
+    assert str(tmp_path) not in outcome.errors[0][0]
+    assert str(tmp_path) not in outcome.errors[0][1]
+
+
+def test_cli_error_output_has_no_absolute_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import agent_knowledge.raw_archive as ra
+    from agent_knowledge.raw_archive import main
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    captured: dict = {}
+    _install_collect_main_fakes(monkeypatch, captured)
+    absolute = str(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl")
+
+    def _fake_collect(**kwargs: object) -> CollectOutcome:
+        return CollectOutcome(
+            observed=1, errors=[(absolute, f"stat failed: [Errno 2] '{absolute}'")]
+        )
+
+    monkeypatch.setattr(ra, "collect", _fake_collect)
+    rc = main(_collect_main_argv(tmp_path))
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert str(tmp_path) not in out
+    assert absolute not in out
 
 
 def test_cli_hermes_without_admission_manifest_fails(tmp_path: Path, capsys) -> None:
@@ -1220,7 +1302,9 @@ def test_pg_missing_file_is_recorded_and_cleared_on_return(pg_store: ArchiveStor
                 return cur.fetchone()[0]
 
     assert missing_since() is None
-    marked = pg_store.mark_missing(machine_id="m1", providers=["claude"], seen=set(), at=FIXED_NOW)
+    marked = pg_store.mark_missing(
+        machine_id="m1", providers=["claude"], seen=set(), at=datetime.now(timezone.utc)
+    )
     assert marked == 1
     assert missing_since() is not None
 
@@ -1234,7 +1318,9 @@ def test_pg_mark_missing_is_scoped_to_scanned_providers(pg_store: ArchiveStore) 
     _snap(pg_store, b"a\n", provider="claude", path="a.jsonl")
     _snap(pg_store, b"b\n", provider="codex", path="b.jsonl")
 
-    marked = pg_store.mark_missing(machine_id="m1", providers=["claude"], seen=set(), at=FIXED_NOW)
+    marked = pg_store.mark_missing(
+        machine_id="m1", providers=["claude"], seen=set(), at=datetime.now(timezone.utc)
+    )
     assert marked == 1
 
     import psycopg
@@ -1245,6 +1331,70 @@ def test_pg_mark_missing_is_scoped_to_scanned_providers(pg_store: ArchiveStore) 
             cur.execute("SELECT provider, missing_since IS NULL FROM source_file ORDER BY provider")
             rows = cur.fetchall()
     assert rows == [("claude", False), ("codex", True)]
+
+
+@requires_pg
+def test_pg_mark_missing_ignores_files_observed_after_scan_start(pg_store: ArchiveStore) -> None:
+    """스캔 시작 뒤 다시 관측된 파일은 겹치는 다른 스캔이 소실로 표시하면 안 된다."""
+    _snap(pg_store, b"a\n", path="a.jsonl")
+    fingerprint = SourceIdentity("claude", "m1", "a.jsonl").fingerprint
+
+    before_all = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    assert pg_store.mark_missing(
+        machine_id="m1", providers=["claude"], seen=set(), at=before_all
+    ) == 0
+
+    import psycopg
+
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute(
+                "SELECT missing_since FROM source_file WHERE fingerprint = %s", (fingerprint,)
+            )
+            assert cur.fetchone()[0] is None
+
+
+@requires_pg
+def test_pg_mark_missing_clears_seen_files(pg_store: ArchiveStore) -> None:
+    """열거됐지만 읽기 실패 등으로 관측되지 않은 파일도 이번 스캔에서 소실을 해제한다."""
+    _snap(pg_store, b"a\n", path="a.jsonl")
+    fingerprint = SourceIdentity("claude", "m1", "a.jsonl").fingerprint
+    now = datetime.now(timezone.utc)
+    assert pg_store.mark_missing(
+        machine_id="m1", providers=["claude"], seen=set(), at=now
+    ) == 1
+
+    assert pg_store.mark_missing(
+        machine_id="m1", providers=["claude"], seen={fingerprint}, at=now
+    ) == 0
+
+    import psycopg
+
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute(
+                "SELECT missing_since FROM source_file WHERE fingerprint = %s", (fingerprint,)
+            )
+            assert cur.fetchone()[0] is None
+
+
+@requires_pg
+def test_pg_schema_name_requiring_quoting_works() -> None:
+    """하이픈이 든 스키마명은 식별자로 인용해야 SET/CREATE가 된다."""
+    import psycopg
+
+    schema = f"raw-archive-{os.getpid()}"
+    store = ArchiveStore(PG_DSN, schema=schema)
+    try:
+        store.ensure_schema()
+        _snap(store, b"a\n", path="a.jsonl")
+    finally:
+        with psycopg.connect(PG_DSN) as conn:
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
 
 
 # ---------------------------------------------------------------- CLI
@@ -1259,7 +1409,10 @@ def test_cli_dry_run_lists_files_without_writing(tmp_path: Path, capsys) -> None
     out = capsys.readouterr().out
     assert rc == 0
     assert "would collect files=1" in out
-    assert "s1.jsonl" in out
+    assert "claude" in out and "1" in out
+    # dry-run 출력에 비공개 경로나 파일명이 남으면 안 된다.
+    assert str(tmp_path) not in out
+    assert "s1.jsonl" not in out
 
 
 def test_cli_rejects_missing_configuration(

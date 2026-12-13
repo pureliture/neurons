@@ -28,6 +28,7 @@ import errno
 import hashlib
 import math
 import os
+import re
 import sys
 import hmac
 import http.client
@@ -792,18 +793,36 @@ class ArchiveStore:
 
         conn = psycopg.connect(self.dsn)
         if self.schema:
-            with conn.cursor() as cur:
-                cur.execute(f"SET search_path TO {self.schema}")
-            conn.commit()
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        psycopg.sql.SQL("SET search_path TO {}").format(
+                            psycopg.sql.Identifier(self.schema)
+                        )
+                    )
+                conn.commit()
+            except BaseException:
+                conn.close()
+                raise
         return conn
 
     def ensure_schema(self) -> None:
+        import psycopg
+
         conn = self._connect()
         try:
             with conn.cursor() as cur:
                 if self.schema:
-                    cur.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema}")
-                    cur.execute(f"SET search_path TO {self.schema}")
+                    cur.execute(
+                        psycopg.sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(
+                            psycopg.sql.Identifier(self.schema)
+                        )
+                    )
+                    cur.execute(
+                        psycopg.sql.SQL("SET search_path TO {}").format(
+                            psycopg.sql.Identifier(self.schema)
+                        )
+                    )
                 cur.execute(SCHEMA_SQL)
                 cur.execute(PROVIDER_CONSTRAINT_MIGRATION_SQL)
             conn.commit()
@@ -1159,6 +1178,9 @@ class ArchiveStore:
         전체 목록을 훑은 경우에만 호출해야 한다. 일부 제공자만 스캔하고 호출하면
         나머지 제공자의 파일이 잘못 소실로 표시된다. 다시 보이면 `observe_source`
         가 `missing_since` 를 지운다.
+
+        이번 스캔에서 열거됐지만 관측되지 않은(seen) 파일의 소실 표시는 해제한다.
+        스캔 시작(`at`) 뒤에 다른 실행이 다시 관측한 파일은 소실로 표시하지 않는다.
         """
         if not providers:
             return 0
@@ -1166,11 +1188,19 @@ class ArchiveStore:
         try:
             with conn.transaction():
                 with conn.cursor() as cur:
+                    if seen:
+                        cur.execute(
+                            "UPDATE source_file SET missing_since = NULL "
+                            "WHERE machine_id = %s AND provider = ANY(%s) "
+                            "AND fingerprint = ANY(%s) AND missing_since IS NOT NULL",
+                            (machine_id, list(providers), sorted(seen)),
+                        )
                     cur.execute(
                         "UPDATE source_file SET missing_since = %s "
                         "WHERE machine_id = %s AND provider = ANY(%s) "
-                        "AND missing_since IS NULL AND NOT (fingerprint = ANY(%s))",
-                        (at, machine_id, list(providers), sorted(seen)),
+                        "AND missing_since IS NULL AND NOT (fingerprint = ANY(%s)) "
+                        "AND last_seen_at <= %s",
+                        (at, machine_id, list(providers), sorted(seen), at),
                     )
                     return cur.rowcount
         finally:
@@ -1486,6 +1516,12 @@ class CollectOutcome:
         return len(self.errors)
 
 
+def _sanitize_error_text(text: str, home: Path) -> str:
+    """오류 문구에 남은 비공개 절대경로를 출력용으로 비식별화한다."""
+    scrubbed = text.replace(str(home), "<home>")
+    return re.sub(r"'(/(?:[^'])*)'", "'<path>'", scrubbed)
+
+
 def discover_source_files(
     *,
     home: Path,
@@ -1508,7 +1544,10 @@ def discover_source_files(
             provider: (home / root.relative_to(base)) if root.is_relative_to(base) else root
             for provider, root in roots.items()
         }
-    selected = list(providers) if providers else sorted(roots)
+    if limit is not None and limit <= 0:
+        return
+    # 기본값은 providers가 None일 때만. 빈 선택은 빈 결과여야 한다.
+    selected = list(providers) if providers is not None else sorted(roots)
     emitted = 0
     for provider in selected:
         root = roots.get(provider)
@@ -1615,7 +1654,7 @@ def collect(
         try:
             relative = str(path.relative_to(home))
         except ValueError:
-            relative = str(path)
+            relative = Path(path).name
         # 열거에서 보였다는 사실만으로 존재로 친다. 읽기 실패는 일시적일 수 있으므로
         # 그것 때문에 소실로 몰지 않는다. 지문이 거부되면 파일 단위 오류로 남긴다.
         try:
@@ -1629,7 +1668,7 @@ def collect(
         try:
             digest, size_bytes, stat = _hash_source_file(path, max_file_bytes)
         except CollectorError as exc:
-            outcome.errors.append((relative, str(exc)))
+            outcome.errors.append((relative, _sanitize_error_text(str(exc), home)))
             if strict:
                 raise
             continue
@@ -1662,7 +1701,9 @@ def collect(
         except Exception as exc:
             # 메타데이터 저장소(psycopg 등)는 RawArchiveError 밖 예외를 던질 수 있다.
             # strict=False에서는 파일 단위 오류로 기록하고 다음 파일을 계속한다.
-            outcome.errors.append((relative, str(exc)))
+            outcome.errors.append(
+                (relative, _sanitize_error_text(str(exc), home))
+            )
             if strict:
                 raise
 
@@ -1753,10 +1794,13 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.dry_run:
+        # 경로가 로그에 남지 않도록 제공자별 개수만 출력한다.
+        counts: dict[str, int] = {}
+        for provider, _path in files:
+            counts[provider] = counts.get(provider, 0) + 1
         print(f"would collect files={len(files)}")
-        for provider, path in files[:20]:
-            shown = path.relative_to(home) if path.is_relative_to(home) else path
-            print(f"  {provider}\t{shown}")
+        for provider in sorted(counts):
+            print(f"  {provider}\t{counts[provider]}")
         return 0
 
     required = {
@@ -1799,7 +1843,8 @@ def main(argv: list[str] | None = None) -> int:
         f"bytes={outcome.bytes_read} errors={outcome.failed}"
     )
     for path, reason in outcome.errors:
-        print(f"  ERROR {path}: {reason}")
+        label = Path(path).name if Path(path).is_absolute() else path
+        print(f"  ERROR {label}: {_sanitize_error_text(reason, home)}")
     return 1 if outcome.failed else 0
 
 
