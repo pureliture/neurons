@@ -1,8 +1,11 @@
 """클러스터 내부 전용 raw archive 수신 endpoint (설계 v2 §5.5).
 
 ingress(Java, 별도 이슈)가 원문 바이트를 이 endpoint로 스트리밍하면, body를
-임시 파일에 흘려 쓴 뒤 크기·SHA-256을 검증하고 기존 ``collect()`` 어댑터로
-저장한다. 외부에 노출하지 않는 것이 전제이며, 내부 Bearer token 인증 없이는
+임시 파일에 흘려 쓴 뒤 크기·SHA-256을 검증하고 durable intent 프로토콜
+(``ingest_raw_archive_file``: PG intent → S3 stream PUT → PG committed)로
+저장한다. S3 성공 후 PG 기록이 실패해도 pending intent가 남아 재시도·
+reconcile로 복구할 수 있다(이전 collect() 경로는 PG 실패 시 고아 객체를
+남겼다). 외부에 노출하지 않는 것이 전제이며, 내부 Bearer token 인증 없이는
 어떤 요청도 받지 않는다.
 
 계약 전문은 ``worker/docs/raw-archive-ingress.md`` 참고. 이 모듈의 불변식:
@@ -11,7 +14,8 @@ ingress(Java, 별도 이슈)가 원문 바이트를 이 endpoint로 스트리밍
 * 성공·실패·중단 모두 임시 파일을 지운다. 시작 시 이전 프로세스가 남긴
   임시 파일도 swept 한다.
 * 원문 body, source path, session id, machine id를 로그·응답에 남기지 않는다.
-  로그에는 provider, 크기, 결과 코드만 남긴다.
+  로그에는 provider, 크기, 결과 코드만 남긴다. X-Session-Id는 로깅·저장하지
+  않고 멱등 키 해시에만 접는다(신원 규칙은 ``effective_source_id`` 참고).
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -35,8 +40,11 @@ from typing import Any
 from .raw_archive import (
     KNOWN_PROVIDERS,
     ArchiveStore,
+    IntentInProgress,
+    IntentKey,
     S3ObjectStore,
-    collect,
+    ingest_raw_archive_file,
+    sha256_hex,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,6 +67,27 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEADER_VALUE_RE = re.compile(r"^[!-~]{1,256}$")
 
 TOKEN_ENV = "RAW_ARCHIVE_INGEST_TOKEN"
+
+
+def effective_source_id(
+    *, provider: str, machine_id: str, source_id: str, session_id: str | None
+) -> str:
+    """intent/snapshot 멱등 키에 쓸 source 신원.
+
+    ``X-Session-Id``가 있으면 (provider, machine, source, session)을 해시해
+    접는다: SQLite처럼 한 locator 아래 여러 세션이 섞이는 클라이언트도
+    세션별 intent/snapshot으로 갈리고, 409 범위도 세션으로 좁혀진다.
+    세션 원값은 저장·로그에 남지 않고 해시 결과만 남는다. 없으면 기존
+    ``source_id``를 그대로 써 하위호환을 유지한다(additive 계약).
+    클라이언트가 이미 composite source_id를 보내도 이 해시는 결정적이라
+    이중 적용해도 안전하다.
+    """
+    if not session_id:
+        return source_id
+    payload = "\x00".join(
+        ("raw-archive-session-v1", provider, machine_id, source_id, session_id)
+    ).encode("utf-8")
+    return sha256_hex(payload)
 
 
 class RawArchiveIngressServer(ThreadingHTTPServer):
@@ -271,15 +300,23 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
         provider = self.headers.get("X-Provider") or ""
         machine_id = self.headers.get("X-Machine-Id") or ""
         source_id = self.headers.get("X-Source-Id") or ""
+        session_id = self.headers.get("X-Session-Id") or ""
         expected_sha = (self.headers.get("X-Content-Sha256") or "").strip()
         if (
             provider not in KNOWN_PROVIDERS
             or _HEADER_VALUE_RE.fullmatch(machine_id) is None
             or _HEADER_VALUE_RE.fullmatch(source_id) is None
             or _SHA256_RE.fullmatch(expected_sha) is None
+            or (session_id and _HEADER_VALUE_RE.fullmatch(session_id) is None)
         ):
             self._fail(400, "invalid_headers")
             return
+        eff_source_id = effective_source_id(
+            provider=provider,
+            machine_id=machine_id,
+            source_id=source_id,
+            session_id=session_id or None,
+        )
 
         observed_at = _parse_observed_at(self.headers.get("X-Observed-At"))
         if self.headers.get("X-Observed-At") is not None and observed_at is None:
@@ -290,7 +327,7 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
         if declared is None:
             self._fail(411, "length_required")
             return
-        if declared < 0:
+        if declared <= 0:
             self._fail(400, "invalid_length")
             return
         x_length = self.headers.get("X-Content-Length")
@@ -308,7 +345,10 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
 
         # 원본 source 식별은 헤더 값을 그대로 경로에 쓰지 않고 해시로 접는다.
         # (경로 탈출 방지 + session/source 원값의 저장·로그 노출 회피)
-        stem_source = "\x00".join((provider, machine_id, source_id)).encode("utf-8")
+        # 임시 파일명은 여전히 source 신원 해시로 결정적이다: collect()의
+        # 멱등성이 아니라, 같은 source의 동시 수신을 O_EXCL로 막아
+        # 설계 §5.4의 "같은 source 다른 내용 처리 중 → 409"를 지키기 위해서다.
+        stem_source = "\x00".join((provider, machine_id, eff_source_id)).encode("utf-8")
         stem = hashlib.sha256(stem_source).hexdigest()
 
         total = 0
@@ -316,8 +356,6 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
         tmp_path: Path | None = None
         try:
             self.connection.settimeout(server.read_timeout)
-            # 파일명은 source 신원 해시로 결정적이다. 무작위명을 쓰면 collect()가
-            # 매 요청 새 source로 보아 재시도 idempotency가 깨진다.
             tmp_path = server.temp_dir / f"{_TEMP_PREFIX}{stem}.bin"
             try:
                 fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -344,45 +382,47 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
                 return
 
             try:
-                outcome = collect(
-                    files=[(provider, tmp_path)],
+                result = ingest_raw_archive_file(
+                    key=IntentKey(
+                        machine_id=machine_id,
+                        provider=provider,
+                        source_id=eff_source_id,
+                        content_sha256=expected_sha,
+                    ),
+                    path=tmp_path,
+                    size_bytes=total,
                     objects=server.objects,
                     store=server.store,
-                    machine_id=machine_id,
-                    home=server.temp_dir,
                     now=observed_at,
-                    max_file_bytes=server.max_bytes,
-                    strict=True,
                 )
+            except IntentInProgress as exc:
+                self._fail(409, "intent_in_progress", retry_after=exc.retry_after_seconds)
+                return
             except Exception:  # noqa: BLE001 - psycopg 등 RawArchiveError 밖의 저장 실패 포함
                 # 예외 메시지에는 임시 경로·DSN이 들어갈 수 있어 로그에 남기지 않는다.
+                # S3 PUT 성공 후 PG 실패면 pending intent가 남아 재시도·reconcile로 복구한다.
                 logger.info(
-                    "raw archive collect failed provider=%s size=%d", provider, total
-                )
-                self._fail(503, "storage_unavailable")
-                return
-            if outcome.failed:  # strict=True라 통상 도달하지 않음
-                logger.info(
-                    "raw archive collect failed provider=%s size=%d", provider, total
+                    "raw archive ingest failed provider=%s size=%d", provider, total
                 )
                 self._fail(503, "storage_unavailable")
                 return
 
-            created = outcome.objects_created > 0 or outcome.snapshots_created > 0
             logger.info(
                 "raw archive stored provider=%s size=%d created=%s",
                 provider,
                 total,
-                created,
+                result.status_code == 201,
             )
             self._write_json(
-                201 if created else 200,
+                result.status_code,
                 {
                     "status": "stored",
                     "content_sha256": expected_sha,
                     "size_bytes": total,
-                    "object_created": outcome.objects_created > 0,
-                    "snapshot_created": outcome.snapshots_created > 0,
+                    "object_created": result.object_created,
+                    "snapshot_created": result.snapshot_created,
+                    "revision": result.revision,
+                    "intent_status": result.intent_status,
                 },
             )
         finally:
@@ -449,6 +489,21 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(env.get("RAW_ARCHIVE_INGEST_MAX_BYTES", str(DEFAULT_MAX_BYTES))),
     )
+    parser.add_argument(
+        "--read-timeout",
+        type=float,
+        default=env.get("RAW_ARCHIVE_INGEST_READ_TIMEOUT", str(DEFAULT_READ_TIMEOUT)),
+    )
+    parser.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=env.get("RAW_ARCHIVE_INGEST_MAX_CONCURRENT", str(DEFAULT_MAX_CONCURRENT)),
+    )
+    parser.add_argument(
+        "--s3-timeout",
+        type=float,
+        default=env.get("RAW_ARCHIVE_S3_TIMEOUT", "120.0"),
+    )
     parser.add_argument("--endpoint", default=env.get("RAW_ARCHIVE_S3_ENDPOINT", ""))
     parser.add_argument("--bucket", default=env.get("RAW_ARCHIVE_S3_BUCKET", ""))
     parser.add_argument("--dsn", default=env.get("RAW_ARCHIVE_PG_DSN", ""))
@@ -456,6 +511,20 @@ def main(argv: list[str] | None = None) -> int:
         "--schema", default=env.get("RAW_ARCHIVE_PG_SCHEMA", "raw_archive")
     )
     args = parser.parse_args(argv)
+
+    invalid: list[str] = []
+    if args.max_bytes <= 0:
+        invalid.append("--max-bytes must be positive")
+    if args.read_timeout <= 0 or not math.isfinite(args.read_timeout):
+        invalid.append("--read-timeout must be positive")
+    if args.max_concurrent < 1:
+        invalid.append("--max-concurrent must be >= 1")
+    if args.s3_timeout <= 0 or not math.isfinite(args.s3_timeout):
+        invalid.append("--s3-timeout must be positive")
+    if invalid:
+        for message in invalid:
+            print(message, file=sys.stderr)
+        return 2
 
     token = env.get(TOKEN_ENV, "")
     required = {
@@ -476,6 +545,7 @@ def main(argv: list[str] | None = None) -> int:
         args.bucket,
         required["RAW_ARCHIVE_S3_ACCESS_KEY"],
         required["RAW_ARCHIVE_S3_SECRET_KEY"],
+        timeout_seconds=args.s3_timeout,
     )
     objects.ensure_bucket()
     store = ArchiveStore(args.dsn, schema=args.schema)
@@ -493,6 +563,8 @@ def main(argv: list[str] | None = None) -> int:
         store=store,
         temp_dir=temp_dir,
         max_bytes=args.max_bytes,
+        read_timeout=args.read_timeout,
+        max_concurrent=args.max_concurrent,
     )
     try:
         server.serve_forever()
