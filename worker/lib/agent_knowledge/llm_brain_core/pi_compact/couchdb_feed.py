@@ -1031,12 +1031,17 @@ def _parse_chunk(
         raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
     remainder = body[header_end + 2 :]
     # ``system_observed:`` is an explicit source label, not a role; skip the
-    # block instead of guessing or treating its body as a turn.
+    # block instead of guessing or treating its body as a turn.  Each skipped
+    # block still consumed a source turn ordinal, so dialogue ordinals must
+    # advance past it instead of being renumbered from the chunk start.
+    skipped_system_turns = 0
     while remainder.startswith("system_observed:"):
         boundary = _SYSTEM_BLOCK_BOUNDARY_RE.search(remainder)
         if boundary is None:
             raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
         remainder = remainder[boundary.end() :]
+        skipped_system_turns += 1
+    dialogue_start_ordinal = start_ordinal + skipped_system_turns
     if not remainder.strip():
         raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
     role_match = _ROLE_RE.match(remainder)
@@ -1055,7 +1060,7 @@ def _parse_chunk(
         return (
             _turn(
                 document,
-                ordinal=start_ordinal,
+                ordinal=dialogue_start_ordinal,
                 role=role,
                 text=text,
                 part_index=part_index,
@@ -1088,13 +1093,32 @@ def _parse_chunk(
             parsed.append(
                 _turn(
                     document,
-                    ordinal=start_ordinal + offset,
+                    ordinal=dialogue_start_ordinal + offset,
                     role=match.group("role"),
                     text=remainder[match.end() : text_end],
                     part_index=1,
                     part_count=1,
                 )
             )
+        # A role marker quoted inside one turn's body is indistinguishable
+        # from a real boundary by line shape alone.  When the chunk document
+        # declares its source turn range, the parsed dialogue count plus the
+        # skipped system turns must reproduce that range exactly; any
+        # mismatch is ambiguous and fails closed instead of inventing turns.
+        raw_start = document.get("turn_start_index")
+        raw_end = document.get("turn_end_index")
+        if (
+            raw_start is not None
+            and raw_end is not None
+            and str(raw_start) != ""
+            and str(raw_end) != ""
+        ):
+            try:
+                expected_turns = int(raw_end) - int(raw_start) + 1
+            except (TypeError, ValueError) as exc:
+                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING) from exc
+            if expected_turns < 1 or len(parsed) + skipped_system_turns != expected_turns:
+                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
         return tuple(parsed)
 
     raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
@@ -1116,9 +1140,13 @@ def _turn(
         quality = "exact_turn_ts"
     else:
         observed_at, quality = _chunk_time(document, part_count=part_count)
-    body_hash = str(document.get("content_hash") or "")
-    if not _is_hash(body_hash):
-        body_hash = sha256_hash(str(document.get("body") or ""))
+    # Hash the turn itself, never the enclosing chunk: appending a turn
+    # re-chunks the tail and changes the chunk hash even when earlier turns
+    # are byte-identical, which would rewrite already-committed prefix
+    # digests.  Ordinal + role + own text keep the record hash stable.
+    body_hash = sha256_hash(
+        f"pi-turn.v1\n{ordinal}\n{role}\n{part_index}\n{part_count}\n{text}"
+    )
     return ParsedTurn(
         ordinal=ordinal,
         role=role,
@@ -1187,18 +1215,19 @@ def _merge_split_turns(
             incomplete.append(ordinal)
             continue
         first = parts[0]
+        merged_text = "".join(part.redacted_text for part in parts)
         merged.append(
             ParsedTurn(
                 ordinal=ordinal,
                 role=role,
-                redacted_text="".join(part.redacted_text for part in parts),
+                redacted_text=merged_text,
                 observed_at=first.observed_at,
                 timestamp_quality=first.timestamp_quality,
                 part_index=1,
                 part_count=1,
                 chunk_id=first.chunk_id,
                 chunk_body_hash=sha256_hash(
-                    "\n".join(part.chunk_body_hash for part in parts)
+                    f"pi-turn.v1\n{ordinal}\n{role}\n1\n1\n{merged_text}"
                 ),
             )
         )
@@ -1563,8 +1592,6 @@ def iter_eligible_session_candidates(
             session_hash = str(document.get("session_id_hash") or "")
             session_project = str(document.get("project") or "")
             session_provider = str(document.get("provider") or "")
-            if scope_project and session_project != scope_project:
-                continue
             if scope_provider and session_provider != scope_provider:
                 continue
             current_key = _scan_position_values(session_project, session_hash)
@@ -1624,6 +1651,18 @@ def iter_eligible_session_candidates(
                 )
             except (SourceRevisionResolutionError, ValueError, KeyError, TypeError):
                 exclude(EXCLUSION_SOURCE_UNRESOLVED)
+                continue
+
+            # The active revision's session metadata is authoritative for
+            # project scope: the canonical session document can still carry
+            # the pre-correction project after a corrective revision moved
+            # the session.  Resolve first, then filter and build the
+            # candidate from the active project.
+            active_session_meta = (
+                resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
+            )
+            active_project = str(active_session_meta.get("project") or "")
+            if scope_project and (active_project or session_project) != scope_project:
                 continue
 
             source_hash = str(getattr(resolved, "source_hash", "") or "")
@@ -1708,9 +1747,7 @@ def iter_eligible_session_candidates(
                 continue
 
             session_doc_id = str(document.get("_id") or "")
-            session_meta = (
-                resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
-            )
+            session_meta = active_session_meta
             observed_start = str(
                 session_meta.get("observed_at_start")
                 or document.get("observed_at_start")
@@ -1722,7 +1759,7 @@ def iter_eligible_session_candidates(
                 or ""
             )
             candidate = CouchSessionCandidate(
-                project=session_project,
+                project=active_project or session_project,
                 provider=session_provider,
                 session_id_hash=session_hash,
                 source_hash=source_hash,

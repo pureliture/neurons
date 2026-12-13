@@ -163,13 +163,16 @@ def _sha256(value: str) -> str:
 
 
 def _evidence_section_lines(record: ToolEvidenceSummaryRecord) -> list[str]:
-    return [
+    lines = [
         "",
         f"### {record.evidence_index} {record.category}/{record.outcome}",
         f"- tool: {record.tool_name}",
         f"- command: {record.command_summary}",
-        f"- result: {record.redacted_summary}",
     ]
+    if record.observed_at and record.observed_at.strip():
+        lines.append(f"- observed_at: {record.observed_at}")
+    lines.append(f"- result: {record.redacted_summary}")
+    return lines
 
 
 def chunk_tool_evidence_records(
