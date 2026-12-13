@@ -875,15 +875,18 @@ def run_pi_window_pipeline(
                 if cursor_policy == "advance":
                     pg.renew_fenced_pi_lease(lease, ttl_seconds)
                 stage = "extract"
-                result = extract_window(
-                    window,
-                    client=client,
-                    extractor_version=extractor_version,
-                    prompt_version=prompt_version,
-                    operation_kind=operation_kind,
-                    correction_id=correction_id,
-                    before_retry=lambda: pg.renew_fenced_pi_lease(lease, ttl_seconds),
-                )
+                extract_kwargs: dict[str, Any] = {
+                    "client": client,
+                    "extractor_version": extractor_version,
+                    "prompt_version": prompt_version,
+                    "operation_kind": operation_kind,
+                    "correction_id": correction_id,
+                    "before_retry": lambda: pg.renew_fenced_pi_lease(lease, ttl_seconds),
+                }
+                env_split_depth = _non_negative_int_env(os.environ, "PI_RPC_MAX_SPLIT_DEPTH")
+                if env_split_depth is not None:
+                    extract_kwargs["max_split_depth"] = min(env_split_depth, 6)
+                result = extract_window(window, **extract_kwargs)
                 counts["model_calls"] += 1
                 pg.renew_fenced_pi_lease(lease, ttl_seconds)
             if _needs_fact_retry(window, result):
@@ -977,6 +980,17 @@ def _positive_int_env(environ: Mapping[str, str], name: str) -> int | None:
     except ValueError:
         return None
     return value if value > 0 else None
+
+
+def _non_negative_int_env(environ: Mapping[str, str], name: str) -> int | None:
+    raw = str(environ.get(name, "") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value >= 0 else None
 
 
 def build_pi_runtime(
