@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import threading
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlparse
 
 import pytest
@@ -12,6 +14,8 @@ import pytest
 import agent_knowledge.couchdb_source.couchdb_http_store as couchdb_http_store
 from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.couchdb_source.couchdb_http_store import (
+    DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS,
+    DEFAULT_READONLY_REQUEST_MAX_RETRIES,
     CouchDBError,
     CouchDBHttpSourceStore,
     CouchDBResponseTooLarge,
@@ -1662,3 +1666,324 @@ def test_find_by_session_single_flight_shares_one_scan():
     assert transport.finds == 1
     assert all(result == [doc] for result in results)
     assert len({id(result) for result in results}) == len(results)
+
+
+def test_find_by_session_retries_once_on_url_error_with_same_bookmark_and_body():
+    doc1 = _session_doc()
+    doc2 = _chunk_doc("chunk-one")
+    doc3 = _chunk_doc("chunk-two")
+    find_bodies: list[dict] = []
+
+    def transport(method, url, headers, body):
+        _ = headers
+        path = urlparse(url).path
+        if method == "GET" and path == "/transcript_source":
+            return ProxyResponse(200, json.dumps({"update_seq": "1-0001"}).encode("utf-8"), {})
+        if method == "POST" and path == "/transcript_source/_find":
+            payload = json.loads(body.decode("utf-8"))
+            find_bodies.append(payload)
+            if len(find_bodies) == 1:
+                return ProxyResponse(
+                    200,
+                    json.dumps({"docs": [doc1, doc2], "bookmark": "page-2"}).encode("utf-8"),
+                    {},
+                )
+            if len(find_bodies) == 2:
+                raise CouchDBError("connection failed: wan reset") from URLError("wan reset")
+            return ProxyResponse(
+                200,
+                json.dumps({"docs": [doc3], "bookmark": "end"}).encode("utf-8"),
+                {},
+            )
+        return ProxyResponse(404, b"{}", {})
+
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=transport,
+    )
+    store._session_scan_page_size = 2
+
+    docs = store.find_by_session(session_id_hash=_sid())
+
+    assert sorted(doc["_id"] for doc in docs) == sorted([doc1["_id"], doc2["_id"], doc3["_id"]])
+    assert len(find_bodies) == 3
+    assert "bookmark" not in find_bodies[0]
+    assert find_bodies[1]["bookmark"] == "page-2"
+    assert find_bodies[2] == find_bodies[1]
+
+
+def _chained_couchdb_error(message: str, cause: BaseException) -> CouchDBError:
+    err = CouchDBError(message)
+    err.__cause__ = cause
+    return err
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: URLError("transient dns failure"),
+        lambda: _chained_couchdb_error("connection failed: wan reset", URLError("wan reset")),
+        lambda: _chained_couchdb_error("connection failed: timed out", TimeoutError("timed out")),
+    ],
+)
+def test_readonly_get_retries_once_on_url_error_and_timeout_error(exc_factory):
+    calls = 0
+    expected_doc = {"_id": "transcript_session:abc", "doc_type": "transcript_session"}
+
+    def transport(method, url, headers, body):
+        nonlocal calls
+        _ = url, headers, body
+        assert method == "GET"
+        calls += 1
+        if calls == 1:
+            raise exc_factory()
+        return ProxyResponse(200, json.dumps(expected_doc).encode("utf-8"), {})
+
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=transport,
+    )
+
+    assert store.get("transcript_session:abc") == expected_doc
+    assert calls == 2
+
+
+def test_urllib_transport_readonly_find_retries_once_and_forwards_timeout(monkeypatch):
+    timeouts: list[float] = []
+    attempts = 0
+
+    class _FakeResponse:
+        status = 200
+        headers: dict[str, str] = {}
+
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self, _size=-1):
+            return self._payload
+
+    def fake_urlopen(req, timeout=None):
+        nonlocal attempts
+        _ = req
+        timeouts.append(timeout)
+        attempts += 1
+        if attempts == 1:
+            raise URLError("transient reset")
+        return _FakeResponse(
+            json.dumps({"docs": [{"_id": "doc-1"}]}).encode("utf-8")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        request_timeout_seconds=75.0,
+    )
+
+    docs = list(store.iter_by_type("transcript_session"))
+
+    assert docs == [{"_id": "doc-1"}]
+    assert attempts == 2
+    assert timeouts == [75.0, 75.0]
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: URLError("write failed"),
+        lambda: _chained_couchdb_error("connection failed: write failed", URLError("write failed")),
+    ],
+)
+def test_non_readonly_requests_do_not_retry_on_url_error(exc_factory):
+    # 1) store.put(): initial GET returns 404, PUT fails and must not retry.
+    put_calls = 0
+
+    def put_transport(method, url, headers, body):
+        nonlocal put_calls
+        _ = url, headers, body
+        if method == "GET":
+            return ProxyResponse(404, b'{"error":"not_found"}', {})
+        if method == "PUT":
+            put_calls += 1
+            raise exc_factory()
+        raise AssertionError(f"unexpected method: {method}")
+
+    put_store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=put_transport,
+    )
+    with pytest.raises((URLError, CouchDBError)):
+        put_store.put(_session_doc())
+    assert put_calls == 1
+
+    # 2) Direct PUT, DELETE, and non-_find POST endpoints must never retry.
+    for method, path, json_body in (
+        ("PUT", "/transcript_source/doc-1", {"ok": True}),
+        ("DELETE", "/transcript_source/doc-1?rev=1-abc", None),
+        ("POST", "/transcript_source/_all_docs?include_docs=true", {"keys": ["doc-1"]}),
+        ("POST", "/transcript_source/_bulk_docs", {"docs": []}),
+        ("POST", "/transcript_source/_explain", {"selector": {}}),
+    ):
+        calls = 0
+
+        def non_readonly_transport(req_method, req_url, headers, body):
+            nonlocal calls
+            _ = req_method, req_url, headers, body
+            calls += 1
+            raise exc_factory()
+
+        store = CouchDBHttpSourceStore(
+            base_url="http://couch.test:5984",
+            db="transcript_source",
+            transport=non_readonly_transport,
+        )
+        with pytest.raises((URLError, CouchDBError)):
+            store._request(method, path, json_body=json_body)
+        assert calls == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "json_body"),
+    [
+        ("GET", "/transcript_source/doc-1", None),
+        ("POST", "/transcript_source/_find", {"selector": {"doc_type": "transcript_session"}, "limit": 10}),
+    ],
+)
+def test_readonly_request_retry_exhaustion_preserves_original_exception(method, path, json_body):
+    raised_errors: list[CouchDBError] = []
+
+    def always_fail(req_method, req_url, headers, body):
+        _ = req_method, req_url, headers, body
+        cause = URLError(f"wan-fail-{len(raised_errors) + 1}")
+        err = CouchDBError(f"connection failed: attempt {len(raised_errors) + 1}")
+        err.__cause__ = cause
+        raised_errors.append(err)
+        raise err
+
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=always_fail,
+    )
+
+    with pytest.raises(CouchDBError) as raised:
+        store._request(method, path, json_body=json_body)
+
+    assert len(raised_errors) == 1 + DEFAULT_READONLY_REQUEST_MAX_RETRIES == 2
+    assert raised.value is raised_errors[-1]
+    assert isinstance(raised.value.__cause__, URLError)
+
+
+def test_readonly_request_does_not_retry_http_errors_zero_retries_or_expired_deadline(monkeypatch):
+    # HTTPError is a URLError subclass and must never be treated as a connection failure.
+    http_calls = 0
+
+    def http_error_transport(method, url, headers, body):
+        nonlocal http_calls
+        _ = method, url, headers, body
+        http_calls += 1
+        raise HTTPError(
+            "http://couch.test:5984/transcript_source/_find",
+            502,
+            "Bad Gateway",
+            {},  # type: ignore[arg-type]
+            io.BytesIO(b"{}"),
+        )
+
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=http_error_transport,
+    )
+    with pytest.raises(HTTPError):
+        store._request("POST", "/transcript_source/_find", json_body={"selector": {}})
+    assert http_calls == 1
+
+    # CouchDBError with status_code must not retry even if __cause__ is URLError.
+    status_calls = 0
+
+    def status_error_transport(method, url, headers, body):
+        nonlocal status_calls
+        _ = method, url, headers, body
+        status_calls += 1
+        raise CouchDBError("http error", status_code=500) from URLError("cause")
+
+    status_store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=status_error_transport,
+    )
+    with pytest.raises(CouchDBError):
+        status_store.get("doc-1")
+    assert status_calls == 1
+
+    # readonly_request_max_retries=0 disables retries.
+    no_retry_calls = 0
+
+    def single_attempt_transport(method, url, headers, body):
+        nonlocal no_retry_calls
+        _ = method, url, headers, body
+        no_retry_calls += 1
+        raise URLError("fail")
+
+    no_retry_store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=single_attempt_transport,
+        readonly_request_max_retries=0,
+    )
+    with pytest.raises(URLError):
+        no_retry_store.get("doc-1")
+    assert no_retry_calls == 1
+
+    # Expired deadline after the first failed attempt skips the retry.
+    clock = {"now": 9.0}
+    deadline_calls = 0
+
+    def deadline_transport(method, url, headers, body):
+        nonlocal deadline_calls
+        _ = method, url, headers, body
+        deadline_calls += 1
+        clock["now"] = 11.0
+        raise URLError("transient")
+
+    monkeypatch.setattr(couchdb_http_store.time, "monotonic", lambda: clock["now"])
+    deadline_store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=deadline_transport,
+        deadline_monotonic=10.0,
+    )
+    with pytest.raises(URLError):
+        deadline_store.get("doc-1")
+    assert deadline_calls == 1
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -1.5, float("nan"), float("inf"), True])
+def test_store_rejects_invalid_request_timeout_seconds(bad_timeout):
+    with pytest.raises(ValueError, match="request_timeout_seconds"):
+        CouchDBHttpSourceStore(
+            base_url="http://couch.test:5984",
+            db="transcript_source",
+            request_timeout_seconds=bad_timeout,
+        )
+
+
+@pytest.mark.parametrize("bad_retries", [-1, True, 1.5])
+def test_store_rejects_invalid_readonly_request_max_retries(bad_retries):
+    assert DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS == 30.0
+    with pytest.raises(ValueError, match="readonly_request_max_retries"):
+        CouchDBHttpSourceStore(
+            base_url="http://couch.test:5984",
+            db="transcript_source",
+            readonly_request_max_retries=bad_retries,
+        )

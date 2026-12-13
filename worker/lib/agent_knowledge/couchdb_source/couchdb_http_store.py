@@ -22,6 +22,7 @@ import copy
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -32,7 +33,8 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from contextlib import contextmanager
-from urllib.parse import quote
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
 
 from .couchdb_currentness_stream import (
     parse_spooled_descriptor_page,
@@ -99,6 +101,8 @@ def basic_auth_header(*, user: str, password: str) -> str:
 
 
 DEFAULT_COUCHDB_DB = "transcript_source"
+DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS = 30.0
+DEFAULT_READONLY_REQUEST_MAX_RETRIES = 1
 COUCHDB_REV_RE = re.compile(r"^\d+-[0-9A-Za-z]+$", re.ASCII)
 
 
@@ -127,13 +131,25 @@ def _session_query_digest(value: object) -> str:
     ).hexdigest()
 
 
+def _is_connection_exception(exc: BaseException | None) -> bool:
+    return isinstance(exc, (URLError, TimeoutError)) and not isinstance(exc, HTTPError)
+
+
+def _is_retryable_connection_error(exc: BaseException) -> bool:
+    if _is_connection_exception(exc):
+        return True
+    if isinstance(exc, CouchDBError) and not isinstance(exc, CouchDBResponseTooLarge):
+        return exc.status_code is None and _is_connection_exception(exc.__cause__)
+    return False
+
+
 def _urllib_transport(
     method: str,
     url: str,
     headers: dict,
     body: bytes,
     *,
-    timeout_seconds: float = 30,
+    timeout_seconds: float = DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS,
     max_response_bytes: int | None = None,
 ) -> ProxyResponse:
     from urllib import request
@@ -172,14 +188,29 @@ class CouchDBHttpSourceStore:
         db: str,
         transport=None,
         auth_header: str = "",
-        request_timeout_seconds: float = 30,
+        request_timeout_seconds: float = DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS,
+        readonly_request_max_retries: int = DEFAULT_READONLY_REQUEST_MAX_RETRIES,
         deadline_monotonic: float | None = None,
     ) -> None:
+        if (
+            isinstance(request_timeout_seconds, bool)
+            or not isinstance(request_timeout_seconds, (int, float))
+            or not math.isfinite(float(request_timeout_seconds))
+            or float(request_timeout_seconds) <= 0
+        ):
+            raise ValueError("request_timeout_seconds must be a positive finite number")
+        if (
+            isinstance(readonly_request_max_retries, bool)
+            or not isinstance(readonly_request_max_retries, int)
+            or readonly_request_max_retries < 0
+        ):
+            raise ValueError("readonly_request_max_retries must be a non-negative integer")
         self.base_url = base_url.rstrip("/")
         self.db = db
         self.transport = transport or _urllib_transport
         self.auth_header = auth_header
-        self.request_timeout_seconds = request_timeout_seconds
+        self.request_timeout_seconds = float(request_timeout_seconds)
+        self.readonly_request_max_retries = readonly_request_max_retries
         self.deadline_monotonic = deadline_monotonic
         self._session_scan_page_size = 10000
         self._session_scan_cache: OrderedDict[
@@ -204,6 +235,14 @@ class CouchDBHttpSourceStore:
 
     # --- HTTP plumbing --------------------------------------------------------
 
+    def _is_readonly_request(self, method: str, path: str) -> bool:
+        normalized_method = method.upper()
+        if normalized_method == "GET":
+            return True
+        if normalized_method == "POST":
+            return urlsplit(path).path == f"/{self.db}/_find"
+        return False
+
     def _request(
         self,
         method: str,
@@ -219,27 +258,43 @@ class CouchDBHttpSourceStore:
             headers["Content-Type"] = "application/json"
         if self.auth_header:
             headers["Authorization"] = self.auth_header
-        timeout_seconds = self.request_timeout_seconds
-        if self.deadline_monotonic is not None:
-            remaining = self.deadline_monotonic - time.monotonic()
-            if remaining <= 0:
-                raise CouchDBError("operation deadline exceeded")
-            timeout_seconds = min(timeout_seconds, remaining)
-        if self.transport is _urllib_transport:
-            # The default urllib transport reads at most cap + 1 bytes. An
-            # injected transport is a test seam and may allocate its response
-            # before returning; the post-return check below is not a hard
-            # allocation bound for arbitrary injected transports.
-            response = self.transport(
-                method,
-                self.base_url + path,
-                headers,
-                body,
-                timeout_seconds=timeout_seconds,
-                max_response_bytes=max_response_bytes,
-            )
-        else:
-            response = self.transport(method, self.base_url + path, headers, body)
+        max_retries = (
+            self.readonly_request_max_retries
+            if self._is_readonly_request(method, path)
+            else 0
+        )
+        for attempt in range(max_retries + 1):
+            timeout_seconds = self.request_timeout_seconds
+            if self.deadline_monotonic is not None:
+                remaining = self.deadline_monotonic - time.monotonic()
+                if remaining <= 0:
+                    raise CouchDBError("operation deadline exceeded")
+                timeout_seconds = min(timeout_seconds, remaining)
+            try:
+                if self.transport is _urllib_transport:
+                    # The default urllib transport reads at most cap + 1 bytes. An
+                    # injected transport is a test seam and may allocate its response
+                    # before returning; the post-return check below is not a hard
+                    # allocation bound for arbitrary injected transports.
+                    response = self.transport(
+                        method,
+                        self.base_url + path,
+                        headers,
+                        body,
+                        timeout_seconds=timeout_seconds,
+                        max_response_bytes=max_response_bytes,
+                    )
+                else:
+                    response = self.transport(method, self.base_url + path, headers, body)
+                break
+            except Exception as exc:
+                if attempt >= max_retries or not _is_retryable_connection_error(exc):
+                    raise
+                if (
+                    self.deadline_monotonic is not None
+                    and (self.deadline_monotonic - time.monotonic()) <= 0
+                ):
+                    raise
         if max_response_bytes is not None and len(response.body) > int(max_response_bytes):
             raise CouchDBResponseTooLarge("CouchDB response exceeded configured byte limit")
         try:

@@ -17,7 +17,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from agent_knowledge.couchdb_source.couchdb_http_store import CouchDBHttpSourceStore
+from agent_knowledge.couchdb_source.couchdb_http_store import (
+    DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS,
+    CouchDBHttpSourceStore,
+)
 from agent_knowledge.couchdb_source.document_model import SourceDocType
 from agent_knowledge.couchdb_source.source_revision import (
     LEGACY_SOURCE_SCAN_PAGE_SIZE,
@@ -133,6 +136,20 @@ class _SessionSelection:
     unresolved: list[dict[str, Any]] = field(default_factory=list)
 
 
+def _positive_timeout_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            "couchdb request timeout must be a positive finite number"
+        ) from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError(
+            "couchdb request timeout must be a positive finite number"
+        )
+    return seconds
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="neuron-knowledge couchdb-graph-project")
     parser.add_argument("--ledger", required=True)
@@ -143,6 +160,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--couchdb-db", default=os.environ.get("COUCHDB_DB", "transcript_source"))
     parser.add_argument("--couchdb-user", default=os.environ.get("COUCHDB_USER", ""))
     parser.add_argument("--couchdb-password-env", default="COUCHDB_PASSWORD")
+    parser.add_argument(
+        "--couchdb-request-timeout-sec",
+        type=_positive_timeout_seconds,
+        default=DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS,
+        help="Per-request HTTP timeout in seconds for CouchDB requests (default: 30.0).",
+    )
     parser.add_argument("--enable-graph", action="store_true")
     parser.add_argument("--graph-required", action="store_true")
     parser.add_argument("--extract-entities", action="store_true")
@@ -216,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
                 couchdb_db=str(args.couchdb_db),
                 couchdb_user=str(args.couchdb_user),
                 couchdb_password_env=str(args.couchdb_password_env),
+                request_timeout_seconds=float(args.couchdb_request_timeout_sec),
             )
             excluded = _load_public_hashes(
                 Path(args.pi_excluded_hashes) if args.pi_excluded_hashes else None
@@ -333,6 +357,7 @@ def main(argv: list[str] | None = None) -> int:
             couchdb_db=args.couchdb_db,
             couchdb_user=args.couchdb_user,
             couchdb_password_env=args.couchdb_password_env,
+            request_timeout_seconds=float(args.couchdb_request_timeout_sec),
         )
         report = run_couchdb_projection(
             ledger_path=Path(args.ledger),
@@ -1100,9 +1125,17 @@ def _build_source_store(
     couchdb_user: str,
     couchdb_password_env: str,
     couchdb_password: str | None = None,
+    request_timeout_seconds: float = DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS,
 ) -> CouchDBHttpSourceStore:
     if not couchdb_url:
         raise ValueError("COUCHDB_URL is required")
+    if (
+        isinstance(request_timeout_seconds, bool)
+        or not isinstance(request_timeout_seconds, (int, float))
+        or not math.isfinite(float(request_timeout_seconds))
+        or float(request_timeout_seconds) <= 0
+    ):
+        raise ValueError("request_timeout_seconds must be a positive finite number")
     password = (
         os.environ.get(couchdb_password_env, "")
         if couchdb_password is None
@@ -1112,6 +1145,7 @@ def _build_source_store(
         base_url=couchdb_url,
         db=couchdb_db,
         auth_header=_auth_header(couchdb_user, password),
+        request_timeout_seconds=float(request_timeout_seconds),
     )
 
 
