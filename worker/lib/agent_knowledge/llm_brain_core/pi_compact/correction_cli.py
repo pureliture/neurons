@@ -745,9 +745,10 @@ def run_pi_window_pipeline(
                     lambda ticket: store.stage_operation(
                         receipt_lease, _field(entry, "window"), result, pg=pg, ticket=ticket,
                     ),
-                    rejectable=str(_field(result, "operation_kind", "")) == "correction",
+                    rejectable=True,
                 )
                 if not staged:
+                    counts["windows_blocked"] += 1
                     rejected_replacements.add((window_id, operation_id))
                     continue
             stage = "resume_promote"
@@ -804,7 +805,9 @@ def run_pi_window_pipeline(
                 correction_id,
             )
             if (window.window_id, operation_id) in rejected_replacements:
-                raise PiPipelineError("pi correction replacement rejected")
+                if operation_kind == "correction":
+                    raise PiPipelineError("pi correction replacement rejected")
+                raise PiFactOwnershipConflictError("pi fact already belongs to another operation")
             entry = committed.get(window.window_id)
             if entry is not None and str(_field(entry, "operation_id", "")) == operation_id:
                 counts["windows_reused"] += 1
@@ -878,10 +881,13 @@ def run_pi_window_pipeline(
             staged = graph_action(
                 "stage", window.window_id, operation_id,
                 lambda ticket: store.stage_operation(lease, window, result, pg=pg, ticket=ticket),
-                rejectable=operation_kind == "correction",
+                rejectable=True,
             )
             if not staged:
-                raise PiPipelineError("pi correction replacement rejected")
+                counts["windows_blocked"] += 1
+                if operation_kind == "correction":
+                    raise PiPipelineError("pi correction replacement rejected")
+                raise PiFactOwnershipConflictError("pi fact already belongs to another operation")
             if cursor_policy == "advance":
                 counts["cursor_advances"] += 1
             stage = "graph_promote"

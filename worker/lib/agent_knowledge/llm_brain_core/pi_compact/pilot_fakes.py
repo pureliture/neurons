@@ -120,6 +120,12 @@ class _FakePg:
         if phase == "promote":
             self.mark_pi_operation_promoted(project, window_id, operation_id)
 
+    def finish_revoked_pi_graph_action(self, ticket):
+        key = (ticket.window_id, ticket.operation_id, ticket.phase)
+        if self.graph_actions.get(key) != ticket.action_id:
+            raise RuntimeError("graph action unavailable")
+        del self.graph_actions[key]
+
     def dispute_fenced_supports(self, project, fact_id, support_ids, reason_code, **kwargs):
         return self.dispute_pi_supports(project, fact_id, support_ids, reason_code)
 
@@ -244,6 +250,7 @@ class _FakePg:
             "epoch": lease.lease_epoch,
             "promoted": False,
             "superseded": tuple(superseded_window_ids),
+            "session_id_hash": lease.session_id_hash,
         }
         fake_window = SimpleNamespace(window_id=window_id)
         for _, _, support in _support_triples(
@@ -269,7 +276,11 @@ class _FakePg:
         lease = self.leases.get((project, session_id_hash))
         entries = []
         for (op_project, window_id, operation_id), row in self.operations.items():
-            if op_project != project or row["promoted"]:
+            if (
+                op_project != project
+                or row["promoted"]
+                or row.get("session_id_hash") != session_id_hash
+            ):
                 continue
             output_key = (str(operation_id), str(window_id))
             result = self._stored_result(self.outputs.get(output_key))
@@ -420,7 +431,7 @@ class _FakeDriver:
             fact = self.facts.get((project, str(params.get("fact_id") or "")))
             if fact is None or fact.get("version_key") != params.get("version_key"):
                 return []
-            return [{"owning_operation": fact.get("operation_id")}]
+            return [{"owning_operation": fact.get("operation_id"), "fact": dict(fact)}]
         if "RETURN o AS operation" in cypher:
             node = self.operation_nodes.get((project, str(params.get("operation_id") or "")))
             return [{"operation": node}] if node else []
@@ -485,6 +496,7 @@ class _FakeDriver:
                     dict(support)
                     for support in self.supports.values()
                     if str(support.get("fact_id") or "") == fact_id
+                    and str(support.get("operation_id") or "") == operation_id
                     and support.get("active") is True
                     and support.get("disputed") is False
                 ]
