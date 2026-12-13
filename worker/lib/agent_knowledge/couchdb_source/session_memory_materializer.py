@@ -278,6 +278,15 @@ def _remember_coverage_aggregate(
             _COVERAGE_AGGREGATES.popitem(last=False)
 
 
+def _forget_coverage_aggregate_if_rev(session_id_hash: str, manifest_rev: str) -> None:
+    """Drop the cached aggregate only while it still carries ``manifest_rev``."""
+
+    with _COVERAGE_AGGREGATES_LOCK:
+        entry = _COVERAGE_AGGREGATES.get(session_id_hash)
+        if entry is not None and entry.manifest_rev == manifest_rev:
+            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+
+
 def _apply_coverage_delta(
     *,
     session_id_hash: str,
@@ -289,6 +298,14 @@ def _apply_coverage_delta(
     ``None`` means the caller must fall back to the authoritative whole-session
     rebuild: no verified aggregate, a stale manifest revision (another writer
     updated coverage), or an unexpected appended document type.
+
+    The cache lock is held only to snapshot and publish the aggregate; all
+    CouchDB I/O runs outside it so one session's slow store cannot stall
+    unrelated deliveries. The manifest write is conditional on the verified
+    revision (``put_if_revision``): a concurrent writer in another process
+    that rebuilt coverage after our check turns the write into a conflict,
+    which falls back to the authoritative rebuild instead of overwriting
+    the newer manifest with this delta's stale aggregate.
     """
 
     appended = [dict(document) for document in appended_documents]
@@ -303,100 +320,114 @@ def _apply_coverage_delta(
         if entry.expires_at <= time.monotonic():
             _COVERAGE_AGGREGATES.pop(session_id_hash, None)
             return None
-        persisted = store.get(manifest_id)
-        if persisted is None or str(persisted.get("_rev") or "") != entry.manifest_rev:
-            # Another writer rebuilt coverage since our snapshot.
-            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
-            return None
-        if store.get(active_source_revision_pointer_doc_id(session_id_hash)) is not None:
-            # An activation pins the source set; its coverage identity is
-            # different from the legacy aggregate this entry mirrors.
-            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
-            return None
+        expected_rev = entry.manifest_rev
         chunks = dict(entry.chunks)
         bundles = dict(entry.bundles)
-        # The authoritative resolver can fingerprint a bodyless bundle by
-        # ``document_hash``; this aggregate only reproduces tokens built from
-        # ``content_hash``. Any such member forces the full rebuild.
-        if any(not str(row.get("content_hash") or "") for row in bundles.values()):
-            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+    persisted = store.get(manifest_id)
+    if persisted is None or str(persisted.get("_rev") or "") != expected_rev:
+        # Another writer rebuilt coverage since our snapshot.
+        _forget_coverage_aggregate_if_rev(session_id_hash, expected_rev)
+        return None
+    if store.get(active_source_revision_pointer_doc_id(session_id_hash)) is not None:
+        # An activation pins the source set; its coverage identity is
+        # different from the legacy aggregate this entry mirrors.
+        _forget_coverage_aggregate_if_rev(session_id_hash, expected_rev)
+        return None
+    # The authoritative resolver can fingerprint a bodyless bundle by
+    # ``document_hash``; this aggregate only reproduces tokens built from
+    # ``content_hash``. Any such member forces the full rebuild.
+    if any(not str(row.get("content_hash") or "") for row in bundles.values()):
+        _forget_coverage_aggregate_if_rev(session_id_hash, expected_rev)
+        return None
+    for document in appended:
+        record = _coverage_token_record(document)
+        doc_id = str(record.get("_id") or "")
+        if not doc_id or not str(record.get("content_hash") or ""):
             return None
-        for document in appended:
-            record = _coverage_token_record(document)
-            doc_id = str(record.get("_id") or "")
-            if not doc_id or not str(record.get("content_hash") or ""):
-                return None
-            if str(record.get("session_id_hash") or session_id_hash) != session_id_hash:
-                return None
-            kind = str(record.get("doc_type") or "")
-            target = (
-                chunks
-                if kind == SourceDocType.CONVERSATION_CHUNK
-                else bundles
-                if kind == SourceDocType.TOOL_EVIDENCE_BUNDLE
-                else None
-            )
-            if target is None:
-                return None
-            if doc_id in target and target[doc_id] != record:
-                return None
-            target[doc_id] = record
-        session_document = store.get(session_id)
-        sessions = [session_document] if session_document is not None else []
-        chunk_rows = list(chunks.values())
-        bundle_rows = list(bundles.values())
-        observed_at_start, observed_at_end = _observed_bounds(
-            sessions=sessions,
-            chunks=chunk_rows,
-            bundles=bundle_rows,
+        if str(record.get("session_id_hash") or session_id_hash) != session_id_hash:
+            return None
+        kind = str(record.get("doc_type") or "")
+        target = (
+            chunks
+            if kind == SourceDocType.CONVERSATION_CHUNK
+            else bundles
+            if kind == SourceDocType.TOOL_EVIDENCE_BUNDLE
+            else None
         )
-        doc = build_coverage_manifest_document(
-            session_id_hash=session_id_hash,
-            provider=str(persisted.get("provider") or ""),
-            project=str(persisted.get("project") or ""),
-            conversation_chunk_count=len(chunk_rows),
-            tool_evidence_bundle_count=len(bundle_rows),
-            conversation_content_hashes=[row.get("content_hash", "") for row in chunk_rows],
-            tool_evidence_coverage_hashes=[row.get("coverage_hash", "") for row in bundle_rows],
-            source_locator_hash=str(persisted.get("source_locator_hash") or ""),
-            ledger_comparison=persisted.get("ledger_comparison"),
-            project_authority=persisted.get("project_authority"),
-            observed_at_start=observed_at_start,
-            observed_at_end=observed_at_end,
-            conversation_revision_tokens=[
-                build_source_revision_token(row, material_hash_field="content_hash")
-                for row in chunk_rows
-            ],
-            tool_evidence_revision_tokens=[
-                build_source_revision_token(row, material_hash_field="content_hash")
-                for row in bundle_rows
-            ],
+        if target is None:
+            return None
+        if doc_id in target and target[doc_id] != record:
+            return None
+        target[doc_id] = record
+    session_document = store.get(session_id)
+    sessions = [session_document] if session_document is not None else []
+    chunk_rows = list(chunks.values())
+    bundle_rows = list(bundles.values())
+    observed_at_start, observed_at_end = _observed_bounds(
+        sessions=sessions,
+        chunks=chunk_rows,
+        bundles=bundle_rows,
+    )
+    doc = build_coverage_manifest_document(
+        session_id_hash=session_id_hash,
+        provider=str(persisted.get("provider") or ""),
+        project=str(persisted.get("project") or ""),
+        conversation_chunk_count=len(chunk_rows),
+        tool_evidence_bundle_count=len(bundle_rows),
+        conversation_content_hashes=[row.get("content_hash", "") for row in chunk_rows],
+        tool_evidence_coverage_hashes=[row.get("coverage_hash", "") for row in bundle_rows],
+        source_locator_hash=str(persisted.get("source_locator_hash") or ""),
+        ledger_comparison=persisted.get("ledger_comparison"),
+        project_authority=persisted.get("project_authority"),
+        observed_at_start=observed_at_start,
+        observed_at_end=observed_at_end,
+        conversation_revision_tokens=[
+            build_source_revision_token(row, material_hash_field="content_hash")
+            for row in chunk_rows
+        ],
+        tool_evidence_revision_tokens=[
+            build_source_revision_token(row, material_hash_field="content_hash")
+            for row in bundle_rows
+        ],
+    )
+    try:
+        stored = store.put_if_revision(doc, expected_rev=expected_rev)
+    except SourceStoreConflict:
+        # A concurrent writer moved the manifest after our revision check;
+        # writing this stale aggregate would erase its newer chunks.
+        _forget_coverage_aggregate_if_rev(session_id_hash, expected_rev)
+        return None
+    if sessions:
+        session_doc = dict(sessions[0])
+        session_doc.update(
+            {
+                "started_at": observed_at_start
+                or str(session_doc.get("started_at") or ""),
+                "ended_at": observed_at_end or str(session_doc.get("ended_at") or ""),
+                "observed_at_start": observed_at_start,
+                "observed_at_end": observed_at_end,
+                "source_hash": str(doc.get("source_hash") or ""),
+            }
         )
-        stored = store.put(doc)
-        if sessions:
-            session_doc = dict(sessions[0])
-            session_doc.update(
-                {
-                    "started_at": observed_at_start
-                    or str(session_doc.get("started_at") or ""),
-                    "ended_at": observed_at_end or str(session_doc.get("ended_at") or ""),
-                    "observed_at_start": observed_at_start,
-                    "observed_at_end": observed_at_end,
-                    "source_hash": str(doc.get("source_hash") or ""),
-                }
-            )
-            store.merge_transcript_session_aggregate(
-                incoming=session_doc,
-                source_hash_authoritative=True,
-            )
-        _COVERAGE_AGGREGATES.pop(session_id_hash, None)
-        _COVERAGE_AGGREGATES[session_id_hash] = _CoverageAggregate(
-            manifest_rev=str(stored.rev or ""),
-            chunks=chunks,
-            bundles=bundles,
-            expires_at=time.monotonic() + _COVERAGE_AGGREGATE_TTL_SECONDS,
+        store.merge_transcript_session_aggregate(
+            incoming=session_doc,
+            source_hash_authoritative=True,
         )
-        return doc
+    with _COVERAGE_AGGREGATES_LOCK:
+        current = _COVERAGE_AGGREGATES.get(session_id_hash)
+        if current is not None and current.manifest_rev != expected_rev:
+            # A concurrent rebuild published a newer verified aggregate;
+            # drop the cache rather than resurrect this delta's snapshot.
+            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+        else:
+            _COVERAGE_AGGREGATES.pop(session_id_hash, None)
+            _COVERAGE_AGGREGATES[session_id_hash] = _CoverageAggregate(
+                manifest_rev=str(stored.rev or ""),
+                chunks=chunks,
+                bundles=bundles,
+                expires_at=time.monotonic() + _COVERAGE_AGGREGATE_TTL_SECONDS,
+            )
+    return doc
 
 
 def update_coverage_with_tool_evidence(
