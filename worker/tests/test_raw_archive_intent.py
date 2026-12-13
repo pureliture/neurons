@@ -24,6 +24,7 @@ from agent_knowledge.raw_archive import (
     SourceSnapshot,
     StoredObject,
     ingest_raw_archive,
+    ingest_raw_archive_file,
     object_key,
     reconcile,
     reconcile_main,
@@ -56,6 +57,18 @@ class FakeObjects:
 
     def put_if_absent(self, key: str, data: bytes, *, media_type: str = "application/octet-stream") -> bool:
         self.put_calls.append(key)
+        if key in self.objects:
+            return False
+        self.objects[key] = data
+        return True
+
+    def put_if_absent_stream(self, key, open_stream, *, size_bytes, payload_sha256,
+                             media_type="application/octet-stream") -> bool:
+        self.put_calls.append(key)
+        with open_stream() as stream:
+            data = stream.read()
+        assert len(data) == size_bytes
+        assert sha256_hex(data) == payload_sha256
         if key in self.objects:
             return False
         self.objects[key] = data
@@ -126,6 +139,27 @@ class FakeIntentStore:
         self.intents[key] = replace(
             record, status="committed", lease_expires_at=None,
             snapshot_created=result.snapshot_created, revision=result.revision,
+        )
+        return result
+
+    def refresh_committed_snapshot(self, key, snapshot) -> RecordResult:
+        record = self.intents.get(key)
+        if record is None or record.status != "committed":
+            raise RawArchiveError("intent not committed (fake)")
+        fingerprint = snapshot.identity.fingerprint
+        history = self._revisions.setdefault(fingerprint, [])
+        object_created = snapshot.content_sha256 not in self.recorded_objects
+        self.recorded_objects.add(snapshot.content_sha256)
+        if history and history[-1] == snapshot.content_sha256:
+            result = RecordResult(object_created, False, len(history))
+        else:
+            history.append(snapshot.content_sha256)
+            result = RecordResult(object_created, True, len(history))
+            self.snapshots.append(snapshot)
+        self.intents[key] = replace(
+            record,
+            snapshot_created=result.snapshot_created,
+            revision=result.revision,
         )
         return result
 
@@ -320,3 +354,48 @@ def test_cli_handler_registered() -> None:
     from agent_knowledge import cli
 
     assert cli.COMMAND_HANDLERS["raw-archive-reconcile"] is reconcile_main
+
+
+def test_committed_replay_aba_creates_new_revision_then_idempotent() -> None:
+    objects, store = FakeObjects(), FakeIntentStore()
+    data_a, data_b = b'{"rev":"a"}\n', b'{"rev":"b"}\n'
+    key_a, key_b = _key(data_a), _key(data_b)
+    first = ingest_raw_archive(key=key_a, data=data_a, objects=objects, store=store, now=FIXED_NOW)
+    assert (first.status_code, first.snapshot_created, first.revision) == (201, True, 1)
+    second = ingest_raw_archive(key=key_b, data=data_b, objects=objects, store=store, now=_later(10))
+    assert (second.status_code, second.snapshot_created, second.revision) == (201, True, 2)
+    # A로 되돌아간 재전송: intent는 이미 committed지만 최신(B)과 다르므로
+    # rev3 스냅샷을 새로 만들어야 한다(덮어쓰기·유실 금지).
+    back = ingest_raw_archive(key=key_a, data=data_a, objects=objects, store=store, now=_later(20))
+    assert (back.status_code, back.snapshot_created, back.revision) == (201, True, 3)
+    assert back.object_created is False
+    assert store.intents[key_a].revision == 3
+    # 최신이 이미 A이므로 다시 재전송하면 200, 새 스냅샷 없음.
+    again = ingest_raw_archive(key=key_a, data=data_a, objects=objects, store=store, now=_later(30))
+    assert (again.status_code, again.snapshot_created, again.revision) == (200, False, 3)
+
+
+def test_ingest_file_pg_failure_retry_skips_put_and_commits(tmp_path) -> None:
+    objects, store = FakeObjects(), FakeIntentStore()
+    store.commit_failures_remaining = 1
+    key = _key()
+    body_file = tmp_path / "body.bin"
+    body_file.write_bytes(DATA)
+    with pytest.raises(RawArchiveError, match="pg commit failed"):
+        ingest_raw_archive_file(
+            key=key, path=body_file, size_bytes=len(DATA),
+            objects=objects, store=store, now=FIXED_NOW,
+        )
+    assert objects.exists(key.object_key)
+    assert store.intents[key].status == "pending"
+    assert objects.put_calls == [key.object_key]
+
+    result = ingest_raw_archive_file(
+        key=key, path=body_file, size_bytes=len(DATA),
+        objects=objects, store=store, now=_later(301),
+    )
+    assert result.status_code == 201
+    assert result.snapshot_created is True
+    # 재시도는 PUT을 건너뛰고 PG만 기록했다.
+    assert objects.put_calls == [key.object_key]
+    assert store.intents[key].status == "committed"

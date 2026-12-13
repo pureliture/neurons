@@ -6,8 +6,11 @@
 
 from __future__ import annotations
 
+import dataclasses
+import datetime
 import hashlib
 import http.client
+import math
 import json
 import logging
 import socket
@@ -19,6 +22,9 @@ import pytest
 
 from agent_knowledge.raw_archive import (
     DEFAULT_MEDIA_TYPE,
+    IntentClaim,
+    IntentRecord,
+    RawArchiveError,
     RecordResult,
     SourceSnapshot,
     sha256_hex,
@@ -42,6 +48,9 @@ class _RecordingObjects:
         self.put: list[tuple[str, bytes]] = []
         self._seen: set[str] = set()
 
+    def exists(self, key: str) -> bool:
+        return key in self._seen
+
     def put_if_absent_stream(self, key, open_stream, *, size_bytes, payload_sha256,
                              media_type=DEFAULT_MEDIA_TYPE) -> bool:
         with open_stream() as stream:
@@ -56,26 +65,79 @@ class _RecordingObjects:
 
 
 class _RecordingStore:
-    """PG ArchiveStore._observe_source_cur 계약 모사: fingerprint별 최신 revision과 비교한다."""
+    """PG ArchiveStore 계약 모사: intent claim/commit/refresh + fingerprint별 최신 revision.
+
+    ``observe_source``는 collect()용 기존 계약을 유지하고, HTTP durable
+    intent 경로는 claim/commit/refresh를 쓴다. refresh는 최신과 같으면
+    snapshot을 추가하지 않는다(PG observe 규칙과 동일).
+    """
 
     def __init__(self) -> None:
         self.snapshots: list[SourceSnapshot] = []
         self._latest: dict[str, str] = {}
         self._revisions: dict[str, int] = {}
         self._objects: set[str] = set()
+        self.intents: dict = {}
 
-    def observe_source(self, snapshot: SourceSnapshot) -> RecordResult:
-        self.snapshots.append(snapshot)
+    def _record(self, snapshot: SourceSnapshot, *, append_snapshot: bool = True) -> RecordResult:
         fingerprint = snapshot.identity.fingerprint
         digest = snapshot.content_sha256
         object_created = digest not in self._objects
         self._objects.add(digest)
         if self._latest.get(fingerprint) == digest:
             return RecordResult(object_created, False, self._revisions[fingerprint])
+        if append_snapshot:
+            self.snapshots.append(snapshot)
         revision = self._revisions.get(fingerprint, 0) + 1
         self._revisions[fingerprint] = revision
         self._latest[fingerprint] = digest
         return RecordResult(object_created, True, revision)
+
+    def observe_source(self, snapshot: SourceSnapshot) -> RecordResult:
+        self.snapshots.append(snapshot)
+        result = self._record(snapshot, append_snapshot=False)
+        return result
+
+    def claim_intent(self, key, size_bytes, *, now, lease_seconds=300):
+        lease = now + datetime.timedelta(seconds=lease_seconds)
+        record = self.intents.get(key)
+        if record is None:
+            record = IntentRecord(key, size_bytes, "pending", lease, now, now)
+            self.intents[key] = record
+            return IntentClaim("claimed", record, created=True)
+        if record.size_bytes != size_bytes:
+            raise RawArchiveError("intent size mismatch")
+        if record.status == "committed":
+            return IntentClaim("committed", record)
+        if record.status == "pending" and record.lease_expires_at and record.lease_expires_at > now:
+            retry = math.ceil((record.lease_expires_at - now).total_seconds())
+            return IntentClaim("in_progress", record, retry_after_seconds=retry)
+        record = dataclasses.replace(
+            record, status="pending", lease_expires_at=lease, updated_at=now,
+            snapshot_created=None, revision=None,
+        )
+        self.intents[key] = record
+        return IntentClaim("claimed", record, reclaimed=True)
+
+    def commit_intent(self, key, snapshot):
+        record = self.intents[key]
+        assert record.status == "pending"
+        result = self.observe_source(snapshot)
+        self.intents[key] = dataclasses.replace(
+            record, status="committed", lease_expires_at=None,
+            snapshot_created=result.snapshot_created, revision=result.revision,
+        )
+        return result
+
+    def refresh_committed_snapshot(self, key, snapshot):
+        record = self.intents.get(key)
+        if record is None or record.status != "committed":
+            raise RawArchiveError("intent not committed (fake)")
+        result = self._record(snapshot)
+        self.intents[key] = dataclasses.replace(
+            record, snapshot_created=result.snapshot_created, revision=result.revision,
+        )
+        return result
 
 
 class _Server:
@@ -371,6 +433,9 @@ def test_logs_do_not_contain_body_session_or_path(srv: _Server, caplog: pytest.L
 
 def test_storage_exception_is_503_without_leak_or_temp(tmp_path: Path) -> None:
     class _FailingStore(_RecordingStore):
+        def claim_intent(self, *args, **kwargs):  # type: ignore[override]
+            raise RuntimeError("dsn=postgres://secret-marker@/tmp/private-spool")
+
         def observe_source(self, snapshot):  # type: ignore[override]
             raise RuntimeError("dsn=postgres://secret-marker@/tmp/private-spool")
 
@@ -653,3 +718,96 @@ def test_http_main_rejects_invalid_option_values(
     assert rc == 2
     assert message in capsys.readouterr().err
     assert "build_kwargs" not in captured
+
+
+# ---------------------------------------------------------------- durable intent
+
+def test_http_session_id_splits_source_identity(tmp_path: Path) -> None:
+    server = _Server(tmp_path)
+    try:
+        body = b"same-bytes"
+        status1, payload1 = server.post(body, session_id="session-a")
+        status2, payload2 = server.post(body, session_id="session-b")
+        assert (status1, status2) == (201, 201)
+        assert payload1["revision"] == payload2["revision"] == 1
+
+        eff_a = http_module.effective_source_id(
+            provider="claude", machine_id="machine-1",
+            source_id="locator-hash-1", session_id="session-a",
+        )
+        eff_b = http_module.effective_source_id(
+            provider="claude", machine_id="machine-1",
+            source_id="locator-hash-1", session_id="session-b",
+        )
+        assert eff_a != eff_b
+        paths = {snap.identity.source_path for snap in server.store.snapshots}
+        assert paths == {eff_a, eff_b}
+        assert {record.key.source_id for record in server.store.intents.values()} == {eff_a, eff_b}
+        assert all("session-a" not in p and "session-b" not in p for p in paths)
+
+        # 같은 세션 재전송은 이미 최신이므로 200.
+        status3, payload3 = server.post(body, session_id="session-a")
+        assert status3 == 200
+        assert payload3["snapshot_created"] is False
+        assert payload3["revision"] == 1
+    finally:
+        server.close()
+    assert server.leftovers() == []
+
+
+def test_http_aba_replay_creates_new_revision(tmp_path: Path) -> None:
+    server = _Server(tmp_path)
+    try:
+        body_a, body_b = b"body-a", b"body-b"
+        assert server.post(body_a, session_id="session-a")[0] == 201
+        status_b, payload_b = server.post(body_b, session_id="session-a")
+        assert (status_b, payload_b["revision"]) == (201, 2)
+        status_back, payload_back = server.post(body_a, session_id="session-a")
+        assert status_back == 201
+        assert payload_back["snapshot_created"] is True
+        assert payload_back["revision"] == 3
+        status_again, payload_again = server.post(body_a, session_id="session-a")
+        assert status_again == 200
+        assert payload_again["snapshot_created"] is False
+        assert payload_again["revision"] == 3
+        assert [data for _, data in server.objects.put] == [body_a, body_b]
+    finally:
+        server.close()
+    assert server.leftovers() == []
+
+
+def test_http_pg_failure_after_put_retry_commits_without_reput(tmp_path: Path) -> None:
+    class _CommitFailsOnce(_RecordingStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.commit_failures_remaining = 1
+
+        def commit_intent(self, key, snapshot):  # type: ignore[override]
+            if self.commit_failures_remaining > 0:
+                self.commit_failures_remaining -= 1
+                raise RuntimeError("pg commit failed (injected)")
+            return super().commit_intent(key, snapshot)
+
+    server = _Server(tmp_path, store=_CommitFailsOnce())
+    try:
+        body = b"durable-body"
+        status, payload = server.post(body, session_id="session-a")
+        assert status == 503
+        assert payload["error"] == "storage_unavailable"
+        assert [data for _, data in server.objects.put] == [body]
+        assert [r.status for r in server.store.intents.values()] == ["pending"]
+
+        later = (
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=600)
+        ).isoformat()
+        status2, payload2 = server.post(
+            body, session_id="session-a", headers={"X-Observed-At": later}
+        )
+        assert status2 == 201
+        assert payload2["snapshot_created"] is True
+        # 재시도는 S3 PUT을 건너뛰고 PG committed만 기록했다.
+        assert [data for _, data in server.objects.put] == [body]
+        assert [r.status for r in server.store.intents.values()] == ["committed"]
+    finally:
+        server.close()
+    assert server.leftovers() == []

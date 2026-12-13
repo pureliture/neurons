@@ -104,6 +104,11 @@ class RawArchiveAdapterTest {
         AtomicReference<String> transferEncoding = new AtomicReference<>("unset");
         AtomicReference<String> clientCredential = new AtomicReference<>("unset");
         AtomicReference<String> contentSha = new AtomicReference<>();
+        AtomicReference<String> provider = new AtomicReference<>();
+        AtomicReference<String> machineId = new AtomicReference<>();
+        AtomicReference<String> sessionId = new AtomicReference<>();
+        AtomicReference<String> sourceId = new AtomicReference<>();
+        AtomicReference<String> observedAt = new AtomicReference<>();
         startServer(exchange -> {
             body.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
             authorization.set(exchange.getRequestHeaders().getFirst("Authorization"));
@@ -112,6 +117,14 @@ class RawArchiveAdapterTest {
             transferEncoding.set(exchange.getRequestHeaders().getFirst("Transfer-Encoding"));
             clientCredential.set(exchange.getRequestHeaders().getFirst("X-Raw-Archive-Credential"));
             contentSha.set(exchange.getRequestHeaders().getFirst("X-Content-Sha256"));
+            provider.set(exchange.getRequestHeaders().getFirst("X-Provider"));
+            machineId.set(exchange.getRequestHeaders().getFirst("X-Machine-Id"));
+            // Additive identity headers: the worker now binds X-Session-Id into
+            // its idempotency key, so ingress must forward it (and the
+            // possibly-composite X-Source-Id) verbatim, never drop or rewrite.
+            sessionId.set(exchange.getRequestHeaders().getFirst("X-Session-Id"));
+            sourceId.set(exchange.getRequestHeaders().getFirst("X-Source-Id"));
+            observedAt.set(exchange.getRequestHeaders().getFirst("X-Observed-At"));
             respond(exchange, 201, "{\"snapshot_created\":true}");
         });
 
@@ -130,6 +143,11 @@ class RawArchiveAdapterTest {
         assertThat(transferEncoding.get()).isNull();
         assertThat(clientCredential.get()).isNull();
         assertThat(contentSha.get()).isEqualTo("a".repeat(64));
+        assertThat(provider.get()).isEqualTo("claude");
+        assertThat(machineId.get()).isEqualTo("machine-1");
+        assertThat(sessionId.get()).isEqualTo("session-1");
+        assertThat(sourceId.get()).isEqualTo("source-hash-1");
+        assertThat(observedAt.get()).isEqualTo("2026-12-09T12:00:00Z");
     }
 
     @Test
