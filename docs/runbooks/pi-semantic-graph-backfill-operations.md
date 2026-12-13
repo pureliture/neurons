@@ -288,8 +288,8 @@ PGPASSWORD="$PG_PASS" psql -h 127.0.0.1 -p 15433 -U "$PG_USER" \
 NEO4J_PASSWORD="$NEO_PASS" cypher-shell -a bolt://127.0.0.1:17688 -u "$NEO_USER" \
   'SHOW DATABASES;'
 
-# 정리: 백그라운드로 띄운 터널을 종료한다.
-kill "$(cat /tmp/pf-couchdb.pid)" "$(cat /tmp/pf-postgres.pid)" "$(cat /tmp/pf-neo4j.pid)"
+# 터널 정리는 여기서 실행하지 않는다. 아래 G0 재실행 절차가 같은 터널(15984 등)과
+# 셸 변수를 재사용하므로, 정리는 G0 절차 완료 후 "터널 정리"에서 실행한다.
 ```
 
 별도 터미널에서 foreground로 띄운 터널은 각 터미널에서 `Ctrl-C`로 종료한다. 백그라운드 PID 파일을 쓰지 않았다면 `kill %1 %2 %3` 또는 해당 `kubectl port-forward` 프로세스를 종료하고, audit 종료 후 포트 리스너가 남지 않았는지 확인한다.
@@ -317,6 +317,17 @@ kill "$(cat /tmp/pf-couchdb.pid)" "$(cat /tmp/pf-postgres.pid)" "$(cat /tmp/pf-n
 
    승인된 project·provider 범위를 명시하고 상한을 승인값으로 고정한다(범위를 넓히려고 값을 생략하지 않는다). 보고서에서 `dry_run=true`, `mutation_performed=false`, `status`, `selection.selection_digest`, `selection.exclusion_reasons`를 확인하고, 출력 전체는 private evidence에만 저장한다(본문·전체 session hash·credential을 남기지 않는다).
 4. window→query는 위 명령만으로 선언하지 않는다. 현재 head에는 pipeline 실행 없이 window→query 증거를 출력하는 독립 읽기 전용 CLI가 없으므로, window 수·gaps·`stream_complete` 상태와 `brain.resolve`/`brain.query` 검증 결과는 §12.2 표 기준으로 `neurons-ops`의 private 절차를 같은 release revision·image로 재실행해 private evidence에 기록한다. 그 private 절차를 같은 revision·image로 재실행할 수 없으면 G0는 PASS가 아니라 PENDING으로 남기고, 연결성·dry-run 결과만으로 PASS를 선언하지 않는다.
+
+#### 터널 정리 (G0 재실행 절차 완료 후)
+
+§12.1에서 백그라운드로 띄운 터널은 위 G0 재실행 절차(4번 항목)까지 모두 마친 뒤에만 종료한다. G0 전에 종료하면 `127.0.0.1:15984` 터널이 끊겨 G0 3번의 `couchdb-graph-project`가 연결할 수 없다.
+
+```bash
+# 정리: 백그라운드로 띄운 터널을 종료한다. (G0 재실행 절차 완료 후에만 실행)
+kill "$(cat /tmp/pf-couchdb.pid)" "$(cat /tmp/pf-postgres.pid)" "$(cat /tmp/pf-neo4j.pid)"
+```
+
+audit와 G0를 모두 마친 뒤 포트 리스너(15984·15433·17688)가 남지 않았는지 확인한다.
 
 ### 12.2 결과 기록 원칙
 
