@@ -354,3 +354,143 @@ def test_no_progress_signal_filled_by_fresh_cronjob_success():
     assert lane["state"] == "progressing"
     assert lane["reason"] == "cronjob_recent_success"
     assert lane["last_progress_minutes"] == 4
+
+
+# ---------------------------------------------------------------------------
+# PR #589 review regressions (Codex P2 x3, CodeRabbit Major x4)
+# ---------------------------------------------------------------------------
+
+
+def _hand_lane(state, *, reason="manual", active=False, progress_source=None, last_progress=None):
+    return {
+        "state": state,
+        "reason": reason,
+        "active": active,
+        "progress_source": progress_source,
+        "last_progress_minutes": last_progress,
+    }
+
+
+def test_review1_cronjob_progressing_embedding_backlog_180_is_stalled():
+    # Succeeded Jobs are not proof of draining: pending=100 with the last DB
+    # completion 180m ago must not be healthy on CronJob evidence alone.
+    lanes = _live_like_lanes()
+    assert lanes["embedding-outbox"]["progress_source"] == "cronjob_completion"
+    problems, unknowns = _eval(lanes, local_pending=100, local_since=180)
+    assert any("embedding outbox stalled" in problem for problem in problems)
+
+
+def test_review1_cronjob_progressing_graph_backlog_180_is_stalled():
+    lanes = _live_like_lanes()
+    assert lanes["pg-graph-outbox"]["progress_source"] == "cronjob_completion"
+    problems, unknowns = _eval(lanes, graph_pending=100, graph_since=180)
+    assert any("graph projection stalled" in problem for problem in problems)
+
+
+def test_review1_progress_events_progressing_keeps_original_semantics():
+    # Real per-batch progress events are completion evidence in themselves;
+    # the CronJob weak-evidence backlog rule must not change that path.
+    lanes = _live_like_lanes()
+    lanes["embedding-outbox"] = _hand_lane(
+        "progressing", active=True, progress_source="progress_events", last_progress=1
+    )
+    problems, unknowns = _eval(lanes, local_pending=100, local_since=180)
+    assert problems == []
+
+
+def test_review2_jobs_api_failure_unknown_inactive_blocks_healthy():
+    class ExplodingClient(FakeClient):
+        def get_json(self, path, params=None):
+            if path.endswith("/jobs"):
+                raise check.ProbeError("rbac_denied")
+            return super().get_json(path, params)
+
+    lanes = {lane["name"]: check.probe_lane(ExplodingClient(), lane, NOW) for lane in check.LANES}
+    for lane in lanes.values():
+        assert lane["state"] == "unknown"
+        assert lane["active"] is False
+
+    # DB is perfectly clean, yet unobservable lanes must not report healthy.
+    problems, unknowns = _eval(lanes)
+    assert problems == []
+    assert unknowns
+    assert any("rbac_denied" in unknown for unknown in unknowns)
+
+
+def test_review3_session_memory_build_b_and_c_are_counted():
+    lanes = _live_like_lanes()
+    lanes["session-memory-build-b"] = _hand_lane("unknown", reason="rbac_denied")
+    lanes["session-memory-build-c"] = _hand_lane(
+        "stalled", reason="progress_stalled", active=True, last_progress=45
+    )
+    problems, unknowns = _eval(lanes)
+    assert any("session-memory build-b" in unknown for unknown in unknowns)
+    assert any("session-memory build-c stalled" in problem for problem in problems)
+
+
+def test_review4_graph_dead_letter_is_problem_and_blocks_idle_exception():
+    lanes = _live_like_lanes()
+    problems, unknowns = _eval(lanes, graph_since=328, graph_dead=2)
+    assert any("graph projection dead letters: 2" in problem for problem in problems)
+
+    problems, unknowns = _eval(lanes, graph_since=328, graph_dead=0)
+    assert problems == []
+    assert unknowns == []
+
+
+def test_review5_failed_only_backlog_blocks_graph_idle():
+    # pending counts retryable failed rows, so a failed-only queue is not
+    # the empty queue the graph idle exception requires.
+    lanes = _live_like_lanes()
+    lanes["pg-graph-outbox"] = _hand_lane(
+        "idle", reason="cronjob_recent_success", progress_source="cronjob_completion", last_progress=2
+    )
+    problems, unknowns = _eval(lanes, graph_pending=3, graph_since=328)
+    assert any("graph projection stalled" in problem for problem in problems)
+
+
+def test_review5_transient_failed_with_fresh_completion_not_stalled():
+    # Failed rows join pending, but elevation still requires the existing
+    # backlog age/activity conditions: fresh completions mean the workers
+    # are draining and the failed rows are mid-retry.
+    lanes = _live_like_lanes()
+    problems, unknowns = _eval(lanes, local_pending=3, local_since=1)
+    assert problems == []
+    assert unknowns == []
+
+
+def test_review5_snapshot_sql_counts_failed_and_graph_dead_letter(monkeypatch):
+    import sys
+    import types
+
+    captured = {}
+
+    class FakeConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def execute(self, sql):
+            captured.setdefault("sqls", []).append(sql)
+            return self
+
+        def fetchone(self):
+            return (1, 0, 0, 1, 2, 0, 3, 60, 1)
+
+        def rollback(self):
+            pass
+
+    fake_psycopg = types.SimpleNamespace(connect=lambda dsn: FakeConn())
+    monkeypatch.setitem(sys.modules, "psycopg", fake_psycopg)
+    monkeypatch.setenv("NEURON_LBRAIN_PGVECTOR_DSN", "postgresql://test.invalid/db")
+
+    row = check._db_snapshot()
+    assert row == (1, 0, 0, 1, 2, 0, 3, 60, 1)
+    sql = captured["sqls"][-1]
+    # Both outboxes: failed rows are unfinished backlog, graph dead letters
+    # are aggregated separately and selected after graph.processing.
+    assert sql.count("status IN ('queued','processing','failed')") == 2
+    assert "count(*) FILTER (WHERE status = 'dead_letter')" in sql
+    assert "graph.pending, graph.processing, graph.dead_letter, graph.since_done_min" in sql

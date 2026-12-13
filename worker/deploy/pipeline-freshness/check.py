@@ -521,59 +521,76 @@ def _lane(lanes: dict, name: str) -> dict:
     return lanes.get(name) or {"state": "unknown", "reason": "lane_missing"}
 
 
+_LANE_LABELS = {
+    "session-memory-build": "session-memory build",
+    "session-memory-build-b": "session-memory build-b",
+    "session-memory-build-c": "session-memory build-c",
+    "embedding-outbox": "embedding outbox",
+    "pg-graph-outbox": "pg-graph-outbox",
+}
+
+
 def evaluate(lanes: dict, *, local_pending, local_processing, local_dead, local_since,
-             graph_pending, graph_processing, graph_since, chunk_age):
+             graph_pending, graph_processing, graph_since, chunk_age, graph_dead=0):
     problems = []
     unknowns = []
+    unknown_noted: set[str] = set()
 
-    # Direct observation: an instrumented lane that was emitting real sub-batch
-    # progress and stopped is a stall even with no DB backlog. An unobservable
-    # active lane is UNKNOWN: it must not be called healthy or stalled.
-    for name, label in (
-        ("session-memory-build", "session-memory build"),
-        ("embedding-outbox", "embedding outbox"),
-    ):
-        lane = _lane(lanes, name)
-        if lane.get("state") == "unknown" and lane.get("active"):
-            unknowns.append(
-                f"{label} active but progress unobservable ({lane.get('reason')})"
-            )
-        if lane.get("state") == "stalled":
-            backlog = ""
-            if name == "embedding-outbox" and local_pending:
-                backlog = f", {local_pending} pending"
-            problems.append(
-                f"{label} stalled: no sub-batch progress for "
-                f"{lane.get('last_progress_minutes')}m{backlog}"
-            )
+    def _note_unknown(name: str, message: str) -> None:
+        # One unknown entry per lane: the specific backlog message wins when
+        # it is noted first, the generic observability sweep fills the rest.
+        if name not in unknown_noted:
+            unknown_noted.add(name)
+            unknowns.append(message)
 
+    # Backlog/staleness rules. A succeeded CronJob is weak evidence: it proves
+    # the container exited 0, not that queue rows completed. So a stall-aged
+    # backlog is a problem even when the lane looks "progressing" on CronJob
+    # completion evidence alone. Lanes emitting real progress events keep the
+    # original semantics (events are per-batch completion evidence; a DB
+    # completion would be written for the same batch).
     local_state = _lane(lanes, "embedding-outbox")
     local_stall = bool(local_pending) and (
         local_since is None or local_since > OUTBOX_MAX_MIN
     )
-    if local_stall and local_state["state"] == "idle":
+    if local_stall and local_state["state"] == "idle" and not _success_fresh(local_state):
         # No active consumer and no completion: the queue is not being drained.
         problems.append(
             f"embedding outbox stalled: {local_pending} pending, last completion {local_since}m ago"
         )
     elif local_stall and local_state["state"] == "unknown":
-        unknowns.append(
+        _note_unknown(
+            "embedding-outbox",
             f"embedding outbox backlog {local_pending} pending but progress unobservable "
-            f"({local_state.get('reason')})"
+            f"({local_state.get('reason')})",
+        )
+    elif local_stall and _success_fresh(local_state):
+        # Jobs succeed but completions stopped: succeeding is not draining.
+        problems.append(
+            f"embedding outbox stalled: {local_pending} pending, last completion {local_since}m ago "
+            f"(CronJob succeeding but not draining)"
         )
 
     graph_state = _lane(lanes, "pg-graph-outbox")
     graph_stall = bool(graph_pending) and (graph_since is None or graph_since > GRAPH_MAX_MIN)
     if graph_stall:
-        if graph_state["state"] == "starting" or graph_state["active"]:
+        if _success_fresh(graph_state):
+            # Same weak-evidence rule as embedding: per-minute successes with
+            # no DB completion for GRAPH_MAX_MIN are not draining the queue.
+            problems.append(
+                f"graph projection stalled: {graph_pending} pending, last completion {graph_since}m ago "
+                f"(CronJob succeeding but not draining)"
+            )
+        elif graph_state["state"] == "starting" or graph_state["active"]:
             # Active Job: progress is not instrumented for this lane, so the
             # completion counter alone cannot prove a stall. The active Job's
             # deadline and the idle rule below bound how long this can hide.
             pass
         elif graph_state["state"] == "unknown":
-            unknowns.append(
+            _note_unknown(
+                "pg-graph-outbox",
                 f"graph outbox backlog {graph_pending} pending but progress unobservable "
-                f"({graph_state.get('reason')})"
+                f"({graph_state.get('reason')})",
             )
         else:
             problems.append(
@@ -586,17 +603,24 @@ def evaluate(lanes: dict, *, local_pending, local_processing, local_dead, local_
     # whether an instrumented lane advances.
     graph_active = bool(graph_state.get("active"))
     if graph_since is not None and graph_since > GRAPH_IDLE_MAX_MIN:
-        if _success_fresh(graph_state) and not graph_pending and not graph_processing:
-            # Consumer CronJob keeps succeeding and the queue is empty: no
-            # completion timestamp exists to refresh precisely because there
-            # was nothing to complete. That is genuine idle, not a stall.
-            # A non-empty backlog still falls through to the rules above.
+        if (
+            _success_fresh(graph_state)
+            and not graph_pending
+            and not graph_processing
+            and not graph_dead
+        ):
+            # Consumer CronJob keeps succeeding, the queue is empty and
+            # nothing dead-lettered: no completion timestamp exists to
+            # refresh precisely because there was nothing to complete. That
+            # is genuine idle, not a stall. A non-empty backlog (including
+            # retryable failed rows, counted in pending) still falls through.
             pass
         elif graph_active and int(graph_processing or 0) > 0:
             pass  # active Job owns claimed rows; its deadline bounds this window
         elif graph_active:
-            unknowns.append(
-                f"graph outbox active with no claimed row and no completion for {graph_since}m"
+            _note_unknown(
+                "pg-graph-outbox",
+                f"graph outbox active with no claimed row and no completion for {graph_since}m",
             )
         else:
             problems.append(
@@ -605,8 +629,33 @@ def evaluate(lanes: dict, *, local_pending, local_processing, local_dead, local_
 
     if local_dead > DEAD_LETTER_MAX:
         problems.append(f"embedding dead letters: {local_dead} items gave up retrying")
+    if graph_dead > DEAD_LETTER_MAX:
+        problems.append(f"graph projection dead letters: {graph_dead} items gave up retrying")
     if chunk_age is not None and chunk_age > CHUNK_MAX_HOURS * 60 and not local_pending and not graph_pending:
         problems.append(f"no new chunk for {chunk_age // 60}h (idle or upstream stall)")
+
+    # Direct observation sweep over EVERY probed lane (including
+    # session-memory-build-b/c): a lane whose progress stopped is a stall
+    # even with no DB backlog, and an unobservable lane is UNKNOWN. This
+    # counts unknown lanes with no active Job too (e.g. the jobs-list API
+    # failed before any Job could be observed): "no active job seen" must
+    # never be conflated with "observably idle", so an all-lanes API outage
+    # with a healthy DB still cannot report healthy.
+    for name, lane in lanes.items():
+        label = _LANE_LABELS.get(name, name)
+        if lane.get("state") == "unknown":
+            active_note = "active but progress unobservable" if lane.get("active") else (
+                "progress unobservable (no active job observed)"
+            )
+            _note_unknown(name, f"{label} {active_note} ({lane.get('reason')})")
+        if lane.get("state") == "stalled":
+            backlog = ""
+            if name == "embedding-outbox" and local_pending:
+                backlog = f", {local_pending} pending"
+            problems.append(
+                f"{label} stalled: no sub-batch progress for "
+                f"{lane.get('last_progress_minutes')}m{backlog}"
+            )
 
     return problems, unknowns
 
@@ -617,10 +666,19 @@ def _db_snapshot():
     DSN = os.environ.get("NEURON_LEDGER_PG_DSN") or os.environ.get("NEURON_LBRAIN_PGVECTOR_DSN")
     if not DSN:
         return None
+    # "pending" counts every unfinished row of both outboxes, matching the
+    # store's own claim sets (PgVectorStore claim queries use
+    # status IN ('queued','processing','failed')): failed rows are retryable
+    # and get re-claimed by the workers, so they are backlog, not terminal.
+    # They only become problems through the existing backlog+age/activity
+    # rules in evaluate(), so a transient failed row ahead of a fresh
+    # completion does not stall the report by itself. Graph dead letters
+    # have no satisfied-retirement path (unlike local_embedding_outbox), so
+    # the raw status='dead_letter' count is the unresolved count.
     SQL = f"""
     WITH {UNRESOLVED_DEAD_LETTER_CTE}, local AS (
       SELECT
-        count(*) FILTER (WHERE status IN ('queued','processing'))                    AS pending,
+        count(*) FILTER (WHERE status IN ('queued','processing','failed'))           AS pending,
         count(*) FILTER (WHERE status = 'processing')                                AS processing,
         (SELECT count(*) FROM dead)                                                   AS dead_letter,
         round(extract(epoch from (now() - max(updated_at) FILTER (WHERE status='completed')))/60)::bigint
@@ -628,8 +686,9 @@ def _db_snapshot():
       FROM local_embedding_outbox
     ), graph AS (
       SELECT
-        count(*) FILTER (WHERE status IN ('queued','processing'))                    AS pending,
+        count(*) FILTER (WHERE status IN ('queued','processing','failed'))           AS pending,
         count(*) FILTER (WHERE status = 'processing')                                AS processing,
+        count(*) FILTER (WHERE status = 'dead_letter')                               AS dead_letter,
         round(extract(epoch from (now() - max(updated_at) FILTER (WHERE status='completed')))/60)::bigint
                                                                                       AS since_done_min
       FROM graph_projection_outbox
@@ -638,7 +697,7 @@ def _db_snapshot():
       FROM session_memory_chunks
     )
     SELECT local.pending, local.processing, local.dead_letter, local.since_done_min,
-           graph.pending, graph.processing, graph.since_done_min, chunks.age_min
+           graph.pending, graph.processing, graph.dead_letter, graph.since_done_min, chunks.age_min
     FROM local, graph, chunks
     """
     with psycopg.connect(DSN) as c:
@@ -675,7 +734,7 @@ def main() -> int:
     if snapshot is None:
         print(json.dumps({"status": "misconfigured", "reason": "no postgres dsn"}))
         return 2
-    local_pending, local_processing, local_dead, local_since, graph_pending, graph_processing, graph_since, chunk_age = snapshot
+    local_pending, local_processing, local_dead, local_since, graph_pending, graph_processing, graph_dead, graph_since, chunk_age = snapshot
 
     problems, unknowns = evaluate(
         lanes,
@@ -685,6 +744,7 @@ def main() -> int:
         local_since=local_since,
         graph_pending=graph_pending,
         graph_processing=graph_processing,
+        graph_dead=graph_dead,
         graph_since=graph_since,
         chunk_age=chunk_age,
     )
@@ -699,6 +759,7 @@ def main() -> int:
         "local_since_completion_minutes": local_since,
         "graph_pending": graph_pending,
         "graph_processing": graph_processing,
+        "graph_dead_letters": graph_dead,
         "graph_since_completion_minutes": graph_since,
         "lanes": lanes,
         "problems": problems,
