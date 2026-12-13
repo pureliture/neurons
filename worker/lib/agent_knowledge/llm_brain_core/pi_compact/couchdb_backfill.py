@@ -19,14 +19,18 @@ from uuid import uuid4
 from .._util import build_safe_gap_diagnostic, public_safe_text
 from .couchdb_feed import (
     COUCHDB_FEED_SCHEMA_VERSION,
+    DEFAULT_ORDINAL_RETRY_LIMIT,
     EXCLUSION_CLASSIFICATIONS,
     EXCLUSION_LIMIT,
     PI_CURSOR_LEGACY_SCAN_RESTART,
     PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE,
+    REASON_ORDINAL_RETRY_LATER,
+    CouchFeedError,
     CouchSessionCandidate,
     FeedCursor,
     FeedSelection,
     build_source_snapshot,
+    is_ordinal_anomaly_error,
     iter_eligible_session_candidates,
 )
 from .correction_cli import (
@@ -264,7 +268,50 @@ def _project_timeline(
         return "failed", None, "pi_timeline_projection_failed"
 
 
-_FAIL_FAST_STOP_STATUSES = frozenset({"failed", "gap", "partial", "busy"})
+_FAIL_FAST_STOP_STATUSES = frozenset({"failed", "gap", "partial", "busy", "retry_later"})
+
+
+def _retry_later_reason_counts(selection: FeedSelection) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    for item in getattr(selection, "retry_later", ()) or ():
+        key = str(getattr(item, "detail_kind", "") or getattr(item, "reason_code", "") or REASON_ORDINAL_RETRY_LATER)
+        counts[key] += 1
+    return dict(sorted(counts.items()))
+
+
+def _retry_later_session_entry(item: Any) -> dict[str, Any]:
+    reason_code = str(getattr(item, "reason_code", "") or REASON_ORDINAL_RETRY_LATER)
+    detail_kind = str(getattr(item, "detail_kind", "") or "")
+    retry_attempts = max(0, int(getattr(item, "retry_attempts", 0) or 0))
+    last_bm = bool(getattr(item, "last_confirmed_bookmark_present", False))
+    retry_exc = CouchFeedError(
+        reason_code,
+        detail_kind=detail_kind,
+        expected_count=getattr(item, "expected_count", None),
+        actual_count=getattr(item, "actual_count", None),
+        retry_attempts=retry_attempts,
+        last_confirmed_bookmark_present=last_bm,
+    )
+    diag = build_safe_gap_diagnostic(retry_exc, reason_code=reason_code, stage="load_source")
+    top_frame = str(getattr(item, "top_frame", "") or "")
+    if top_frame:
+        diag["top_frame"] = top_frame
+    gaps = [REASON_ORDINAL_RETRY_LATER]
+    if reason_code and reason_code != REASON_ORDINAL_RETRY_LATER:
+        gaps.append(reason_code)
+    return {
+        "status": "retry_later",
+        "reason_code": reason_code,
+        "project": str(getattr(item, "project", "") or ""),
+        "session_ref": _safe_session_ref(str(getattr(item, "session_id_hash", "") or "")),
+        "provider": str(getattr(item, "provider", "") or ""),
+        "promotion_stage": "retry_later",
+        "retry_attempts": retry_attempts,
+        "last_confirmed_bookmark_present": last_bm,
+        "counts": {},
+        "gaps": gaps,
+        "error_diagnostics": diag,
+    }
 
 
 def run_couchdb_pi_backfill(
@@ -289,6 +336,7 @@ def run_couchdb_pi_backfill(
     extractor_version: str = DEFAULT_EXTRACTOR_VERSION,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
     fail_fast: bool = False,
+    ordinal_retry_limit: int = DEFAULT_ORDINAL_RETRY_LIMIT,
 ) -> dict[str, Any]:
     """Run Pi extraction plus timeline projection for eligible CouchDB sessions."""
 
@@ -302,6 +350,7 @@ def run_couchdb_pi_backfill(
         allowlist_session_hashes=allowlist_session_hashes,
         require_tool_evidence=require_tool_evidence,
         scan_limit=scan_limit,
+        ordinal_retry_limit=ordinal_retry_limit,
     )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
     if selection.exclusion_reason_counts is None:
@@ -315,6 +364,9 @@ def run_couchdb_pi_backfill(
     exclusions_truncated = excluded_sessions_total > exclusion_entries_reported
     scan_barrier = _selection_scan_barrier(selection, exclusions)
     scan_barrier_reason = _scan_barrier_reason(selection, exclusions)
+    retry_later_items = tuple(getattr(selection, "retry_later", ()) or ())
+    retry_later_reasons = _retry_later_reason_counts(selection)
+    ordinal_retry_recoveries = int(getattr(selection, "ordinal_retry_recoveries", 0) or 0)
     cursor_migration = _cursor_migration_payload(selection)
     if dry_run_select:
         # Read-only contract: report the selection without touching leases,
@@ -322,7 +374,7 @@ def run_couchdb_pi_backfill(
         # below reconciles graph actions, writes witnesses, and commits PG rows,
         # so it must not run in this mode even if real runtime clients were
         # passed by mistake.
-        if scan_barrier:
+        if scan_barrier or retry_later_items:
             selection_status = "partial" if selection.candidates else "failed"
         elif selection.candidates:
             selection_status = "ok"
@@ -354,6 +406,9 @@ def run_couchdb_pi_backfill(
                 "exclusions_truncated": exclusions_truncated,
                 "exclusion_reasons": dict(sorted(exclusions.items())),
                 "exclusion_classifications": dict(_EXCLUSION_CLASSIFICATION_REPORT),
+                "retry_later_sessions": len(retry_later_items),
+                "retry_later_reasons": retry_later_reasons,
+                "ordinal_retry_recoveries": ordinal_retry_recoveries,
                 "truncated": selection.truncated,
                 "scan_truncated": selection.scan_truncated,
                 "scan_barrier": scan_barrier,
@@ -372,6 +427,8 @@ def run_couchdb_pi_backfill(
             report["reason_code"] = "no_eligible_work"
         elif scan_barrier and scan_barrier_reason:
             report["reason_code"] = scan_barrier_reason
+        elif retry_later_items:
+            report["reason_code"] = REASON_ORDINAL_RETRY_LATER
         if cursor_migration:
             report["cursor_migration"] = cursor_migration
         return report
@@ -406,6 +463,7 @@ def run_couchdb_pi_backfill(
                             "session_ref": _safe_session_ref(candidate.session_id_hash),
                             "provider": candidate.provider,
                             "timeline_status": "duplicate",
+                            "promotion_stage": "graph_promoted",
                             "counts": {},
                             "gaps": (),
                         }
@@ -413,7 +471,32 @@ def run_couchdb_pi_backfill(
                     continue
             except Exception:
                 pass
-        snapshot = build_source_snapshot(candidate)
+        try:
+            snapshot = build_source_snapshot(candidate)
+        except CouchFeedError as exc:
+            if is_ordinal_anomaly_error(exc):
+                sessions.append(
+                    {
+                        "status": "retry_later",
+                        "reason_code": exc.reason_code,
+                        "project": candidate.project,
+                        "session_ref": _safe_session_ref(candidate.session_id_hash),
+                        "provider": candidate.provider,
+                        "promotion_stage": "retry_later",
+                        "retry_attempts": exc.retry_attempts,
+                        "last_confirmed_bookmark_present": exc.last_confirmed_bookmark_present,
+                        "counts": {},
+                        "gaps": [REASON_ORDINAL_RETRY_LATER, exc.reason_code],
+                        "error_diagnostics": build_safe_gap_diagnostic(
+                            exc, reason_code=exc.reason_code, stage="load_source"
+                        ),
+                    }
+                )
+                if fail_fast:
+                    stopped_on_first_failure = True
+                    break
+                continue
+            raise
         report = _pipeline_report(
             candidate=candidate,
             snapshot=snapshot,
@@ -433,6 +516,9 @@ def run_couchdb_pi_backfill(
                 report.get("skipped_operations")
                 or int(pipeline_counts.get("windows_blocked", 0) or 0) > 0
             )
+            promoted_windows = int(pipeline_counts.get("windows_promoted", 0) or 0) + int(
+                pipeline_counts.get("windows_resumed", 0) or 0
+            )
             status, timeline, reason = _project_timeline(
                 candidate=candidate, snapshot=snapshot, store=store, pg=pg,
                 owner=owner, ttl_seconds=ttl_seconds, extractor_version=extractor_version,
@@ -449,13 +535,26 @@ def run_couchdb_pi_backfill(
                 if timeline_diag:
                     report["error_diagnostics"] = timeline_diag[-1]
                 timeline_gaps.append(reason)
+                report["promotion_stage"] = "pg_only" if promoted_windows == 0 else "none"
             elif status == "busy":
                 report["status"] = "busy"
                 report["reason_code"] = reason
+                report["promotion_stage"] = "none"
+            elif status == "skipped" and has_blocked_operations and promoted_windows == 0:
+                report["promotion_stage"] = "pg_only"
+            elif status in ("ok", "duplicate") and not has_blocked_operations:
+                report["promotion_stage"] = "graph_promoted"
         sessions.append(report)
         if fail_fast and str(report.get("status") or "") in _FAIL_FAST_STOP_STATUSES:
             stopped_on_first_failure = True
             break
+
+    if retry_later_items and not stopped_on_first_failure:
+        for item in retry_later_items:
+            sessions.append(_retry_later_session_entry(item))
+            if fail_fast:
+                stopped_on_first_failure = True
+                break
 
     aggregate = aggregate_pi_run_report(sessions)
     result = aggregate.to_dict(
@@ -480,7 +579,10 @@ def run_couchdb_pi_backfill(
         "exclusions_truncated": exclusions_truncated,
         "exclusion_reasons": dict(sorted(exclusions.items())),
         "exclusion_classifications": dict(_EXCLUSION_CLASSIFICATION_REPORT),
-        "unresolved_snapshots": aggregate.failures,
+        "retry_later_sessions": len(retry_later_items),
+        "retry_later_reasons": retry_later_reasons,
+        "ordinal_retry_recoveries": ordinal_retry_recoveries,
+        "unresolved_snapshots": aggregate.failures + aggregate.retry_later,
         "truncated": selection.truncated,
         "scan_truncated": selection.scan_truncated,
         "scan_barrier": scan_barrier,
@@ -489,9 +591,9 @@ def run_couchdb_pi_backfill(
     }
     cursor_advance = selection.cursor_advance_count
     if cursor_advance is None:
-        cursor_advance = len(selection.candidates)
+        cursor_advance = 0 if retry_later_items else len(selection.candidates)
     next_cursor = selection.next_cursor
-    hold_statuses = _FAIL_FAST_STOP_STATUSES if fail_fast else frozenset({"busy"})
+    hold_statuses = _FAIL_FAST_STOP_STATUSES if fail_fast else frozenset({"busy", "retry_later"})
     hold_index = next(
         (
             index
@@ -500,13 +602,17 @@ def run_couchdb_pi_backfill(
         ),
         None,
     )
-    if hold_index is not None:
-        cursor_advance = hold_index
+    if hold_index is not None and hold_index < len(selection.candidates):
         if hold_index == 0:
-            next_cursor = FeedCursor.from_token(cursor)
+            hold_cursor = FeedCursor.from_token(cursor)
         else:
             previous = selection.candidates[hold_index - 1]
-            next_cursor = FeedCursor.from_scan_position(previous.project, previous.session_id_hash)
+            hold_cursor = FeedCursor.from_scan_position(previous.project, previous.session_id_hash)
+        selection_cursor_key = (selection.next_cursor.project, selection.next_cursor.session_id_hash)
+        hold_cursor_key = (hold_cursor.project, hold_cursor.session_id_hash)
+        if not retry_later_items or hold_cursor_key < selection_cursor_key:
+            next_cursor = hold_cursor
+            cursor_advance = min(cursor_advance, hold_index) if retry_later_items else hold_index
     result["scheduler"] = {
         "persistent_cursor_enabled": bool(next_cursor.token()),
         "scope_ref": "",
@@ -518,13 +624,15 @@ def run_couchdb_pi_backfill(
     if fail_fast:
         result["scheduler"]["stopped_on_first_failure"] = stopped_on_first_failure
     made_scan_progress = cursor_advance > 0 or not selection.truncated
-    if not sessions and not scan_barrier and made_scan_progress:
+    if not sessions and not scan_barrier and not retry_later_items and made_scan_progress:
         result["status"] = "no_work"
         result["reason_code"] = "no_eligible_work"
     if scan_barrier:
         result["status"] = "partial" if aggregate.healthy else "failed"
         if "reason_code" not in result:
             result["reason_code"] = scan_barrier_reason or "pi_scan_barrier"
+    elif retry_later_items and "reason_code" not in result:
+        result["reason_code"] = REASON_ORDINAL_RETRY_LATER
     result["pi"]["timeline"] = {
         "events": timeline_events,
         "gaps": sorted(set(timeline_gaps)),

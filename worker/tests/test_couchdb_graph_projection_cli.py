@@ -2704,18 +2704,23 @@ def test_pi_couchdb_cli_emits_safe_feed_error_diagnostics(tmp_path, monkeypatch,
     ]
     assert couchdb_projection_cli.main(argv_mixed) == 1
     mixed_out = capsys.readouterr()
-    assert mixed_out.out == ""
-    mixed_report = json.loads(mixed_out.err)
-    assert mixed_report["error_class"] == "CouchFeedError"
-    assert mixed_report["reason_code"] == "role_structure_missing"
-    assert mixed_report["detail_kind"] == "feed_snapshot_ordinal_regressed"
-    assert mixed_report["expected_count"] == 3
-    assert mixed_report["actual_count"] == 2
-    assert mixed_report["top_frame"] == "couchdb_feed.py:build_source_snapshot"
+    assert mixed_out.err == ""
+    mixed_report = json.loads(mixed_out.out)
+    assert mixed_report["status"] == "failed"
+    assert mixed_report["reason_code"] == "feed_ordinal_retry_later"
+    assert mixed_report["pi"]["session_counts"]["retry_later"] == 1
+    assert mixed_report["pi"]["session_counts"]["healthy"] == 0
+    assert mixed_report["pi"]["session_counts"]["graph_promoted"] == 0
     assert mixed_report["raw_paths_printed"] is False
-    assert "/" not in mixed_report["top_frame"]
-    assert "SECRET_CLI_" not in mixed_out.err
-    assert session_hash not in mixed_out.err
+    mixed_diag = mixed_report["pi"]["gap_diagnostics"][0]
+    assert mixed_diag["error_class"] == "CouchFeedError"
+    assert mixed_diag["reason_code"] == "role_structure_missing"
+    assert mixed_diag["detail_kind"] == "feed_snapshot_ordinal_regressed"
+    assert mixed_diag["expected_count"] == 3
+    assert mixed_diag["actual_count"] == 2
+    assert "/" not in mixed_diag.get("top_frame", "")
+    assert "SECRET_CLI_" not in mixed_out.out
+    assert session_hash not in mixed_out.out
 
     # (b) PI_SCAN_INDEX_ENABLED=1 _explain HTTP 400 emits http_status + feed_http_4xx detail_kind.
     http_store = CouchDBHttpSourceStore(

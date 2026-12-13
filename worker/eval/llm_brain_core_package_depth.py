@@ -113,6 +113,7 @@ OBJECT_SUBPACKAGE_MODULES = frozenset({
 
 PI_COMPACT_SUBPACKAGE_MODULES = frozenset({
     "adapter",
+    "completeness",
     "contract",
     "correction",
     "correction_cli",
