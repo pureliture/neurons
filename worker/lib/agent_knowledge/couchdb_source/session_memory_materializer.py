@@ -756,14 +756,17 @@ def mark_projection_pending_if_source_changed(
     del source_changed
     state_id = projection_state_doc_id(session_id_hash)
     trust_hash = bool(source_hash_is_current and source_hash)
-    if trust_hash:
-        persisted_coverage = store.get(coverage_manifest_doc_id(session_id_hash)) or {}
-        if str(persisted_coverage.get("source_hash") or "") != str(source_hash):
-            # A concurrent delivery already advanced coverage; leave its newer
-            # projection state untouched instead of overwriting it with ours.
-            return store.get(state_id) or {}
     for _attempt in range(3):
         existing = store.get(state_id)
+        if trust_hash:
+            # Check coverage against the revision just read: a projection write
+            # after this read fails the CAS below and the retry re-resolves the
+            # authoritative hash instead of trusting the stale one.
+            persisted_coverage = store.get(coverage_manifest_doc_id(session_id_hash)) or {}
+            if str(persisted_coverage.get("source_hash") or "") != str(source_hash):
+                # A concurrent delivery already advanced coverage; leave its newer
+                # projection state untouched instead of overwriting it with ours.
+                return existing or {}
         current_source_hash = (
             source_hash
             if trust_hash
