@@ -294,7 +294,10 @@ def main(argv: list[str] | None = None) -> int:
         "--pi-dead-letter-file",
         default="",
         help="Durable dead-letter ledger file recording retry_later "
-        "quarantines (private ops artifact; never printed).",
+        "quarantines (private ops artifact; never printed). Default empty "
+        "disables the ledger; set an explicit persistent path to enable "
+        "recording/reprocessing. Production retention location is a "
+        "separate ops decision.",
     )
     parser.add_argument(
         "--pi-dead-letter-reprocess",
@@ -302,7 +305,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Select only eligible dead-letter ledger entries for this run "
         "instead of the cursor scan (ignored with --dry-run-select).",
     )
-    from .pi_compact.dead_letter import DEFAULT_MAX_DEAD_LETTER_ATTEMPTS
+    from .pi_compact.dead_letter import (
+        DEFAULT_DEAD_LETTER_AUTO_MAX_ITEMS,
+        DEFAULT_MAX_DEAD_LETTER_ATTEMPTS,
+    )
 
     parser.add_argument(
         "--pi-dead-letter-max-attempts",
@@ -311,7 +317,28 @@ def main(argv: list[str] | None = None) -> int:
         help="Hard cap on dead-letter recording/reprocess attempts per "
         "session (1-10); exhausted entries stay unresolved.",
     )
+    parser.add_argument(
+        "--pi-dead-letter-auto",
+        action="store_true",
+        help="At run start, automatically reprocess up to "
+        "--pi-dead-letter-auto-max-items eligible dead-letter entries "
+        "(requires --pi-dead-letter-file; default off). Exhausted entries "
+        "are never retried; newly exhausted entries emit one count-only "
+        "log event and dead_letter_exhausted in the run summary.",
+    )
+    parser.add_argument(
+        "--pi-dead-letter-auto-max-items",
+        type=int,
+        default=DEFAULT_DEAD_LETTER_AUTO_MAX_ITEMS,
+        help="Maximum dead-letter entries attempted in one auto run "
+        "(1-100, default 10); the per-session attempt cap still applies.",
+    )
     args = parser.parse_args(argv)
+    if args.pi_dead_letter_auto and not str(args.pi_dead_letter_file or "").strip():
+        parser.error(
+            "--pi-dead-letter-auto requires --pi-dead-letter-file "
+            "(explicit persistent ledger path)"
+        )
     if args.pi_couchdb:
         from .pi_compact.couchdb_backfill import run_couchdb_pi_backfill
         from .pi_compact.correction_cli import DEFAULT_OWNER, build_pi_runtime
@@ -320,6 +347,22 @@ def main(argv: list[str] | None = None) -> int:
             ordinal_retry_limit = normalize_ordinal_retry_limit(
                 int(args.pi_ordinal_retry_limit)
             )
+            if args.pi_dead_letter_file:
+                # Fail closed on a corrupt ledger before any source/runtime
+                # client is built or any selection runs.  Load errors are
+                # generic (no path/hash) by contract.
+                from .pi_compact.dead_letter import (
+                    DeadLetterLedger,
+                    normalize_dead_letter_auto_max_items,
+                )
+
+                normalize_dead_letter_auto_max_items(
+                    int(args.pi_dead_letter_auto_max_items)
+                )
+                DeadLetterLedger.load(
+                    str(args.pi_dead_letter_file),
+                    max_attempts=int(args.pi_dead_letter_max_attempts),
+                )
             source_store = _build_source_store(
                 couchdb_url=str(args.couchdb_url),
                 couchdb_db=str(args.couchdb_db),
@@ -355,6 +398,10 @@ def main(argv: list[str] | None = None) -> int:
                     pi_scan_index=args.pi_scan_index,
                     dead_letter_path=str(args.pi_dead_letter_file or ""),
                     dead_letter_max_attempts=int(args.pi_dead_letter_max_attempts),
+                    dead_letter_auto=bool(args.pi_dead_letter_auto),
+                    dead_letter_auto_max_items=int(
+                        args.pi_dead_letter_auto_max_items
+                    ),
                 )
                 _emit_pi_cursor_migration_warning(pi_report)
                 print(json.dumps(pi_report, sort_keys=True))
@@ -392,6 +439,8 @@ def main(argv: list[str] | None = None) -> int:
                 dead_letter_path=str(args.pi_dead_letter_file or ""),
                 dead_letter_max_attempts=int(args.pi_dead_letter_max_attempts),
                 dead_letter_reprocess=bool(args.pi_dead_letter_reprocess),
+                dead_letter_auto=bool(args.pi_dead_letter_auto),
+                dead_letter_auto_max_items=int(args.pi_dead_letter_auto_max_items),
             )
             if cursor_file is not None:
                 scheduler = pi_report.get("scheduler") if isinstance(pi_report, Mapping) else {}

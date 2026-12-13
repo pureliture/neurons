@@ -132,6 +132,15 @@
 - 동일 source window와 extractor/prompt version의 재시도는 기존 operation을 재사용해야 한다. source revision 또는 추출 계약이 달라진 재처리는 새 manifest/run-id로 분리하고 이전 결과를 덮어쓰지 않는다.
 - 중복 방지는 PG의 lease/checkpoint와 안정 operation/window identity, Neo4j `MERGE`가 같은 계약을 따르는지로 입증한다. 단순 완료 count나 같은 run 이름만으로 중복 방지를 주장하지 않는다.
 
+### Pi 데드레터 자동 재처리 (계약)
+
+- 대상: `retry_later` 격리 세션의 영속 원장(`DeadLetterLedger`, 상태 `quarantined|exhausted|resolved`). 원장은 `--pi-dead-letter-file <path>`로 명시한 경로에만 기록한다. **기본값은 빈 값(원장 비활성)** 이며, 기본 영속 경로는 코드에 없다. 운영 보관 위치(호스트 경로, 백업, 보존 기간)는 **별도 운영 결정 사항**이며 이 계약은 그 위치를 정하지 않는다. 원장 파일은 private ops artifact로 취급하고 보고서·로그에 경로·해시를 출력하지 않는다(건수만 출력).
+- 자동 재처리는 기본 off다. 스케줄 실행에 `--pi-dead-letter-auto`를 명시한 경우에만, 실행 시작 시 eligible(`quarantined`이고 시도 상한 미만) 항목을 `--pi-dead-letter-auto-max-items`(기본 10, 범위 1–100) 상한 내에서 자동 재처리한다. eligible이 있으면 해당 실행은 원장 전용 실행이 되고 cursor는 전진하지 않으며, 없으면 평소 cursor scan으로 진행한다. `--pi-dead-letter-file` 없는 `--pi-dead-letter-auto`는 거부(fail-closed)하고, `--dry-run-select`와 명시 allowlist에서는 자동 재처리를 하지 않는다.
+- 상한은 이중이다: 한 실행에서 시도하는 항목 수(`--pi-dead-letter-auto-max-items`)와 항목별 전체 시도 횟수(`--pi-dead-letter-max-attempts`, 기본 3, 범위 1–10). 시도 1회마다 원장 attempt가 정확히 1 증가하고, 상한에 도달한 `exhausted` 항목은 이후 어떤 실행에서도 재시도하지 않는다.
+- 승격 규칙: feed에서 후보가 회복돼도 원장은 `resolved`가 되지 않는다. 실제 그래프 촉진(graph promotion)이 파이프라인에서 확인될 때만(`mark_graph_promoted`) 해소되며, `retry_later` 결과는 성공으로 집계하지 않고 항상 미완료로 남는다.
+- 소진 알림: 항목이 새로 `exhausted`가 되면 원장 저장 후 기계 판독 가능한 로그 1줄(`pi_dead_letter_exhausted` 이벤트: 상태·건수·사유 코드별 건수만, 해시 없음)을 남기고, 실행 요약에 `dead_letter_exhausted` 총건수와 이번 실행의 `dead_letter.newly_exhausted`를 노출한다. webhook/명령 훅은 라이브러리 훅(`dead_letter_exhausted_hook`)으로만 제공하며 CLI 기본값은 로그 이벤트만이다. `--dry-run-select`에서는 이벤트를 발행하지 않는다.
+- 손상된 원장 파일(JSON 손상, 잘못된 entry/해시, 중복 항목, schema 불일치)은 fail-closed로 실행을 중단한다. 원장을 비우거나 재생성해 우회하지 않는다.
+
 ## 7. Monitoring 및 수용 기준
 
 ### 실행 중 확인
