@@ -415,3 +415,41 @@ def test_skipped_operations_are_aggregated_sorted_and_sanitized() -> None:
         for ops in by_session.values()
     )
     assert all(len(ops) == 1 for ops in by_session.values())
+
+
+def test_gap_diagnostics_preserve_dedup_and_sort_json_diag() -> None:
+    base = {
+        "reason_code": "pi_rpc_invalid_json",
+        "error_class": "PiRpcError",
+        "stage": "extract",
+        "top_frame": "extractor.py:_parse_json_object",
+        "detail_kind": "pi_rpc_json_malformed",
+    }
+    first = {
+        **base,
+        "json_diag": {
+            "length_bucket": "1_64",
+            "leading_char_class": "x",
+            "trailing_char_class": "x",
+            "balanced_brace_count": 0,
+            "brace_balanced": True,
+        },
+    }
+    second = {
+        **base,
+        "json_diag": {
+            "length_bucket": "257_1024",
+            "leading_char_class": "x",
+            "trailing_char_class": "}",
+            "balanced_brace_count": 2,
+            "brace_balanced": True,
+        },
+    }
+    report = aggregate_pi_run_report(
+        [
+            {"status": "failed", "counts": {}, "gaps": [], "error_diagnostics": second},
+            {"status": "failed", "counts": {}, "gaps": [], "error_diagnostics": first},
+            {"status": "failed", "counts": {}, "gaps": [], "error_diagnostics": dict(first)},
+        ]
+    ).to_dict(**META)
+    assert report["pi"]["gap_diagnostics"] == [first, second]

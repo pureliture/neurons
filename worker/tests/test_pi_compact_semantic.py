@@ -1776,3 +1776,174 @@ def test_extract_window_adaptive_split_fails_closed_and_respects_max_depth() -> 
         retry_backoff_seconds=0.0,
     )
     assert len(recovered.facts) == 4
+
+
+def test_parse_json_object_lossless_multi_case_recovery() -> None:
+    thinking_wrapped = (
+        '<think>Scratchpad "draft" {"entities":[{"bad":1}]}</think>\n'
+        '{"entities":[],"facts":[]}\n'
+        "<thought>Done</thought>"
+    )
+    assert _parse_json_object(thinking_wrapped) == {"entities": [], "facts": []}
+
+    thinking_in_quote_preserved = _payload(quote="alpha <think>keep</think>")
+    valid_with_think_quote = json.dumps(thinking_in_quote_preserved, ensure_ascii=True)
+    parsed_quote_payload = _parse_json_object(valid_with_think_quote)
+    assert parsed_quote_payload["entities"][0]["evidence"][0]["exact_quote"] == (
+        "alpha <think>keep</think>"
+    )
+
+    quoted_preamble_postamble = (
+        'Note: omitted "context" items before JSON.\n'
+        '{"entities":[],"facts":[]}\n'
+        'Footer referencing "other" text.'
+    )
+    assert _parse_json_object(quoted_preamble_postamble) == {"entities": [], "facts": []}
+
+    stray_quote_and_brace = (
+        'User\'s 5" screen}\n{"entities":[],"facts":[]}\nDone.'
+    )
+    assert _parse_json_object(stray_quote_and_brace) == {"entities": [], "facts": []}
+
+    fenced_no_trailing_nl = '```json\n{"entities":[],"facts":[]}```'
+    assert _parse_json_object(fenced_no_trailing_nl) == {"entities": [], "facts": []}
+
+    tilde_and_four_ticks = '~~~~json\n{"entities":[],"facts":[]}~~~~'
+    assert _parse_json_object(tilde_and_four_ticks) == {"entities": [], "facts": []}
+    four_ticks = '````json\n{"entities":[],"facts":[]}\n````'
+    assert _parse_json_object(four_ticks) == {"entities": [], "facts": []}
+
+    xml_wrapped = 'Prefix\n<output>\n{"entities":[],"facts":[]}\n</output>'
+    assert _parse_json_object(xml_wrapped) == {"entities": [], "facts": []}
+
+    fenced_backticks_inside_quote = (
+        '```json\n{"entities":[{"exact_quote":"a ``` b"}],"facts":[]}\n```'
+    )
+    assert _parse_json_object(fenced_backticks_inside_quote) == {
+        "entities": [{"exact_quote": "a ``` b"}],
+        "facts": [],
+    }
+
+    jsonc_comments = (
+        "// leading comment\n"
+        "{\n"
+        '  /* inline comment */ "entities": [\n'
+        '    {"exact_quote": "https://example.com /* literal */"}\n'
+        "  ], // trailing line comment\n"
+        '  "facts": [],\n'
+        "} // end comment"
+    )
+    assert _parse_json_object(jsonc_comments) == {
+        "entities": [{"exact_quote": "https://example.com /* literal */"}],
+        "facts": [],
+    }
+
+    array_wrapped = '[{"entities":[{"a":1}],"facts":[]}]'
+    assert _parse_json_object(array_wrapped) == {"entities": [{"a": 1}], "facts": []}
+
+    distractor_and_schema = (
+        '{"meta":"ignore"} {"entities":[{"a":1}],"facts":[]}'
+    )
+    assert _parse_json_object(distractor_and_schema) == {
+        "entities": [{"a": 1}],
+        "facts": [],
+    }
+
+    identical_duplicate = (
+        '{"entities":[],"facts":[]}\n{"entities":[],"facts":[]}'
+    )
+    assert _parse_json_object(identical_duplicate) == {"entities": [], "facts": []}
+
+    ndjson_objects = (
+        '{"entities":[{"a":1}],"facts":[{"f":1}]}\n'
+        '{"entities":[{"a":2}],"facts":[{"f":2}]}'
+    )
+    assert _parse_json_object(ndjson_objects) == {
+        "entities": [{"a": 1}, {"a": 2}],
+        "facts": [{"f": 1}, {"f": 2}],
+    }
+    concatenated_objects = '{"entities":[{"a":1}],"facts":[]}{"entities":[],"facts":[{"f":2}]}'
+    assert _parse_json_object(concatenated_objects) == {
+        "entities": [{"a": 1}],
+        "facts": [{"f": 2}],
+    }
+
+
+def test_parse_json_object_rejects_incomplete_ambiguous_and_emits_safe_diag() -> None:
+    empty_cases = ("", "   \n\t ")
+    for empty_raw in empty_cases:
+        with pytest.raises(PiRpcError) as exc:
+            _parse_json_object(empty_raw)
+        assert exc.value.detail_kind == "pi_rpc_json_empty"
+        assert exc.value.json_diag == {
+            "length_bucket": "0",
+            "leading_char_class": "none",
+            "trailing_char_class": "none",
+            "balanced_brace_count": 0,
+            "parsed_object_count": 0,
+            "schema_object_count": 0,
+            "unclosed_brace_depth": 0,
+            "brace_balanced": True,
+            "stages": {
+                "direct_parse": False,
+                "syntax_repair_changed": False,
+                "thinking_stripped": False,
+                "fenced_block_found": False,
+                "fenced_block_parsed": False,
+                "outer_span_attempted": False,
+                "outer_span_parsed": False,
+                "top_level_balanced": False,
+                "top_level_object_found": False,
+                "multi_object_merged": False,
+                "array_wrapper_parsed": False,
+                "preamble_scan_matched": False,
+                "looks_truncated": False,
+            },
+        }
+
+    truncated_cases = (
+        '{"entities":[{"a":1,"b":"unclosed',
+        'Note: foo}\n{"entities":[{"a":',
+        '{"entities":[],"facts":[]}\n{"entities":[{"a":',
+        '{"wrapper":{"entities":[],"facts":[]}',
+        '```json\n{"entities":[{"a":1}',
+        '{"entities":[],"facts":[], /* unclosed',
+        '{"entities":[],"facts":[]},',
+    )
+    for raw in truncated_cases:
+        with pytest.raises(PiRpcError) as exc:
+            _parse_json_object(raw)
+        assert exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
+        assert exc.value.detail_kind == "pi_rpc_json_truncated"
+        diag = exc.value.json_diag
+        assert isinstance(diag, dict)
+        assert diag["stages"]["looks_truncated"] is True
+        assert all(isinstance(v, bool) for v in diag["stages"].values())
+
+    ambiguous_distinct = (
+        'Draft SECRET_ALPHA: {"entities":[],"facts":[]} '
+        'Revised: {"entities":[{"k":"SECRET_BETA"}],"facts":[]}'
+    )
+    with pytest.raises(PiRpcError) as amb_exc:
+        _parse_json_object(ambiguous_distinct)
+    assert amb_exc.value.detail_kind == "pi_rpc_json_malformed"
+    amb_diag = amb_exc.value.json_diag
+    assert amb_diag is not None
+    assert amb_diag["length_bucket"] == "65_256"
+    assert amb_diag["leading_char_class"] == "x"
+    assert amb_diag["trailing_char_class"] == "}"
+    assert amb_diag["balanced_brace_count"] == 2
+    assert amb_diag["parsed_object_count"] == 2
+    assert amb_diag["schema_object_count"] == 2
+    assert amb_diag["brace_balanced"] is True
+    assert amb_diag["stages"]["top_level_balanced"] is True
+    assert amb_diag["stages"]["looks_truncated"] is False
+    assert "SECRET_ALPHA" not in repr(amb_diag)
+    assert "SECRET_BETA" not in repr(amb_diag)
+
+    for mal_raw in ("[]", 'User\'s 5" display SECRET_INCH', '<think>{"entities":[],"facts":[]}</think>'):
+        with pytest.raises(PiRpcError) as mal_exc:
+            _parse_json_object(mal_raw)
+        assert mal_exc.value.detail_kind == "pi_rpc_json_malformed"
+        assert mal_exc.value.json_diag is not None
+        assert "SECRET_INCH" not in repr(mal_exc.value.json_diag)

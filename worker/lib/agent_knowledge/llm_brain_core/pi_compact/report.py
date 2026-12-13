@@ -179,12 +179,21 @@ def _safe_skip_session_ref(item: Mapping[str, Any]) -> str:
     return _safe_ref(raw_session or ref)
 
 
-def _gap_diagnostic_key(item: Mapping[str, Any]) -> tuple[str, str, str, str, int, str, int, int]:
+def _gap_diagnostic_key(
+    item: Mapping[str, Any],
+) -> tuple[str, str, str, str, int, str, int, int, str]:
     http_status = item.get("http_status")
 
     def count_value(name: str) -> int:
         value = item.get(name)
         return value if type(value) is int and value >= 0 else -1
+
+    json_diag = item.get("json_diag")
+    json_diag_key = (
+        json.dumps(json_diag, sort_keys=True, separators=(",", ":"), default=str)
+        if isinstance(json_diag, Mapping) and json_diag
+        else ""
+    )
 
     return (
         str(item.get("reason_code") or ""),
@@ -195,6 +204,7 @@ def _gap_diagnostic_key(item: Mapping[str, Any]) -> tuple[str, str, str, str, in
         str(item.get("detail_kind") or ""),
         count_value("expected_count"),
         count_value("actual_count"),
+        json_diag_key,
     )
 
 
