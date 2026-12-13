@@ -339,7 +339,6 @@ def build_manifest_entries_from_paths(
                 excluded_reasons.get("duplicate_session_id_hash", 0) + 1
             )
             continue
-        seen_session_hashes.add(planned.session_id_hash)
 
         try:
             stat = source_path.stat()
@@ -349,6 +348,7 @@ def build_manifest_entries_from_paths(
             reason = type(exc).__name__ if not isinstance(exc, ValueError) else str(exc)
             excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
             continue
+        seen_session_hashes.add(planned.session_id_hash)
 
         name = source_path.name.lower()
         if name.endswith(".jsonl.zst"):
