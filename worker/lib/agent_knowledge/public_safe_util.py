@@ -331,6 +331,13 @@ class SafeReasonCode(StrEnum):
     FENCE_MISSING = "fence_missing"
     STRUCTURED_OUTPUT_JSON_OBJECT_FALLBACK = "structured_output_json_object_fallback"
     EPISODE_READ_BOUNDED = "episode_read_bounded"
+    PI_SCAN_INDEX_UNAVAILABLE = "pi_scan_index_unavailable"
+    PI_SCAN_INDEX_KEY_MISMATCH = "pi_scan_index_key_mismatch"
+    PI_SCAN_INDEX_ORDER_VIOLATION = "pi_scan_index_order_violation"
+    PI_CURSOR_INVALID = "pi_cursor_invalid"
+    ROLE_STRUCTURE_MISSING = "role_structure_missing"
+    NO_DIALOGUE_TURNS = "no_dialogue_turns"
+    CONVERSATION_CHUNKS_MISSING = "conversation_chunks_missing"
     UNKNOWN_REASON_CODE = "unknown_reason_code"
 
 
@@ -626,6 +633,40 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "timeline_receipt_epoch_ahead",
         "timeline_receipt_output_join_mismatch",
         "timeline_receipt_version_scope_mismatch",
+        "feed_http_4xx",
+        "feed_http_5xx",
+        "feed_http_status_unexpected",
+        "feed_timeout",
+        "feed_parse_error",
+        "feed_response_too_large",
+        "feed_transport_error",
+        "feed_selector_invalid",
+        "feed_store_error",
+        "feed_explain_method_missing",
+        "feed_explain_doc_shape",
+        "feed_explain_index_mismatch",
+        "feed_explain_fields_missing",
+        "feed_explain_partial_index",
+        "feed_scan_project_key_mismatch",
+        "feed_scan_session_key_mismatch",
+        "feed_scan_key_pair_mismatch",
+        "feed_scan_order_violation",
+        "feed_cursor_key_invalid",
+        "feed_cursor_too_long",
+        "feed_cursor_parse_error",
+        "feed_cursor_doc_shape",
+        "feed_snapshot_turns_empty",
+        "feed_snapshot_ordinal_duplicate",
+        "feed_snapshot_ordinal_regressed",
+        "pi_rpc_stop_reason_length",
+        "pi_rpc_missing_message_end",
+        "pi_rpc_output_cap_exceeded",
+        "pi_rpc_stream_cap_exceeded",
+        "pi_rpc_stream_idle_timeout",
+        "pi_rpc_total_timeout",
+        "pi_rpc_json_empty",
+        "pi_rpc_json_truncated",
+        "pi_rpc_json_malformed",
     }
 )
 
@@ -763,7 +804,7 @@ def sanitize_structured_reason_code(value: object) -> str:
         for seg in parts[1:]:
             if _HTTP_SEGMENT_RE.fullmatch(seg):
                 continue
-            if seg in _KNOWN_ERROR_CODES or seg in _KNOWN_ERROR_TYPES:
+            if seg in _KNOWN_ERROR_CODES or seg in _KNOWN_ERROR_TYPES or seg in _KNOWN_REASON_CODES:
                 continue
             valid = False
             break
@@ -844,6 +885,17 @@ def extract_safe_top_frame(exc: BaseException) -> str:
     return f"{basename}:{func}"
 
 
+def _attach_safe_detail_fields(target: dict[str, Any], exc: BaseException) -> None:
+    """Attach allowlisted detail_kind and non-negative integer counts from ``exc``."""
+    detail_kind = getattr(exc, "detail_kind", None)
+    if isinstance(detail_kind, str) and detail_kind in _SAFE_DETAIL_KINDS:
+        target["detail_kind"] = detail_kind
+        for key in ("expected_count", "actual_count"):
+            value = getattr(exc, key, None)
+            if type(value) is int and value >= 0:
+                target[key] = value
+
+
 def build_safe_gap_diagnostic(
     exc: BaseException, *, reason_code: str = "", stage: str = ""
 ) -> dict[str, Any]:
@@ -875,13 +927,7 @@ def build_safe_gap_diagnostic(
         diagnostic["top_frame"] = top_frame
     if isinstance(http_status, int) and 100 <= http_status <= 599:
         diagnostic["http_status"] = http_status
-    detail_kind = getattr(exc, "detail_kind", None)
-    if isinstance(detail_kind, str) and detail_kind in _SAFE_DETAIL_KINDS:
-        diagnostic["detail_kind"] = detail_kind
-        for key in ("expected_count", "actual_count"):
-            value = getattr(exc, key, None)
-            if type(value) is int and value >= 0:
-                diagnostic[key] = value
+    _attach_safe_detail_fields(diagnostic, exc)
     if stage in _SAFE_PI_STAGES:
         diagnostic["stage"] = stage
     return diagnostic
@@ -987,6 +1033,7 @@ def extract_safe_error_diagnostics(exc: BaseException) -> dict[str, Any]:
         diagnostics["error_param"] = error_param
     if error_step:
         diagnostics["error_step"] = error_step
+    _attach_safe_detail_fields(diagnostics, exc)
     return diagnostics
 
 

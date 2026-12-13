@@ -2625,3 +2625,151 @@ def test_pi_cursor_file_write_failure_returns_sanitized_json_error(tmp_path, mon
     assert error_report["message"] == "couchdb pi backfill failed"
     assert error_report["raw_paths_printed"] is False
     assert str(cursor_file) not in output.err
+
+
+def test_pi_couchdb_cli_emits_safe_feed_error_diagnostics(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli
+    from agent_knowledge.transport_contract import ProxyResponse
+
+    # (a) Mixed v1+v2 session reproduces build_source_snapshot CouchFeedError without unknown_reason_code.
+    store = InMemoryCouchDBSourceStore()
+    session_hash = "sha256:" + "4" * 64
+    store.put(
+        dm.build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider=PROVIDER,
+                project=PROJECT,
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash="sha256:" + "5" * 64,
+            )
+        )
+    )
+    store.put(
+        dm.build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_1_v1",
+                session_id_hash=session_hash,
+                provider=PROVIDER,
+                project=PROJECT,
+                turn_start_index=1,
+                turn_end_index=2,
+                text=(
+                    f"session_id_hash: {session_hash}\nturn_start_index: 1\n\n"
+                    "user: SECRET_CLI_V1_TEXT\n\nassistant: reply1"
+                ),
+            )
+        )
+    )
+    store.put(
+        dm.build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_2_v2",
+                session_id_hash=session_hash,
+                provider=PROVIDER,
+                project=PROJECT,
+                turn_start_index=3,
+                turn_end_index=4,
+                text=(
+                    "---\n"
+                    "schema_version: agent_knowledge_document.v2\n"
+                    "result_type: conversation_chunk\n"
+                    "turn_start_index: 3\n"
+                    "turn_end_index: 4\n"
+                    "part_index: 1\n"
+                    "part_count: 1\n"
+                    "---\n"
+                    "# Conversation Chunk\n"
+                    "## Transcript\n"
+                    '{"type":"response_item","timestamp":"2026-01-01T00:01:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"SECRET_CLI_V2_TEXT"}]}}\n'
+                ),
+            )
+        )
+    )
+
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: store)
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+
+    argv_mixed = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-session-hash",
+        session_hash,
+    ]
+    assert couchdb_projection_cli.main(argv_mixed) == 1
+    mixed_out = capsys.readouterr()
+    assert mixed_out.out == ""
+    mixed_report = json.loads(mixed_out.err)
+    assert mixed_report["error_class"] == "CouchFeedError"
+    assert mixed_report["reason_code"] == "role_structure_missing"
+    assert mixed_report["detail_kind"] == "feed_snapshot_ordinal_regressed"
+    assert mixed_report["expected_count"] == 3
+    assert mixed_report["actual_count"] == 2
+    assert mixed_report["top_frame"] == "couchdb_feed.py:build_source_snapshot"
+    assert mixed_report["raw_paths_printed"] is False
+    assert "/" not in mixed_report["top_frame"]
+    assert "SECRET_CLI_" not in mixed_out.err
+    assert session_hash not in mixed_out.err
+
+    # (b) PI_SCAN_INDEX_ENABLED=1 _explain HTTP 400 emits http_status + feed_http_4xx detail_kind.
+    http_store = CouchDBHttpSourceStore(
+        base_url="http://127.0.0.1:5984",
+        db="transcript_source",
+        transport=lambda *_a, **_k: ProxyResponse(
+            status_code=400,
+            body=b'{"error":"bad_request","reason":"SECRET_EXPLAIN_SELECTOR"}',
+        ),
+        readonly_request_max_retries=0,
+    )
+    monkeypatch.setenv("PI_SCAN_INDEX_ENABLED", "1")
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: http_store)
+    argv_index = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--dry-run-select",
+    ]
+    assert couchdb_projection_cli.main(argv_index) == 1
+    index_out = capsys.readouterr()
+    assert index_out.out == ""
+    index_report = json.loads(index_out.err)
+    assert index_report["error_class"] == "CouchFeedError"
+    assert index_report["reason_code"] == "CouchFeedError:http_400:pi_scan_index_unavailable"
+    assert index_report["http_status"] == 400
+    assert index_report["detail_kind"] == "feed_http_4xx"
+    assert index_report["expected_count"] == 1
+    assert index_report["actual_count"] == 0
+    assert index_report["top_frame"] == "couchdb_feed.py:_require_pi_scan_index"
+    assert index_report["raw_paths_printed"] is False
+    assert "SECRET_EXPLAIN_SELECTOR" not in index_out.err
+
+    # (c) Invalid cursor emits pi_cursor_invalid + detail_kind + counts + top_frame without echoing token.
+    monkeypatch.delenv("PI_SCAN_INDEX_ENABLED", raising=False)
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: store)
+    secret_cursor = "SECRET_CURSOR_TOKEN_LEAK"
+    argv_cursor = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--dry-run-select",
+        "--pi-cursor",
+        secret_cursor,
+    ]
+    assert couchdb_projection_cli.main(argv_cursor) == 1
+    cursor_out = capsys.readouterr()
+    assert cursor_out.out == ""
+    cursor_report = json.loads(cursor_out.err)
+    assert cursor_report["error_class"] == "CouchFeedError"
+    assert cursor_report["reason_code"] == "pi_cursor_invalid"
+    assert cursor_report["detail_kind"] == "feed_cursor_parse_error"
+    assert cursor_report["expected_count"] == 1
+    assert cursor_report["actual_count"] == 0
+    assert cursor_report["top_frame"] == "couchdb_feed.py:_parse_token"
+    assert cursor_report["raw_paths_printed"] is False
+    assert secret_cursor not in cursor_out.err

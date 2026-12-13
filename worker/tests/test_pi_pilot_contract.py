@@ -428,3 +428,96 @@ def test_stage_inflight_action_recovers_without_model_call():
     assert pg.reconciled == ["revoked"]
     assert driver.facts
     assert next(iter(pg.operations.values()))["promoted"] is True
+
+
+def test_build_pi_runtime_forwards_optional_rpc_limits_from_env(monkeypatch):
+    captured_default: dict = {}
+    captured_configured: dict = {}
+
+    class _RecordingClient:
+        def __init__(self, target):
+            self._target = target
+
+        def __call__(self, **kwargs):
+            self._target.update(kwargs)
+            return object()
+
+    monkeypatch.setattr(correction_cli, "PiRpcClient", _RecordingClient(captured_default))
+    correction_cli.build_pi_runtime(
+        environ={"PI_RPC_TIMEOUT_SECONDS": "invalid", "PI_RPC_MAX_OUTPUT_BYTES": "-5"},
+        pg=object(),
+        store=object(),
+        provider="anthropic",
+        model="pi-test",
+    )
+    assert "timeout_seconds" not in captured_default
+    assert "stream_idle_timeout_seconds" not in captured_default
+    assert "max_output_bytes" not in captured_default
+    assert "max_stream_bytes" not in captured_default
+
+    monkeypatch.setattr(correction_cli, "PiRpcClient", _RecordingClient(captured_configured))
+    correction_cli.build_pi_runtime(
+        environ={
+            "PI_RPC_TIMEOUT_SECONDS": "420",
+            "PI_RPC_STREAM_IDLE_TIMEOUT_SECONDS": "90.5",
+            "PI_RPC_MAX_OUTPUT_BYTES": "4194304",
+            "PI_RPC_MAX_STREAM_BYTES": "16777216",
+        },
+        pg=object(),
+        store=object(),
+        provider="anthropic",
+        model="pi-test",
+    )
+    assert captured_configured["timeout_seconds"] == 420.0
+    assert captured_configured["stream_idle_timeout_seconds"] == 90.5
+    assert captured_configured["max_output_bytes"] == 4194304
+    assert captured_configured["max_stream_bytes"] == 16777216
+
+
+def test_pipeline_fails_closed_without_writing_when_rpc_truncation_or_json_exhausted(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact.extractor import PiRpcError
+
+    monkeypatch.setattr("agent_knowledge.llm_brain_core.pi_compact.extractor.time.sleep", lambda _s: None)
+
+    class _AlwaysTruncatedClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def prompt(self, _message: str) -> str:
+            self.calls += 1
+            raise PiRpcError(
+                "pi rpc assistant response truncated",
+                reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                detail_kind="pi_rpc_stop_reason_length",
+            )
+
+    class _AlwaysBadJsonClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def prompt(self, _message: str) -> str:
+            self.calls += 1
+            return '{"entities":[{"source_ordinal":0,"exact_quote":"a"}],"facts":[{"fact_id":'
+
+    for client, expected_reason, expected_detail in (
+        (_AlwaysTruncatedClient(), SafeReasonCode.PI_RPC_TRUNCATED.value, "pi_rpc_stop_reason_length"),
+        (_AlwaysBadJsonClient(), SafeReasonCode.PI_RPC_INVALID_JSON.value, "pi_rpc_json_truncated"),
+    ):
+        pg, store, _default_client = pilot_runner._runtime()
+        snapshot = pilot_runner._snapshot(
+            (pilot_runner._record(0), pilot_runner._record(1)),
+            revision=f"pilot-rev-{expected_reason}",
+        )
+        report = pilot_runner._run(snapshot, pg, store, client)
+        assert report["status"] == "failed"
+        assert report["reason_code"] == expected_reason
+        assert pg.outputs == {}
+        assert pg.operations == {}
+        assert pg.commit_calls == 0
+        assert pg.graph_actions == {}
+        assert client.calls == 3
+        diag = report["error_diagnostics"]
+        assert diag["stage"] == "extract"
+        assert diag["reason_code"] == expected_reason
+        assert diag["detail_kind"] == expected_detail
+        assert diag["top_frame"].startswith("extractor.py:")

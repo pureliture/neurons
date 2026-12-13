@@ -109,8 +109,19 @@ PI_GRAPH_SCHEMA: dict[str, Any] = {
 }
 
 _DEFAULT_TIMEOUT_SECONDS = 600
+_DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS = 300
+_DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+_DEFAULT_MAX_STREAM_BYTES = 32 * 1024 * 1024
+_DEFAULT_MAX_TRUNCATION_RETRIES = 2
+_DEFAULT_MAX_INVALID_JSON_RETRIES = 2
+_DEFAULT_RETRY_BACKOFF_SECONDS = 0.5
+_MAX_RETRY_BACKOFF_SECONDS = 5.0
 _MAX_STDERR_CAPTURE_BYTES = 8192
 _BLOCKING_UI_METHODS: frozenset[str] = frozenset({"select", "confirm", "input", "editor"})
+_TRUNCATION_STOP_REASONS: frozenset[str] = frozenset(
+    {"length", "max_tokens", "max_output_tokens"}
+)
+_STREAM_CAP_SENTINEL = object()
 
 # Graph-runtime image contract: nonroot home, isolated temp dir, empty cwd.
 _PI_HOME = "/home/appuser"
@@ -181,10 +192,17 @@ class PiRpcError(RuntimeError):
         message: str,
         reason_code: str | None = None,
         http_status: int | None = None,
+        *,
+        detail_kind: str = "",
+        expected_count: int | None = None,
+        actual_count: int | None = None,
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code or _pi_rpc_reason(message)
         self.http_status = sanitize_http_status(http_status)
+        self.detail_kind = detail_kind
+        self.expected_count = expected_count
+        self.actual_count = actual_count
 
 
 @runtime_checkable
@@ -284,6 +302,28 @@ def _message_end_text(record: Mapping[str, Any]) -> str | None:
     return _text_from_content_blocks(content)
 
 
+def _normalize_stop_reason(record: Mapping[str, Any]) -> str:
+    """Normalize stop/finish reasons from Pi events and nested messages."""
+    candidates: list[Any] = [
+        record.get(key)
+        for key in ("stopReason", "stop_reason", "finishReason", "finish_reason", "reason")
+    ]
+    nested_message = record.get("message")
+    if isinstance(nested_message, Mapping):
+        candidates.extend(
+            nested_message.get(key)
+            for key in ("stopReason", "stop_reason", "finishReason", "finish_reason")
+        )
+    for raw in candidates:
+        if isinstance(raw, str):
+            token = raw.strip().lower()
+            if token in _TRUNCATION_STOP_REASONS:
+                return "length"
+            if token:
+                return token
+    return ""
+
+
 _PI_RPC_AUTH_ERROR_RE = re.compile(
     r"no api key|api key|apikey|unauthorized|authentication|invalid_api_key|invalid key|forbidden|credentials|\b(?:401|403)\b"
 )
@@ -376,13 +416,26 @@ class PiRpcClient:
         executable: str = "pi",
         provider: str = "",
         model: str = "",
-        timeout_seconds: int = _DEFAULT_TIMEOUT_SECONDS,
+        timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
+        stream_idle_timeout_seconds: float | None = _DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+        max_output_bytes: int = _DEFAULT_MAX_OUTPUT_BYTES,
+        max_stream_bytes: int = _DEFAULT_MAX_STREAM_BYTES,
         passthrough_env_names: Sequence[str] = (),
     ) -> None:
         self._executable = executable
         self._provider = provider
         self._model = model
-        self._timeout_seconds = max(1, int(timeout_seconds))
+        raw_timeout = float(timeout_seconds)
+        self._timeout_seconds = raw_timeout if raw_timeout > 0 else 1.0
+        if stream_idle_timeout_seconds is None:
+            self._stream_idle_timeout_seconds: float | None = None
+        else:
+            raw_idle = float(stream_idle_timeout_seconds)
+            self._stream_idle_timeout_seconds = (
+                min(self._timeout_seconds, raw_idle) if raw_idle > 0 else None
+            )
+        self._max_output_bytes = max(1, int(max_output_bytes))
+        self._max_stream_bytes = max(1, int(max_stream_bytes))
         self._passthrough_env_names = tuple(passthrough_env_names)
         self._next_request_id = 1
 
@@ -433,12 +486,18 @@ class PiRpcClient:
         if proc.stdin is None or proc.stdout is None:
             self._terminate(proc)
             raise PiRpcError("pi rpc process has no stdin/stdout")
-        lines: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+        lines: queue.SimpleQueue[Any] = queue.SimpleQueue()
         stderr_chunks: list[str] = []
+        max_stream_bytes = self._max_stream_bytes
 
         def _reader() -> None:
+            stream_bytes = 0
             try:
                 for line in proc.stdout:
+                    stream_bytes += len(line.encode("utf-8"))
+                    if stream_bytes > max_stream_bytes:
+                        lines.put((_STREAM_CAP_SENTINEL, stream_bytes))
+                        return
                     lines.put(line)
             finally:
                 lines.put(None)
@@ -470,7 +529,10 @@ class PiRpcClient:
         settled = False
         stream_closed = False
         final_text: str | None = None
+        update_text: str | None = None
+        saw_assistant_message_end = False
         last_stop_reason: str = ""
+        truncation_detail_kind = ""
         last_error_reason: str | None = None
         last_http_status: int | None = None
         deadline = time.monotonic() + self._timeout_seconds
@@ -494,14 +556,55 @@ class PiRpcClient:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise PiRpcError("pi rpc prompt timed out")
+                    raise PiRpcError(
+                        "pi rpc prompt timed out",
+                        reason_code=SafeReasonCode.PI_RPC_TIMEOUT.value,
+                        detail_kind="pi_rpc_total_timeout",
+                    )
+                wait_timeout = remaining
+                idle_bounded = False
+                if (
+                    self._stream_idle_timeout_seconds is not None
+                    and self._stream_idle_timeout_seconds < remaining
+                ):
+                    wait_timeout = self._stream_idle_timeout_seconds
+                    idle_bounded = True
                 try:
-                    line = lines.get(timeout=remaining)
+                    item = lines.get(timeout=wait_timeout)
                 except queue.Empty:
-                    raise PiRpcError("pi rpc prompt timed out") from None
-                if line is None:
+                    is_idle = idle_bounded and (deadline - time.monotonic()) > 0
+                    raise PiRpcError(
+                        (
+                            "pi rpc stream idle timed out"
+                            if is_idle
+                            else "pi rpc prompt timed out"
+                        ),
+                        reason_code=SafeReasonCode.PI_RPC_TIMEOUT.value,
+                        detail_kind=(
+                            "pi_rpc_stream_idle_timeout"
+                            if is_idle
+                            else "pi_rpc_total_timeout"
+                        ),
+                    ) from None
+                if item is None:
                     stream_closed = True
                     break
+                if (
+                    isinstance(item, tuple)
+                    and len(item) == 2
+                    and item[0] is _STREAM_CAP_SENTINEL
+                ):
+                    final_text = None
+                    update_text = None
+                    observed_bytes = int(item[1])
+                    raise PiRpcError(
+                        "pi rpc assistant response truncated: stream exceeded byte cap",
+                        reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                        detail_kind="pi_rpc_stream_cap_exceeded",
+                        expected_count=self._max_stream_bytes,
+                        actual_count=observed_bytes,
+                    )
+                line = str(item)
                 try:
                     record = json.loads(line)
                 except (json.JSONDecodeError, TypeError):
@@ -526,15 +629,28 @@ class PiRpcClient:
                             last_http_status = (
                                 _extract_safe_http_status(raw_error) or last_http_status
                             )
-                        if (
-                            event.get("type") == "done"
-                            and str(event.get("reason") or "").strip().lower() == "length"
-                        ):
+                        if _normalize_stop_reason(event) == "length":
                             final_text = None
+                            update_text = None
                             last_stop_reason = "length"
+                            truncation_detail_kind = "pi_rpc_stop_reason_length"
+                            continue
                         event_text = _text_from_content_blocks(event.get("content"))
                         if event_text is not None:
-                            final_text = event_text
+                            byte_len = len(event_text.encode("utf-8"))
+                            if byte_len > self._max_output_bytes:
+                                final_text = None
+                                update_text = None
+                                raise PiRpcError(
+                                    "pi rpc assistant response truncated: exceeded output byte cap",
+                                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                                    detail_kind="pi_rpc_output_cap_exceeded",
+                                    expected_count=self._max_output_bytes,
+                                    actual_count=byte_len,
+                                )
+                            final_text = None
+                            update_text = event_text
+                            saw_assistant_message_end = False
                 elif kind == "response":
                     if record.get("command") == "parse" and record.get("success") is False:
                         raise PiRpcError(
@@ -570,11 +686,15 @@ class PiRpcClient:
                         isinstance(message_record, Mapping)
                         and message_record.get("role") == "assistant"
                     ):
-                        stop_reason = str(message_record.get("stopReason") or "").strip().lower()
+                        saw_assistant_message_end = True
+                        stop_reason = _normalize_stop_reason(message_record)
                         if stop_reason in {"error", "aborted", "length"}:
                             final_text = None
+                            update_text = None
                             last_stop_reason = stop_reason
-                            if stop_reason == "error":
+                            if stop_reason == "length":
+                                truncation_detail_kind = "pi_rpc_stop_reason_length"
+                            elif stop_reason == "error":
                                 raw_error = message_record.get("errorMessage")
                                 last_error_reason = _classify_provider_error(
                                     raw_error
@@ -582,14 +702,30 @@ class PiRpcClient:
                                 last_http_status = (
                                     _extract_safe_http_status(raw_error) or last_http_status
                                 )
+                        elif last_stop_reason == "length" and not stop_reason:
+                            final_text = None
+                            update_text = None
                         else:
                             text = _message_end_text(record)
-                            if text is not None:
-                                final_text = text
-                                if not (last_stop_reason == "length" and not stop_reason):
-                                    last_stop_reason = stop_reason
-                                    last_error_reason = None
-                                    last_http_status = None
+                            candidate_text = text if text is not None else update_text
+                            if candidate_text is not None:
+                                byte_len = len(candidate_text.encode("utf-8"))
+                                if byte_len > self._max_output_bytes:
+                                    final_text = None
+                                    update_text = None
+                                    raise PiRpcError(
+                                        "pi rpc assistant response truncated: exceeded output byte cap",
+                                        reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                                        detail_kind="pi_rpc_output_cap_exceeded",
+                                        expected_count=self._max_output_bytes,
+                                        actual_count=byte_len,
+                                    )
+                                final_text = candidate_text
+                                update_text = None
+                                last_stop_reason = stop_reason
+                                truncation_detail_kind = ""
+                                last_error_reason = None
+                                last_http_status = None
                 elif kind == "auto_retry_end":
                     if record.get("success") is False:
                         raw_error = record.get("finalError")
@@ -647,6 +783,7 @@ class PiRpcClient:
             raise PiRpcError(
                 "pi rpc assistant response truncated",
                 reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                detail_kind=truncation_detail_kind or "pi_rpc_stop_reason_length",
             )
         if last_stop_reason == "aborted":
             raise PiRpcError(
@@ -660,6 +797,12 @@ class PiRpcClient:
                 "pi rpc provider request failed",
                 reason_code=last_error_reason or SafeReasonCode.PI_RPC_PROVIDER_ERROR.value,
                 http_status=last_http_status,
+            )
+        if not saw_assistant_message_end and update_text is not None:
+            raise PiRpcError(
+                "pi rpc assistant response truncated: missing message_end",
+                reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                detail_kind="pi_rpc_missing_message_end",
             )
         if final_text is None:
             stderr_reason = _classify_provider_error("".join(stderr_chunks))
@@ -702,29 +845,173 @@ class PiRpcClient:
             proc.wait()
 
 
+_FENCED_JSON_BLOCK_RE = re.compile(
+    r"```[A-Za-z0-9_+-]*[ \t]*\r?\n(.*?)\r?\n[ \t]*```",
+    re.DOTALL,
+)
+_INLINE_FENCED_JSON_BLOCK_RE = re.compile(
+    r"```(?:json)?[ \t]+(\{.*?\})[ \t]*```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _extract_top_level_json_objects(text: str) -> tuple[list[dict[str, Any]], bool]:
+    """Scan ``text`` at brace depth 0 for complete top-level JSON objects."""
+    decoder = json.JSONDecoder()
+    objects: list[dict[str, Any]] = []
+    depth = 0
+    in_string = False
+    escaped = False
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            index += 1
+            continue
+        if ch == '"':
+            in_string = True
+            index += 1
+            continue
+        if ch == "{":
+            if depth == 0:
+                try:
+                    decoded, end_index = decoder.raw_decode(text, index)
+                except json.JSONDecodeError:
+                    depth += 1
+                else:
+                    if isinstance(decoded, dict):
+                        objects.append(decoded)
+                    index = end_index
+                    continue
+            else:
+                depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            else:
+                return ([], False)
+        index += 1
+    return (objects, depth == 0 and not in_string)
+
+
+def _looks_like_truncated_json(text: str) -> bool:
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    saw_structure = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            saw_structure = True
+        elif ch in "{[":
+            stack.append(ch)
+            saw_structure = True
+        elif ch == "}":
+            if stack and stack[-1] == "{":
+                stack.pop()
+            else:
+                return False
+        elif ch == "]":
+            if stack and stack[-1] == "[":
+                stack.pop()
+            else:
+                return False
+    if in_string or stack:
+        return True
+    if saw_structure and text.rstrip().endswith((",", ":")):
+        return True
+    return False
+
+
 def _parse_json_object(text: str) -> dict[str, Any]:
     stripped = text.strip()
     if not stripped:
-        raise PiRpcError("pi rpc response contained no JSON object")
-    candidates: list[str] = [stripped]
+        raise PiRpcError(
+            "pi rpc response contained no JSON object",
+            reason_code=SafeReasonCode.PI_RPC_INVALID_JSON.value,
+            detail_kind="pi_rpc_json_empty",
+        )
+    try:
+        direct = json.loads(stripped)
+    except (json.JSONDecodeError, TypeError):
+        direct = None
+    if isinstance(direct, dict):
+        return direct
+
+    fenced_candidates: list[str] = []
+    for match in _FENCED_JSON_BLOCK_RE.finditer(stripped):
+        fenced_candidates.append(match.group(1).strip())
+    for match in _INLINE_FENCED_JSON_BLOCK_RE.finditer(stripped):
+        fenced_candidates.append(match.group(1).strip())
     if stripped.startswith("```"):
         lines = stripped.splitlines()
         if lines and lines[0].strip().startswith("```"):
             lines = lines[1:]
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
-        candidates.insert(0, "\n".join(lines).strip())
-    start, end = stripped.find("{"), stripped.rfind("}")
-    if start >= 0 and end > start:
-        candidates.append(stripped[start : end + 1])
-    for candidate in candidates:
+            fenced_candidates.append("\n".join(lines).strip())
+    fenced_dicts: list[dict[str, Any]] = []
+    for candidate in fenced_candidates:
+        if not candidate:
+            continue
         try:
             value = json.loads(candidate)
         except (json.JSONDecodeError, TypeError):
             continue
         if isinstance(value, dict):
-            return value
-    raise PiRpcError("pi rpc response was not a JSON object")
+            fenced_dicts.append(value)
+    if fenced_dicts:
+        for item in fenced_dicts:
+            if "entities" in item and "facts" in item:
+                return item
+        return fenced_dicts[0]
+
+    start, end = stripped.find("{"), stripped.rfind("}")
+    if start >= 0 and end > start:
+        tail = stripped[end + 1 :]
+        if "{" not in tail and '"' not in tail:
+            try:
+                span_value = json.loads(stripped[start : end + 1])
+            except (json.JSONDecodeError, TypeError):
+                span_value = None
+            if isinstance(span_value, dict):
+                return span_value
+
+    top_objects, balanced = _extract_top_level_json_objects(stripped)
+    if balanced and top_objects:
+        if len(top_objects) == 1:
+            return top_objects[0]
+        schema_objects = [
+            item for item in top_objects if "entities" in item and "facts" in item
+        ]
+        if len(schema_objects) == 1:
+            return schema_objects[0]
+
+    detail_kind = (
+        "pi_rpc_json_truncated"
+        if _looks_like_truncated_json(stripped)
+        else "pi_rpc_json_malformed"
+    )
+    raise PiRpcError(
+        "pi rpc response was not a JSON object",
+        reason_code=SafeReasonCode.PI_RPC_INVALID_JSON.value,
+        detail_kind=detail_kind,
+    )
 
 
 def _build_prompt(
@@ -735,6 +1022,8 @@ def _build_prompt(
     operation_kind: str,
     correction_id: str | None,
     compact_retry: bool = False,
+    compact_level: int = 0,
+    invalid_json_retry: bool = False,
 ) -> str:
     target_records = [
         {
@@ -768,6 +1057,30 @@ def _build_prompt(
         },
         "candidate_tokens_from_target_records": candidate_tokens,
     }
+    level = max(int(compact_level), 1 if compact_retry else 0)
+    compact_instruction = ""
+    if level == 1:
+        compact_instruction = (
+            "Previous response was truncated at the output token limit. "
+            "Return a strictly compact minified JSON object: keep summary and fact_text "
+            "concise (<=120 chars), cite the shortest unique exact_quote substring per ordinal, "
+            "and omit redundant entities. "
+        )
+    elif level >= 2:
+        compact_instruction = (
+            "Previous response was truncated at the output token limit again. "
+            "Return a strictly compact minified JSON object with no markdown fences: "
+            "keep summary and fact_text <=60 chars, cite only the shortest unique "
+            "exact_quote substring (<=60 chars), deduplicate facts per slot_key, "
+            "and omit all redundant entities. "
+        )
+    json_instruction = (
+        "Previous response was not valid JSON. Return ONLY one complete, valid, "
+        "minified JSON object starting with '{' and ending with '}', with no prose, "
+        "no markdown fences, and valid JSON string escaping. "
+        if invalid_json_retry
+        else ""
+    )
     return (
         "Return one minified JSON object that matches the schema exactly. "
         "For every target_ordinal, decide whether it asserts a fact. If it does, emit a fact for it. "
@@ -775,14 +1088,8 @@ def _build_prompt(
         "Use the explicit entity token in the turn as canonical_key/name/object_value when present. "
         "Cite an exact_quote substring from that ordinal's redacted_text. "
         "Context is reference only and is never evidence. Do not emit observed_at or timestamp_quality.\n"
-        + (
-            "Previous response was truncated at the output token limit. "
-            "Return a strictly compact minified JSON object: keep summary and fact_text "
-            "concise (<=120 chars), cite the shortest unique exact_quote substring per ordinal, "
-            "and omit redundant entities. "
-            if compact_retry
-            else ""
-        )
+        + compact_instruction
+        + json_instruction
         + json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     )
 
@@ -1022,8 +1329,11 @@ def extract_window(
     prompt_version: str,
     operation_kind: str,
     correction_id: str | None = None,
-    max_truncation_retries: int = 1,
+    max_truncation_retries: int = _DEFAULT_MAX_TRUNCATION_RETRIES,
+    max_invalid_json_retries: int = _DEFAULT_MAX_INVALID_JSON_RETRIES,
+    retry_backoff_seconds: float = _DEFAULT_RETRY_BACKOFF_SECONDS,
     before_retry: Callable[[], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> ExtractionResult:
     """Extract one bounded window with one Pi request and verify its evidence.
 
@@ -1057,11 +1367,27 @@ def extract_window(
     if base_intervals is None:
         raise PiRpcError("extraction window has indeterminate record bases")
 
-    retries = max(0, int(max_truncation_retries))
-    raw_text = ""
-    for attempt in range(retries + 1):
-        if attempt > 0 and before_retry is not None:
-            before_retry()
+    truncation_limit = max(0, int(max_truncation_retries))
+    invalid_json_limit = max(0, int(max_invalid_json_retries))
+    raw_backoff = float(retry_backoff_seconds)
+    base_backoff = (
+        min(raw_backoff, _MAX_RETRY_BACKOFF_SECONDS) if raw_backoff > 0 else 0.0
+    )
+    truncation_retries = 0
+    invalid_json_retries = 0
+    total_retries = 0
+    value: dict[str, Any] | None = None
+    while True:
+        if total_retries > 0:
+            if base_backoff > 0:
+                delay = min(
+                    base_backoff * (2 ** (total_retries - 1)),
+                    _MAX_RETRY_BACKOFF_SECONDS,
+                )
+                if delay > 0:
+                    sleep(delay)
+            if before_retry is not None:
+                before_retry()
         try:
             raw_text = client.prompt(
                 _build_prompt(
@@ -1070,18 +1396,30 @@ def extract_window(
                     prompt_version=prompt_version,
                     operation_kind=operation_kind,
                     correction_id=correction_id,
-                    compact_retry=attempt > 0,
+                    compact_retry=truncation_retries > 0,
+                    compact_level=truncation_retries,
+                    invalid_json_retry=invalid_json_retries > 0,
                 )
             )
+            value = _parse_json_object(raw_text)
             break
         except PiRpcError as exc:
             if (
                 exc.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
-                and attempt < retries
+                and truncation_retries < truncation_limit
             ):
+                truncation_retries += 1
+                total_retries += 1
+                continue
+            if (
+                exc.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
+                and invalid_json_retries < invalid_json_limit
+            ):
+                invalid_json_retries += 1
+                total_retries += 1
                 continue
             raise
-    value = _parse_json_object(raw_text)
+    assert value is not None
     _validate_strict(value, PI_GRAPH_SCHEMA)
 
     entities: list[ExtractedEntity] = []

@@ -245,3 +245,103 @@ def test_safe_gap_diagnostic_allows_timeline_receipt_error_and_detail_kinds():
     assert "detail_kind" not in diagnostic
     assert "expected_count" not in diagnostic
     assert "actual_count" not in diagnostic
+
+
+def test_safe_diagnostics_preserve_couch_feed_reasons_and_allowlisted_details():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.couchdb_source.couchdb_http_store import CouchDBError
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import CouchFeedError
+
+    feed_cases = (
+        ("pi_scan_index_unavailable", "feed_explain_method_missing"),
+        ("pi_scan_index_key_mismatch", "feed_scan_project_key_mismatch"),
+        ("pi_scan_index_order_violation", "feed_scan_order_violation"),
+        ("pi_cursor_invalid", "feed_cursor_parse_error"),
+        ("role_structure_missing", "feed_snapshot_ordinal_regressed"),
+        ("no_dialogue_turns", "feed_snapshot_turns_empty"),
+        ("conversation_chunks_missing", "feed_snapshot_turns_empty"),
+    )
+    for reason_code, detail_kind in feed_cases:
+        exc = CouchFeedError(
+            reason_code,
+            detail_kind=detail_kind,
+            expected_count=3,
+            actual_count=1,
+        )
+        diag = ps.extract_safe_error_diagnostics(exc)
+        assert diag == {
+            "error_class": "CouchFeedError",
+            "reason_code": reason_code,
+            "detail_kind": detail_kind,
+            "expected_count": 3,
+            "actual_count": 1,
+        }
+        gap = ps.build_safe_gap_diagnostic(exc, stage="load_source")
+        assert gap["error_class"] == "CouchFeedError"
+        assert gap["reason_code"] == reason_code
+        assert gap["detail_kind"] == detail_kind
+        assert gap["expected_count"] == 3
+        assert gap["actual_count"] == 1
+        assert gap["stage"] == "load_source"
+
+    cause = CouchDBError("secret /Users/alice token=xyz", status_code=503)
+    try:
+        try:
+            raise cause
+        except CouchDBError as inner:
+            raise CouchFeedError(
+                "pi_scan_index_unavailable",
+                detail_kind="feed_http_5xx",
+                expected_count=1,
+                actual_count=0,
+            ) from inner
+    except CouchFeedError as wrapped:
+        http_diag = ps.extract_safe_error_diagnostics(wrapped)
+        http_gap = ps.build_safe_gap_diagnostic(wrapped, stage="load_source")
+
+    assert http_diag == {
+        "error_class": "CouchFeedError",
+        "reason_code": "CouchFeedError:http_503:pi_scan_index_unavailable",
+        "http_status": 503,
+        "detail_kind": "feed_http_5xx",
+        "expected_count": 1,
+        "actual_count": 0,
+    }
+    assert ps.sanitize_structured_reason_code(http_diag["reason_code"]) == (
+        "CouchFeedError:http_503:pi_scan_index_unavailable"
+    )
+    assert http_gap["reason_code"] == "CouchFeedError:http_503:pi_scan_index_unavailable"
+    assert http_gap["http_status"] == 503
+    assert http_gap["detail_kind"] == "feed_http_5xx"
+    assert "/Users/alice" not in repr(http_diag)
+    assert "token=xyz" not in repr(http_diag)
+
+    secret_detail = "sha256:" + "a" * 64
+    for bad_exc in (
+        CouchFeedError(
+            "pi_scan_index_unavailable",
+            detail_kind=secret_detail,
+            expected_count=2,
+            actual_count=1,
+        ),
+        CouchFeedError(
+            "pi_scan_index_unavailable",
+            detail_kind="feed_store_error",
+            expected_count=True,  # type: ignore[arg-type]
+            actual_count=-1,
+        ),
+        CouchFeedError(
+            "pi_scan_index_unavailable",
+            detail_kind="feed_store_error",
+            expected_count="secret-key-value",  # type: ignore[arg-type]
+            actual_count="2",  # type: ignore[arg-type]
+        ),
+    ):
+        bad_diag = ps.extract_safe_error_diagnostics(bad_exc)
+        assert bad_diag["reason_code"] == "pi_scan_index_unavailable"
+        assert "expected_count" not in bad_diag
+        assert "actual_count" not in bad_diag
+        assert secret_detail not in repr(bad_diag)
+        assert "secret-key-value" not in repr(bad_diag)
+        if bad_exc.detail_kind == secret_detail:
+            assert "detail_kind" not in bad_diag
