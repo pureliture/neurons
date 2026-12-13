@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..project_scope import canonicalize_project_scope_kind
-from .source_store import _document_envelope_fingerprint, payload_hash
+from .source_store import _document_envelope_fingerprint
 from .hermes_project_remediation import correction_payload_identity, immutable_content_digest
 from . import document_model as dm
 
