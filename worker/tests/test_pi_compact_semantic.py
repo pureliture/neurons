@@ -275,6 +275,13 @@ def test_invalid_model_keys_are_normalized_to_opaque_ids() -> None:
     assert OPAQUE_ID_RE.fullmatch(result.entities[0].canonical_key)
 
 
+def test_slot_key_keeps_raw_identity_for_stored_fact_reconciliation() -> None:
+    payload = _payload()
+    payload["facts"][0]["slot_key"] = "pi-rpc feeds"
+    result, _ = _run(payload)
+    assert result.facts[0].slot_key == "pi-rpc feeds"
+
+
 def test_unusable_model_quote_falls_back_to_full_target_text() -> None:
     payload = _payload()
     payload["entities"][0]["evidence"][0]["exact_quote"] = "alpha alpha"

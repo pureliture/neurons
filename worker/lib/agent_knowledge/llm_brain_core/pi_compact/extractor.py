@@ -1102,7 +1102,7 @@ def extract_window(
         facts.append(
             ExtractedFact(
                 fact_id=_safe_opaque_id(item["fact_id"], "fact_id"),
-                slot_key=_safe_opaque_id(item["slot_key"], "slot_key"),
+                slot_key=_safe_text(item["slot_key"], "slot_key"),
                 subject_key=_safe_opaque_id(item["subject_key"], "subject_key"),
                 predicate=_safe_text(item["predicate"], "predicate"),
                 object_value=_safe_optional_text(item["object_value"], "object_value"),
