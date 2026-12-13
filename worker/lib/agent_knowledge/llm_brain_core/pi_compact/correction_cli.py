@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ...postgres_store.pgvector_store import PgVectorStore
-from ...public_safe_util import SafeReasonCode, build_safe_gap_diagnostic
+from ...public_safe_util import SafeErrorClass, SafeReasonCode, build_safe_gap_diagnostic
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
 from . import contract, slicer
@@ -624,6 +624,23 @@ def run_pi_window_pipeline(
         "model_calls": 0,
         "cursor_advances": 0,
     }
+    skipped_operations: list[dict[str, str]] = []
+    seen_skips: set[tuple[str, str]] = set()
+
+    def record_skipped_operation(win_id: str, op_id: str, skip_stage: str) -> None:
+        key = (win_id, op_id)
+        if key in seen_skips:
+            return
+        seen_skips.add(key)
+        skipped_operations.append(
+            {
+                "operation_ref": hash_payload_text(op_id),
+                "window_ref": hash_payload_text(win_id),
+                "stage": skip_stage,
+                "reason_code": SafeErrorClass.PI_FACT_OWNERSHIP_CONFLICT_ERROR.value,
+            }
+        )
+
     report: dict[str, Any] = {
         "schema_version": PI_PIPELINE_SCHEMA_VERSION,
         "status": "failed",
@@ -631,6 +648,7 @@ def run_pi_window_pipeline(
         "operation_kind": operation_kind,
         "counts": counts,
         "gaps": [],
+        "skipped_operations": skipped_operations,
         "raw_paths_printed": False,
     }
     verified_support_count = 0
@@ -740,16 +758,19 @@ def run_pi_window_pipeline(
                     # every later replay re-probes current graph state.
                     rejected_replacements.add((window_id, operation_id))
                     counts["windows_blocked"] += 1
+                    record_skipped_operation(window_id, operation_id, "resume_stage")
                     continue
                 staged = graph_action(
                     "stage", window_id, operation_id,
                     lambda ticket: store.stage_operation(
                         receipt_lease, _field(entry, "window"), result, pg=pg, ticket=ticket,
                     ),
-                    rejectable=str(_field(result, "operation_kind", "")) == "correction",
+                    rejectable=True,
                 )
                 if not staged:
+                    counts["windows_blocked"] += 1
                     rejected_replacements.add((window_id, operation_id))
+                    record_skipped_operation(window_id, operation_id, "resume_stage")
                     continue
             stage = "resume_promote"
             graph_action("promote", window_id, operation_id, lambda ticket: store.promote_operation(
@@ -809,7 +830,9 @@ def run_pi_window_pipeline(
                 correction_id,
             )
             if (window.window_id, operation_id) in rejected_replacements:
-                raise PiPipelineError("pi correction replacement rejected")
+                if operation_kind == "correction":
+                    raise PiPipelineError("pi correction replacement rejected")
+                continue
             entry = committed.get(window.window_id)
             if entry is not None and str(_field(entry, "operation_id", "")) == operation_id:
                 counts["windows_reused"] += 1
@@ -884,10 +907,16 @@ def run_pi_window_pipeline(
             staged = graph_action(
                 "stage", window.window_id, operation_id,
                 lambda ticket: store.stage_operation(lease, window, result, pg=pg, ticket=ticket),
-                rejectable=operation_kind == "correction",
+                rejectable=True,
             )
             if not staged:
-                raise PiPipelineError("pi correction replacement rejected")
+                counts["windows_blocked"] += 1
+                if operation_kind == "correction":
+                    raise PiPipelineError("pi correction replacement rejected")
+                record_skipped_operation(window.window_id, operation_id, "graph_stage")
+                if cursor_policy == "advance":
+                    counts["cursor_advances"] += 1
+                continue
             if cursor_policy == "advance":
                 counts["cursor_advances"] += 1
             stage = "graph_promote"

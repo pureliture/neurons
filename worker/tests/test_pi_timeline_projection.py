@@ -24,8 +24,11 @@ from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
 )
 from agent_knowledge.llm_brain_core.pi_compact.models import PiGraphAction
 from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
+    _ATTACH_TIMELINE_FACTS,
+    _EVENT_FACT_SUPPORT_ROWS,
     _TIMELINE_EVENT_IDENTITIES,
     _TIMELINE_SCOPE,
+    _TIMELINE_SUPPORT_IDS,
     PiNeo4jStore,
     PiStoreError,
 )
@@ -1354,3 +1357,176 @@ def test_backfill_timeline_failure_records_safe_error_diagnostics(monkeypatch) -
     assert diagnostic["error_class"] == "RuntimeError"
     assert "/" not in diagnostic["top_frame"]
     assert "\\" not in diagnostic["top_frame"]
+
+
+def test_promote_timeline_cypher_supports_cross_session_merged_facts() -> None:
+    assert "f.status='PROMOTED'" in _TIMELINE_SUPPORT_IDS
+    assert "operation_id:o.operation_id" in _TIMELINE_SUPPORT_IDS
+    assert "f.status='PROMOTED'" in _ATTACH_TIMELINE_FACTS
+    assert "su.operation_id=f.operation_id" not in _ATTACH_TIMELINE_FACTS
+    assert "f.status='PROMOTED'" in _EVENT_FACT_SUPPORT_ROWS
+    assert "operation_id:s.operation_id, status:'PROMOTED'" in _EVENT_FACT_SUPPORT_ROWS
+
+    merged_support_id = _hash("merged-support")
+    session_b_op = _hash("session-b-op")
+    session_b_win = _hash("session-b-win")
+    fact_owner_op = _hash("session-a-owner-op")
+    fact_id = "pi_fact:merged"
+
+    class _MergedTimelineDriver(_FakeDriver):
+        def response(self, cypher: str, params: dict | None = None) -> list[dict]:
+            if "RETURN DISTINCT candidate.support_id AS support_id" in cypher:
+                return [{"support_id": merged_support_id}]
+            if "RETURN sid AS support_id" in cypher:
+                return [{
+                    "support_id": merged_support_id,
+                    "support": {
+                        "project": _PROJECT,
+                        "version_key": _VERSION,
+                        "session_id_hash": _SESSION,
+                        "window_id": session_b_win,
+                        "operation_id": session_b_op,
+                        "support_id": merged_support_id,
+                        "fact_id": fact_id,
+                        "entity_key": "",
+                        "active": True,
+                        "disputed": False,
+                    },
+                    "operation": {
+                        "project": _PROJECT,
+                        "version_key": _VERSION,
+                        "generation": _GENERATION,
+                        "session_id_hash": _SESSION,
+                        "window_id": session_b_win,
+                        "operation_id": session_b_op,
+                    },
+                    "targets": [{
+                        "project": _PROJECT,
+                        "version_key": _VERSION,
+                        "fact_id": fact_id,
+                        "operation_id": fact_owner_op,
+                    }],
+                }]
+            return super().response(cypher, params)
+
+    class _MergedTimelinePg(_TicketPg):
+        def __init__(self, verified: set[str]) -> None:
+            self.verified = verified
+            self.calls: list[tuple] = []
+
+        def verify_fenced_pi_supports(self, project, triples, *, version_key, generation, session_id_hash=None, **kwargs):
+            self.calls.append((project, tuple(triples), version_key, generation, session_id_hash))
+            return self.verified.intersection(sid for _, _, sid in triples)
+
+    ok_driver = _MergedTimelineDriver()
+    ok_pg = _MergedTimelinePg({merged_support_id})
+    PiNeo4jStore(driver=ok_driver).promote_session_timeline(
+        _PROJECT, _SESSION, version_key=_VERSION, generation=_GENERATION,
+        pg=ok_pg, ticket=_ticket("timeline_promote"),
+    )
+    assert len(ok_pg.calls) == 1
+    assert ok_pg.calls[0][1] == ((session_b_win, session_b_op, merged_support_id),)
+    attach_calls = [params for cypher, params in ok_driver.calls if "SET e.fact_ids=fact_ids" in cypher]
+    assert len(attach_calls) == 1
+    assert attach_calls[0]["support_ids"] == [merged_support_id]
+
+    bad_driver = _MergedTimelineDriver()
+    bad_pg = _MergedTimelinePg(set())
+    with pytest.raises(PiStoreError, match="pi committed support receipt mismatch") as excinfo:
+        PiNeo4jStore(driver=bad_driver).promote_session_timeline(
+            _PROJECT, _SESSION, version_key=_VERSION, generation=_GENERATION,
+            pg=bad_pg, ticket=_ticket("timeline_promote"),
+        )
+    assert excinfo.value.detail_kind == "pg_receipt_support_set_mismatch"
+    assert not any("SET e.fact_ids=fact_ids" in cypher for cypher, _ in bad_driver.calls)
+
+
+def test_query_event_candidates_accepts_merged_fact_support_but_rejects_target_mismatch() -> None:
+    merged_support_id = _hash("merged-support")
+    session_b_op = _hash("session-b-op")
+    session_b_win = _hash("session-b-win")
+    fact_owner_op = _hash("session-a-owner-op")
+    fact_owner_win = _hash("session-a-owner-win")
+    fact_id = "pi_fact:merged"
+
+    event = {
+        "event_id": _hash("event-merged"),
+        "project": _PROJECT,
+        "session_id_hash": _SESSION,
+        "provider": "codex",
+        "role": "response",
+        "ordinal": 2,
+        "observed_at": "2026-01-01T00:05:00Z",
+        "timestamp_quality": "exact_turn_ts",
+        "content_hash": _CONTENT,
+        "fact_ids": [fact_id],
+        "fact_texts": ["merged fact text"],
+    }
+
+    class _QueryMergedDriver(_FakeDriver):
+        def __init__(self, *, support_fact_id: str = fact_id) -> None:
+            super().__init__(events=(event,))
+            self.support_fact_id = support_fact_id
+
+        def response(self, cypher: str, params: dict | None = None) -> list[dict]:
+            if "RETURN s.support_id AS support_id, f AS fact" in cypher:
+                return [{
+                    "support_id": merged_support_id,
+                    "fact": {
+                        "project": _PROJECT,
+                        "version_key": _VERSION,
+                        "fact_id": fact_id,
+                        "fact_text": "merged fact text",
+                        "asserted_at": "2026-01-01T00:00:00Z",
+                        "operation_id": fact_owner_op,
+                        "window_id": fact_owner_win,
+                    },
+                }]
+            if "RETURN sid AS support_id" in cypher:
+                return [{
+                    "support_id": merged_support_id,
+                    "support": {
+                        "project": _PROJECT,
+                        "version_key": _VERSION,
+                        "session_id_hash": _SESSION,
+                        "window_id": session_b_win,
+                        "operation_id": session_b_op,
+                        "support_id": merged_support_id,
+                        "fact_id": self.support_fact_id,
+                        "entity_key": "",
+                        "active": True,
+                        "disputed": False,
+                    },
+                    "operation": {
+                        "project": _PROJECT,
+                        "version_key": _VERSION,
+                        "generation": _GENERATION,
+                        "session_id_hash": _SESSION,
+                        "window_id": session_b_win,
+                        "operation_id": session_b_op,
+                    },
+                    "targets": [{
+                        "project": _PROJECT,
+                        "version_key": _VERSION,
+                        "fact_id": self.support_fact_id,
+                        "operation_id": fact_owner_op,
+                    }],
+                }]
+            return super().response(cypher, params)
+
+    rows = PiNeo4jStore(driver=_QueryMergedDriver(), read_allowlist=(_PROJECT,)).query_event_candidates(
+        _PROJECT, "", session_id_hash=_SESSION, version_key=_VERSION, generation=_GENERATION,
+    )
+    assert len(rows) == 1
+    assert rows[0].fact_ids == (fact_id,)
+    assert rows[0].fact_texts == ("merged fact text",)
+    assert rows[0].support_triples == ((session_b_win, session_b_op, merged_support_id),)
+    assert rows[0].support_fact_ids == ((merged_support_id, fact_id),)
+
+    with pytest.raises(PiStoreError, match="event support target mismatch"):
+        PiNeo4jStore(
+            driver=_QueryMergedDriver(support_fact_id="pi_fact:other"),
+            read_allowlist=(_PROJECT,),
+        ).query_event_candidates(
+            _PROJECT, "", session_id_hash=_SESSION, version_key=_VERSION, generation=_GENERATION,
+        )
