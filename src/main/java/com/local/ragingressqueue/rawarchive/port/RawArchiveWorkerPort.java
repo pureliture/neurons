@@ -34,9 +34,14 @@ public interface RawArchiveWorkerPort {
      * @param reasonCode safe worker error code (e.g. {@code hash_mismatch}), may be null.
      *                   Only allowlisted {@code [a-z][a-z0-9_]{0,63}} codes are forwarded to clients.
      */
-    record Result(int statusCode, Boolean snapshotCreated, String reasonCode) {
+    record Result(int statusCode, Boolean snapshotCreated, String reasonCode,
+                  Integer retryAfterSeconds) {
         public Result(int statusCode, Boolean snapshotCreated) {
-            this(statusCode, snapshotCreated, null);
+            this(statusCode, snapshotCreated, null, null);
+        }
+
+        public Result(int statusCode, Boolean snapshotCreated, String reasonCode) {
+            this(statusCode, snapshotCreated, reasonCode, null);
         }
     }
 

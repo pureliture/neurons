@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -290,7 +291,7 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
         if declared is None:
             self._fail(411, "length_required")
             return
-        if declared < 0:
+        if declared <= 0:
             self._fail(400, "invalid_length")
             return
         x_length = self.headers.get("X-Content-Length")
@@ -449,6 +450,21 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=int(env.get("RAW_ARCHIVE_INGEST_MAX_BYTES", str(DEFAULT_MAX_BYTES))),
     )
+    parser.add_argument(
+        "--read-timeout",
+        type=float,
+        default=env.get("RAW_ARCHIVE_INGEST_READ_TIMEOUT", str(DEFAULT_READ_TIMEOUT)),
+    )
+    parser.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=env.get("RAW_ARCHIVE_INGEST_MAX_CONCURRENT", str(DEFAULT_MAX_CONCURRENT)),
+    )
+    parser.add_argument(
+        "--s3-timeout",
+        type=float,
+        default=env.get("RAW_ARCHIVE_S3_TIMEOUT", "120.0"),
+    )
     parser.add_argument("--endpoint", default=env.get("RAW_ARCHIVE_S3_ENDPOINT", ""))
     parser.add_argument("--bucket", default=env.get("RAW_ARCHIVE_S3_BUCKET", ""))
     parser.add_argument("--dsn", default=env.get("RAW_ARCHIVE_PG_DSN", ""))
@@ -456,6 +472,20 @@ def main(argv: list[str] | None = None) -> int:
         "--schema", default=env.get("RAW_ARCHIVE_PG_SCHEMA", "raw_archive")
     )
     args = parser.parse_args(argv)
+
+    invalid: list[str] = []
+    if args.max_bytes <= 0:
+        invalid.append("--max-bytes must be positive")
+    if args.read_timeout <= 0 or not math.isfinite(args.read_timeout):
+        invalid.append("--read-timeout must be positive")
+    if args.max_concurrent < 1:
+        invalid.append("--max-concurrent must be >= 1")
+    if args.s3_timeout <= 0 or not math.isfinite(args.s3_timeout):
+        invalid.append("--s3-timeout must be positive")
+    if invalid:
+        for message in invalid:
+            print(message, file=sys.stderr)
+        return 2
 
     token = env.get(TOKEN_ENV, "")
     required = {
@@ -476,6 +506,7 @@ def main(argv: list[str] | None = None) -> int:
         args.bucket,
         required["RAW_ARCHIVE_S3_ACCESS_KEY"],
         required["RAW_ARCHIVE_S3_SECRET_KEY"],
+        timeout_seconds=args.s3_timeout,
     )
     objects.ensure_bucket()
     store = ArchiveStore(args.dsn, schema=args.schema)
@@ -493,6 +524,8 @@ def main(argv: list[str] | None = None) -> int:
         store=store,
         temp_dir=temp_dir,
         max_bytes=args.max_bytes,
+        read_timeout=args.read_timeout,
+        max_concurrent=args.max_concurrent,
     )
     try:
         server.serve_forever()

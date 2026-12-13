@@ -23,7 +23,10 @@ from agent_knowledge.raw_archive import (
     SourceSnapshot,
     sha256_hex,
 )
+import agent_knowledge.raw_archive_http as http_module
 from agent_knowledge.raw_archive_http import (
+    DEFAULT_MAX_CONCURRENT,
+    DEFAULT_READ_TIMEOUT,
     ENDPOINT_PATH,
     build_raw_archive_server,
     sweep_stale_temp_files,
@@ -53,18 +56,26 @@ class _RecordingObjects:
 
 
 class _RecordingStore:
-    """같은 fingerprint+내용은 snapshot_created=False (PG observe_source 계약 모사)."""
+    """PG ArchiveStore._observe_source_cur 계약 모사: fingerprint별 최신 revision과 비교한다."""
 
     def __init__(self) -> None:
         self.snapshots: list[SourceSnapshot] = []
-        self._seen: set[tuple[str, str]] = set()
+        self._latest: dict[str, str] = {}
+        self._revisions: dict[str, int] = {}
+        self._objects: set[str] = set()
 
     def observe_source(self, snapshot: SourceSnapshot) -> RecordResult:
         self.snapshots.append(snapshot)
-        key = (snapshot.identity.fingerprint, snapshot.content_sha256)
-        created = key not in self._seen
-        self._seen.add(key)
-        return RecordResult(True, created, len(self.snapshots))
+        fingerprint = snapshot.identity.fingerprint
+        digest = snapshot.content_sha256
+        object_created = digest not in self._objects
+        self._objects.add(digest)
+        if self._latest.get(fingerprint) == digest:
+            return RecordResult(object_created, False, self._revisions[fingerprint])
+        revision = self._revisions.get(fingerprint, 0) + 1
+        self._revisions[fingerprint] = revision
+        self._latest[fingerprint] = digest
+        return RecordResult(object_created, True, revision)
 
 
 class _Server:
@@ -157,6 +168,25 @@ def test_repeated_same_payload_is_idempotent_200(srv: _Server) -> None:
     status, payload = srv.post(body)
     assert status == 200
     assert payload["snapshot_created"] is False
+    assert srv.leftovers() == []
+
+
+def test_content_a_b_a_creates_new_revision_each_time(srv: _Server) -> None:
+    body_a = b"content-a\n" * 10
+    body_b = b"content-b\n" * 10
+    for body in (body_a, body_b, body_a):
+        status, payload = srv.post(body)
+        assert status == 201
+        assert payload["snapshot_created"] is True
+    assert srv.leftovers() == []
+
+
+def test_zero_length_body_is_400_invalid_length_and_never_stores(srv: _Server) -> None:
+    status, payload = srv.post(b"", sha=sha256_hex(b""))
+    assert status == 400
+    assert payload["error"] == "invalid_length"
+    assert srv.objects.put == []
+    assert srv.store.snapshots == []
     assert srv.leftovers() == []
 
 
@@ -518,3 +548,108 @@ def test_excess_idle_connection_gets_503_before_thread(tmp_path: Path) -> None:
     finally:
         idle.close()
         server.close()
+
+
+# ---------------------------------------------------------------- main CLI
+
+
+class _FakeHttpServer:
+    def serve_forever(self) -> None:
+        return None
+
+    def server_close(self) -> None:
+        return None
+
+
+def _install_http_main_fakes(monkeypatch: pytest.MonkeyPatch, captured: dict) -> None:
+    class _FakeS3:
+        def __init__(self, *args: object, timeout_seconds: float = 120.0) -> None:
+            captured["s3_timeout"] = timeout_seconds
+
+        def ensure_bucket(self) -> None:
+            return None
+
+    class _FakeStore:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            captured["store_kwargs"] = kwargs
+
+        def ensure_schema(self) -> None:
+            return None
+
+    def _fake_build(*args: object, **kwargs: object) -> _FakeHttpServer:
+        captured["build_kwargs"] = kwargs
+        return _FakeHttpServer()
+
+    monkeypatch.setattr(http_module, "S3ObjectStore", _FakeS3)
+    monkeypatch.setattr(http_module, "ArchiveStore", _FakeStore)
+    monkeypatch.setattr(http_module, "build_raw_archive_server", _fake_build)
+    monkeypatch.setenv("RAW_ARCHIVE_INGEST_TOKEN", TOKEN)
+    monkeypatch.setenv("RAW_ARCHIVE_S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("RAW_ARCHIVE_S3_SECRET_KEY", "sk")
+
+
+
+def test_http_main_env_options_reach_server_and_s3(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict = {}
+    _install_http_main_fakes(monkeypatch, captured)
+    monkeypatch.setenv("RAW_ARCHIVE_INGEST_READ_TIMEOUT", "7.5")
+    monkeypatch.setenv("RAW_ARCHIVE_INGEST_MAX_CONCURRENT", "2")
+    monkeypatch.setenv("RAW_ARCHIVE_S3_TIMEOUT", "9.5")
+    rc = http_module.main([
+        "--endpoint", "http://s3.invalid", "--bucket", "b", "--dsn", "dsn",
+        "--temp-dir", str(tmp_path / "spool"),
+    ])
+    assert rc == 0
+    assert captured["build_kwargs"]["read_timeout"] == 7.5
+    assert captured["build_kwargs"]["max_concurrent"] == 2
+    assert captured["s3_timeout"] == 9.5
+    assert DEFAULT_READ_TIMEOUT == 30.0
+    assert DEFAULT_MAX_CONCURRENT == 4
+
+
+def test_http_main_cli_options_override_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict = {}
+    _install_http_main_fakes(monkeypatch, captured)
+    monkeypatch.setenv("RAW_ARCHIVE_INGEST_READ_TIMEOUT", "7.5")
+    monkeypatch.setenv("RAW_ARCHIVE_INGEST_MAX_CONCURRENT", "2")
+    monkeypatch.setenv("RAW_ARCHIVE_S3_TIMEOUT", "9.5")
+    rc = http_module.main([
+        "--endpoint", "http://s3.invalid", "--bucket", "b", "--dsn", "dsn",
+        "--temp-dir", str(tmp_path / "spool"),
+        "--read-timeout", "3.25", "--max-concurrent", "3", "--s3-timeout", "4.5",
+    ])
+    assert rc == 0
+    assert captured["build_kwargs"]["read_timeout"] == 3.25
+    assert captured["build_kwargs"]["max_concurrent"] == 3
+    assert captured["s3_timeout"] == 4.5
+
+
+@pytest.mark.parametrize(
+    "argv_flag,argv_value,message",
+    [
+        ("--read-timeout", "0", "--read-timeout"),
+        ("--read-timeout", "-1", "--read-timeout"),
+        ("--read-timeout", "nan", "--read-timeout"),
+        ("--max-bytes", "0", "--max-bytes"),
+        ("--max-concurrent", "0", "--max-concurrent"),
+        ("--s3-timeout", "0", "--s3-timeout"),
+        ("--s3-timeout", "-2.5", "--s3-timeout"),
+    ],
+)
+def test_http_main_rejects_invalid_option_values(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    argv_flag: str, argv_value: str, message: str,
+) -> None:
+    captured: dict = {}
+    _install_http_main_fakes(monkeypatch, captured)
+    rc = http_module.main([
+        "--endpoint", "http://s3.invalid", "--bucket", "b", "--dsn", "dsn",
+        argv_flag, argv_value,
+    ])
+    assert rc == 2
+    assert message in capsys.readouterr().err
+    assert "build_kwargs" not in captured

@@ -92,7 +92,8 @@ public class HttpRawArchiveWorkerClient implements RawArchiveWorkerPort {
                 Boolean snapshotCreated = parseSnapshotCreated(connection.getInputStream());
                 return new Result(status, snapshotCreated);
             }
-            return new Result(status, null, parseReasonCode(connection.getErrorStream()));
+            return new Result(status, null, parseReasonCode(connection.getErrorStream()),
+                parseRetryAfterSeconds(connection.getHeaderField("Retry-After")));
         } catch (PayloadTooLargeException e) {
             return new Result(413, null, "payload_too_large");
         } catch (IOException e) {
@@ -167,6 +168,19 @@ public class HttpRawArchiveWorkerClient implements RawArchiveWorkerPort {
         byte[] bytes = responseBody.readNBytes(MAX_RESPONSE_BYTES);
         Matcher matcher = SNAPSHOT_CREATED.matcher(new String(bytes, StandardCharsets.UTF_8));
         return matcher.find() ? Boolean.valueOf(matcher.group(1)) : null;
+    }
+
+    /** Parses {@code Retry-After} as positive integer seconds (1..86400); anything else is ignored. */
+    private static Integer parseRetryAfterSeconds(String headerValue) {
+        if (headerValue == null) {
+            return null;
+        }
+        try {
+            int seconds = Integer.parseInt(headerValue.trim());
+            return seconds >= 1 && seconds <= 86400 ? seconds : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     /** Extracts the worker's safe error code ({@code {"error":"hash_mismatch"}}), if present. */

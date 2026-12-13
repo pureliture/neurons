@@ -28,6 +28,7 @@ import errno
 import hashlib
 import math
 import os
+import sys
 import hmac
 import http.client
 import urllib.parse
@@ -52,7 +53,7 @@ KNOWN_PROVIDERS = frozenset(
     }
 )
 DEFAULT_MEDIA_TYPE = "application/octet-stream"
-DEFAULT_MAX_FILE_BYTES = 512 * 1024 * 1024
+DEFAULT_MAX_FILE_BYTES = 256 * 1024 * 1024
 DEFAULT_INTENT_LEASE_SECONDS = 300
 
 #: 스트리밍 읽기·전송 청크 크기. 전체 body를 메모리에 올리지 않기 위한 상한이다.
@@ -267,7 +268,7 @@ class S3ObjectStore:
         access_key: str,
         secret_key: str,
         region: str = "us-east-1",
-        timeout_seconds: int = 120,
+        timeout_seconds: float = 120.0,
     ) -> None:
         self.endpoint = endpoint
         self.bucket = bucket
@@ -1493,6 +1494,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true", help="파일 목록만 세고 아무것도 쓰지 않는다")
     parser.add_argument("--strict", action="store_true", help="첫 오류에서 멈춘다")
+    parser.add_argument(
+        "--max-file-bytes",
+        type=int,
+        default=env.get("RAW_ARCHIVE_MAX_FILE_BYTES", str(DEFAULT_MAX_FILE_BYTES)),
+        help="파일당 최대 바이트",
+    )
+    parser.add_argument(
+        "--s3-timeout",
+        type=float,
+        default=env.get("RAW_ARCHIVE_S3_TIMEOUT", "120.0"),
+        help="S3 요청 timeout(초)",
+    )
     parser.add_argument("--endpoint", default=env.get("RAW_ARCHIVE_S3_ENDPOINT", ""))
     parser.add_argument("--bucket", default=env.get("RAW_ARCHIVE_S3_BUCKET", ""))
     parser.add_argument("--dsn", default=env.get("RAW_ARCHIVE_PG_DSN", ""))
@@ -1502,6 +1515,13 @@ def main(argv: list[str] | None = None) -> int:
         help="메타데이터 스키마. 없으면 만든다",
     )
     args = parser.parse_args(argv)
+
+    if args.max_file_bytes <= 0:
+        print("--max-file-bytes must be positive", file=sys.stderr)
+        return 2
+    if args.s3_timeout <= 0 or not math.isfinite(args.s3_timeout):
+        print("--s3-timeout must be positive", file=sys.stderr)
+        return 2
 
     home = Path(args.home)
     files = list(discover_source_files(home=home, providers=args.provider, limit=args.limit))
@@ -1522,7 +1542,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     missing = [name for name, value in required.items() if not value]
     if missing:
-        print(f"missing configuration: {', '.join(missing)}", file=__import__("sys").stderr)
+        print(f"missing configuration: {', '.join(missing)}", file=sys.stderr)
         return 2
 
     objects = S3ObjectStore(
@@ -1530,6 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
         args.bucket,
         required["RAW_ARCHIVE_S3_ACCESS_KEY"],
         required["RAW_ARCHIVE_S3_SECRET_KEY"],
+        timeout_seconds=args.s3_timeout,
     )
     objects.ensure_bucket()
     store = ArchiveStore(args.dsn, schema=args.schema)
@@ -1540,6 +1561,7 @@ def main(argv: list[str] | None = None) -> int:
         store=store,
         machine_id=args.machine_id,
         home=home,
+        max_file_bytes=args.max_file_bytes,
         strict=args.strict,
         # --limit 은 부분 스캔이다. 이때 소실 표시를 켜면 안 본 파일이 전부
         # 소실로 몰린다(2026-12-03 에 --limit 1 로 7건이 잘못 표시됐다).
