@@ -388,6 +388,9 @@ class PgVectorStore(PiCheckpointStore):
                 last_error = exc
                 if attempt + 1 < _PG_CONNECT_ATTEMPTS:
                     time.sleep(_PG_CONNECT_BACKOFF_SECONDS[attempt])
+            except Exception as exc:
+                # Do not include the DSN: it can contain a password or private host.
+                raise ConnectionError("PostgreSQL connection failed") from exc
         raise ConnectionError("PostgreSQL connection failed") from last_error
 
     @contextmanager
