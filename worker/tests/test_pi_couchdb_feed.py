@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 
 import pytest
 
@@ -4025,6 +4026,309 @@ def test_backfill_dead_letter_records_and_reprocess_resolves_on_graph_promotion(
     reloaded = DeadLetterLedger.load(ledger_path)
     assert reloaded.get(bad_hash).state == "resolved"
     assert reloaded.unresolved_session_hashes() == ()
+
+
+def _dead_letter_fake_runtime(monkeypatch):
+    """Fake PG/timeline store + graph-promoting pipeline (no live services)."""
+
+    from types import SimpleNamespace
+
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+
+    version = stable_pi_version_key(
+        couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+        couchdb_backfill.DEFAULT_PROMPT_VERSION,
+    )
+
+    class _FakePg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(
+                project=project,
+                active_version_key=version,
+                write_version_key=version,
+                generation=1,
+            )
+
+        def acquire_fenced_pi_lease(self, project, sid, *_a, **_k):
+            return {"project": project, "session_id_hash": sid}
+
+        def find_fenced_timeline_receipt(self, lease):
+            return _hash("win"), _hash("op")
+
+        def fenced_promoted_pi_support_ordinals(self, *_a, **_k):
+            return {1, 2}
+
+        def begin_fenced_pi_graph_action(self, *_a, phase="", action_id="", **_k):
+            return {"phase": phase, "action_id": action_id}
+
+        def finish_fenced_pi_graph_action(self, *_a, **_k):
+            return None
+
+    class _FakeTimelineStore:
+        def reconcile_session_action(self, *_a, **_k):
+            return True
+
+        def session_timeline_is_current(self, *_a, **_k):
+            return False
+
+        def stage_session_timeline(self, *_a, **_k):
+            pass
+
+        def promote_session_timeline(self, *_a, **_k):
+            pass
+
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **_k: {
+            "status": "ok",
+            "pg_committed": True,
+            "promotion_stage": "graph_promoted",
+            "counts": {"windows_promoted": 1, "windows_blocked": 0},
+            "gaps": (),
+            "skipped_operations": [],
+        },
+    )
+    return _FakePg(), _FakeTimelineStore()
+
+
+def test_dead_letter_reprocess_max_items_bounds_attempts_per_run() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterEntry,
+        DeadLetterLedger,
+        normalize_dead_letter_auto_max_items,
+        reprocess_dead_letter,
+    )
+
+    for invalid in (0, 101, True, "2"):
+        with pytest.raises(ValueError):
+            normalize_dead_letter_auto_max_items(invalid)  # type: ignore[arg-type]
+
+    hashes = [_hash(f"auto-cap-{index}") for index in range(3)]
+    ledger = DeadLetterLedger(
+        [
+            DeadLetterEntry(
+                session_id_hash=session_hash,
+                reason_code="role_structure_missing",
+                attempt_count=1,
+            )
+            for session_hash in hashes
+        ],
+        max_attempts=3,
+    )
+    result = reprocess_dead_letter(InMemoryCouchDBSourceStore(), ledger, max_items=2)
+    assert result.attempted_session_hashes == tuple(hashes[:2])
+    assert ledger.get(hashes[0]).attempt_count == 2
+    assert ledger.get(hashes[1]).attempt_count == 2
+    # Outside the per-run bound: untouched, still eligible next run.
+    untouched = ledger.get(hashes[2])
+    assert untouched.attempt_count == 1
+    assert untouched.state == "quarantined"
+    assert untouched in ledger.eligible_entries()
+
+    with pytest.raises(ValueError):
+        reprocess_dead_letter(InMemoryCouchDBSourceStore(), ledger, max_items=0)
+
+
+def test_backfill_dead_letter_auto_promotes_only_on_graph_promotion(
+    tmp_path, monkeypatch
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterLedger,
+    )
+
+    pg, timeline_store = _dead_letter_fake_runtime(monkeypatch)
+    bad_store, bad_hash = _dead_letter_bad_store()
+    good_store, good_hash = _store_with_session(label="mixed-v1-v2")
+    assert good_hash == bad_hash
+    ledger_path = str(tmp_path / "dead-letter.json")
+
+    # Auto without an explicit ledger path is fail-closed.
+    with pytest.raises(ValueError, match="requires dead_letter_path"):
+        couchdb_backfill.run_couchdb_pi_backfill(
+            source_store=good_store,
+            pg=pg,
+            store=timeline_store,
+            client=object(),
+            dead_letter_auto=True,
+        )
+
+    first = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=bad_store,
+        pg=pg,
+        store=timeline_store,
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+    )
+    assert first["dead_letter"]["auto"] is False
+    assert first["dead_letter"]["auto_attempted"] == 0
+    assert first["dead_letter_exhausted"] == 0
+    # retry_later is recorded unresolved, never as success.
+    assert first["pi"]["session_counts"]["retry_later"] == 1
+    assert first["dead_letter"]["unresolved_total"] == 1
+
+    second = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=good_store,
+        pg=pg,
+        store=timeline_store,
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+        dead_letter_auto=True,
+        dead_letter_auto_max_items=10,
+    )
+    assert second["dead_letter"]["auto"] is True
+    assert second["dead_letter"]["auto_attempted"] == 1
+    assert second["dead_letter"]["auto_max_items"] == 10
+    assert second["dead_letter"]["newly_exhausted"] == 0
+    assert second["dead_letter_exhausted"] == 0
+    assert second["dead_letter"]["resolved"] == 1
+    assert second["pi"]["session_counts"]["graph_promoted"] == 1
+    assert second["scheduler"]["cursor_advance"] == 0
+    assert bad_hash not in json.dumps(second, sort_keys=True)
+    reloaded = DeadLetterLedger.load(ledger_path)
+    assert reloaded.get(bad_hash).state == "resolved"
+
+
+def test_backfill_dead_letter_auto_exhaustion_event_and_cap(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterLedger,
+    )
+
+    pg, timeline_store = _dead_letter_fake_runtime(monkeypatch)
+    bad_store, bad_hash = _dead_letter_bad_store()
+    ledger_path = str(tmp_path / "dead-letter.json")
+    hook_lines: list[str] = []
+
+    first = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=bad_store,
+        pg=pg,
+        store=timeline_store,
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+        dead_letter_max_attempts=2,
+        dead_letter_exhausted_hook=hook_lines.append,
+    )
+    assert first["dead_letter_exhausted"] == 0
+    assert first["dead_letter"]["newly_exhausted"] == 0
+    assert hook_lines == []
+
+    with caplog.at_level(logging.INFO):
+        second = couchdb_backfill.run_couchdb_pi_backfill(
+            source_store=bad_store,
+            pg=pg,
+            store=timeline_store,
+            client=object(),
+            project="neurons",
+            dead_letter_path=ledger_path,
+            dead_letter_max_attempts=2,
+            dead_letter_auto=True,
+            dead_letter_exhausted_hook=hook_lines.append,
+        )
+    assert second["dead_letter"]["auto_attempted"] == 1
+    assert second["dead_letter"]["exhausted"] == 1
+    assert second["dead_letter"]["newly_exhausted"] == 1
+    assert second["dead_letter_exhausted"] == 1
+    # The reprocess outcome is retry_later again: unresolved, not success.
+    assert second["pi"]["session_counts"]["retry_later"] == 1
+    assert second["dead_letter"]["unresolved_total"] == 1
+    assert bad_hash not in json.dumps(second, sort_keys=True)
+
+    # Exactly one count-only machine-readable event, via log and hook.
+    assert len(hook_lines) == 1
+    line = hook_lines[0]
+    assert "\n" not in line.strip()
+    assert bad_hash not in line
+    event = json.loads(line)
+    assert event["event"] == "pi_dead_letter_exhausted"
+    assert event["state"] == "exhausted"
+    assert event["count"] == 1
+    assert sum(event["reason_codes"].values()) == 1
+    assert bad_hash not in json.dumps(event["reason_codes"])
+    assert any(record.getMessage() == line for record in caplog.records)
+
+    loaded = DeadLetterLedger.load(ledger_path, max_attempts=2)
+    assert loaded.get(bad_hash).state == "exhausted"
+    assert loaded.get(bad_hash).attempt_count == 2
+
+    # At the cap, auto attempts nothing again and emits no second event.
+    third = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=bad_store,
+        pg=pg,
+        store=timeline_store,
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+        dead_letter_max_attempts=2,
+        dead_letter_auto=True,
+        dead_letter_exhausted_hook=hook_lines.append,
+    )
+    assert third["dead_letter"]["auto_attempted"] == 0
+    assert third["dead_letter"]["newly_exhausted"] == 0
+    assert third["dead_letter_exhausted"] == 1
+    assert len(hook_lines) == 1
+
+
+def test_backfill_dead_letter_corrupt_ledger_fails_closed(tmp_path, monkeypatch) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+
+    pg, timeline_store = _dead_letter_fake_runtime(monkeypatch)
+
+    class _NoTouchStore:
+        def __getattr__(self, _name):
+            raise AssertionError("source store must not be touched")
+
+    valid_entry = {"session_id_hash": _hash("corrupt-dup"), "attempt_count": 1}
+    cases = [
+        ("{not json", "unreadable"),
+        (
+            json.dumps(
+                {
+                    "schema_version": "neuron_pi_dead_letter.v1",
+                    "entries": [{"session_id_hash": "bad"}],
+                }
+            ),
+            "entry invalid",
+        ),
+        (
+            json.dumps(
+                {
+                    "schema_version": "neuron_pi_dead_letter.v1",
+                    "entries": [valid_entry, valid_entry],
+                }
+            ),
+            "entry invalid",
+        ),
+        (
+            json.dumps({"schema_version": "neuron_pi_dead_letter.v9", "entries": []}),
+            "shape invalid",
+        ),
+        (
+            json.dumps(
+                {"schema_version": "neuron_pi_dead_letter.v1", "entries": "nope"}
+            ),
+            "shape invalid",
+        ),
+    ]
+    for index, (content, message) in enumerate(cases):
+        path = tmp_path / f"corrupt-{index}.json"
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match=message):
+            couchdb_backfill.run_couchdb_pi_backfill(
+                source_store=_NoTouchStore(),
+                pg=pg,
+                store=timeline_store,
+                client=object(),
+                dead_letter_path=str(path),
+                dead_letter_auto=True,
+            )
 
 
 def test_backfill_pi_scan_index_passthrough_dry_run_matches_legacy() -> None:
