@@ -266,17 +266,30 @@ def main(argv: list[str] | None = None) -> int:
         DEFAULT_PROMPT_VERSION,
         DEFAULT_TTL_SECONDS,
     )
+    from .pi_compact.couchdb_feed import (
+        DEFAULT_ORDINAL_RETRY_LIMIT,
+        normalize_ordinal_retry_limit,
+    )
 
     parser.add_argument("--pi-budget-bytes", type=int, default=DEFAULT_BUDGET_BYTES)
     parser.add_argument("--pi-ttl-seconds", type=int, default=DEFAULT_TTL_SECONDS)
     parser.add_argument("--pi-extractor-version", default=DEFAULT_EXTRACTOR_VERSION)
     parser.add_argument("--pi-prompt-version", default=DEFAULT_PROMPT_VERSION)
+    parser.add_argument(
+        "--pi-ordinal-retry-limit",
+        type=int,
+        default=DEFAULT_ORDINAL_RETRY_LIMIT,
+        help="Bounded retries from the last confirmed bookmark when a session hits an ordinal anomaly (0-10).",
+    )
     args = parser.parse_args(argv)
     if args.pi_couchdb:
         from .pi_compact.couchdb_backfill import run_couchdb_pi_backfill
         from .pi_compact.correction_cli import DEFAULT_OWNER, build_pi_runtime
 
         try:
+            ordinal_retry_limit = normalize_ordinal_retry_limit(
+                int(args.pi_ordinal_retry_limit)
+            )
             source_store = _build_source_store(
                 couchdb_url=str(args.couchdb_url),
                 couchdb_db=str(args.couchdb_db),
@@ -308,6 +321,7 @@ def main(argv: list[str] | None = None) -> int:
                     scan_limit=int(args.pi_scan_limit),
                     run_id=str(args.run_id or ""),
                     dry_run_select=True,
+                    ordinal_retry_limit=ordinal_retry_limit,
                 )
                 _emit_pi_cursor_migration_warning(pi_report)
                 print(json.dumps(pi_report, sort_keys=True))
@@ -340,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
                 extractor_version=str(args.pi_extractor_version),
                 prompt_version=str(args.pi_prompt_version),
                 fail_fast=bool(args.pi_fail_fast),
+                ordinal_retry_limit=ordinal_retry_limit,
             )
             if cursor_file is not None:
                 scheduler = pi_report.get("scheduler") if isinstance(pi_report, Mapping) else {}

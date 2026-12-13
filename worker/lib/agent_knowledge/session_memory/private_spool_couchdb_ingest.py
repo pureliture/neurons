@@ -36,6 +36,7 @@ from ..couchdb_source.couchdb_http_store import (
 from ..couchdb_source.document_model import (
     SourceDocType,
     SourceRedactionLeak,
+    active_source_revision_pointer_doc_id,
     assert_hash_like,
     assert_source_text_clean,
     session_doc_id,
@@ -67,11 +68,19 @@ PRIVATE_SPOOL_SESSION_INDEX = "by_session_doc_type"
 
 DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024
 DEFAULT_STORAGE_MAX_BYTES = SESSION_CHUNK_STORAGE_MAX_BYTES
+# Hard cumulative ceiling on decoded chunk bodies retained for one session
+# ingest (DcCDB). Loading aborts with REASON_SESSION_BODY_BUDGET_EXCEEDED
+# before any PG write when a session exceeds it.
+DEFAULT_MAX_SESSION_BODY_BYTES = 256 * 1024 * 1024
 DEFAULT_SESSION_CHUNK_PAGE_SIZE = 16
 _SESSION_META_MAX_PAGE_BYTES = 65_536
 _CHUNK_META_MAX_PAGE_BYTES = 524_288
 _PAGE_OVERHEAD_BYTES = 262_144
 _DOC_OVERHEAD_BYTES = 65_536
+# Worst-case JSON string escaping expansion (control chars serialize as
+# \u00XX, 6 bytes per decoded byte); used for the bounded single-doc cap.
+_JSON_ESCAPE_EXPANSION_FACTOR = 6
+_SPLIT_LAYOUT_PROBE_BATCH = 64
 
 ROLELESS_BODY_POLICY_EXCLUDE = "exclude"
 ROLELESS_BODY_POLICY_INDEX = "index"
@@ -151,10 +160,20 @@ REASON_MULTIPLE_CHUNK_SKIPS = "multiple_chunk_skips"
 REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING = (
     "session_memory_chunks_provenance_columns_missing"
 )
+REASON_ACTIVE_SOURCE_REVISION_PRESENT = "active_source_revision_present"
+REASON_SESSION_BODY_BUDGET_EXCEEDED = "session_body_budget_exceeded"
 
 
 class _BoundedReaderUnavailableError(RuntimeError):
     """Raised when source_store lacks a bounded single-document reader."""
+
+
+class _SessionBodyBudgetExceededError(RuntimeError):
+    """Raised while loading when retained session bodies exceed the budget."""
+
+    def __init__(self, body_bytes: int) -> None:
+        super().__init__("session body budget exceeded")
+        self.body_bytes = body_bytes
 
 
 @dataclass(frozen=True)
@@ -187,6 +206,7 @@ class PrivateSpoolSessionIngestResult:
     roleless_body_policy: str = ROLELESS_BODY_POLICY_EXCLUDE
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     storage_max_bytes: int = DEFAULT_STORAGE_MAX_BYTES
+    max_session_body_bytes: int = DEFAULT_MAX_SESSION_BODY_BYTES
     dry_run: bool = False
     mutation_performed: bool = False
     chunks_examined: int = 0
@@ -213,6 +233,7 @@ class PrivateSpoolSessionIngestResult:
             "roleless_body_policy": self.roleless_body_policy,
             "max_body_bytes": self.max_body_bytes,
             "storage_max_bytes": self.storage_max_bytes,
+            "max_session_body_bytes": self.max_session_body_bytes,
             "dry_run": self.dry_run,
             "mutation_performed": self.mutation_performed,
             "chunks_examined": self.chunks_examined,
@@ -395,6 +416,111 @@ def _load_existing_chunks(pg_store: Any, chunk_ids: Sequence[str]) -> dict[str, 
     return result
 
 
+def _bounded_doc_response_cap(max_body_bytes: int) -> int:
+    """Worst-case bounded single-document response size in bytes.
+
+    JSON string escaping expands control characters up to 6x (``\\u00XX``), so
+    a decoded body at the ``max_body_bytes`` ceiling can serialize far beyond
+    ``max_body_bytes + _DOC_OVERHEAD_BYTES``. The cap stays bounded while
+    leaving room for that expansion plus fixed document overhead; the decoded
+    UTF-8 body is still judged against ``max_body_bytes`` after loading.
+    """
+    return max_body_bytes * _JSON_ESCAPE_EXPANSION_FACTOR + _DOC_OVERHEAD_BYTES
+
+
+def _combined_split_seen_provenance(
+    existing_rows: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Seen-cache provenance for a split write that reused existing parts.
+
+    Reused parts contribute their real provenance; parts written by this
+    path are private-spool. With no reused parts this is the plain
+    private-spool pair, preserving the all-new mismatch-free behavior.
+    """
+    if not existing_rows:
+        return PRIVATE_SPOOL_SOURCE_STATUS, ""
+    existing_status, existing_locator, _mismatch = _summarize_existing_provenance(
+        list(existing_rows.values())
+    )
+    return existing_status, existing_locator
+
+
+@dataclass(frozen=True)
+class _ExistingSplitLayout:
+    chunk_ids: tuple[str, ...]
+    rows: tuple[Any, ...]
+
+
+def _probe_complete_split_layout(
+    pg_store: Any,
+    *,
+    base_chunk_id: str,
+    canonical_body: str,
+    canonical_bytes: int,
+    session_id_hash: str,
+    project: str,
+    provider: str,
+) -> _ExistingSplitLayout | str | None:
+    """Detect a complete previously-written split layout for this body.
+
+    Part ids are ``derived_chunk_id(base_chunk_id, i)`` regardless of the
+    ``storage_max_bytes`` used when they were written, so complete layouts
+    written at any split size can be probed without knowing that size.
+    Returns the layout when contiguous parts reconstruct ``canonical_body``
+    exactly, ``"conflict"`` when parts exist but diverge from the canonical
+    body or carry mismatched identity, and ``None`` when no complete layout
+    exists, including a proper-prefix incomplete layout, which the caller
+    handles through its own part-fill path.
+    """
+    if canonical_bytes <= 4:
+        return None
+    found: dict[int, Any] = {}
+    start = 0
+    while start <= canonical_bytes:
+        probe_ids = [
+            derived_chunk_id(base_chunk_id, index)
+            for index in range(start, start + _SPLIT_LAYOUT_PROBE_BATCH)
+        ]
+        rows = _load_existing_chunks(pg_store, probe_ids)
+        if not rows:
+            break
+        index_by_id = {
+            chunk_id: start + offset for offset, chunk_id in enumerate(probe_ids)
+        }
+        for chunk_id, row in rows.items():
+            if chunk_id in index_by_id:
+                found[index_by_id[chunk_id]] = row
+        start += _SPLIT_LAYOUT_PROBE_BATCH
+    if not found:
+        return None
+    indexes = sorted(found)
+    if indexes != list(range(len(indexes))):
+        return None
+    ordered_rows = tuple(found[index] for index in indexes)
+    for row in ordered_rows:
+        piece = str(getattr(row, "content_markdown", "") or "")
+        if (
+            str(getattr(row, "session_id_hash", "") or ""),
+            str(getattr(row, "project", "") or ""),
+            str(getattr(row, "provider", "") or ""),
+            str(getattr(row, "content_hash", "") or ""),
+        ) != (session_id_hash, project, provider, sha256_hash(piece)):
+            return "conflict"
+    concatenated = "".join(
+        str(getattr(row, "content_markdown", "") or "") for row in ordered_rows
+    )
+    if concatenated == canonical_body:
+        return _ExistingSplitLayout(
+            chunk_ids=tuple(
+                derived_chunk_id(base_chunk_id, index) for index in indexes
+            ),
+            rows=ordered_rows,
+        )
+    if canonical_body.startswith(concatenated):
+        return None
+    return "conflict"
+
+
 def _parse_observed_at(raw_value: Any) -> Any:
     if not raw_value:
         return None
@@ -518,6 +644,7 @@ class CouchDBPrivateSpoolIngestor:
         use_index: str | list[str] = PRIVATE_SPOOL_SESSION_INDEX,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         storage_max_bytes: int = DEFAULT_STORAGE_MAX_BYTES,
+        max_session_body_bytes: int = DEFAULT_MAX_SESSION_BODY_BYTES,
         roleless_body_policy: str = ROLELESS_BODY_POLICY_EXCLUDE,
         outbox_mode: str = "local",
         page_size: int = DEFAULT_SESSION_CHUNK_PAGE_SIZE,
@@ -535,10 +662,17 @@ class CouchDBPrivateSpoolIngestor:
             DEFAULT_MAX_BODY_BYTES,
         )
         self.storage_max_bytes = _validate_positive_int("storage_max_bytes", storage_max_bytes)
+        if self.storage_max_bytes < 4:
+            # split_oversized_utf8 raises ValueError below 4 bytes; fail at
+            # construction (before any CouchDB query) instead of mid-ingest.
+            raise ValueError("storage_max_bytes must be >= 4")
         if self.storage_max_bytes > SESSION_CHUNK_STORAGE_MAX_BYTES:
             raise ValueError(
                 f"storage_max_bytes must be <= {SESSION_CHUNK_STORAGE_MAX_BYTES}"
             )
+        self.max_session_body_bytes = _validate_positive_int(
+            "max_session_body_bytes", max_session_body_bytes
+        )
         if roleless_body_policy not in VALID_ROLELESS_BODY_POLICIES:
             raise ValueError(
                 f"roleless_body_policy must be one of {sorted(VALID_ROLELESS_BODY_POLICIES)}"
@@ -623,7 +757,32 @@ class CouchDBPrivateSpoolIngestor:
                 dry_run=dry_run,
             )
 
-        items = self._load_session_chunk_items(session_id_hash)
+        pointer_getter = getattr(self.source_store, "get", None)
+        if callable(pointer_getter):
+            pointer = pointer_getter(
+                active_source_revision_pointer_doc_id(session_id_hash)
+            )
+            if pointer is not None:
+                return self._early_result(
+                    session_id_hash=session_id_hash,
+                    status="skipped",
+                    reason_code=REASON_ACTIVE_SOURCE_REVISION_PRESENT,
+                    provider=provider,
+                    project=project,
+                    dry_run=dry_run,
+                )
+
+        try:
+            items = self._load_session_chunk_items(session_id_hash)
+        except _SessionBodyBudgetExceededError:
+            return self._early_result(
+                session_id_hash=session_id_hash,
+                status="skipped",
+                reason_code=REASON_SESSION_BODY_BUDGET_EXCEEDED,
+                provider=provider,
+                project=project,
+                dry_run=dry_run,
+            )
         if not items:
             return self._early_result(
                 session_id_hash=session_id_hash,
@@ -713,6 +872,7 @@ class CouchDBPrivateSpoolIngestor:
             roleless_body_policy=self.roleless_body_policy,
             max_body_bytes=self.max_body_bytes,
             storage_max_bytes=self.storage_max_bytes,
+            max_session_body_bytes=self.max_session_body_bytes,
             dry_run=dry_run,
             mutation_performed=False,
             reason_counts={reason_code: 1} if reason_code else {},
@@ -723,22 +883,29 @@ class CouchDBPrivateSpoolIngestor:
         session_id_hash: str,
     ) -> list[dict[str, Any] | _PreclassifiedChunk]:
         try:
-            rows = list(
-                self.source_store.iter_by_session(
-                    session_id_hash=session_id_hash,
-                    doc_type=SourceDocType.CONVERSATION_CHUNK,
-                    fields=list(CHUNK_QUERY_FIELDS),
-                    page_size=self.page_size,
-                    max_page_bytes=self.max_body_bytes + _PAGE_OVERHEAD_BYTES,
-                    use_index=self.use_index,
-                    allow_fallback=False,
-                )
+            rows = self.source_store.iter_by_session(
+                session_id_hash=session_id_hash,
+                doc_type=SourceDocType.CONVERSATION_CHUNK,
+                fields=list(CHUNK_QUERY_FIELDS),
+                page_size=self.page_size,
+                max_page_bytes=self.max_body_bytes + _PAGE_OVERHEAD_BYTES,
+                use_index=self.use_index,
+                allow_fallback=False,
             )
-            return [
-                dict(row)
-                for row in rows
-                if isinstance(row, Mapping) and not row.get("source_snapshot_schema_version")
-            ]
+            items: list[dict[str, Any] | _PreclassifiedChunk] = []
+            total_body_bytes = 0
+            for row in rows:
+                if not isinstance(row, Mapping) or row.get(
+                    "source_snapshot_schema_version"
+                ):
+                    continue
+                body = row.get("body")
+                if isinstance(body, str):
+                    total_body_bytes += len(body.encode("utf-8"))
+                    if total_body_bytes > self.max_session_body_bytes:
+                        raise _SessionBodyBudgetExceededError(total_body_bytes)
+                items.append(dict(row))
+            return items
         except (CouchDBResponseTooLarge, SourceStoreResponseTooLarge):
             return self._load_chunks_via_bounded_metadata_fallback(session_id_hash)
 
@@ -746,18 +913,18 @@ class CouchDBPrivateSpoolIngestor:
         self,
         session_id_hash: str,
     ) -> list[dict[str, Any] | _PreclassifiedChunk]:
-        meta_rows = list(
-            self.source_store.iter_by_session(
-                session_id_hash=session_id_hash,
-                doc_type=SourceDocType.CONVERSATION_CHUNK,
-                fields=list(CHUNK_META_FIELDS),
-                page_size=128,
-                max_page_bytes=_CHUNK_META_MAX_PAGE_BYTES,
-                use_index=self.use_index,
-                allow_fallback=False,
-            )
+        bounded_cap = _bounded_doc_response_cap(self.max_body_bytes)
+        meta_rows = self.source_store.iter_by_session(
+            session_id_hash=session_id_hash,
+            doc_type=SourceDocType.CONVERSATION_CHUNK,
+            fields=list(CHUNK_META_FIELDS),
+            page_size=128,
+            max_page_bytes=_CHUNK_META_MAX_PAGE_BYTES,
+            use_index=self.use_index,
+            allow_fallback=False,
         )
         items: list[dict[str, Any] | _PreclassifiedChunk] = []
+        total_body_bytes = 0
         for meta in meta_rows:
             if not isinstance(meta, Mapping) or meta.get("source_snapshot_schema_version"):
                 continue
@@ -812,23 +979,20 @@ class CouchDBPrivateSpoolIngestor:
             try:
                 # HEAD pre-check (fallback only, never the primary page path):
                 # Content-Length covers the whole serialized document, so only
-                # block when it exceeds the bounded-GET cap
-                # (max_body_bytes + _DOC_OVERHEAD_BYTES) -- i.e. when the GET
-                # would certainly raise TooLarge. Raising here reuses the
-                # oversized routing below unchanged (reason codes preserved);
+                # block when it exceeds the bounded-GET cap (see
+                # _bounded_doc_response_cap) -- i.e. when the GET would
+                # certainly raise TooLarge. Raising here reuses the oversized
+                # routing below unchanged (reason codes preserved);
                 # None / at-or-below-cap sizes fall through to the bounded GET.
                 head_size = _head_document_size(self.source_store, doc_id)
-                if (
-                    head_size is not None
-                    and head_size > self.max_body_bytes + _DOC_OVERHEAD_BYTES
-                ):
+                if head_size is not None and head_size > bounded_cap:
                     raise CouchDBResponseTooLarge(
                         "HEAD document size exceeds bounded GET cap"
                     )
                 loaded = _fetch_bounded_chunk(
                     self.source_store,
                     doc_id,
-                    max_response_bytes=self.max_body_bytes + _DOC_OVERHEAD_BYTES,
+                    max_response_bytes=bounded_cap,
                 )
             except _BoundedReaderUnavailableError:
                 items.append(
@@ -894,6 +1058,11 @@ class CouchDBPrivateSpoolIngestor:
                     )
                 )
                 continue
+            loaded_body = loaded.get("body")
+            if isinstance(loaded_body, str):
+                total_body_bytes += len(loaded_body.encode("utf-8"))
+                if total_body_bytes > self.max_session_body_bytes:
+                    raise _SessionBodyBudgetExceededError(total_body_bytes)
             items.append(loaded)
         return items
 
@@ -1098,22 +1267,6 @@ class CouchDBPrivateSpoolIngestor:
                 False,
             )
 
-        if body_bytes > self.max_body_bytes:
-            return (
-                self._route_oversized_chunk(
-                    doc_id=doc_id,
-                    source_chunk_id=source_chunk_id,
-                    session_id_hash=session_id_hash,
-                    provider=provider,
-                    project=project,
-                    content_hash=stored_content_hash,
-                    body_bytes=body_bytes,
-                    body_hash_verified=True,
-                    dry_run=dry_run,
-                ),
-                False,
-            )
-
         try:
             assert_pg_text_safe(
                 body, session_id_hash, project, provider, stored_content_hash
@@ -1126,6 +1279,22 @@ class CouchDBPrivateSpoolIngestor:
                     reason_code=REASON_INVALID_TEXT_NUL,
                     content_hash=stored_content_hash,
                     body_bytes=body_bytes,
+                ),
+                False,
+            )
+
+        if body_bytes > self.max_body_bytes:
+            return (
+                self._route_oversized_chunk(
+                    doc_id=doc_id,
+                    source_chunk_id=source_chunk_id,
+                    session_id_hash=session_id_hash,
+                    provider=provider,
+                    project=project,
+                    content_hash=stored_content_hash,
+                    body_bytes=body_bytes,
+                    body_hash_verified=True,
+                    dry_run=dry_run,
                 ),
                 False,
             )
@@ -1255,6 +1424,30 @@ class CouchDBPrivateSpoolIngestor:
             dry_run=dry_run,
         )
 
+    def _find_natural_scope_match(
+        self,
+        *,
+        session_id_hash: str,
+        provider: str,
+        project: str,
+        canonical_hash: str,
+        canonical_body: str,
+    ) -> Any | None:
+        scope_lookup = getattr(
+            self.pg_store, "find_session_chunks_by_natural_scope", None
+        )
+        if not callable(scope_lookup):
+            return None
+        for match in scope_lookup(
+            project=project,
+            provider=provider,
+            session_id_hash=session_id_hash,
+            content_hash=canonical_hash,
+        ):
+            if str(getattr(match, "content_markdown", "") or "") == canonical_body:
+                return match
+        return None
+
     def _ingest_oversized_split_chunk(
         self,
         *,
@@ -1278,6 +1471,48 @@ class CouchDBPrivateSpoolIngestor:
             derived_chunk_id(base_chunk_id, index) for index in range(len(pieces))
         )
         part_hashes = tuple(sha256_hash(piece) for piece in pieces)
+        layout_probe = _probe_complete_split_layout(
+            self.pg_store,
+            base_chunk_id=base_chunk_id,
+            canonical_body=canonical_body,
+            canonical_bytes=canonical_bytes,
+            session_id_hash=session_id_hash,
+            project=project,
+            provider=provider,
+        )
+        if layout_probe == "conflict":
+            return (
+                PrivateSpoolChunkOutcome(
+                    source_chunk_id=source_chunk_id,
+                    status="rejected",
+                    reason_code=REASON_PG_CHUNK_IDENTITY_CONFLICT,
+                    content_hash=canonical_hash,
+                    split_part_count=len(pieces),
+                    body_bytes=canonical_bytes,
+                    notes=notes,
+                ),
+                False,
+            )
+        if isinstance(layout_probe, _ExistingSplitLayout):
+            existing_status, existing_locator, mismatch = (
+                _summarize_existing_provenance(list(layout_probe.rows))
+            )
+            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
+            return (
+                PrivateSpoolChunkOutcome(
+                    source_chunk_id=source_chunk_id,
+                    status="skipped_duplicate",
+                    reason_code=REASON_DUPLICATE_CONTENT_HASH,
+                    stored_chunk_ids=layout_probe.chunk_ids,
+                    content_hash=canonical_hash,
+                    split_part_count=len(layout_probe.chunk_ids),
+                    body_bytes=canonical_bytes,
+                    notes=_with_duplicate_provenance_note(notes, mismatch),
+                    existing_source_status=existing_status,
+                    existing_source_locator_hash=existing_locator,
+                ),
+                False,
+            )
         existing_rows = _load_existing_chunks(self.pg_store, part_ids)
         for part_id, piece, part_hash in zip(part_ids, pieces, part_hashes):
             existing = existing_rows.get(part_id)
@@ -1323,8 +1558,80 @@ class CouchDBPrivateSpoolIngestor:
                 False,
             )
 
+        base_row = _load_existing_chunks(self.pg_store, (base_chunk_id,)).get(
+            base_chunk_id
+        )
+        if base_row is not None:
+            if not _row_matches_identity(
+                base_row,
+                session_id_hash=session_id_hash,
+                project=project,
+                provider=provider,
+                content_hash=canonical_hash,
+                content_markdown=canonical_body,
+            ):
+                return (
+                    PrivateSpoolChunkOutcome(
+                        source_chunk_id=source_chunk_id,
+                        status="rejected",
+                        reason_code=REASON_PG_CHUNK_IDENTITY_CONFLICT,
+                        content_hash=canonical_hash,
+                        split_part_count=len(pieces),
+                        body_bytes=canonical_bytes,
+                        notes=notes,
+                    ),
+                    False,
+                )
+            existing_status, existing_locator, mismatch = (
+                _summarize_existing_provenance([base_row])
+            )
+            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
+            return (
+                PrivateSpoolChunkOutcome(
+                    source_chunk_id=source_chunk_id,
+                    status="skipped_duplicate",
+                    reason_code=REASON_DUPLICATE_CONTENT_HASH,
+                    stored_chunk_ids=(base_chunk_id,),
+                    content_hash=canonical_hash,
+                    body_bytes=canonical_bytes,
+                    notes=_with_duplicate_provenance_note(notes, mismatch),
+                    existing_source_status=existing_status,
+                    existing_source_locator_hash=existing_locator,
+                ),
+                False,
+            )
+
+        natural_match = self._find_natural_scope_match(
+            session_id_hash=session_id_hash,
+            provider=provider,
+            project=project,
+            canonical_hash=canonical_hash,
+            canonical_body=canonical_body,
+        )
+        if natural_match is not None:
+            existing_status, existing_locator, mismatch = (
+                _summarize_existing_provenance([natural_match])
+            )
+            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
+            return (
+                PrivateSpoolChunkOutcome(
+                    source_chunk_id=source_chunk_id,
+                    status="skipped_duplicate",
+                    reason_code=REASON_DUPLICATE_CONTENT_HASH,
+                    stored_chunk_ids=(str(natural_match.chunk_id),),
+                    content_hash=canonical_hash,
+                    body_bytes=canonical_bytes,
+                    notes=_with_duplicate_provenance_note(notes, mismatch),
+                    existing_source_status=existing_status,
+                    existing_source_locator_hash=existing_locator,
+                ),
+                False,
+            )
+
         if dry_run:
-            seen_content_hashes[canonical_hash] = (PRIVATE_SPOOL_SOURCE_STATUS, "")
+            seen_content_hashes[canonical_hash] = _combined_split_seen_provenance(
+                existing_rows
+            )
             return (
                 PrivateSpoolChunkOutcome(
                     source_chunk_id=source_chunk_id,
@@ -1379,7 +1686,9 @@ class CouchDBPrivateSpoolIngestor:
                     insert_only=True,
                 )
 
-        seen_content_hashes[canonical_hash] = (PRIVATE_SPOOL_SOURCE_STATUS, "")
+        seen_content_hashes[canonical_hash] = _combined_split_seen_provenance(
+            existing_rows
+        )
         return (
             PrivateSpoolChunkOutcome(
                 source_chunk_id=source_chunk_id,
@@ -1452,37 +1761,74 @@ class CouchDBPrivateSpoolIngestor:
                 False,
             )
 
-        scope_lookup = getattr(self.pg_store, "find_session_chunks_by_natural_scope", None)
-        if callable(scope_lookup):
-            scope_matches = scope_lookup(
-                project=project,
-                provider=provider,
-                session_id_hash=session_id_hash,
-                content_hash=canonical_hash,
+        natural_match = self._find_natural_scope_match(
+            session_id_hash=session_id_hash,
+            provider=provider,
+            project=project,
+            canonical_hash=canonical_hash,
+            canonical_body=canonical_body,
+        )
+        if natural_match is not None:
+            existing_status, existing_locator, mismatch = (
+                _summarize_existing_provenance([natural_match])
             )
-            for match in scope_matches:
-                if str(getattr(match, "content_markdown", "") or "") == canonical_body:
-                    existing_status, existing_locator, mismatch = (
-                        _summarize_existing_provenance([match])
-                    )
-                    seen_content_hashes[canonical_hash] = (
-                        existing_status,
-                        existing_locator,
-                    )
-                    return (
-                        PrivateSpoolChunkOutcome(
-                            source_chunk_id=source_chunk_id,
-                            status="skipped_duplicate",
-                            reason_code=REASON_DUPLICATE_CONTENT_HASH,
-                            stored_chunk_ids=(str(match.chunk_id),),
-                            content_hash=canonical_hash,
-                            body_bytes=canonical_bytes,
-                            notes=_with_duplicate_provenance_note(notes, mismatch),
-                            existing_source_status=existing_status,
-                            existing_source_locator_hash=existing_locator,
-                        ),
-                        False,
-                    )
+            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
+            return (
+                PrivateSpoolChunkOutcome(
+                    source_chunk_id=source_chunk_id,
+                    status="skipped_duplicate",
+                    reason_code=REASON_DUPLICATE_CONTENT_HASH,
+                    stored_chunk_ids=(str(natural_match.chunk_id),),
+                    content_hash=canonical_hash,
+                    body_bytes=canonical_bytes,
+                    notes=_with_duplicate_provenance_note(notes, mismatch),
+                    existing_source_status=existing_status,
+                    existing_source_locator_hash=existing_locator,
+                ),
+                False,
+            )
+
+        layout_probe = _probe_complete_split_layout(
+            self.pg_store,
+            base_chunk_id=base_chunk_id,
+            canonical_body=canonical_body,
+            canonical_bytes=canonical_bytes,
+            session_id_hash=session_id_hash,
+            project=project,
+            provider=provider,
+        )
+        if layout_probe == "conflict":
+            return (
+                PrivateSpoolChunkOutcome(
+                    source_chunk_id=source_chunk_id,
+                    status="rejected",
+                    reason_code=REASON_PG_CHUNK_IDENTITY_CONFLICT,
+                    content_hash=canonical_hash,
+                    body_bytes=canonical_bytes,
+                    notes=notes,
+                ),
+                False,
+            )
+        if isinstance(layout_probe, _ExistingSplitLayout):
+            existing_status, existing_locator, mismatch = (
+                _summarize_existing_provenance(list(layout_probe.rows))
+            )
+            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
+            return (
+                PrivateSpoolChunkOutcome(
+                    source_chunk_id=source_chunk_id,
+                    status="skipped_duplicate",
+                    reason_code=REASON_DUPLICATE_CONTENT_HASH,
+                    stored_chunk_ids=layout_probe.chunk_ids,
+                    content_hash=canonical_hash,
+                    split_part_count=len(layout_probe.chunk_ids),
+                    body_bytes=canonical_bytes,
+                    notes=_with_duplicate_provenance_note(notes, mismatch),
+                    existing_source_status=existing_status,
+                    existing_source_locator_hash=existing_locator,
+                ),
+                False,
+            )
 
         if dry_run:
             seen_content_hashes[canonical_hash] = (PRIVATE_SPOOL_SOURCE_STATUS, "")
@@ -1630,6 +1976,7 @@ class CouchDBPrivateSpoolIngestor:
             roleless_body_policy=self.roleless_body_policy,
             max_body_bytes=self.max_body_bytes,
             storage_max_bytes=self.storage_max_bytes,
+            max_session_body_bytes=self.max_session_body_bytes,
             dry_run=dry_run,
             mutation_performed=mutation_performed,
             chunks_examined=len(outcomes),
@@ -1653,6 +2000,7 @@ def ingest_private_spool_session_from_couchdb(
     use_index: str | list[str] = PRIVATE_SPOOL_SESSION_INDEX,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     storage_max_bytes: int = DEFAULT_STORAGE_MAX_BYTES,
+    max_session_body_bytes: int = DEFAULT_MAX_SESSION_BODY_BYTES,
     roleless_body_policy: str = ROLELESS_BODY_POLICY_EXCLUDE,
     outbox_mode: str = "local",
     dry_run: bool = False,
@@ -1665,6 +2013,7 @@ def ingest_private_spool_session_from_couchdb(
         use_index=use_index,
         max_body_bytes=max_body_bytes,
         storage_max_bytes=storage_max_bytes,
+        max_session_body_bytes=max_session_body_bytes,
         roleless_body_policy=roleless_body_policy,
         outbox_mode=outbox_mode,
         oversized_handler=oversized_handler,
@@ -1726,6 +2075,12 @@ def main(
         help="Per-document UTF-8 byte ceiling (clamped to DEFAULT_MAX_BODY_BYTES = 5 MiB).",
     )
     parser.add_argument("--storage-max-bytes", type=int, default=DEFAULT_STORAGE_MAX_BYTES)
+    parser.add_argument(
+        "--max-session-body-bytes",
+        type=int,
+        default=DEFAULT_MAX_SESSION_BODY_BYTES,
+        help="Cumulative decoded session body budget in bytes (loading aborts past it).",
+    )
     parser.add_argument("--couchdb-index", default=PRIVATE_SPOOL_SESSION_INDEX)
     parser.add_argument(
         "--outbox-mode",
@@ -1783,6 +2138,7 @@ def main(
 
     resolved_pg = pg_store
     owned_pg_conn = None
+    dsn = ""
     if resolved_pg is None:
         dsn = _resolve_pg_dsn(str(args.pg_dsn or ""), env)
         if not dsn:
@@ -1814,6 +2170,7 @@ def main(
                 use_index=str(args.couchdb_index),
                 max_body_bytes=int(args.max_body_bytes),
                 storage_max_bytes=int(args.storage_max_bytes),
+                max_session_body_bytes=int(args.max_session_body_bytes),
                 roleless_body_policy=str(args.roleless_body_policy),
                 outbox_mode=str(args.outbox_mode),
             )
@@ -1849,32 +2206,85 @@ def main(
             return 2
 
         results: list[PrivateSpoolSessionIngestResult] = []
+
+        def _failed_result(
+            sid_value: str, code: str
+        ) -> PrivateSpoolSessionIngestResult:
+            return PrivateSpoolSessionIngestResult(
+                session_id_hash=sid_value,
+                status="failed",
+                reason_code=code,
+                roleless_body_policy=ingestor.roleless_body_policy,
+                max_body_bytes=ingestor.max_body_bytes,
+                storage_max_bytes=ingestor.storage_max_bytes,
+                max_session_body_bytes=ingestor.max_session_body_bytes,
+                dry_run=bool(args.dry_run),
+                mutation_performed=False,
+                reason_counts={code: 1},
+            )
+
+        pg_reconnect_reason: str | None = None
         for sid in session_hashes:
+            if pg_reconnect_reason is not None:
+                results.append(_failed_result(sid, pg_reconnect_reason))
+                continue
             try:
                 result = ingestor.ingest_session(sid, dry_run=bool(args.dry_run))
                 if owned_pg_conn is not None:
                     owned_pg_conn.commit()
                 results.append(result)
             except Exception as exc:
+                err_code = type(exc).__name__
+                reconnect = False
                 if owned_pg_conn is not None:
                     try:
                         owned_pg_conn.rollback()
                     except Exception:
-                        pass
-                err_code = type(exc).__name__
-                results.append(
-                    PrivateSpoolSessionIngestResult(
-                        session_id_hash=sid,
-                        status="failed",
-                        reason_code=err_code,
-                        roleless_body_policy=ingestor.roleless_body_policy,
-                        max_body_bytes=ingestor.max_body_bytes,
-                        storage_max_bytes=ingestor.storage_max_bytes,
-                        dry_run=bool(args.dry_run),
-                        mutation_performed=False,
-                        reason_counts={err_code: 1},
-                    )
-                )
+                        reconnect = True
+                    if getattr(owned_pg_conn, "closed", False) or getattr(
+                        owned_pg_conn, "broken", False
+                    ):
+                        reconnect = True
+                if reconnect:
+                    # The failed session's commit outcome is unknown: report
+                    # it as failed without retrying, keep prior commits, and
+                    # continue on a fresh connection for later sessions.
+                    new_conn = None
+                    try:
+                        try:
+                            owned_pg_conn.close()
+                        except Exception:
+                            pass
+                        import psycopg
+                        from psycopg.rows import dict_row
+                        from ..postgres_store.pgvector_store import (
+                            PgVectorStore as _PgVectorStore,
+                        )
+
+                        new_conn = psycopg.connect(dsn, row_factory=dict_row)
+                        new_pg_store = _PgVectorStore(connection=new_conn)
+                        new_ingestor = CouchDBPrivateSpoolIngestor(
+                            source_store=resolved_source,
+                            pg_store=new_pg_store,
+                            use_index=str(args.couchdb_index),
+                            max_body_bytes=int(args.max_body_bytes),
+                            storage_max_bytes=int(args.storage_max_bytes),
+                            max_session_body_bytes=int(args.max_session_body_bytes),
+                            roleless_body_policy=str(args.roleless_body_policy),
+                            outbox_mode=str(args.outbox_mode),
+                        )
+                        owned_pg_conn = new_conn
+                        resolved_pg = new_pg_store
+                        ingestor = new_ingestor
+                    except Exception as reconnect_exc:
+                        pg_reconnect_reason = type(reconnect_exc).__name__
+                        if new_conn is not None:
+                            try:
+                                new_conn.close()
+                            except Exception:
+                                pass
+                        owned_pg_conn = None
+                results.append(_failed_result(sid, err_code))
 
         status_counts = Counter(result.status for result in results)
         reason_counts: Counter[str] = Counter()
@@ -1930,6 +2340,7 @@ __all__ = [
     "CHUNK_QUERY_FIELDS",
     "CouchDBPrivateSpoolIngestor",
     "DEFAULT_MAX_BODY_BYTES",
+    "DEFAULT_MAX_SESSION_BODY_BYTES",
     "DEFAULT_SESSION_CHUNK_PAGE_SIZE",
     "DEFAULT_STORAGE_MAX_BYTES",
     "PRIVATE_SPOOL_INGEST_SCHEMA_VERSION",
@@ -1937,6 +2348,7 @@ __all__ = [
     "PRIVATE_SPOOL_SOURCE_STATUS",
     "PrivateSpoolChunkOutcome",
     "PrivateSpoolSessionIngestResult",
+    "REASON_ACTIVE_SOURCE_REVISION_PRESENT",
     "REASON_BODY_EMPTY",
     "REASON_BODY_OVERSIZED_EXCEEDS_LIMIT",
     "REASON_BOUNDED_READER_UNAVAILABLE",
@@ -1961,6 +2373,7 @@ __all__ = [
     "REASON_ROLE_LINES_MISSING",
     "REASON_ROLE_LINES_MISSING_INDEXED",
     "REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING",
+    "REASON_SESSION_BODY_BUDGET_EXCEEDED",
     "REASON_SESSION_NOT_FOUND",
     "REASON_SESSION_NOT_PRIVATE_SPOOL_ONLY",
     "REASON_SESSION_SCOPE_INVALID",

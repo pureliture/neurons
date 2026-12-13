@@ -107,7 +107,7 @@ import heapq
 import json
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -115,20 +115,33 @@ from urllib.error import URLError
 
 from ...couchdb_source.document_model import (
     SourceDocType,
+    active_source_revision_pointer_doc_id,
     cursor_key_digest as _cursor_key_digest,
     pi_scan_position_keys,
     sha256_hash,
 )
+from ...public_safe_util import extract_safe_top_frame
 from ...session_memory.transcript_model import REDACTION_VERSION
 from ...couchdb_source.source_revision import (
     SourceRevisionResolutionError,
+    _is_immutable_source_copy,
     resolve_active_source_revision,
+    resolve_active_source_revision_from_snapshot,
 )
 from .slicer import PI_SOURCE_PREFIX_SEED
 from .models import SourceStreamAttestation
 
 COUCHDB_FEED_SCHEMA_VERSION = "pi_couchdb_feed.v1"
 PI_SOURCE_SNAPSHOT_KIND = "pi_source_snapshot"
+DEFAULT_ORDINAL_RETRY_LIMIT = 2
+MAX_ORDINAL_RETRY_LIMIT = 10
+REASON_ORDINAL_RETRY_LATER = "feed_ordinal_retry_later"
+ORDINAL_ANOMALY_DETAIL_KINDS = frozenset(
+    {
+        "feed_snapshot_ordinal_duplicate",
+        "feed_snapshot_ordinal_regressed",
+    }
+)
 
 # Stable exclusion reasons.  These are the only values a report may carry.
 EXCLUSION_HASH_INVALID = "session_hash_invalid"
@@ -260,12 +273,35 @@ class CouchFeedError(ValueError):
         detail_kind: str = "",
         expected_count: int | None = None,
         actual_count: int | None = None,
+        retry_attempts: int = 0,
+        last_confirmed_bookmark_present: bool = False,
     ) -> None:
         super().__init__(reason_code)
         self.reason_code = reason_code
         self.detail_kind = detail_kind
         self.expected_count = expected_count
         self.actual_count = actual_count
+        self.retry_attempts = max(0, int(retry_attempts))
+        self.last_confirmed_bookmark_present = bool(last_confirmed_bookmark_present)
+
+
+def is_ordinal_anomaly_error(exc: BaseException) -> bool:
+    """Return True when ``exc`` represents a duplicate/regressed turn ordinal anomaly."""
+
+    return (
+        isinstance(exc, CouchFeedError)
+        and exc.detail_kind in ORDINAL_ANOMALY_DETAIL_KINDS
+    )
+
+
+def normalize_ordinal_retry_limit(value: int) -> int:
+    """Validate and bound the per-session ordinal anomaly retry limit."""
+
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("ordinal_retry_limit must be an integer between 0 and 10")
+    if value < 0 or value > MAX_ORDINAL_RETRY_LIMIT:
+        raise ValueError("ordinal_retry_limit must be an integer between 0 and 10")
+    return value
 
 
 _MAX_STORE_ERROR_CHAIN_DEPTH = 4
@@ -831,6 +867,22 @@ class _ScanBarrier(Exception):
 
 
 @dataclass(frozen=True)
+class FeedRetryLater:
+    """Session quarantined for later retry after bounded ordinal-anomaly retries."""
+
+    session_id_hash: str
+    project: str
+    provider: str
+    reason_code: str
+    detail_kind: str
+    expected_count: int | None = None
+    actual_count: int | None = None
+    retry_attempts: int = 0
+    last_confirmed_bookmark_present: bool = False
+    top_frame: str = ""
+
+
+@dataclass(frozen=True)
 class FeedSelection:
     candidates: tuple[CouchSessionCandidate, ...]
     exclusions: tuple[FeedExclusion, ...]
@@ -844,6 +896,8 @@ class FeedSelection:
     cursor_migration_reason: str = ""
     scan_barrier: bool = False
     scan_barrier_reason_code: str = ""
+    retry_later: tuple[FeedRetryLater, ...] = ()
+    ordinal_retry_recoveries: int = 0
 
 
 def _v2_front_matter(body: str) -> dict[str, str]:
@@ -1251,6 +1305,293 @@ def _has_usable_tool_evidence(bundles: Iterable[Mapping[str, Any]]) -> bool:
     )
 
 
+def validate_turn_ordinals(turns: Sequence[ParsedTurn]) -> None:
+    """Fail closed when reconstructed turns contain duplicate or regressed ordinals."""
+
+    for index, turn in enumerate(turns):
+        if index and turn.ordinal <= turns[index - 1].ordinal:
+            detail_kind = (
+                "feed_snapshot_ordinal_duplicate"
+                if turn.ordinal == turns[index - 1].ordinal
+                else "feed_snapshot_ordinal_regressed"
+            )
+            raise CouchFeedError(
+                EXCLUSION_ROLE_STRUCTURE_MISSING,
+                detail_kind=detail_kind,
+                expected_count=len(turns),
+                actual_count=index,
+            )
+
+
+def _parse_session_chunks(
+    chunks: Sequence[Mapping[str, Any]],
+    *,
+    check_duplicates: bool = True,
+) -> tuple[tuple[ParsedTurn, ...], tuple[int, ...], tuple[ParsedWork, ...], bool]:
+    """Parse sorted session chunks and validate ordinal monotonicity."""
+
+    parsed: list[ParsedTurn] = []
+    source_work: list[ParsedWork] = []
+    v2_mode = False
+    next_v2_ordinal = 1
+    ordered_chunks = sorted(
+        chunks,
+        key=lambda chunk: (
+            int(chunk.get("turn_start_index") or 0),
+            int(chunk.get("part_index") or 1),
+            str(chunk.get("_id") or ""),
+        ),
+    )
+    for chunk in ordered_chunks:
+        chunk_body = chunk.get("body")
+        if isinstance(chunk_body, str) and _is_v2_body(chunk_body):
+            v2_mode = True
+            for turn in _parse_chunk(chunk):
+                parsed.append(
+                    replace(
+                        turn,
+                        ordinal=next_v2_ordinal,
+                        part_index=1,
+                        part_count=1,
+                    )
+                )
+                next_v2_ordinal += 1
+            source_work.extend(
+                _parse_v2_work(chunk, chunk_body, _v2_front_matter(chunk_body))
+            )
+        else:
+            parsed.extend(_parse_chunk(chunk))
+    if not parsed:
+        return (), (), tuple(source_work), False
+    if v2_mode:
+        turns: tuple[ParsedTurn, ...] = tuple(parsed)
+        incomplete_ordinals: tuple[int, ...] = ()
+    else:
+        if check_duplicates:
+            seen_turn_keys: set[tuple[int, int]] = set()
+            for index, turn in enumerate(parsed):
+                turn_key = (turn.ordinal, turn.part_index)
+                if index > 0:
+                    previous = parsed[index - 1]
+                    if turn.ordinal < previous.ordinal:
+                        raise CouchFeedError(
+                            EXCLUSION_ROLE_STRUCTURE_MISSING,
+                            detail_kind="feed_snapshot_ordinal_regressed",
+                            expected_count=len(parsed),
+                            actual_count=index,
+                        )
+                    if turn.ordinal == previous.ordinal and (
+                        turn_key == (previous.ordinal, previous.part_index)
+                        or turn.part_count == 1
+                        or previous.part_count == 1
+                        or turn.part_index <= previous.part_index
+                    ):
+                        raise CouchFeedError(
+                            EXCLUSION_ROLE_STRUCTURE_MISSING,
+                            detail_kind="feed_snapshot_ordinal_duplicate",
+                            expected_count=len(parsed),
+                            actual_count=index,
+                        )
+                if turn_key in seen_turn_keys:
+                    raise CouchFeedError(
+                        EXCLUSION_ROLE_STRUCTURE_MISSING,
+                        detail_kind="feed_snapshot_ordinal_duplicate",
+                        expected_count=len(parsed),
+                        actual_count=index,
+                    )
+                seen_turn_keys.add(turn_key)
+        turns, incomplete_ordinals = _merge_split_turns(parsed)
+    validate_turn_ordinals(turns)
+    return turns, incomplete_ordinals, tuple(source_work), True
+
+
+def _collect_session_docs_paged(
+    store: Any,
+    *,
+    session_id_hash: str,
+    doc_type: str,
+    page_size: int = 128,
+) -> list[dict[str, Any]]:
+    """Collect non-snapshot session docs page-by-page without reading caches or ``update_seq``."""
+
+    collected: list[dict[str, Any]] = []
+    bookmark = ""
+    seen_bookmarks: set[str] = set()
+    while True:
+        page_docs, next_bookmark = store.find_session_page(
+            session_id_hash=session_id_hash,
+            doc_type=doc_type,
+            bookmark=bookmark,
+            page_size=page_size,
+        )
+        for doc in page_docs or ():
+            if isinstance(doc, Mapping) and not _is_immutable_source_copy(doc):
+                collected.append(dict(doc))
+        if not next_bookmark:
+            break
+        if next_bookmark == bookmark or next_bookmark in seen_bookmarks:
+            raise CouchFeedError(EXCLUSION_SOURCE_UNRESOLVED, detail_kind="feed_store_error")
+        seen_bookmarks.add(bookmark)
+        bookmark = next_bookmark
+    return collected
+
+
+def _resolve_session_chunks_paged(
+    store: Any,
+    *,
+    session_id_hash: str,
+    max_ordinal_retries: int,
+    page_size: int = 128,
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Read conversation chunks page-by-page and retry from the last confirmed bookmark on ordinal anomalies."""
+
+    confirmed_bookmark = ""
+    confirmed_chunks: list[dict[str, Any]] = []
+    confirmed_doc_ids: set[str] = set()
+    seen_bookmarks: set[str] = set()
+    retries_used = 0
+    while True:
+        page_docs, next_bookmark = store.find_session_page(
+            session_id_hash=session_id_hash,
+            doc_type=SourceDocType.CONVERSATION_CHUNK,
+            bookmark=confirmed_bookmark,
+            page_size=page_size,
+        )
+        if not page_docs:
+            break
+        page_chunks = [
+            dict(doc)
+            for doc in page_docs
+            if isinstance(doc, Mapping) and not _is_immutable_source_copy(doc)
+        ]
+        if page_chunks:
+            try:
+                page_doc_ids: set[str] = set()
+                duplicate_doc_index: int | None = None
+                for doc_index, doc in enumerate(page_chunks):
+                    doc_id = str(doc.get("_id") or "")
+                    if doc_id and (doc_id in confirmed_doc_ids or doc_id in page_doc_ids):
+                        duplicate_doc_index = len(confirmed_chunks) + doc_index
+                        break
+                    if doc_id:
+                        page_doc_ids.add(doc_id)
+                candidate_chunks = confirmed_chunks + page_chunks
+                if duplicate_doc_index is not None:
+                    # Try turn-level validation first so counts stay turn-aligned when available.
+                    _parse_session_chunks(candidate_chunks, check_duplicates=True)
+                    raise CouchFeedError(
+                        EXCLUSION_ROLE_STRUCTURE_MISSING,
+                        detail_kind="feed_snapshot_ordinal_duplicate",
+                        expected_count=len(candidate_chunks),
+                        actual_count=duplicate_doc_index,
+                    )
+                _parse_session_chunks(candidate_chunks, check_duplicates=True)
+            except CouchFeedError as exc:
+                if is_ordinal_anomaly_error(exc):
+                    if retries_used < max_ordinal_retries:
+                        retries_used += 1
+                        continue
+                    raise CouchFeedError(
+                        exc.reason_code,
+                        detail_kind=exc.detail_kind,
+                        expected_count=exc.expected_count,
+                        actual_count=exc.actual_count,
+                        retry_attempts=retries_used,
+                        last_confirmed_bookmark_present=bool(confirmed_bookmark),
+                    ) from exc
+                raise
+            confirmed_chunks.extend(page_chunks)
+            confirmed_doc_ids.update(
+                str(doc.get("_id") or "") for doc in page_chunks if doc.get("_id")
+            )
+        if not next_bookmark:
+            break
+        if next_bookmark == confirmed_bookmark or next_bookmark in seen_bookmarks:
+            raise CouchFeedError(EXCLUSION_SOURCE_UNRESOLVED, detail_kind="feed_store_error")
+        seen_bookmarks.add(confirmed_bookmark)
+        confirmed_bookmark = next_bookmark
+    return confirmed_chunks, retries_used, bool(confirmed_bookmark)
+
+
+def _resolve_and_parse_session(
+    store: Any,
+    *,
+    session_hash: str,
+    scope_project: str,
+    session_project: str,
+    max_ordinal_retries: int,
+) -> tuple[Any, bool, tuple[ParsedTurn, ...], tuple[int, ...], tuple[ParsedWork, ...], bool, int]:
+    """Resolve one session and parse chunks with bounded ordinal-anomaly retries.
+
+    Returns ``(resolved, in_scope, turns, incomplete_ordinals, source_work, has_parsed, retries_used)``.
+    """
+
+    find_page = getattr(store, "find_session_page", None)
+    if callable(find_page):
+        pointer = store.get(active_source_revision_pointer_doc_id(session_hash))
+        if pointer is None:
+            session_docs = _collect_session_docs_paged(
+                store,
+                session_id_hash=session_hash,
+                doc_type=SourceDocType.TRANSCRIPT_SESSION,
+            )
+            active_meta = session_docs[0] if session_docs else {}
+            active_project = str(active_meta.get("project") or "")
+            if scope_project and (active_project or session_project) != scope_project:
+                return None, False, (), (), (), False, 0
+            confirmed_chunks, retries_used, _ = _resolve_session_chunks_paged(
+                store,
+                session_id_hash=session_hash,
+                max_ordinal_retries=max_ordinal_retries,
+            )
+            bundle_docs = _collect_session_docs_paged(
+                store,
+                session_id_hash=session_hash,
+                doc_type=SourceDocType.TOOL_EVIDENCE_BUNDLE,
+            )
+            if store.get(active_source_revision_pointer_doc_id(session_hash)) is None:
+                resolved = resolve_active_source_revision_from_snapshot(
+                    session_id_hash=session_hash,
+                    documents=[*session_docs, *confirmed_chunks, *bundle_docs],
+                )
+                turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
+                    getattr(resolved, "conversation_chunks", ()),
+                    check_duplicates=True,
+                )
+                return resolved, True, turns, incomplete_ordinals, source_work, has_parsed, retries_used
+
+    for attempt in range(max_ordinal_retries + 1):
+        resolved = resolve_active_source_revision(
+            session_id_hash=session_hash, store=store
+        )
+        active_session_meta = (
+            resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
+        )
+        active_project = str(active_session_meta.get("project") or "")
+        if scope_project and (active_project or session_project) != scope_project:
+            return resolved, False, (), (), (), False, attempt
+        try:
+            turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
+                getattr(resolved, "conversation_chunks", ()),
+                check_duplicates=True,
+            )
+            return resolved, True, turns, incomplete_ordinals, source_work, has_parsed, attempt
+        except CouchFeedError as exc:
+            if is_ordinal_anomaly_error(exc):
+                if attempt < max_ordinal_retries:
+                    continue
+                raise CouchFeedError(
+                    exc.reason_code,
+                    detail_kind=exc.detail_kind,
+                    expected_count=exc.expected_count,
+                    actual_count=exc.actual_count,
+                    retry_attempts=attempt,
+                    last_confirmed_bookmark_present=False,
+                ) from exc
+            raise
+    raise AssertionError("unreachable ordinal retry loop exit")
+
+
 def iter_eligible_session_candidates(
     store: Any,
     *,
@@ -1263,6 +1604,7 @@ def iter_eligible_session_candidates(
     require_tool_evidence: bool = False,
     scan_limit: int = 0,
     pi_scan_index: bool | None = None,
+    ordinal_retry_limit: int = DEFAULT_ORDINAL_RETRY_LIMIT,
 ) -> FeedSelection:
     """Select CouchDB sessions in deterministic normalized-key order.
 
@@ -1293,6 +1635,7 @@ def iter_eligible_session_candidates(
     scope_project = str(project or "")
     scope_provider = str(provider or "")
     remaining = max(0, int(limit))
+    retry_limit = normalize_ordinal_retry_limit(ordinal_retry_limit)
     if isinstance(cursor, FeedCursor):
         position = cursor
         cursor_migration_reason = (
@@ -1314,6 +1657,9 @@ def iter_eligible_session_candidates(
     )
     candidates: list[CouchSessionCandidate] = []
     validation_exclusions: list[FeedExclusion] = []
+    retry_later_items: list[FeedRetryLater] = []
+    first_retry_later_key: tuple[str, str] | None = None
+    ordinal_retry_recoveries = 0
     scanned = 0
     truncated = False
     scan_truncated = False
@@ -1338,13 +1684,23 @@ def iter_eligible_session_candidates(
 
     def make_documents() -> Iterable[Mapping[str, Any]]:
         if allowlist:
+            find_page = getattr(store, "find_session_page", None)
+
             def _documents():
                 for wanted_hash in sorted(allowlist):
                     try:
-                        found = store.find_by_session(
-                            session_id_hash=wanted_hash,
-                            doc_type=SourceDocType.TRANSCRIPT_SESSION,
-                        )
+                        if callable(find_page):
+                            found = _collect_session_docs_paged(
+                                store,
+                                session_id_hash=wanted_hash,
+                                doc_type=SourceDocType.TRANSCRIPT_SESSION,
+                                page_size=16,
+                            )
+                        else:
+                            found = store.find_by_session(
+                                session_id_hash=wanted_hash,
+                                doc_type=SourceDocType.TRANSCRIPT_SESSION,
+                            )
                     except (AttributeError, TypeError, ValueError):
                         found = ()
                     for document in found or ():
@@ -1543,7 +1899,10 @@ def iter_eligible_session_candidates(
                             "reason_code": metadata_reason,
                         }
                     )
-                if key > (last.project, last.session_id_hash):
+                if (
+                    (first_retry_later_key is None or key < first_retry_later_key)
+                    and key > (last.project, last.session_id_hash)
+                ):
                     cursor_positions_advanced += 1
                     last = FeedCursor.from_wire_keys(key[0], key[1])
                 continue
@@ -1620,7 +1979,11 @@ def iter_eligible_session_candidates(
                             reason_code=reason,
                         )
                     )
-                if reason in _TERMINAL_EXCLUSION_REASONS and can_advance_to_current():
+                if (
+                    reason in _TERMINAL_EXCLUSION_REASONS
+                    and can_advance_to_current()
+                    and (first_retry_later_key is None or current_key < first_retry_later_key)
+                ):
                     next_position = FeedCursor.from_wire_keys(
                         current_key[0],
                         current_key[1],
@@ -1646,11 +2009,48 @@ def iter_eligible_session_candidates(
                 continue
 
             try:
-                resolved = resolve_active_source_revision(
-                    session_id_hash=session_hash, store=store
+                (
+                    resolved,
+                    in_scope,
+                    turns,
+                    incomplete_ordinals,
+                    source_work,
+                    has_parsed,
+                    retries_used,
+                ) = _resolve_and_parse_session(
+                    store,
+                    session_hash=session_hash,
+                    scope_project=scope_project,
+                    session_project=session_project,
+                    max_ordinal_retries=retry_limit,
                 )
+            except CouchFeedError as exc:
+                if is_ordinal_anomaly_error(exc):
+                    retry_later_items.append(
+                        FeedRetryLater(
+                            session_id_hash=session_hash,
+                            project=session_project,
+                            provider=session_provider,
+                            reason_code=exc.reason_code,
+                            detail_kind=exc.detail_kind,
+                            expected_count=exc.expected_count,
+                            actual_count=exc.actual_count,
+                            retry_attempts=exc.retry_attempts,
+                            last_confirmed_bookmark_present=exc.last_confirmed_bookmark_present,
+                            top_frame=extract_safe_top_frame(exc),
+                        )
+                    )
+                    truncated = True
+                    if first_retry_later_key is None or current_key < first_retry_later_key:
+                        first_retry_later_key = current_key
+                    continue
+                exclude(exc.reason_code)
+                continue
             except (SourceRevisionResolutionError, ValueError, KeyError, TypeError):
                 exclude(EXCLUSION_SOURCE_UNRESOLVED)
+                continue
+
+            if not in_scope:
                 continue
 
             # The active revision's session metadata is authoritative for
@@ -1662,8 +2062,6 @@ def iter_eligible_session_candidates(
                 resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
             )
             active_project = str(active_session_meta.get("project") or "")
-            if scope_project and (active_project or session_project) != scope_project:
-                continue
 
             source_hash = str(getattr(resolved, "source_hash", "") or "")
             source_locator_hash = str(document.get("source_locator_hash") or "")
@@ -1675,58 +2073,17 @@ def iter_eligible_session_candidates(
             if not _is_hash(source_locator_hash):
                 source_locator_hash = sha256_hash(f"couchdb-session:{session_hash}")
 
-            parsed: list[ParsedTurn] = []
-            source_work: list[ParsedWork] = []
-            parse_failed_reason = ""
-            v2_mode = False
-            next_v2_ordinal = 1
-            chunks = sorted(
-                getattr(resolved, "conversation_chunks", ()),
-                key=lambda chunk: (
-                    int(chunk.get("turn_start_index") or 0),
-                    int(chunk.get("part_index") or 1),
-                    str(chunk.get("_id") or ""),
-                ),
-            )
-            for chunk in chunks:
-                try:
-                    chunk_body = chunk.get("body")
-                    if isinstance(chunk_body, str) and _is_v2_body(chunk_body):
-                        v2_mode = True
-                        for turn in _parse_chunk(chunk):
-                            parsed.append(
-                                replace(
-                                    turn,
-                                    ordinal=next_v2_ordinal,
-                                    part_index=1,
-                                    part_count=1,
-                                )
-                            )
-                            next_v2_ordinal += 1
-                        source_work.extend(
-                            _parse_v2_work(chunk, chunk_body, _v2_front_matter(chunk_body))
-                        )
-                    else:
-                        parsed.extend(_parse_chunk(chunk))
-                except CouchFeedError as exc:
-                    parse_failed_reason = exc.reason_code
-                    break
-            if parse_failed_reason:
-                exclude(parse_failed_reason)
-                continue
-            if not parsed:
+            if not has_parsed:
                 exclude(EXCLUSION_NO_CHUNKS)
                 continue
-            if v2_mode:
-                turns, incomplete_ordinals = tuple(parsed), ()
-            else:
-                turns, incomplete_ordinals = _merge_split_turns(parsed)
             if not turns:
                 exclude(EXCLUSION_ROLE_STRUCTURE_MISSING)
                 continue
             if not any(turn.role == "user" for turn in turns):
                 exclude(EXCLUSION_NO_USER_TURN)
                 continue
+            if retries_used > 0:
+                ordinal_retry_recoveries += 1
             bundles = _parse_tool_evidence_bundles(
                 getattr(resolved, "tool_evidence_bundles", ())
             )
@@ -1774,9 +2131,10 @@ def iter_eligible_session_candidates(
                 source_work_events=tuple(source_work),
             )
             candidates.append(candidate)
-            if current_key != (last.project, last.session_id_hash):
-                cursor_positions_advanced += 1
-            last = FeedCursor.from_wire_keys(current_key[0], current_key[1])
+            if first_retry_later_key is None or current_key < first_retry_later_key:
+                if current_key != (last.project, last.session_id_hash):
+                    cursor_positions_advanced += 1
+                last = FeedCursor.from_wire_keys(current_key[0], current_key[1])
             if remaining and len(candidates) >= remaining:
                 candidate_limit_key = current_key
                 truncated = True
@@ -1861,6 +2219,8 @@ def iter_eligible_session_candidates(
             cursor_migration_reason=cursor_migration_reason,
             scan_barrier=scan_barrier_key is not None,
             scan_barrier_reason_code=scan_barrier_reason_code,
+            retry_later=tuple(retry_later_items),
+            ordinal_retry_recoveries=ordinal_retry_recoveries,
         )
 
     terminal_watermark_key = terminal_scan_max_key
@@ -1879,6 +2239,11 @@ def iter_eligible_session_candidates(
         bound_key is None or scan_barrier_key <= bound_key
     ):
         bound_key = scan_barrier_key
+        bound_strict = True
+    if first_retry_later_key is not None and (
+        bound_key is None or first_retry_later_key <= bound_key
+    ):
+        bound_key = first_retry_later_key
         bound_strict = True
     if bound_key is not None:
         (
@@ -1936,6 +2301,8 @@ def iter_eligible_session_candidates(
         cursor_migration_reason=cursor_migration_reason,
         scan_barrier=scan_barrier_key is not None,
         scan_barrier_reason_code=scan_barrier_reason_code,
+        retry_later=tuple(retry_later_items),
+        ordinal_retry_recoveries=ordinal_retry_recoveries,
     )
 
 def build_source_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]:
@@ -2068,19 +2435,27 @@ def load_candidate_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, An
 
 __all__ = [
     "COUCHDB_FEED_SCHEMA_VERSION",
+    "DEFAULT_ORDINAL_RETRY_LIMIT",
+    "MAX_ORDINAL_RETRY_LIMIT",
+    "ORDINAL_ANOMALY_DETAIL_KINDS",
     "PI_SCAN_INDEX_DESIGN_DOCUMENT",
     "PI_SCAN_INDEX_ENABLED_ENV",
     "PI_SCAN_INDEX_NAME",
     "PI_CURSOR_LEGACY_SCAN_RESTART",
     "PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE",
+    "REASON_ORDINAL_RETRY_LATER",
     "CouchFeedError",
     "EXCLUSION_CLASSIFICATIONS",
     "CouchSessionCandidate",
     "FeedCursor",
     "FeedExclusion",
+    "FeedRetryLater",
     "FeedSelection",
     "ParsedTurn",
     "build_source_snapshot",
+    "is_ordinal_anomaly_error",
     "iter_eligible_session_candidates",
     "load_candidate_snapshot",
+    "normalize_ordinal_retry_limit",
+    "validate_turn_ordinals",
 ]

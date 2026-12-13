@@ -25,7 +25,41 @@ PI_RUN_COUNT_KEYS: tuple[str, ...] = (
 
 _HEALTHY_STATUSES = frozenset({"ok"})
 _LEASE_REFUSED_STATUSES = frozenset({"already_running"})
+_RETRY_LATER_STATUSES = frozenset({"retry_later"})
 _FAILED_STATUSES = frozenset({"gap", "failed"})
+
+
+def _classify_session_promotion_stage(item: Mapping[str, Any]) -> str:
+    """Classify one session into graph_promoted, pg_only, partial_graph, retry_later, or none."""
+
+    status = str(item.get("status") or "failed")
+    if status in _RETRY_LATER_STATUSES:
+        return "retry_later"
+    explicit = str(item.get("promotion_stage") or "")
+    if explicit in {"graph_promoted", "pg_only", "partial_graph", "none", "retry_later"}:
+        return explicit
+    counts = item.get("counts") or {}
+    promoted = int(counts.get("windows_promoted", 0) or 0) + int(
+        counts.get("windows_resumed", 0) or 0
+    )
+    blocked = int(counts.get("windows_blocked", 0) or 0)
+    timeline_status = str(item.get("timeline_status") or "")
+    has_skips = bool(item.get("skipped_operations"))
+    pg_committed = bool(item.get("pg_committed"))
+    if (
+        (pg_committed or blocked > 0 or has_skips or timeline_status == "skipped")
+        and promoted == 0
+        and timeline_status not in ("ok", "duplicate")
+    ):
+        return "pg_only"
+    if (
+        status in _HEALTHY_STATUSES
+        and blocked == 0
+        and not has_skips
+        and timeline_status != "skipped"
+    ):
+        return "graph_promoted"
+    return "none"
 
 
 @dataclass(frozen=True)
@@ -45,6 +79,9 @@ class PiRunReport:
     failures: int
     healthy: int
     lease_refused: int
+    retry_later: int = 0
+    pg_only: int = 0
+    graph_promoted: int = 0
     gap_diagnostics: tuple[dict[str, Any], ...] = ()
     skipped_operations: tuple[dict[str, Any], ...] = ()
 
@@ -92,7 +129,7 @@ class PiRunReport:
                 "project_ref": project_ref,
                 "provider": provider,
             },
-            "selection": {"unresolved_snapshots": self.failures},
+            "selection": {"unresolved_snapshots": self.failures + self.retry_later},
             "limit": 0,
             "truncated": False,
             "graph_enabled": True,
@@ -116,7 +153,7 @@ class PiRunReport:
                 "skipped_resumed": 0,
                 "skipped_disabled": 0,
                 "skipped_inconsistent": 0,
-                "skipped_deferred": 0,
+                "skipped_deferred": self.retry_later,
                 "failed": self.failures,
                 "failure_rate": (self.failures / total) if total else 0.0,
                 "stopped_after_max_projects": False,
@@ -132,10 +169,17 @@ class PiRunReport:
                 "session_counts": {
                     "total": total,
                     "healthy": self.healthy,
+                    "graph_promoted": self.graph_promoted,
+                    "pg_only": self.pg_only,
+                    "retry_later": self.retry_later,
                     "lease_refused": self.lease_refused,
                     "failed": self.failures,
                     "incomplete": (
-                        total - self.healthy - self.lease_refused - self.failures
+                        total
+                        - self.healthy
+                        - self.lease_refused
+                        - self.failures
+                        - self.retry_later
                     ),
                 },
                 "gaps": sorted(set(self.gaps)),
@@ -213,11 +257,15 @@ def aggregate_pi_run_report(
 ) -> PiRunReport:
     """Aggregate pipeline session reports into a single PiRunReport."""
     statuses = [str(item.get("status") or "failed") for item in sessions]
+    stages = [_classify_session_promotion_stage(item) for item in sessions]
     healthy = sum(1 for item_status in statuses if item_status in _HEALTHY_STATUSES)
     lease_refused = sum(
         1 for item_status in statuses if item_status in _LEASE_REFUSED_STATUSES
     )
+    retry_later = sum(1 for item_status in statuses if item_status in _RETRY_LATER_STATUSES)
     failures = sum(1 for item_status in statuses if item_status in _FAILED_STATUSES)
+    pg_only = sum(1 for stage in stages if stage == "pg_only")
+    graph_promoted = sum(1 for stage in stages if stage == "graph_promoted")
     counts = {key: 0 for key in PI_RUN_COUNT_KEYS}
     gaps: list[str] = []
     diagnostics: list[dict[str, Any]] = []
@@ -227,7 +275,7 @@ def aggregate_pi_run_report(
         for key in PI_RUN_COUNT_KEYS:
             counts[key] += int((item.get("counts") or {}).get(key, 0) or 0)
         gaps.extend(str(value) for value in item.get("gaps", ()) if value)
-        if item.get("status") in _FAILED_STATUSES and item.get("reason_code"):
+        if item.get("status") in (_FAILED_STATUSES | _RETRY_LATER_STATUSES) and item.get("reason_code"):
             gaps.append(str(item["reason_code"]))
         diagnostic = item.get("error_diagnostics")
         if isinstance(diagnostic, Mapping) and diagnostic:
@@ -276,6 +324,9 @@ def aggregate_pi_run_report(
         failures=failures,
         healthy=healthy,
         lease_refused=lease_refused,
+        retry_later=retry_later,
+        pg_only=pg_only,
+        graph_promoted=graph_promoted,
         gap_diagnostics=tuple(diagnostics),
         skipped_operations=tuple(skipped_operations),
     )

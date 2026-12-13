@@ -882,6 +882,24 @@ MATCH (o:PiOperation {project:$project, version_key:$version_key, operation_id:s
 RETURN s.support_id AS support_id, f AS fact
 """
 
+_SESSION_OPERATION_COMPLETENESS = """
+MATCH (o:PiOperation {project:$project, version_key:$version_key})
+WHERE o.generation=$generation
+  AND ($sessions IS NULL OR o.session_id_hash IN $sessions)
+RETURN o.session_id_hash AS session_id_hash,
+       count(CASE WHEN o.status='PROMOTED' THEN 1 END) AS promoted_ops,
+       count(CASE WHEN o.status='STAGED' THEN 1 END) AS staged_ops
+"""
+
+_SESSION_TIMELINE_COMPLETENESS = """
+MATCH (s:PiSession {project:$project, version_key:$version_key})
+WHERE s.generation=$generation
+  AND ($sessions IS NULL OR s.session_id_hash IN $sessions)
+RETURN s.session_id_hash AS session_id_hash,
+       s.status AS status,
+       coalesce(s.source_hash, '') AS source_hash
+"""
+
 
 def _event_row(event: TimelineEvent) -> dict[str, Any]:
     if event.role not in ("prompt", "work", "response"):
@@ -2667,3 +2685,65 @@ class PiNeo4jStore:
                 "fact_text_by_id": row.get("live_fact_text_by_id", ()),
             }))
         return tuple(events)
+
+    def summarize_pi_session_completeness(
+        self,
+        project: str,
+        *,
+        version_key: str,
+        generation: int,
+        session_id_hashes: Sequence[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Read-only per-session Neo4j operation and timeline promotion status."""
+
+        project_name = require_non_empty(str(project or ""), "project")
+        scoped_sessions: list[str] | None = None
+        if session_id_hashes is not None:
+            scoped_sessions = list(
+                dict.fromkeys(
+                    require_sha256(str(item), "session_id_hash")
+                    for item in session_id_hashes
+                )
+            )
+            if not scoped_sessions:
+                return {}
+        payload = {
+            "project": project_name,
+            **_version_scope(version_key, generation),
+            "sessions": scoped_sessions,
+        }
+
+        def read_summary(tx: Any) -> tuple[list[Any], list[Any]]:
+            op_rows = [dict(row) for row in tx.run(_SESSION_OPERATION_COMPLETENESS, payload)]
+            tl_rows = [dict(row) for row in tx.run(_SESSION_TIMELINE_COMPLETENESS, payload)]
+            return op_rows, tl_rows
+
+        with self._session() as session:
+            op_rows, tl_rows = session.execute_read(read_summary)
+        summary: dict[str, dict[str, Any]] = {}
+        for row in op_rows:
+            sid = str(_field(row, "session_id_hash", "") or "")
+            if not sid:
+                continue
+            summary[sid] = {
+                "promoted_ops": int(_field(row, "promoted_ops", 0) or 0),
+                "staged_ops": int(_field(row, "staged_ops", 0) or 0),
+                "timeline_promoted": False,
+                "timeline_source_hash": "",
+            }
+        for row in tl_rows:
+            sid = str(_field(row, "session_id_hash", "") or "")
+            if not sid:
+                continue
+            entry = summary.setdefault(
+                sid,
+                {
+                    "promoted_ops": 0,
+                    "staged_ops": 0,
+                    "timeline_promoted": False,
+                    "timeline_source_hash": "",
+                },
+            )
+            entry["timeline_promoted"] = str(_field(row, "status", "") or "") == "PROMOTED"
+            entry["timeline_source_hash"] = str(_field(row, "source_hash", "") or "")
+        return summary
