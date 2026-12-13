@@ -234,8 +234,14 @@ class PiNeo4jGraphMemoryAdapter:
         if not usable:
             return ()
         # PG verifies (window_id, operation_id, support_id), in that order.
+        # A merged fact may carry supports from several operations; each
+        # ref prefers its own support's window/operation when recorded.
         triples = [
-            (candidate.window_id, candidate.operation_id, ref.support_id)
+            (
+                getattr(ref, "window_id", "") or candidate.window_id,
+                getattr(ref, "operation_id", "") or candidate.operation_id,
+                ref.support_id,
+            )
             for candidate in usable
             for ref in candidate.evidence_refs
         ]

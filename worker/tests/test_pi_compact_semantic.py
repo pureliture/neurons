@@ -1584,6 +1584,44 @@ def test_extract_window_adaptive_split_recovers_multi_record_and_deduplicates() 
     assert tuple(ref.source_ordinal for ref in result.facts[0].evidence) == (0, 1)
 
 
+def test_extract_window_merges_same_window_duplicate_semantic_facts() -> None:
+    window = _window(
+        _record(0, "alpha token PI_A", observed_at="2026-11-28T09:00:00+00:00", quality="exact_turn_ts"),
+        _record(1, "beta token PI_B", observed_at="2026-11-28T10:00:00+00:00", quality="exact_turn_ts"),
+    )
+    base_fact = {
+        "slot_key": "shared-slot",
+        "subject_key": "subj-shared",
+        "predicate": "observed",
+        "object_value": "yes",
+        "object_entity_key": None,
+        "fact_text": "shared assertion repeated",
+        "slot_cardinality": "single",
+        "state_change": "asserted",
+        "prior_value_hint": None,
+    }
+    payload = {
+        "entities": [],
+        "facts": [
+            {**base_fact, "fact_id": "llm-fact-one",
+             "evidence": [{"source_ordinal": 0, "exact_quote": "alpha token PI_A"}]},
+            {**base_fact, "fact_id": "llm-fact-two",
+             "evidence": [{"source_ordinal": 1, "exact_quote": "beta token PI_B"}]},
+        ],
+    }
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=_FakeClient(payload),
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        retry_backoff_seconds=0.0,
+    )
+    assert len(result.facts) == 1
+    assert tuple(ref.source_ordinal for ref in result.facts[0].evidence) == (0, 1)
+    assert result.facts[0].asserted_at == "2026-11-28T09:00:00+00:00"
+
+
 def test_extract_window_adaptive_split_handles_large_single_record_utf8() -> None:
     first_chunk = ("한글 문맥 설명 " * 40) + "PREFIX_TOKEN_UNIQUE\n"
     second_chunk = ("세부 내용 기록 " * 40) + "SUFFIX_TOKEN_UNIQUE\n"
