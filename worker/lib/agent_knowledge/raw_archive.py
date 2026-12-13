@@ -194,7 +194,8 @@ class IntentKey:
         return object_key(self.content_sha256)
 
     def lock_seed(self) -> str:
-        return "\x00".join(
+        # NUL은 PostgreSQL text 파라미터로 전달할 수 없으므로 unit separator를 쓴다.
+        return "\x1f".join(
             ("raw-archive-intent", self.machine_id, self.provider, self.source_id, self.content_sha256)
         )
 
