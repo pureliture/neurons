@@ -140,6 +140,41 @@ def test_schema_sql_declares_required_objects():
     assert "ON DELETE RESTRICT" in schema
 
 
+def test_open_connection_wraps_non_operational_error_without_retry(monkeypatch):
+    import psycopg
+
+    calls = []
+    cause = ValueError("invalid connection option")
+
+    def fail_connect(*args, **kwargs):
+        calls.append(1)
+        raise cause
+
+    monkeypatch.setattr(psycopg, "connect", fail_connect)
+    store = _offline_store()
+    with pytest.raises(ConnectionError) as excinfo:
+        store._open_connection()
+    assert excinfo.value.__cause__ is cause
+    assert len(calls) == 1
+
+
+def test_open_connection_retries_operational_error_then_wraps(monkeypatch):
+    import psycopg
+
+    calls = []
+
+    def fail_connect(*args, **kwargs):
+        calls.append(1)
+        raise psycopg.OperationalError("transient")
+
+    monkeypatch.setattr(psycopg, "connect", fail_connect)
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    store = _offline_store()
+    with pytest.raises(ConnectionError):
+        store._open_connection()
+    assert len(calls) == 3
+
+
 def test_vector_dimension_mismatch_rejected_before_database():
     store = _offline_store()
     with pytest.raises(ValueError, match="Vector dimension mismatch"):
