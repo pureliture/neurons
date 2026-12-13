@@ -349,3 +349,69 @@ def test_gap_diagnostics_key_is_omitted_when_absent() -> None:
         {"status": "ok", "counts": {}, "gaps": []},
     ]).to_dict(**META)
     assert "gap_diagnostics" not in report["pi"]
+    assert "skipped_operations" not in report["pi"]
+
+
+def test_skipped_operations_are_aggregated_sorted_and_sanitized() -> None:
+    raw_session_a = "sha256:" + "a" * 64
+    raw_session_b = "sha256:" + "b" * 64
+    raw_secret_op = "secret-raw-operation-value"
+    sessions = [
+        {
+            "status": "ok",
+            "session_ref": raw_session_b,
+            "counts": {"windows_promoted": 1},
+            "gaps": [],
+            "skipped_operations": [
+                {
+                    "operation_ref": raw_secret_op,
+                    "window_ref": "raw-window-id",
+                    "stage": "graph_stage",
+                    "reason_code": "PiFactOwnershipConflictError",
+                },
+                {
+                    "operation_ref": raw_secret_op,
+                    "window_ref": "raw-window-id",
+                    "stage": "graph_stage",
+                    "reason_code": "PiFactOwnershipConflictError",
+                },
+            ],
+        },
+        {
+            "status": "ok",
+            "source": {"session_id_hash": raw_session_a},
+            "counts": {},
+            "gaps": [],
+            "skipped_operations": [
+                {
+                    "operation_ref": "ref:" + "1" * 24,
+                    "window_ref": "ref:" + "2" * 24,
+                    "stage": "resume_stage",
+                    "reason_code": "PiFactOwnershipConflictError",
+                }
+            ],
+        },
+    ]
+
+    report = aggregate_pi_run_report(sessions).to_dict(**META)
+    assert report["status"] == "ok"
+    skipped = report["pi"]["skipped_operations"]
+    assert len(skipped) == 2
+    assert [entry["session_ref"] for entry in skipped] == sorted(entry["session_ref"] for entry in skipped)
+    rendered = str(skipped)
+    assert raw_session_a not in rendered
+    assert raw_session_b not in rendered
+    assert raw_secret_op not in rendered
+    assert "raw-window-id" not in rendered
+    assert all(entry["session_ref"].startswith("ref:") for entry in skipped)
+    by_session = {entry["session_ref"]: entry["operations"] for entry in skipped}
+    assert any(
+        ops == [{
+            "operation_ref": "ref:" + "1" * 24,
+            "window_ref": "ref:" + "2" * 24,
+            "stage": "resume_stage",
+            "reason_code": "PiFactOwnershipConflictError",
+        }]
+        for ops in by_session.values()
+    )
+    assert all(len(ops) == 1 for ops in by_session.values())
