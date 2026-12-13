@@ -2175,3 +2175,493 @@ def test_pi_scan_index_scan_cap_peek_bounded_past_terminal_flood() -> None:
     )
     assert [c.session_id_hash for c in resumed.candidates] == [final_hash]
     assert dict(resumed.exclusion_reason_counts)[EXCLUSION_STATUS] == 10
+
+
+def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_details() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import CouchSessionCandidate
+    from agent_knowledge.public_safe_util import extract_safe_error_diagnostics
+
+    def _mixed_store(v1_turns: list[tuple[str, str]]) -> tuple[InMemoryCouchDBSourceStore, str]:
+        store = InMemoryCouchDBSourceStore()
+        session_hash = _hash("codex:mixed-v1-v2")
+        store.put(
+            build_transcript_session_document(
+                session=TranscriptSession(
+                    session_id_hash=session_hash,
+                    provider="codex",
+                    project="neurons",
+                    started_at="2026-01-01T00:00:00Z",
+                    ended_at="2026-01-01T00:10:00Z",
+                    source_locator_hash=_hash("/private/mixed-v1-v2.jsonl"),
+                )
+            )
+        )
+        store.put(
+            build_conversation_chunk_document(
+                chunk=TranscriptChunk.from_text(
+                    chunk_id="chunk_1_v1",
+                    session_id_hash=session_hash,
+                    provider="codex",
+                    project="neurons",
+                    turn_start_index=1,
+                    turn_end_index=len(v1_turns),
+                    text=_chunk_body(session_hash, 1, v1_turns),
+                )
+            )
+        )
+        v2_body = (
+            "---\n"
+            "schema_version: agent_knowledge_document.v2\n"
+            "result_type: conversation_chunk\n"
+            f"turn_start_index: {len(v1_turns) + 1}\n"
+            f"turn_end_index: {len(v1_turns) + 2}\n"
+            "part_index: 1\n"
+            "part_count: 1\n"
+            "---\n"
+            "# Conversation Chunk\n"
+            "## Transcript\n"
+            '{"type":"response_item","timestamp":"2026-01-01T00:01:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"SECRET_V2_BODY"}]}}\n'
+            '{"type":"response_item","timestamp":"2026-01-01T00:01:01Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"v2 reply"}]}}\n'
+        )
+        store.put(
+            build_conversation_chunk_document(
+                chunk=TranscriptChunk.from_text(
+                    chunk_id="chunk_2_v2",
+                    session_id_hash=session_hash,
+                    provider="codex",
+                    project="neurons",
+                    turn_start_index=len(v1_turns) + 1,
+                    turn_end_index=len(v1_turns) + 2,
+                    text=v2_body,
+                )
+            )
+        )
+        return store, session_hash
+
+    regressed_store, regressed_hash = _mixed_store(
+        [("user", "SECRET_V1_BODY"), ("assistant", "v1 reply")]
+    )
+    selection = iter_eligible_session_candidates(
+        regressed_store, allowlist_session_hashes=[regressed_hash], limit=10
+    )
+    assert len(selection.candidates) == 1
+    candidate = selection.candidates[0]
+    assert [turn.ordinal for turn in candidate.turns] == [1, 2, 1, 2]
+
+    with pytest.raises(CouchFeedError) as excinfo:
+        build_source_snapshot(candidate)
+    err = excinfo.value
+    assert err.reason_code == "role_structure_missing"
+    assert err.detail_kind == "feed_snapshot_ordinal_regressed"
+    assert err.expected_count == 4
+    assert err.actual_count == 2
+    diag = extract_safe_error_diagnostics(err)
+    assert diag == {
+        "error_class": "CouchFeedError",
+        "reason_code": "role_structure_missing",
+        "detail_kind": "feed_snapshot_ordinal_regressed",
+        "expected_count": 4,
+        "actual_count": 2,
+    }
+    serialized = json.dumps(diag, sort_keys=True)
+    assert "SECRET_V1_BODY" not in serialized
+    assert "SECRET_V2_BODY" not in serialized
+    assert regressed_hash not in serialized
+
+    dup_store, dup_hash = _mixed_store([("user", "SECRET_V1_SINGLE")])
+    dup_candidate = iter_eligible_session_candidates(
+        dup_store, allowlist_session_hashes=[dup_hash], limit=10
+    ).candidates[0]
+    assert [turn.ordinal for turn in dup_candidate.turns] == [1, 1, 2]
+    with pytest.raises(CouchFeedError) as dup_exc:
+        build_source_snapshot(dup_candidate)
+    assert dup_exc.value.reason_code == "role_structure_missing"
+    assert dup_exc.value.detail_kind == "feed_snapshot_ordinal_duplicate"
+    assert dup_exc.value.expected_count == 3
+    assert dup_exc.value.actual_count == 1
+
+    empty_candidate = CouchSessionCandidate(
+        project="neurons",
+        provider="codex",
+        session_id_hash=regressed_hash,
+        source_hash=_hash("src"),
+        source_locator_hash=_hash("loc"),
+        session_doc_id="doc-1",
+        observed_at_start="",
+        observed_at_end="",
+        turns=(),
+    )
+    with pytest.raises(CouchFeedError) as empty_exc:
+        build_source_snapshot(empty_candidate)
+    assert empty_exc.value.reason_code == "conversation_chunks_missing"
+    assert empty_exc.value.detail_kind == "feed_snapshot_turns_empty"
+    assert empty_exc.value.expected_count == 1
+    assert empty_exc.value.actual_count == 0
+
+
+def test_pi_scan_index_http_and_transport_errors_classify_detail_kind_without_leaks() -> None:
+    from urllib.error import URLError
+
+    from agent_knowledge.couchdb_source.couchdb_http_store import (
+        CouchDBHttpSourceStore,
+        CouchDBResponseTooLarge,
+    )
+    from agent_knowledge.public_safe_util import extract_safe_error_diagnostics
+    from agent_knowledge.transport_contract import ProxyResponse
+
+    def _http_store(responder) -> CouchDBHttpSourceStore:
+        return CouchDBHttpSourceStore(
+            base_url="http://127.0.0.1:5984",
+            db="transcript_source",
+            transport=responder,
+            readonly_request_max_retries=0,
+        )
+
+    http_cases = (
+        (
+            lambda *_a, **_k: ProxyResponse(
+                status_code=400,
+                body=b'{"error":"bad_request","reason":"SECRET_SELECTOR"}',
+            ),
+            "feed_http_4xx",
+            400,
+            "CouchFeedError:http_400:pi_scan_index_unavailable",
+        ),
+        (
+            lambda *_a, **_k: ProxyResponse(
+                status_code=503,
+                body=b'{"error":"service_unavailable","reason":"SECRET_NODE"}',
+            ),
+            "feed_http_5xx",
+            503,
+            "CouchFeedError:http_503:pi_scan_index_unavailable",
+        ),
+        (
+            lambda *_a, **_k: ProxyResponse(status_code=302, body=b"{}"),
+            "feed_http_status_unexpected",
+            302,
+            "CouchFeedError:http_302:pi_scan_index_unavailable",
+        ),
+    )
+    for responder, expected_detail, expected_status, expected_reason in http_cases:
+        store = _http_store(responder)
+        with pytest.raises(CouchFeedError) as excinfo:
+            iter_eligible_session_candidates(store, limit=5, pi_scan_index=True)
+        err = excinfo.value
+        assert err.reason_code == "pi_scan_index_unavailable"
+        assert err.detail_kind == expected_detail
+        assert err.expected_count == 1
+        assert err.actual_count == 0
+        diag = extract_safe_error_diagnostics(err)
+        assert diag["reason_code"] == expected_reason
+        assert diag["http_status"] == expected_status
+        assert diag["detail_kind"] == expected_detail
+        assert "SECRET_" not in repr(diag)
+
+    def _raise_timeout(*_a, **_k):
+        raise TimeoutError("SECRET_HOST_TIMEOUT")
+
+    def _raise_url_timeout(*_a, **_k):
+        raise URLError(TimeoutError("SECRET_URL_TIMEOUT"))
+
+    def _raise_url_conn(*_a, **_k):
+        raise URLError("SECRET_CONN_REFUSED")
+
+    exception_cases = (
+        (_raise_timeout, "feed_timeout"),
+        (_raise_url_timeout, "feed_timeout"),
+        (lambda *_a, **_k: ProxyResponse(status_code=200, body=b"{not-json SECRET_RAW"), "feed_parse_error"),
+        (_raise_url_conn, "feed_transport_error"),
+    )
+    for responder, expected_detail in exception_cases:
+        store = _http_store(responder)
+        with pytest.raises(CouchFeedError) as excinfo:
+            iter_eligible_session_candidates(store, limit=5, pi_scan_index=True)
+        err = excinfo.value
+        assert err.reason_code == "pi_scan_index_unavailable"
+        assert err.detail_kind == expected_detail
+        assert err.expected_count == 1
+        assert err.actual_count == 0
+        diag = extract_safe_error_diagnostics(err)
+        assert diag["reason_code"] == "pi_scan_index_unavailable"
+        assert diag["detail_kind"] == expected_detail
+        assert "SECRET_" not in repr(diag)
+
+    base_store, hashes = _indexed_fixture([{"project": "neurons", "label": "err-a"}])
+
+    class _CustomExplainStore(_IndexedScanStore):
+        def __init__(self, inner, explain_fn) -> None:
+            super().__init__(inner)
+            self._explain_fn = explain_fn
+
+        def explain_find(self, **kwargs):
+            return self._explain_fn(kwargs)
+
+    for fn, expected_detail, expected_cnt, actual_cnt in (
+        (
+            lambda _kw: (_ for _ in ()).throw(CouchDBResponseTooLarge("SECRET_TOO_LARGE")),
+            "feed_response_too_large",
+            1,
+            0,
+        ),
+        (
+            lambda _kw: (_ for _ in ()).throw(TypeError("SECRET_BAD_SELECTOR")),
+            "feed_selector_invalid",
+            1,
+            0,
+        ),
+        (
+            lambda _kw: (_ for _ in ()).throw(RuntimeError("SECRET_UNKNOWN")),
+            "feed_store_error",
+            1,
+            0,
+        ),
+        (
+            lambda _kw: {"index": "not-a-mapping"},
+            "feed_explain_doc_shape",
+            1,
+            0,
+        ),
+        (
+            lambda _kw: {
+                "index": {
+                    "type": "json",
+                    "name": "wrong_name",
+                    "ddoc": "_design/pi_scan",
+                    "def": {"fields": [{"doc_type": "asc"}, {"pi_scan_project_key": "asc"}, {"pi_scan_session_key": "asc"}]},
+                }
+            },
+            "feed_explain_index_mismatch",
+            3,
+            2,
+        ),
+        (
+            lambda _kw: {
+                "index": {
+                    "type": "json",
+                    "name": "pi_scan_session",
+                    "ddoc": "_design/pi_scan",
+                    "def": {"fields": [{"doc_type": "asc"}, {"pi_scan_project_key": "asc"}]},
+                }
+            },
+            "feed_explain_fields_missing",
+            3,
+            2,
+        ),
+        (
+            lambda _kw: {
+                "index": {
+                    "type": "json",
+                    "name": "pi_scan_session",
+                    "ddoc": "_design/pi_scan",
+                    "def": {
+                        "fields": [{"doc_type": "asc"}, {"pi_scan_project_key": "asc"}, {"pi_scan_session_key": "asc"}],
+                        "partial_filter_selector": {"doc_type": "transcript_session"},
+                    },
+                }
+            },
+            "feed_explain_partial_index",
+            0,
+            1,
+        ),
+    ):
+        custom = _CustomExplainStore(base_store, fn)
+        with pytest.raises(CouchFeedError) as excinfo:
+            iter_eligible_session_candidates(custom, limit=5, pi_scan_index=True)
+        assert excinfo.value.reason_code == "pi_scan_index_unavailable"
+        assert excinfo.value.detail_kind == expected_detail
+        assert excinfo.value.expected_count == expected_cnt
+        assert excinfo.value.actual_count == actual_cnt
+
+    missing_explain = _IndexedScanStore(base_store)
+    missing_explain.explain_find = None  # type: ignore[method-assign]
+    with pytest.raises(CouchFeedError) as missing_exc:
+        iter_eligible_session_candidates(missing_explain, limit=5, pi_scan_index=True)
+    assert missing_exc.value.detail_kind == "feed_explain_method_missing"
+    assert missing_exc.value.expected_count == 1
+    assert missing_exc.value.actual_count == 0
+
+    cursor_token = FeedCursor.from_scan_position("neurons", hashes["err-a"]).token()
+    explain_calls = 0
+
+    def _fail_second_selector(_kw):
+        nonlocal explain_calls
+        explain_calls += 1
+        if explain_calls == 2:
+            raise TimeoutError("SECRET_SECOND_SELECTOR")
+        return {
+            "index": {
+                "type": "json",
+                "name": "pi_scan_session",
+                "ddoc": "_design/pi_scan",
+                "def": {
+                    "fields": [
+                        {"doc_type": "asc"},
+                        {"pi_scan_project_key": "asc"},
+                        {"pi_scan_session_key": "asc"},
+                    ]
+                },
+            }
+        }
+
+    with pytest.raises(CouchFeedError) as second_sel_exc:
+        iter_eligible_session_candidates(
+            _CustomExplainStore(base_store, _fail_second_selector),
+            cursor=cursor_token,
+            limit=5,
+            pi_scan_index=True,
+        )
+    assert second_sel_exc.value.detail_kind == "feed_timeout"
+    assert second_sel_exc.value.expected_count == 2
+    assert second_sel_exc.value.actual_count == 1
+
+    class _StreamFailureStore(_IndexedScanStore):
+        def __init__(self, inner, *, fail_on_call: bool = False, fail_after_yield: int | None = None):
+            super().__init__(inner)
+            self._fail_on_call = fail_on_call
+            self._fail_after_yield = fail_after_yield
+
+        def iter_by_type(self, doc_type, **kwargs):
+            if not kwargs.get("use_index"):
+                return iter(())
+            if self._fail_on_call:
+                raise TypeError("SECRET_BAD_ITER_ARG")
+            docs = list(self._inner.iter_by_type(doc_type, **kwargs))
+
+            def _gen():
+                for idx, doc in enumerate(docs):
+                    if self._fail_after_yield is not None and idx == self._fail_after_yield:
+                        raise TimeoutError("SECRET_STREAM_TIMEOUT")
+                    yield doc
+
+            return _gen()
+
+    with pytest.raises(CouchFeedError) as call_exc:
+        iter_eligible_session_candidates(
+            _StreamFailureStore(base_store, fail_on_call=True),
+            limit=5,
+            pi_scan_index=True,
+        )
+    assert call_exc.value.reason_code == "pi_scan_index_unavailable"
+    assert call_exc.value.detail_kind == "feed_selector_invalid"
+    assert call_exc.value.expected_count == 1
+    assert call_exc.value.actual_count == 0
+
+    two_store, _ = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "stream-a"},
+            {"project": "neurons", "label": "stream-b"},
+        ]
+    )
+    with pytest.raises(CouchFeedError) as stream_exc:
+        iter_eligible_session_candidates(
+            _StreamFailureStore(two_store, fail_after_yield=1),
+            limit=5,
+            pi_scan_index=True,
+        )
+    assert stream_exc.value.reason_code == "pi_scan_index_unavailable"
+    assert stream_exc.value.detail_kind == "feed_timeout"
+    assert stream_exc.value.expected_count == 2
+    assert stream_exc.value.actual_count == 1
+
+
+def test_pi_scan_key_mismatch_and_order_violation_expose_only_counts_and_kind() -> None:
+    from agent_knowledge.public_safe_util import extract_safe_error_diagnostics
+
+    base_store, hashes = _indexed_fixture([{"project": "neurons", "label": "key-a"}])
+    session_hash = hashes["key-a"]
+    doc_id = session_doc_id(session_hash)
+
+    for patch_fields, expected_detail, expected_actual in (
+        ({"pi_scan_project_key": _hash("wrong-project")}, "feed_scan_project_key_mismatch", 1),
+        ({"pi_scan_session_key": _hash("wrong-session")}, "feed_scan_session_key_mismatch", 1),
+        (
+            {
+                "pi_scan_project_key": _hash("wrong-project"),
+                "pi_scan_session_key": _hash("wrong-session"),
+            },
+            "feed_scan_key_pair_mismatch",
+            0,
+        ),
+    ):
+        tampered = InMemoryCouchDBSourceStore()
+        _copy_store_documents(tampered, base_store)
+        tampered._docs[doc_id] = {**tampered._docs[doc_id], **patch_fields}
+        with pytest.raises(CouchFeedError) as excinfo:
+            iter_eligible_session_candidates(
+                _IndexedScanStore(tampered), limit=5, pi_scan_index=True
+            )
+        err = excinfo.value
+        assert err.reason_code == "pi_scan_index_key_mismatch"
+        assert err.detail_kind == expected_detail
+        assert err.expected_count == 2
+        assert err.actual_count == expected_actual
+        diag = extract_safe_error_diagnostics(err)
+        assert diag == {
+            "error_class": "CouchFeedError",
+            "reason_code": "pi_scan_index_key_mismatch",
+            "detail_kind": expected_detail,
+            "expected_count": 2,
+            "actual_count": expected_actual,
+        }
+        assert session_hash not in json.dumps(diag)
+        assert "neurons" not in json.dumps(diag)
+
+    two_store, _ = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "ord-0"},
+            {"project": "neurons", "label": "ord-1"},
+        ]
+    )
+    with pytest.raises(CouchFeedError) as order_exc:
+        iter_eligible_session_candidates(
+            _IndexedScanStore(two_store, reverse=True), limit=10, pi_scan_index=True
+        )
+    assert order_exc.value.reason_code == "pi_scan_index_order_violation"
+    assert order_exc.value.detail_kind == "feed_scan_order_violation"
+    assert order_exc.value.expected_count == 2
+    assert order_exc.value.actual_count == 1
+
+
+def test_feed_cursor_errors_classify_detail_kind_and_counts() -> None:
+    valid_hash = _hash("cursor-detail-session")
+
+    with pytest.raises(CouchFeedError) as key_exc:
+        FeedCursor(project="neurons", session_id_hash=valid_hash)
+    assert key_exc.value.reason_code == "pi_cursor_invalid"
+    assert key_exc.value.detail_kind == "feed_cursor_key_invalid"
+    assert key_exc.value.expected_count == 2
+    assert key_exc.value.actual_count == 1
+
+    with pytest.raises(CouchFeedError) as long_exc:
+        FeedCursor.from_token("A" * 513)
+    assert long_exc.value.reason_code == "pi_cursor_invalid"
+    assert long_exc.value.detail_kind == "feed_cursor_too_long"
+    assert long_exc.value.expected_count == 512
+    assert long_exc.value.actual_count == 513
+
+    with pytest.raises(CouchFeedError) as parse_exc:
+        FeedCursor.from_token("not-a-cursor")
+    assert parse_exc.value.reason_code == "pi_cursor_invalid"
+    assert parse_exc.value.detail_kind == "feed_cursor_parse_error"
+    assert parse_exc.value.expected_count == 1
+    assert parse_exc.value.actual_count == 0
+
+    bad_shape_token = base64.urlsafe_b64encode(
+        json.dumps(["pi-couchdb-feed-cursor.v2", "not-a-hash", valid_hash]).encode("utf-8")
+    ).decode("ascii")
+    with pytest.raises(CouchFeedError) as shape_exc:
+        FeedCursor.from_token(bad_shape_token)
+    assert shape_exc.value.reason_code == "pi_cursor_invalid"
+    assert shape_exc.value.detail_kind == "feed_cursor_doc_shape"
+    assert shape_exc.value.expected_count == 3
+    assert shape_exc.value.actual_count == 3
+
+    dict_shape_token = base64.urlsafe_b64encode(
+        json.dumps({"project": "neurons"}).encode("utf-8")
+    ).decode("ascii")
+    with pytest.raises(CouchFeedError) as dict_exc:
+        FeedCursor.from_token(dict_shape_token)
+    assert dict_exc.value.detail_kind == "feed_cursor_doc_shape"
+    assert dict_exc.value.expected_count == 3
+    assert dict_exc.value.actual_count == 0

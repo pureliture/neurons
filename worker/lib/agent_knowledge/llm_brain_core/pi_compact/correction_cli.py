@@ -12,6 +12,7 @@ import argparse
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import fields, replace
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -956,6 +957,28 @@ def _pick_env(environ: Mapping[str, str], names: Sequence[str]) -> str:
     return ""
 
 
+def _positive_float_env(environ: Mapping[str, str], name: str) -> float | None:
+    raw = str(environ.get(name, "") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _positive_int_env(environ: Mapping[str, str], name: str) -> int | None:
+    raw = str(environ.get(name, "") or "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
 def build_pi_runtime(
     *,
     environ: Mapping[str, str] | None = None,
@@ -988,11 +1011,24 @@ def build_pi_runtime(
             read_allowlist=read_allowlist,
         )
     if client is None:
-        client = PiRpcClient(
-            provider=str(provider or env.get("PI_PROVIDER", "") or ""),
-            model=str(model or env.get("PI_MODEL", "") or ""),
-            passthrough_env_names=_AUTH_ENV_NAMES + _TLS_ENV_NAMES,
-        )
+        client_kwargs: dict[str, Any] = {
+            "provider": str(provider or env.get("PI_PROVIDER", "") or ""),
+            "model": str(model or env.get("PI_MODEL", "") or ""),
+            "passthrough_env_names": _AUTH_ENV_NAMES + _TLS_ENV_NAMES,
+        }
+        timeout_seconds = _positive_float_env(env, "PI_RPC_TIMEOUT_SECONDS")
+        if timeout_seconds is not None:
+            client_kwargs["timeout_seconds"] = timeout_seconds
+        idle_timeout_seconds = _positive_float_env(env, "PI_RPC_STREAM_IDLE_TIMEOUT_SECONDS")
+        if idle_timeout_seconds is not None:
+            client_kwargs["stream_idle_timeout_seconds"] = idle_timeout_seconds
+        max_output_bytes = _positive_int_env(env, "PI_RPC_MAX_OUTPUT_BYTES")
+        if max_output_bytes is not None:
+            client_kwargs["max_output_bytes"] = max_output_bytes
+        max_stream_bytes = _positive_int_env(env, "PI_RPC_MAX_STREAM_BYTES")
+        if max_stream_bytes is not None:
+            client_kwargs["max_stream_bytes"] = max_stream_bytes
+        client = PiRpcClient(**client_kwargs)
     return pg, store, client
 
 

@@ -39,7 +39,7 @@ from agent_knowledge.couchdb_source.source_revision import (
 from agent_knowledge.couchdb_source.source_store import CouchDBSourceStore
 from agent_knowledge.ledger import Ledger
 
-from ._util import extract_safe_error_diagnostics
+from ._util import extract_safe_error_diagnostics, extract_safe_top_frame
 from .ledger_adapter import (
     EXTRACTION_LEVEL_ENTITY,
     EXTRACTION_LEVEL_EPISODIC,
@@ -349,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
                     _write_pi_cursor_file(cursor_file, next_cursor)
         except Exception as exc:
             diag = extract_safe_error_diagnostics(exc)
-            error_report = {
+            error_report: dict[str, Any] = {
                 "schema_version": COUCHDB_GRAPH_PROJECTION_SCHEMA_VERSION,
                 "status": "failed",
                 "error_class": diag["error_class"],
@@ -357,6 +357,21 @@ def main(argv: list[str] | None = None) -> int:
                 "message": "couchdb pi backfill failed",
                 "raw_paths_printed": False,
             }
+            top_frame = extract_safe_top_frame(exc)
+            if top_frame:
+                error_report["top_frame"] = top_frame
+            for key in (
+                "http_status",
+                "error_code",
+                "error_type",
+                "error_param",
+                "error_step",
+                "detail_kind",
+                "expected_count",
+                "actual_count",
+            ):
+                if key in diag:
+                    error_report[key] = diag[key]
             print(json.dumps(error_report, sort_keys=True), file=sys.stderr)
             return 1
         finally:
