@@ -815,34 +815,135 @@ def _safe_optional_opaque_id(value: Any, field: str) -> str | None:
     return _safe_opaque_id(value, field)
 
 
-def _derive_record_bases(
+def _base_intervals(
     ordered_records: Sequence[Any],
     spans: Mapping[int, Sequence[tuple[int, int]]],
-) -> dict[int, int] | None:
-    """Use each target span start as that record's absolute byte base.
+    *,
+    exact_first_base: int | None = None,
+) -> dict[int, tuple[int, int]] | None:
+    """Candidate base interval per target record, or None when inconsistent.
 
-    Producer spans may be budget-capped, so their ends and the newline-joined
-    record lengths cannot be used to chain bases. The span start is authoritative
-    for the record it belongs to and is sufficient to place local quote offsets.
+    Spans are absolute offsets in the newline-joined redacted stream, while a
+    quote match is local to one record. For each record the base lies in
+    [max span end - record length, min span start]. Target records need not
+    be stream-consecutive (compaction/filtered records are omitted), so
+    intervals are derived per record and only propagated across span-adjacent
+    neighbours (prev span end + 1 == next span start), which proves stream
+    adjacency. A split record's first span starts mid-record, so the span
+    start alone is not the base; when an interval is not a single point,
+    _resolve_evidence narrows it per quote by span containment and fails
+    closed when the base remains indeterminate instead of fabricating offsets.
     """
-    bases: dict[int, int] = {}
+    intervals: dict[int, tuple[int, int]] = {}
+    lengths: dict[int, int] = {}
     for record in ordered_records:
         ordinal = int(record.source_ordinal)
         record_spans = spans.get(ordinal, ())
         if not record_spans:
             return None
-        start = min(item[0] for item in record_spans)
-        if start < 0:
+        length = len(str(record.redacted_text).encode("utf-8"))
+        high = max(item[1] for item in record_spans)
+        low = min(item[0] for item in record_spans)
+        record_lower = max(0, high - length)
+        if record_lower > low:
             return None
-        bases[ordinal] = start
-    return bases
+        intervals[ordinal] = (record_lower, low)
+        lengths[ordinal] = length
+    if exact_first_base is not None and ordered_records:
+        first_ordinal = int(ordered_records[0].source_ordinal)
+        lo, hi = intervals[first_ordinal]
+        if exact_first_base < lo or exact_first_base > hi:
+            return None
+        intervals[first_ordinal] = (exact_first_base, exact_first_base)
+    # Propagate exact bases across stream-adjacent neighbours until stable.
+    ordinals = [int(record.source_ordinal) for record in ordered_records]
+    changed = True
+    while changed:
+        changed = False
+        for prev_ordinal, next_ordinal in zip(ordinals, ordinals[1:]):
+            prev_high = max(item[1] for item in spans[prev_ordinal])
+            next_low = min(item[0] for item in spans[next_ordinal])
+            if prev_high + 1 != next_low:
+                continue
+            prev_lo, prev_hi = intervals[prev_ordinal]
+            next_lo, next_hi = intervals[next_ordinal]
+            if prev_lo == prev_hi and next_lo != next_hi:
+                intervals[next_ordinal] = (next_low, next_low)
+                changed = True
+            elif next_lo == next_hi and prev_lo != prev_hi:
+                prev_base = prev_high - lengths[prev_ordinal]
+                if prev_lo <= prev_base <= prev_hi:
+                    intervals[prev_ordinal] = (prev_base, prev_base)
+                    changed = True
+    return intervals
+
+
+def _exact_first_base(
+    window: Any,
+    spans: Mapping[int, Sequence[tuple[int, int]]],
+) -> int | None:
+    """First record's base when the window provably starts at a record start.
+
+    The slicer resumes a split record at a cursor on that same ordinal whose
+    offset equals the first span start (and is non-zero; the genesis cursor
+    sits at offset 0). Any other start cursor means the first span is the
+    record's first piece, so its start is the record base. Returns None for
+    a mid-record resume, where the interval/containment logic decides.
+    """
+    if not window.target_records:
+        return None
+    first = window.target_records[0]
+    first_spans = spans.get(int(first.source_ordinal), ())
+    if not first_spans:
+        return None
+    first_start = min(item[0] for item in first_spans)
+    cursor = getattr(window, "start_cursor", None)
+    if cursor is not None:
+        cursor_ordinal = int(cursor.source_ordinal)
+        cursor_offset = int(cursor.redacted_utf8_offset)
+        if (
+            cursor_ordinal == int(first.source_ordinal)
+            and cursor_offset == first_start
+            and cursor_offset != 0
+        ):
+            return None
+    return first_start
+
+
+def _quote_record_base(
+    lower: int,
+    upper: int,
+    *,
+    local_start: int,
+    length: int,
+    record_spans: Sequence[tuple[int, int]],
+) -> int | None:
+    """Absolute record base for one quote match, or None when indeterminate."""
+    if lower == upper:
+        return lower
+    allowed: list[tuple[int, int]] = []
+    for lo, hi in record_spans:
+        start = max(lower, lo - local_start)
+        end = min(upper, hi - local_start - length)
+        if start <= end:
+            allowed.append((start, end))
+    allowed.sort()
+    merged: list[list[int]] = []
+    for start, end in allowed:
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    if sum(end - start + 1 for start, end in merged) != 1:
+        return None
+    return merged[0][0]
 
 
 def _resolve_evidence(
     raw_evidence: Any,
     records: Mapping[int, Any],
     spans: Mapping[int, Sequence[tuple[int, int]]],
-    bases: Mapping[int, int],
+    base_intervals: Mapping[int, tuple[int, int]],
 ) -> tuple[EvidenceRef, ...]:
     """Attribute lexical evidence to a target record; drop exact quotes."""
     if not isinstance(raw_evidence, list) or not raw_evidence:
@@ -858,9 +959,10 @@ def _resolve_evidence(
         record = records.get(ordinal)
         if record is None:
             raise PiRpcError("pi rpc evidence ordinal is outside the window")
-        base = bases.get(ordinal)
-        if base is None:
+        interval = base_intervals.get(ordinal)
+        if interval is None:
             raise PiRpcError("pi rpc evidence base is indeterminate")
+        lower, upper = interval
         full_text = str(record.redacted_text)
         haystack = full_text.encode("utf-8")
         candidates: list[str] = []
@@ -878,6 +980,15 @@ def _resolve_evidence(
                 position = haystack.find(needle, position + 1)
             if len(matches) != 1:
                 continue
+            base = _quote_record_base(
+                lower,
+                upper,
+                local_start=matches[0],
+                length=len(needle),
+                record_spans=spans.get(ordinal, ()),
+            )
+            if base is None:
+                raise PiRpcError("pi rpc evidence base is indeterminate")
             start, end = matches[0] + base, matches[0] + len(needle) + base
             chosen = (candidate, start, end)
             break
@@ -938,8 +1049,12 @@ def extract_window(
             raise PiRpcError("extraction window has an invalid span")
         spans.setdefault(int(span.source_ordinal), []).append((lo, hi))
 
-    bases = _derive_record_bases(window.target_records, spans)
-    if bases is None:
+    base_intervals = _base_intervals(
+        window.target_records,
+        spans,
+        exact_first_base=_exact_first_base(window, spans),
+    )
+    if base_intervals is None:
         raise PiRpcError("extraction window has indeterminate record bases")
 
     retries = max(0, int(max_truncation_retries))
@@ -971,7 +1086,7 @@ def extract_window(
 
     entities: list[ExtractedEntity] = []
     for item in value["entities"]:
-        evidence = _resolve_evidence(item["evidence"], records, spans, bases)
+        evidence = _resolve_evidence(item["evidence"], records, spans, base_intervals)
         entities.append(
             ExtractedEntity(
                 canonical_key=_safe_opaque_id(item["canonical_key"], "canonical_key"),
@@ -983,12 +1098,12 @@ def extract_window(
         )
     facts: list[ExtractedFact] = []
     for item in value["facts"]:
-        evidence = _resolve_evidence(item["evidence"], records, spans, bases)
+        evidence = _resolve_evidence(item["evidence"], records, spans, base_intervals)
         asserted_at, timestamp_quality = _source_time(evidence)
         # Untrusted LLM fact_id is checked only for public safety; the stored
         # identity is derived deterministically from semantic content keys.
         _safe_text(item["fact_id"], "fact_id")
-        slot_key = _safe_opaque_id(item["slot_key"], "slot_key")
+        slot_key = _safe_text(item["slot_key"], "slot_key")
         subject_key = _safe_opaque_id(item["subject_key"], "subject_key")
         predicate = _safe_text(item["predicate"], "predicate")
         object_value = _safe_optional_text(item["object_value"], "object_value")

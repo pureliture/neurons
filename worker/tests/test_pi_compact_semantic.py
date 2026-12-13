@@ -276,6 +276,13 @@ def test_invalid_model_keys_are_normalized_to_opaque_ids() -> None:
     assert OPAQUE_ID_RE.fullmatch(result.entities[0].canonical_key)
 
 
+def test_slot_key_keeps_raw_identity_for_stored_fact_reconciliation() -> None:
+    payload = _payload()
+    payload["facts"][0]["slot_key"] = "pi-rpc feeds"
+    result, _ = _run(payload)
+    assert result.facts[0].slot_key == "pi-rpc feeds"
+
+
 def test_unusable_model_quote_falls_back_to_full_target_text() -> None:
     payload = _payload()
     payload["entities"][0]["evidence"][0]["exact_quote"] = "alpha alpha"
@@ -335,10 +342,35 @@ def test_extract_window_keeps_absolute_offsets_for_nonzero_record_base() -> None
 
 
 def test_extract_window_uses_span_start_for_budget_capped_base() -> None:
-    window = _window(_record(4, "alpha beta"), span_start=60, span_end=63)
+    # _window's start cursor (ordinal 4, offset 0) does not resume the record
+    # mid-way, so span (60, 63) is the record's first piece at base 60 even
+    # though it is budget-capped.
+    window = _window(_record(4, "alpha beta"), span_start=60, span_end=3)
     result, _ = _run(window=window)
     ref = result.entities[0].evidence[0]
     assert (ref.redacted_utf8_start, ref.redacted_utf8_end) == (60, 65)
+
+
+def test_extract_window_split_record_piece_uses_real_record_base() -> None:
+    # Second budget piece of "alpha beta": span (6, 10) starts mid-record, so
+    # beta's absolute position is (6, 10), not span_start + local offset.
+    window = _window(_record(4, "alpha beta"), span_start=6, span_end=4)
+    window.start_cursor = SourceCursor(4, 6, _H)
+    result, _ = _run(_payload(quote="beta"), window=window)
+    ref = result.entities[0].evidence[0]
+    assert (ref.redacted_utf8_start, ref.redacted_utf8_end) == (6, 10)
+
+
+def test_extract_window_chained_records_pin_split_record_base() -> None:
+    window = _window(_record(4, "alpha beta"), _record(5, "gamma"))
+    window.start_cursor = SourceCursor(4, 6, _H)
+    window.target_spans = (
+        SourceSpan(source_ordinal=4, redacted_utf8_start=6, redacted_utf8_end=10),
+        SourceSpan(source_ordinal=5, redacted_utf8_start=11, redacted_utf8_end=16),
+    )
+    result, _ = _run(_payload(quote="beta"), window=window)
+    ref = result.entities[0].evidence[0]
+    assert (ref.redacted_utf8_start, ref.redacted_utf8_end) == (6, 10)
 
 
 def test_extract_window_fails_public_safe_gate_without_leaking_text() -> None:
