@@ -1,10 +1,9 @@
 # Pi 시멘틱 그래프 백필 운영 Runbook
 
-상태: **live read path PASS · PG/Neo4j promotion 및 pilot 승인 대기**
-기준일: 2026-12-03 (KST)
+상태: **PG/Neo4j promotion 및 pilot 승인 대기**
 대상: 정상 CouchDB 세션의 사용자 프롬프트, 에이전트 작업, 응답을 Pi 그래프로 조회하는 백필
-구현 revision: PR #507 / final live head `2d997281ed7cac59847102eddcb2a6efc8244258` (`feat/pi-semantic-graph`)
-검증 상태: live read PASS (09716: prompt 27 / work 154 / response 67, gaps []) · PG promotion 0 rows · bundles 0
+구현: PR #507 계열 (`feat/pi-semantic-graph`) — 실행 시점 revision과 image digest로 식별한다.
+검증 상태: 실제 운영값과 실행 증거(live 건수·상태·점검 결과)는 이 문서에 두지 않는다. `neurons-ops` 또는 private evidence의 최신 판정만 근거로 쓰며, 이 문서에는 절차와 gate만 둔다.
 
 > 이 문서는 운영 절차를 설계한다. 이 문서 작성만으로 production 쓰기, live import, 모델 호출, Kubernetes 변경 또는 조회 cutover가 승인되지 않는다. 현재 턴에서는 설계와 읽기 전용 점검만 수행한다.
 
@@ -19,31 +18,28 @@
 - **legacy Episodic은 입력, 조회 fallback, 성공 근거, 커버리지 분모에 사용하지 않는다.** 기존 경로로 rollback해야 할 경우에도 Episodic으로 돌아가지 않는다.
 - 그래프는 원본 대화나 승인된 권위 기록을 대체하지 않는다. 시간·현재성·충돌·근거 불확실성을 그대로 드러낸다.
 
-## 2. 현재 운영 판정
+## 2. 실행 전 확인 절차
 
-- CouchDB backfill은 완료되었다는 사용자 제공 상태를 사용한다. 영구 격리·포기 세션은 제외한다. 이 턴에서는 live CouchDB 조회/import를 하지 않았다.
-- 구현은 PR **#507** (`feat/pi-semantic-graph`) final live head `2d997281`이다. v2 chunk parser가 `agent_knowledge_document.v2`의 `## Transcript JSONL`을 읽어 user/assistant 메시지와 source tool call/output을 work event로 변환한다.
-- **live read path PASS.** 세션 `09716`에서 `prompt 27 / work 154 / response 67`, `gaps []`를 확인했다. bundles는 0이며 scoped repair/import 없이 read-only로 검증했다. production write는 없고 scoped bundle 실험은 rollback했다.
-- **PG promotion/commit은 별도 gate다.** `transcript_sessions`/`turns`/`tool_events`/`tool_evidence_summaries`는 0 rows이고, PG promotion/commit도 아직 실행되지 않았다. PG Pi authority는 480 ops/11,314 supports지만 test project 중심이며 `neurons`는 0이다.
-- **Neo4j promotion도 별도 gate다.** `pi-lease-verify`에서 기존 3 facts가 조회되지만, 09716 세션의 `PiSession`/`PiEvent` 승격은 아직 없다.
-- 남은 gate는 **PG/Neo4j promotion**과 **20-session pilot 승인**이다. selector 정렬/scan bound/pending-only/manifest binding은 pilot 승인 전에 닫아야 한다. `neurons-graph-trigger` replicas는 0이고 구현 PR #507은 main에 merge되지 않았다.
+실제 운영 상태(replica 구성, CouchDB backfill 완료 여부, 건수, 점검 결과)는 시간에 따라 변하므로 이 문서에 고정하지 않는다. 실행 전에 `neurons-ops` 또는 private evidence의 최신 판정을 확인하고, 그 판정에서 필요한 gate만 진행한다. 사용자 제공 정보나 점검 실패 단서만으로 상태를 확정하지 않는다.
 
-| 항목 | 현재 값 | 판정 |
+- CouchDB backfill 완료 여부는 실행 전 최신 evidence로 확인한다. 영구 격리·포기 세션은 제외한다.
+- 구현은 PR **#507** (`feat/pi-semantic-graph`) 계열이다. v2 chunk parser가 `agent_knowledge_document.v2`의 `## Transcript JSONL`을 읽어 user/assistant 메시지와 source tool call/output을 work event로 변환한다.
+- **PG promotion/commit은 별도 gate다.** live read path PASS만으로 PG 쓰기를 승인하지 않는다.
+- **Neo4j promotion도 별도 gate다.** PG commit과 Neo4j 승격은 각각의 gate를 통과해야 한다.
+- 남은 gate는 **PG/Neo4j promotion**과 **20-session pilot 승인**이다. selector 정렬/scan bound/pending-only/manifest binding은 pilot 승인 전에 닫아야 한다.
+
+| 확인 항목 | 확인 방법(요약) | 판정 기준 |
 | --- | --- | --- |
-| 구현 PR | #507 / final live head `2d997281` | 존재, 미병합 |
-| live read path | 09716: prompt 27 / work 154 / response 67, gaps [] | **PASS** |
-| work source | v2 chunk transcript의 source tool events, bundles 0 | **PASS (read-only)** |
-| PG promotion/commit | transcript/tool tables 0 rows, promotion 미실행 | **PENDING** |
-| PG Pi authority | 480 ops / 11,314 supports (test projects only) | `neurons` 0 |
-| Neo4j promotion | `pi-lease-verify` 3 facts, 09716 timeline 미승격 | **PENDING** |
-| Neo4j graph | 63,611 nodes; PiFact 6,504 / PiSupport 14,687 / Episodic 15,735 | `PiSession`/`PiEvent` 0 |
-| tool evidence bundles | 첫 1,000 중 995 body null | scope limit |
-| selector determinism | 200 docs 중 90 order inversion | pilot gate |
-| structure prefix 300 | eligible 145 / `role_structure_missing` 22 / `source_locator_missing` 133 | pilot gate |
-| pi-runtime deployment | `delivery_state_db`, eligible 0, `DatabaseError` | read path과 별도 |
-| graph-trigger replicas | 0 (live 확인) | 변경 금지 |
+| 구현 revision | 실행할 revision과 image digest를 private evidence에 고정 | pilot/cutover에 쓸 정확한 revision·image와 일치 |
+| live read path | 읽기 전용으로 snapshot→window→query 경로 확인 | gaps·누락 없이 read-only PASS를 private evidence에 기록 |
+| PG promotion/commit | Pi 전용 checkpoint/operation 상태 확인 | 별도 gate 승인 후에만 실행 |
+| Neo4j promotion | PiFact/PiSupport 및 timeline 승격 상태 확인 | 별도 gate 승인 후에만 실행 |
+| tool evidence bundles | body 유무와 locator 상태를 사유별로 집계 | 집계는 private evidence에만 기록, 본문·locator 원문은 출력 금지 |
+| selector determinism | 정렬·scan bound 적용 여부 확인 | pilot gate: 정렬과 상한이 닫히기 전 pilot 시작 금지 |
+| structure/reason codes | `role_structure_missing` 등 사유별 집계 확인 | allowlist 세션의 무단 누락이 있으면 중단 |
+| 배포·runtime 구성 | 실행 전 읽기 전용 설정 확인 | 변경이 필요하면 별도 승인과 절차를 따른다. 구성을 본문에 복제하지 않는다 |
 
-**운영 판정: READ PATH PASS / PROMOTION·PILOT PENDING.** live read path는 PASS다. production PG/Neo4j promotion과 20-session pilot은 별도 gate이며 아직 실행되지 않았다. PG/Neo4j에 쓰지 않았고, scoped repair/import도 수행하지 않았다.
+**운영 판정 원칙: PROMOTION·PILOT PENDING.** 각 gate의 PASS/FAIL은 실행 시점 private evidence로만 선언한다. 이 문서의 작성이나 과거 점검 기록은 현재 상태의 근거가 아니다.
 
 ## 3. 대상 세션 선정과 제외
 
@@ -95,9 +91,9 @@
 
 ### A. 사전 확인 — 읽기 전용
 
-1. 구현 PR #507의 handoff `9da5c96`, audit `5b35138`, audit head `a130109`을 대조한다. 실행 전 최신 PR head를 다시 확인한다. PR 문서 기준 resolver/brain.query fixture 16/16, CI run `47004129507`(5b35138 기준) PASS, 실제 배포 image SHA를 확인한다. live CouchDB→Pi→PG/Neo4j 검증이 없으면 pilot/write 단계로 진행하지 않는다. 소스 테스트가 검증하지 않은 runtime image로 실행하지 않는다.
-2. CouchDB selector가 정상/영구 격리/보류 상태를 구별하는지, pagination이 끝까지 진행되는지 확인한다. selector 전체 스캔은 제한된 페이지와 명시적 project·세션 범위를 써야 한다. `role_structure_missing` 건수와 원인을 별도로 기록한다.
-3. graph-trigger가 계속 0인지 올바른 Kubernetes context에서 읽기 전용으로 확인한다. Pi 백필 writer는 별도 one-shot Job/CLI여야 하며, production trigger replica를 변경하지 않는다.
+1. 구현 PR #507의 handoff·audit 이력과 실행할 release revision·image digest를 대조한다. 과거 감사 전용 audit head는 참고만 하며 pilot/write의 근거로 쓰지 않는다. 실행 전 최신 head와 실제 배포 image digest를 다시 확인한다. live CouchDB→Pi→PG/Neo4j 검증이 없으면 pilot/write 단계로 진행하지 않는다. 소스 테스트가 검증하지 않은 runtime image로 실행하지 않는다.
+2. CouchDB selector가 정상/영구 격리/보류 상태를 구별하는지, pagination이 끝까지 진행되는지 확인한다. selector 전체 스캔은 제한된 페이지와 명시적 project·세션 범위를 써야 한다. `role_structure_missing` 건수와 원인은 private evidence에 별도로 기록한다.
+3. graph-trigger replica 수를 올바른 Kubernetes context에서 읽기 전용으로 확인한다. Pi 백필 writer는 별도 one-shot Job/CLI여야 하며, production trigger replica를 변경하지 않는다.
 4. model endpoint·계정의 현재 사용 한도, 요청 제한, 예상 호출 수 및 비용 여부를 확인한다. 비용 또는 현재 한도를 확인할 수 없으면 실행 승인을 받지 않는다.
 5. 정상/영구 격리/보류 후보 수와 Pi checkpoint의 pending/completed 수를 별도로 집계한다. 서로 다른 수를 임의로 같다고 간주하지 않는다. session filter 지원 범위(`brain.resolve` vs `brain.query`), PiFact non-acceptance, `role_structure_missing` 제외가 승인 범위에 미치는 영향도 기록한다.
 
@@ -156,7 +152,7 @@
 - 재실행, 중단 후 재개, 동시 실행 거부 및 PG commit 후 Neo4j 실패를 포함한 idempotency/복구 테스트가 통과한다.
 - `DatabaseError`가 설명되지 않은 채 남지 않고, model 호출·비용·rate limit이 계획 상한 이내다.
 - 실제 `brain.resolve`가 요구한 자연어 질의와 project/session/provider/time/`as_of` 조건을 만족한다. legacy Episodic을 decoy로 둔 검사에서도 그 결과를 읽거나 fallback으로 사용하지 않는다.
-- live CouchDB→Pi→PG/Neo4j end-to-end 검증이 PR #507 audit head `a130109`과 동일한 revision에서 PASS한다. resolver/brain.query 16/16 fixture PASS만으로는 부족하다.
+- live CouchDB→Pi→PG/Neo4j end-to-end 검증이 **pilot과 cutover에 실제로 쓸 정확한 release revision과 image digest**에서 PASS한다. 과거 audit head(예: 특정 감사 전용 revision)에서의 검증만으로는 부족하며, audit head에서 사용한 revision/image와 pilot/cutover revision/image가 다르면 PASS로 간주하지 않는다. resolver/brain.query fixture PASS만으로는 부족하다.
 - PR 문서의 resolver 16/16, brain.query 16/16과 gap 4/4를 독립 실행으로 재확인한다. 문서 수치를 live PASS로 승격하지 않는다.
 - `brain.resolve`와 `brain.query` 각각에서 session filter가 동작하거나, 미지원 경로는 explicit unsupported로 반환하고 결과를 섞지 않는다.
 - prompt/work/response·`action_kind`·`outcome` 질의는 timeline event lane에서 검증한다. 현재 timeline work event는 `call_ref`를 노출하지만 PiFact는 이 필드를 의도적으로 갖지 않는다. PiFact 단독 결과로 prompt/work/response 구분을 PASS하지 않는다.
@@ -167,7 +163,7 @@
 
 ### Cutover gate
 
-1. PR #507 audit head `a130109`과 동일한 revision의 live CouchDB→Pi→PG/Neo4j 검증 PASS와 known limitation(session filter live 경계, PiFact non-acceptance, `role_structure_missing`)의 해소 또는 명시 waiver를 확인한다.
+1. **pilot/cutover에 실제로 쓸 release revision과 image digest 그대로** 수행한 live CouchDB→Pi→PG/Neo4j 검증 PASS와 known limitation(session filter live 경계, PiFact non-acceptance, `role_structure_missing`)의 해소 또는 명시 waiver를 확인한다. 더 오래된 audit head revision/image에서의 검증은 이 gate를 충족하지 못한다. 승인 기록에는 정확한 revision SHA와 image digest를 함께 남긴다.
 2. 모든 해당 project의 정상 세션 coverage와 미완료/보류 사유를 대조한다.
 3. 프로젝트별 query acceptance와 evidence/provenance 검증을 통과한다.
 4. Pi read path가 legacy Episodic을 절대 조회하지 않는지 확인한다.
@@ -188,13 +184,13 @@
 
 ### Gate
 
-- **G0 — live read path**: **PASS.** PR #507 final live head `2d997281`의 v2 chunk parser로 세션 `09716`에서 prompt 27 / work 154 / response 67, gaps []를 read-only로 확인했다. bundles 0이며 scoped repair/import는 사용하지 않았다.
-- **G1 — PG promotion/commit**: **PENDING.** `transcript_sessions`/`turns`/`tool_events`/`tool_evidence_summaries`는 0 rows이고 PG promotion/commit은 아직 실행되지 않았다. PG write 경로와 commit receipt 검증이 필요하다.
-- **G2 — Neo4j promotion**: **PENDING.** `pi-lease-verify`의 기존 3 facts는 조회되지만 09716 세션의 `PiSession`/`PiEvent` 승격은 없다. `provider`/`source_hash` backfill과 timeline promotion이 필요하다.
+- **G0 — live read path**: 실행할 release revision·image로 read-only 확인하며, PASS/FAIL은 private evidence로만 선언한다. scoped repair/import를 사용하지 않았는지도 함께 기록한다.
+- **G1 — PG promotion/commit**: 별도 gate다. PG write 경로와 commit receipt 검증이 필요하며, transcript/Pi authority 상태는 private evidence로 확인한다.
+- **G2 — Neo4j promotion**: 별도 gate다. `provider`/`source_hash` backfill과 timeline(`PiSession`/`PiEvent`) promotion 필요 여부를 private evidence로 확인한다.
 - **G3 — 20-session pilot 승인**: **PENDING.** allowlist/selector/scan bound/pending-only/manifest binding을 고정하고 별도 승인을 받아야 한다.
 - **G4 — production cutover**: **PENDING.** PG/Neo4j promotion, pilot, backup/rollback rehearsal, read gate를 모두 통과한 뒤 별도 승인한다.
 
-의존성: **G0(read PASS) → G1/G2(promotion) → G3(pilot) → G4(cutover)**. read path PASS만으로 promotion이나 pilot을 승인하지 않는다.
+의존성: **G0(read PASS) → G1/G2(promotion) → G3(pilot) → G4(cutover)**. read path PASS만으로 promotion이나 pilot을 승인하지 않는다. 각 gate의 현재 판정은 본 문서에 고정하지 않고 실행 시점 private evidence에서 읽는다.
 
 승인 요청은 한 번의 변경 패키지에 대상·효과·비용/다운타임·데이터 영향·backup/restore·정확한 명령/manifest·중단 기준·사후 확인을 포함한다. 승인 범위가 달라지면 다시 승인받는다.
 
@@ -213,14 +209,13 @@
 
 ## 10. 현재 남은 Blocker
 
-1. **PG promotion/commit (별도 gate, PENDING).** `transcript_sessions`/`turns`/`tool_events`/`tool_evidence_summaries`는 0 rows이고 PG promotion/commit도 실행되지 않았다. PG Pi authority의 480 ops/11,314 supports는 test project 중심이며 `neurons`는 0이다. PG write 경로와 commit receipt 검증이 필요하다.
-2. **Neo4j promotion (별도 gate, PENDING).** `pi-lease-verify`의 기존 3 facts는 조회되지만 09716 세션의 `PiSession`/`PiEvent` 승격은 없다. `PiOperation`에 `provider`/`source_hash`도 없어 backfill/re-promotion이 필요하다.
-3. **20-session pilot 승인 (PENDING).** selector 정렬(90/200 inversion), scanned docs 상한, `pending-only`, manifest digest binding을 고정하고 별도 승인을 받아야 한다. prefix 300 기준 `role_structure_missing` 22, `source_locator_missing` 133은 pilot scope 결정에 영향을 준다.
-4. **Bundle/work evidence scope.** 09716은 v2 source work event로 read path PASS지만 bundles 0이다. 001d는 `source_locator_private_spool_only`로 원본이 없어 복구 불가이고, 1,000 bundle sample 중 995가 body null이다. scoped repair/import는 사용하지 않았고 scoped bundle 실험은 rollback했다.
-5. **PG transcript projection 비활성.** `SESSION_MEMORY_BUILD_DISABLED=1`로 transcript projection이 꺼져 있다. CouchDB가 source이며, 켜려면 production change 승인이 필요하다.
-6. **Promotion 격리/backup.** PG `neurons_test`는 Pi schema 초기화 승인이 필요하고, Neo4j는 단일 DB라 별도 instance/namespace 없이는 격리할 수 없다. PG/Neo4j promotion 전 backup/restore rehearsal도 아직 없다.
-7. **Runtime deployment.** `neurons-pi-runtime`은 여전히 `delivery_state_db` lane이고 `graph-trigger`는 0이다. 이번 read PASS는 CLI read-only 경로이며 deployment lane 교체는 하지 않았다.
-8. **LBrain MCP project memory 미호출.** 이 세션에서 MCP memory read를 수행하지 않았고, 저장소/PR/사용자 제공 상태와 live read-only 증거를 근거로 설계했다.
+1. **PG promotion/commit (별도 gate).** PG write 경로와 commit receipt 검증이 필요하다. transcript/Pi authority 상태와 project 분포는 private evidence로 확인한다.
+2. **Neo4j promotion (별도 gate).** `PiOperation`의 `provider`/`source_hash` 유무와 `PiSession`/`PiEvent` 승격 상태를 실행 전 확인한다. schema가 구형이면 backfill/re-promotion이 필요하다.
+3. **20-session pilot 승인.** selector 정렬, scanned docs 상한, `pending-only`, manifest digest binding을 고정하고 별도 승인을 받아야 한다. `role_structure_missing`·`source_locator_missing` 등 사유별 집계는 pilot scope 결정에 영향을 주며 private evidence에만 둔다.
+4. **Bundle/work evidence scope.** v2 source work event read path와 bundle 존재 여부를 실행 시점 private evidence로 선언한다. `source_locator_private_spool_only`처럼 원본 locator가 없는 세션은 복구 불가다. scoped repair/import와 scoped bundle 실험은 별도 승인 없이 하지 않는다.
+5. **PG transcript projection.** projection 활성화 여부는 실행 전 최신 evidence로 확인한다. 꺼져 있으면 켜는 데 production change 승인이 필요하다.
+6. **Promotion 격리/backup.** PG test DB는 Pi schema 초기화 승인이 필요하고, Neo4j는 단일 DB라 별도 instance/namespace 없이는 격리할 수 없다. PG/Neo4j promotion 전 backup/restore rehearsal이 필요하다.
+7. **Runtime deployment.** deployment lane과 replica 구성은 본문에 복제하지 않고 실행 전 읽기 전용으로 확인한다. CLI read-only 경로의 PASS를 deployment lane 교체 근거로 쓰지 않는다.
 
 ## 11. 실행 증거 기록 양식
 
@@ -237,15 +232,20 @@
 
 ## 12. Live read-only audit (2026-12-03)
 
-이 절은 PR #507 audit head `a130109` 코드로 수행한 **읽기 전용** audit이다. 이후 PR head는 전진할 수 있으므로 pilot 전에 최신 head로 재실행한다. `5b35138`/`a96e3d3` audit을 baseline으로 두고, full chunk header parser·allowlist·dry-run·call_ref·`tool_evidence_state` 추가 후 다시 확인했다. CouchDB/PG/Neo4j에 쓰지 않았고 모델을 호출하지 않았다. secret 값은 출력하지 않았고, 아래 명령은 운영자 private 환경에서만 실행한다.
+이 절은 **읽기 전용** audit 절차만 유지한다. 과거 audit의 실행 결과(건수·상태·점검값)는 본 문서에 두지 않고 `neurons-ops` 또는 private evidence에 둔다. pilot/release 전에는 pilot/cutover에 쓸 정확한 revision과 image digest로 절차를 재실행한다. CouchDB/PG/Neo4j에 쓰지 않고 모델을 호출하지 않는다. secret 값은 출력하지 않으며, 아래 명령은 운영자 private 환경에서만 실행한다.
 
 ### 12.1 접근 명령
 
+포트는 터널마다 별도 터미널에서 띄우거나 백그라운드로 실행한다. 한 터미널에서 순차로 실행하면 첫 포워드가 foreground를 점유해 나머지 터널과 이후 명령이 시작되지 않는다.
+
 ```bash
-export KUBECONFIG=<operator-kubeconfig>
-kubectl -n neurons port-forward svc/neurons-couchdb 15984:5984
-kubectl -n neurons port-forward svc/neurons-ledger-postgres 15433:5432
-kubectl -n neurons port-forward svc/neurons-neo4j 17688:7687
+# 터미널 1/2/3을 각각 쓰거나, 한 셸에서 백그라운드로 띄운다.
+kubectl -n neurons port-forward svc/neurons-couchdb 15984:5984 &
+echo $! > /tmp/pf-couchdb.pid
+kubectl -n neurons port-forward svc/neurons-ledger-postgres 15433:5432 &
+echo $! > /tmp/pf-postgres.pid
+kubectl -n neurons port-forward svc/neurons-neo4j 17688:7687 &
+echo $! > /tmp/pf-neo4j.pid
 
 set +x
 COUCH_DB=$(kubectl -n neurons get secret <runtime-secret> -o jsonpath='{.data.COUCHDB_DB}' | base64 --decode)
@@ -255,55 +255,63 @@ PG_USER=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.da
 PG_PASS=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 --decode)
 NEO_USER=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.LLM_BRAIN_NEO4J_USER}' | base64 --decode)
 NEO_PASS=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.LLM_BRAIN_NEO4J_PASSWORD}' | base64 --decode)
-curl -s -u "$COUCH_USER:$COUCH_PASS" "http://127.0.0.1:15984/$COUCH_DB" \
+# 자격증명을 argv에 넣지 않는다. CouchDB는 curl config를 stdin으로 전달한다.
+# (config 값에 `"`·`\`·개행이 포함된 자격증명이면 이 방식을 중단하고 대체 수단을 쓴다.)
+printf 'user = "%s:%s"\n' "$COUCH_USER" "$COUCH_PASS" \
+  | curl -s -K - "http://127.0.0.1:15984/$COUCH_DB" \
   | jq '{doc_count,doc_del_count}'
 
 PGPASSWORD="$PG_PASS" psql -h 127.0.0.1 -p 15433 -U "$PG_USER" \
   -d neuron_ledger -c '\dt pi_*'
-cypher-shell -a bolt://127.0.0.1:17688 -u "$NEO_USER" -p "$NEO_PASS" \
+# Neo4j 비밀번호는 `-p` 인자로 주지 않는다. 공식 cypher-shell은 환경변수
+# NEO4J_PASSWORD를 지원하므로 argv에 비밀번호가 남지 않는다.
+NEO4J_PASSWORD="$NEO_PASS" cypher-shell -a bolt://127.0.0.1:17688 -u "$NEO_USER" \
   'SHOW DATABASES;'
+
+# 정리: 백그라운드로 띄운 터널을 종료한다.
+kill "$(cat /tmp/pf-couchdb.pid)" "$(cat /tmp/pf-postgres.pid)" "$(cat /tmp/pf-neo4j.pid)"
 ```
+
+별도 터미널에서 foreground로 띄운 터널은 각 터미널에서 `Ctrl-C`로 종료한다. 백그라운드 PID 파일을 쓰지 않았다면 `kill %1 %2 %3` 또는 해당 `kubectl port-forward` 프로세스를 종료하고, audit 종료 후 포트 리스너가 남지 않았는지 확인한다.
 
 `set -x`, `env`, `echo "$COUCH_PASS"`, secret YAML 출력은 금지한다. 포트가 이미 사용 중이면 다른 local port를 쓴다. audit 결과에는 원문, 전체 session hash, document id, URL, credential을 남기지 않는다.
 
-### 12.2 결과 요약
+### 12.2 결과 기록 원칙
 
-| 항목 | 결과 | 판정 |
+과거 실행 결과는 이 문서에 표로 고정하지 않는다. 재실행 시 아래 항목을 운영자 private evidence에 기록하고, 본 문서에는 판정 기준만 둔다.
+
+| 항목 | private evidence에 기록할 것 | 판정 기준 |
 | --- | --- | --- |
-| CouchDB 접근 | HTTP 200, `doc_count=285172` | 읽기 PASS |
-| 고정 prefix 300 | eligible 145 / `role_structure_missing` 22 / `source_locator_missing` 133 | **부분 PASS** |
-| 5 eligible 선택 | 35 docs, 약 15초, exclusion 1 role + 1 locator | 읽기 PASS |
-| CouchDB order 확인 | 200 docs 중 90 inversion | **FAIL** |
-| 5 eligible snapshot | 5/5 생성, turns 3~11, tool evidence 0/9/8/10/7, bytes 15719~22913 | 읽기 PASS, 1 work missing |
-| 5 eligible window slice | 5/5 window 1개, gaps 0 | 읽기 PASS |
-| PG `neuron_ledger` | `pi_window_operations` committed 480, promoted 0 | 미완료 |
-| Neo4j | `PiOperation` 489, `PiFact` 6504, `PiSupport` 14687, `PiEntity` 1345, `PiSession` 0, `PiEvent` 0 | **timeline 미승격** |
-| `neurons-pi-runtime` | `delivery_state_db`, eligible 0, `DatabaseError` 반복 | **FAIL** |
-| `neurons-graph-trigger` | replicas 0 | 변경 금지 |
+| CouchDB 접근 | 읽기 전용 접근 성공 여부, 사유별 제외 집계 | 원문·전체 session hash·document id·URL 없이 집계만 기록 |
+| 선택 determinism | 정렬 적용 여부와 순서 불일치 집계 | 정렬·scan bound가 없으면 pilot gate FAIL |
+| snapshot/window | window 생성 수, gaps, `stream_complete` 등 상태 코드 | 구조가 맞는 세션의 read path가 snapshot→window까지 동작하는지 private evidence로 선언 |
+| PG | Pi checkpoint/operation 상태 코드 | promotion은 별도 gate 승인 후에만 실행 |
+| Neo4j | PiOperation/PiFact/PiSupport·timeline 승격 상태 코드 | timeline 미승격이면 promotion gate를 PASS로 선언하지 않는다 |
+| runtime/deployment | 상태 코드와 에러 코드 | `DatabaseError` 등 반복 에러는 원인과 함께 private evidence에 기록 |
 
-5 eligible session은 모두 canonical snapshot과 1개 window를 만들었고 `stream_complete=true`, `redaction_untruncated=true`, `corrupt_or_unknown_records=0`이었다. tool evidence는 0/9/8/10/7로, 1개 세션은 work evidence 없이 선택됐다(default selection은 prompt/response-only를 허용). 즉 **구조가 맞는 세션의 read path는 snapshot→window까지 동작**한다. 문제는 남은 구조 정규화와 선택 결정성, work evidence 정책이다.
+구조가 맞는 세션의 read path가 snapshot→window까지 동작하는지는 실행 시점 private evidence로 선언한다. work evidence 없이 선택되는 세션이 있으면 default selection 정책(prompt/response-only 허용 여부)을 별도 결정으로 기록한다. 남은 문제는 구조 정규화와 선택 결정성, work evidence 정책이다.
 
-### 12.3 `role_structure_missing` 원인
+### 12.3 `role_structure_missing` 원인 범주
 
-`5b35138` baseline에서 10개 세션(처음 5개 + missing 5개)의 chunk를 구조만 보고 분류한 결과다. 원문은 출력하지 않았다. 이 진단이 full chunk header parser 수정의 근거가 됐다.
+원문은 출력하지 않고 chunk 구조만으로 분류한다. 세부 원인별 건수와 provider·status 분포는 live 집계이므로 `neurons-ops`/private evidence에만 둔다. 이 문서에는 원인 범주와 처리 원칙만 둔다.
 
-| baseline 세부 원인 | 관측 수 | 형식 | 현재 상태 |
-| --- | --- | --- | --- |
-| `split_header_metadata_before_blank` | 27 | Codex split chunk: `turn_start_index` 뒤 `turn_part_index`/`turn_part_count`/`char_start`/`char_end`가 오고 그 뒤 blank/role이 온다. | **수정됨.** a130109가 header block 전체를 소비해 prefix 300의 role failure가 150→22로 감소. |
-| `header_separator_mismatch_other` | 7 | Hermes full-document chunk: YAML frontmatter, `turn_char_start`/`turn_char_end` 등 다른 header. | 남음. full-document 감지/rechunk 또는 adapter 필요. |
-| `missing_role_marker_after_header` | 2 | Antigravity chunk: header blank 뒤 `<session_metadata>` block. | 남음. leading metadata block 처리 필요. |
-| `empty_turn_text` | 6 | role marker 인접 또는 빈 text. | 남음. gap 처리/구조 규칙 필요. |
-| `ok` | 15 | canonical 구조 | 변경 없음 |
+| 세부 원인 범주 | 형식 | 처리 원칙 |
+| --- | --- | --- |
+| `split_header_metadata_before_blank` | Codex split chunk: `turn_start_index` 뒤 `turn_part_index`/`turn_part_count`/`char_start`/`char_end`가 오고 그 뒤 blank/role이 온다. | header block 전체를 소비하는 parser로 처리한다. |
+| `header_separator_mismatch_other` | Hermes full-document chunk: YAML frontmatter, `turn_char_start`/`turn_char_end` 등 다른 header. | full-document 감지/rechunk 또는 adapter가 필요하다. |
+| `missing_role_marker_after_header` | Antigravity chunk: header blank 뒤 `<session_metadata>` block. | leading metadata block 처리가 필요하다. |
+| `empty_turn_text` | role marker 인접 또는 빈 text. | gap 처리/구조 규칙이 필요하다. |
+| `ok` | canonical 구조 | 변경 없음 |
 
-`a130109` prefix 300에서는 failure가 **21 `role_structure_missing` + 1 `no_dialogue_turns`**로 줄었다. 남은 shape는 `other` 14, `system_observed` 5, `no_role_markers` 3이다. 즉 split-turn 문제는 해결됐고, 남은 것은 Hermes/Antigravity full-document, `system_observed` boundary, role-less body, empty turn 계열이다.
+남은 shape는 Hermes/Antigravity full-document, `system_observed` boundary, role-less body, empty turn 계열이다. role을 추측하지 않는다.
 
-`source_locator_missing` 133/300은 별도 문제다. provider 분포는 hermes 89, antigravity 31, codex 8, claude 4, gemini 1이고, status는 `source_unproven` 126, `ragflow_fallback` 7이다. 모두 `source_hash`는 있지만 `source_locator_hash`가 없다. locator를 복원/re-import하거나, 명시적 waiver 없이 조용히 제외하지 않는다.
+`source_locator_missing`은 별도 문제다. `source_hash`는 있지만 `source_locator_hash`가 없는 세션은 locator를 복원/re-import하거나, 명시적 waiver 없이 조용히 제외하지 않는다. 건수와 분포는 private evidence에만 기록한다.
 
 ### 12.4 OMP-Impl 전달용 재처리안
 
-1. **남은 구조 failure 수정 (최우선).** full header parser는 a130109에서 적용됐다. 남은 22/300은 `system_observed` boundary 5, role-less body 3, Hermes/Antigravity/empty turn 계열 14다. `system_observed` block 경계를 명시적으로 파싱하고, full-document/provider layout은 rechunk/adapter로 분리한다. role을 추측하지 않는다.
-2. **Selection 정렬 보장.** `iter_by_type`의 `_find`에 `sort: [{"project":"asc"},{"session_id_hash":"asc"}]`를 추가하거나 정렬된 index를 강제한다. 정렬 없이 cursor 비교를 하면 90/200 inversion에서 입증된 것처럼 유효 세션을 건너뛴다.
-3. **Bounded scan/manifest binding.** allowlist는 `--pi-session-hash`로 추가됐다. 이제 `limit`과 별도 scanned docs 상한, manifest digest binding, run-id 재사용 거부를 추가한다. 현재 35 docs/15초는 개선됐지만, 상한 없는 스캔은 대형 corpus에서 여전히 위험하다.
+1. **남은 구조 failure 수정 (최우선).** `system_observed` block 경계를 명시적으로 파싱하고, full-document/provider layout은 rechunk/adapter로 분리한다. role을 추측하지 않는다.
+2. **Selection 정렬 보장.** `iter_by_type`의 `_find`에 `sort: [{"project":"asc"},{"session_id_hash":"asc"}]`를 추가하거나 정렬된 index를 강제한다. 정렬 없이 cursor 비교를 하면 유효 세션을 건너뛴다.
+3. **Bounded scan/manifest binding.** allowlist는 `--pi-session-hash`로 추가됐다. 이제 `limit`과 별도 scanned docs 상한, manifest digest binding, run-id 재사용 거부를 추가한다. 상한 없는 스캔은 대형 corpus에서 위험하다.
 4. **Reason code 세분화.** `no_dialogue_turns`/`no_user_turn`/`tool_evidence_missing`은 추가됐다. 남은 `split_header_metadata`, `unsupported_full_document`, `leading_metadata_block`, `empty_turn_text`를 분리해 운영자가 재처리 대상을 선택할 수 있게 한다.
 5. **dry-run no-write test.** 후보별 pipeline 호출을 제거하거나 no-model/no-PG/no-Neo4j test로 고정한다. `next_cursor`가 project+session hash의 reversible base64임을 로그 정책에 반영한다.
 6. **Hermes/Antigravity 정규화.** Hermes full-document는 canonical chunk로 재생성하거나 provider adapter에서 turn을 추출한다. Antigravity는 leading `<session_metadata>` block을 건너뛴다. role을 추측하지 않는다.
@@ -311,13 +319,13 @@ cypher-shell -a bolt://127.0.0.1:17688 -u "$NEO_USER" -p "$NEO_PASS" \
 
 ### 12.5 Promotion 격리 확인
 
-- **PG:** `neurons_test` DB가 존재하고 비어 있으며 현재 user에 CREATE 권한이 있다. 다만 `pi_window_operations`, `pi_extraction_outputs`, `pi_fact_supports`, `pi_session_leases` schema가 없어 초기화가 필요하다. 이는 **test DB write**이므로 별도 승인 후 수행한다. production `neuron_ledger`는 건드리지 않는다.
-- **Neo4j:** `SHOW DATABASES` 결과 `neo4j`, `system`뿐이다. 별도 test database, test namespace, test instance가 없다. Community 단일 DB에 test project를 쓰는 것은 production graph write이므로 금지한다. 격리 검증에는 별도 Neo4j instance(새 StatefulSet/namespace 또는 승인된 external test instance)가 필요하다.
-- **결론:** 2026-12-03 시점의 Community 단일 DB 구조 자체는 변하지 않았으므로, B4 완화 이후에도 **Neo4j Community 단일 DB(`neo4j`) 운영 모드**를 유지한다. 격리는 (1) `LLM_BRAIN_PI_GRAPH_PROJECTS` 기반 이중 경계 deny-by-default read gate(`adapter.py` + `neo4j_store.py`)와 PG version registry 격리, (2) 전역 writer fence 및 backup/restore 리허설 아래 `pi-version-migrate --audit-ddl` / `--apply-ddl`로만 실행하는 10개 composite `UNIQUENESS` constraint DDL window(`PiNeo4jStore` 런타임 자동 DDL 없음)로 달성한다. 승인·fencing·사전 중복/NULL 감사 없이 단일 DB에 쓰기/DDL을 실행하는 행위는 계속 금지한다.
+- **PG:** 격리 검증은 별도 승인 후 test DB에서만 수행한다. production `neuron_ledger`는 건드리지 않는다. test DB 존재 여부·비어 있음·권한·schema 상태는 실행 전 읽기 전용으로 확인하고, 결과는 private evidence에만 남긴다.
+- **Neo4j:** Community 단일 DB에 test project를 쓰는 것은 production graph write이므로 금지한다. 격리 검증에는 별도 Neo4j instance(새 StatefulSet/namespace 또는 승인된 external test instance)가 필요하다. 현재 database 구성은 실행 전 읽기 전용으로 확인하고 본문에 복제하지 않는다.
+- **결론:** **Neo4j Community 단일 DB(`neo4j`) 운영 모드**를 유지한다. 격리는 (1) `LLM_BRAIN_PI_GRAPH_PROJECTS` 기반 이중 경계 deny-by-default read gate(`adapter.py` + `neo4j_store.py`)와 PG version registry 격리, (2) 전역 writer fence 및 backup/restore 리허설 아래 `pi-version-migrate --audit-ddl` / `--apply-ddl`로만 실행하는 10개 composite `UNIQUENESS` constraint DDL window(`PiNeo4jStore` 런타임 자동 DDL 없음)로 달성한다. 승인·fencing·사전 중복/NULL 감사 없이 단일 DB에 쓰기/DDL을 실행하는 행위는 계속 금지한다.
 
 ### 12.6 남은 gate
 
-1. live CouchDB→Pi→PG/Neo4j end-to-end (현재 runtime은 구 lane, PG promote 0, Neo4j timeline 0)
+1. live CouchDB→Pi→PG/Neo4j end-to-end — pilot/cutover에 쓸 정확한 release revision·image digest로 재실행 (현재 상태는 private evidence로 확인)
 2. 20-session pilot (G1 selector/allowlist/scan bound 선행)
 3. promotion (PG test DB + isolated Neo4j)
 4. rollback rehearsal (backup/restore, read gate)
@@ -326,61 +334,47 @@ cypher-shell -a bolt://127.0.0.1:17688 -u "$NEO_USER" -p "$NEO_PASS" \
 
 ## 13. Tool evidence / PG / resolver live audit (2026-12-03)
 
-### 13.0 Final live v2 read (2d997281)
+### 13.0 진단 원칙
 
-`2d997281`의 v2 chunk parser로 세션 `09716`을 read-only로 읽었다.
-
-- prompt **27**
-- work **154**
-- response **67**
-- gaps **[]**
-- bundles **0**
-
-scoped repair/import 없이 v2 chunk transcript의 source tool event를 직접 사용했다. production write는 없고 scoped bundle 실험은 rollback했다. 이 결과는 **read path PASS**이며 PG/Neo4j promotion이나 pilot 승인과 별개다.
+이 절의 과거 live 진단 결과(세션 식별자·건수·project 이름·호스트 파일 수·revision별 관측값)는 `neurons-ops`/private evidence로 옮겼으며 본 문서에는 원인 범주와 확인 절차만 둔다. v2 chunk parser의 read-only 경로는 scoped repair/import 없이 v2 chunk transcript의 source tool event를 직접 사용하는 것이며, read path PASS는 PG/Neo4j promotion이나 pilot 승인과 별개로 선언한다.
 
 ### 13.1 CouchDB tool evidence
 
-- 첫 1,000개 `tool_evidence_bundle` sample: **995 body null**, **5 bodyful**, **153 sessions**. provider는 codex 972, claude 14, antigravity 14다.
-- `001d3a` 세션: 5 chunks, 9 bundles, **0 bodyful**, `source_status=source_locator_private_spool_only`. 원본 locator가 없어 `001d`는 **복구 불가**다.
-- `02067e` 세션: 1 chunk, **0 bundles**, assistant-only 4 turns. 현재 head의 `no_user_turn` 필터로 제외되어야 하지만, 이전 live smoke에서는 선택됐다.
-- PR #507 live smoke(5세션): `sessions_selected=5`, `events=50`, roles `prompt=0/work=0/response=50`, `query_items=0`, exclusions 대부분 `role_structure_missing`. assistant-only 선택 문제가 있다.
+- `tool_evidence_bundle`의 body 유무와 provider 분포는 live 집계이므로 private evidence에만 기록한다.
+- `source_status=source_locator_private_spool_only`처럼 원본 locator가 없는 세션은 **복구 불가** 범주로 분류한다. 세션 식별자와 건수는 본 문서에 두지 않는다.
+- assistant-only 세션(사용자 turn 없음)은 현재 head의 `no_user_turn` 필터로 제외되어야 한다. 이전 live smoke에서 선택됐다면 필터 적용 여부를 live smoke 재실행으로 확인한다.
 
-### 13.2 PG가 비어 있는 원인
+### 13.2 PG 상태 확인 절차
 
-- `transcript_sessions`, `transcript_turns`, `transcript_tool_events`, `tool_evidence_summaries`는 모두 **0 rows**다.
-- 원인은 worker 중지가 아니다. `neurons-ingress-worker`는 `INGRESS_DELIVERY_BACKEND=couchdb`, `INGEST_STATE_DB_PATH=...sqlite`로 동작하고, CouchDB가 transcript source다.
-- `neurons-session-memory-worker`는 `RUN_MODE=cron`, `SESSION_MEMORY_PROJECTION_BACKEND=postgres_pgvector`, **`SESSION_MEMORY_BUILD_DISABLED=1`**이다. PG transcript projection이 의도적으로 꺼져 있다.
-- 반면 Pi PG authority는 비어 있지 않다: `pi_window_operations` 480, `pi_extraction_outputs` 480, `pi_fact_supports` 11,314, `pi_session_leases` 275.
-- Pi operation project는 `pi-pilot-project`, `pi-diag-20`, `pi-lease-verify`, `pi-pg-retry-verify`, `pi-real-sample` 등 test project뿐이고 **`neurons` project는 0**이다.
-- 따라서 live promotion 검증은 (a) session-memory build를 승인 하에 켜서 PG transcript projection을 만들거나, (b) CouchDB source를 직접 사용해 Pi window/PG authority를 검증해야 한다. 현재는 둘 다 실행하지 않았다.
+- transcript 테이블(`transcript_sessions`, `transcript_turns`, `transcript_tool_events`, `tool_evidence_summaries`)의 행 수와 Pi authority 테이블 상태는 실행 전 읽기 전용으로 확인하고, 결과는 private evidence에만 남긴다. 런타임 설정값(backend 선택, projection 활성화 여부)은 본문에 복제하지 않고 실행 전 최신 evidence로 확인한다.
+- PG transcript projection이 설정으로 꺼져 있으면 원인은 worker 장애가 아니라 설정이다. 켜려면 production change 승인이 필요하다.
+- Pi PG authority의 operation/project 분포도 live 집계이므로 본 문서에 두지 않는다.
+- 따라서 live promotion 검증은 (a) session-memory build를 승인 하에 켜서 PG transcript projection을 만들거나, (b) CouchDB source를 직접 사용해 Pi window/PG authority를 검증해야 한다. 둘 다 별도 승인 후에만 수행한다.
 
-### 13.3 Neo4j resolver 실제 데이터
+### 13.3 Neo4j resolver와 호출 계약 구분
 
-- Neo4j는 63,611 nodes다. PiFact 6,504, PiSupport 14,687, Episodic 15,735.
-- 실제 Pi project: `pi-lease-verify`, `pi-diag-20`, `pi-pg-retry-verify`, `pi-real-sample`, `pi-pilot-project`, `pi-debug-failed`, `pi-rpc-single`, `pi-model-test`. **`neurons`는 0**이다.
-- `PiNeo4jStore.query_fact_candidates(project='pi-lease-verify', query='lease', limit=3)` → 3 candidates.
-- `PiNeo4jGraphMemoryAdapter` + 실제 PG verifier + bare `brain_id='pi-lease-verify'` → **3 episodes, status=available**.
-- `brain_id='project:pi-lease-verify'` → 0. MCP/resolver 호출자는 `project:` prefix를 붙이지 않고 bare project를 넘겨야 한다.
-- `PiOperation` node keys에 `provider`, `source_hash`가 없다. Neo4j query warning이 발생하고 provenance가 비어 있다. 기존 graph는 PR #507 이전 schema로 작성됐으므로 backfill/re-promotion이 필요하다.
-- `PiSession`/`PiEvent` timeline node는 0이다. 따라서 PR #507 timeline resolver는 실제 CouchDB 세션 데이터로 아직 검증할 수 없다.
-- Legacy Episodic 15,735 nodes는 존재하지만 PR #507 resolver의 PiFact/PiTimelineEvent query 대상이 아니다.
+Neo4j 노드·라벨 건수와 실제 project 목록은 live 집계이므로 본 문서에 두지 않는다. 실행 전 읽기 전용으로 확인하고 private evidence에만 남긴다. 배포 schema가 PR #507 이전이면 backfill/re-promotion이 필요할 수 있으며, `PiOperation`의 provenance 키 유무도 실행 전에 확인한다. timeline(`PiSession`/`PiEvent`) 승격이 없으면 timeline resolver는 실제 CouchDB 세션 데이터로 검증할 수 없다. Legacy Episodic은 PR #507 resolver의 PiFact/PiTimelineEvent query 대상이 아니다.
+
+호출 방식마다 `brain_id`/`project` 계약이 다르므로 직접 adapter 호출 결과를 다른 공개 endpoint의 규칙으로 일반화하지 않는다.
+
+- **직접 `PiNeo4jGraphMemoryAdapter` 호출:** 어댑터의 `project_from_brain_id`(`context_builder`)는 bare project 값도 그대로 project로 취급하고 `project/` 접두사가 있으면 제거한다. 즉 직접 adapter 호출에서는 bare project를 `brain_id`로 넘길 수 있다.
+- **MCP `brain.query` 툴:** `_dispatch_brain_query_tool`(`mcp_jsonrpc.py`)은 `brain_id` 인자를 그대로 서비스에 전달하고, `session_memory/brain_query.py`의 `project_from_brain_id`는 `/project/<project>` 형식만 허용한다(`BRAIN_ID_PROJECT_PREFIX`). bare project를 넘기면 `unsupported_brain_id`가 된다. MCP `brain.query`에는 반드시 `/project/<project>` 형식으로 넘긴다.
+- **MCP `brain.resolve` 툴:** `_dispatch_brain_resolve_tool`(`mcp_jsonrpc.py`)은 `brain_id`가 아니라 `project` 또는 `repository` 인자를 받는다. bare project는 이 경로의 `project` 인자에 넘긴다.
 
 ### 13.4 Tool evidence 재생성 가능성
 
-- 호스트 `default_source_roots()`: antigravity 4,541 files, claude 236, gemini 72, **codex 0**, grok root 없음, hermes 0(manifest 필요).
-- 실제 Codex root는 symlink다. `find -L` 기준 **12 `.jsonl` + 2,887 `.jsonl.zst`**, 2026/12/03에는 2 `.jsonl`이 있다. `enumerate_provider_files`는 `Path.glob`을 쓰며 symlink root를 따라가지 않아 **codex 0**으로 보고한다. 이 symlink enumeration 문제는 아직 blocker다.
-- 최신 2026/12/03 Codex 파일: `custom_tool_call` **54**, output **54**, 모두 `name=exec`이다. `a130109`에서는 `arguments`/`exec` 분류 누락으로 0 records였으나, **`04e6f29`에서 `input` field와 `exec` shell 분류가 수정되어 5 records (`live_proof` 1, `test_result` 4), 5 bodyful bundles**를 반환한다. 이 bundle 실험은 scoped로 수행 후 rollback했고 production에는 남기지 않았다.
-- `2d997281`의 v2 chunk parser는 bundle 없이 `## Transcript JSONL`의 source tool event를 직접 work event로 읽는다. 09716 read PASS(prompt 27/work 154/response 67, gaps [])가 이 경로의 증거다.
-- 같은 세션의 현재 active CouchDB revision은 최신 확인 시 **bundles 0**이다. regeneration을 실행하면 5 bodyful bundles가 생성될 수 있지만, 이는 CouchDB write이므로 수행하지 않았다.
-- `run_tool_evidence`에는 dry-run 옵션이 없고 CouchDB write를 수행한다. global `--dry-run`은 in-memory store를 쓰지만, codex enumeration이 0이라 그대로는 재생성이 불가능하다.
-- 클러스터의 `neurons-pi-runtime`에는 provider 원본 root가 mount되어 있지 않다. host-side 실행 또는 read-only mount가 필요하다.
+- 호스트의 provider별 원본 파일 수는 live 집계이므로 본 문서에 두지 않는다. symlink root를 둔 provider는 `enumerate_provider_files`가 `Path.glob`으로 symlink를 따라가지 않아 0개로 보고할 수 있다. `find -L` 기준 파일 수와 대조해 symlink enumeration 문제를 확인한다. 이 문제는 blocker다.
+- `custom_tool_call`의 `input` field와 `exec` 분류는 수정됐으며, scoped bundle 실험은 rollback했고 production에는 남기지 않았다. 재실험도 별도 승인이 필요하다.
+- v2 chunk parser는 bundle 없이 `## Transcript JSONL`의 source tool event를 직접 work event로 읽는다. read path PASS는 이 경로의 증거로만 선언한다.
+- regeneration은 CouchDB write이므로 수행하지 않는다. `run_tool_evidence`에는 dry-run 옵션이 없고 CouchDB write를 수행한다. global `--dry-run`은 in-memory store를 쓰지만, provider enumeration이 0이면 그대로는 재생성이 불가능하다.
+- 클러스터 runtime에 provider 원본 root가 mount되어 있지 않으면 host-side 실행 또는 read-only mount가 필요하다. mount 구성은 본문에 복제하지 않고 실행 전 최신 evidence로 확인한다.
 
 ### 13.5 남은 blocker
 
 1. Codex symlink root enumeration 수정(`resolve()` 또는 follow symlink).
-2. `custom_tool_call`의 `input` field와 `exec` 분류는 `04e6f29`에서 닫혔다. 이제 symlink enumeration과 write 없는 dry-run 경로가 필요하다.
-3. `001d`는 `source_locator_private_spool_only`로 원본이 없어 **source_unavailable**; 복구 불가.
-4. PG transcript projection은 `SESSION_MEMORY_BUILD_DISABLED=1`로 꺼져 있다. 켜려면 production change 승인이 필요하다.
-5. Neo4j `PiOperation`에 `provider`/`source_hash`가 없고 `PiSession`/`PiEvent`가 0이다. re-promotion/backfill 필요.
+2. symlink enumeration과 write 없는 dry-run 경로가 필요하다.
+3. `source_locator_private_spool_only`처럼 원본 locator가 없는 세션은 **source_unavailable**; 복구 불가다.
+4. PG transcript projection은 설정으로 꺼져 있을 수 있다. 켜려면 production change 승인이 필요하다.
+5. Neo4j `PiOperation`의 provenance 키와 `PiSession`/`PiEvent` 상태는 실행 전 확인한다. schema가 구형이면 re-promotion/backfill이 필요하다.
 6. assistant-only 세션 선택 문제는 현재 head의 `no_user_turn`으로 닫혔는지 live smoke 재실행으로 확인해야 한다.
-7. 995/1,000 bundle이 bodyless다. raw source가 있는 세션은 재생성 가능하지만, `001d`처럼 source locator가 없는 세션은 불가능하다.
+7. bodyless bundle이 많으면 raw source가 있는 세션은 재생성 가능하지만, source locator가 없는 세션은 불가능하다. 비율은 private evidence에만 기록한다.
