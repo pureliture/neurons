@@ -814,6 +814,151 @@ def test_incremental_coverage_falls_back_when_another_writer_moved_the_manifest(
     assert result["source_hash"] == store.get(dm.session_doc_id(_sid()))["source_hash"]
 
 
+def test_incremental_coverage_delta_does_not_overwrite_concurrent_manifest() -> None:
+    """A manifest rebuilt after the delta's rev check must not be overwritten."""
+    from agent_knowledge.couchdb_source import session_memory_materializer as smm
+
+    store = InMemoryCouchDBSourceStore()
+    _seed_session(store, chunk_texts=("only turn",))
+    smm._COVERAGE_AGGREGATES.clear()
+    update_coverage_with_tool_evidence(session_id_hash=_sid(), store=store)
+    seed_doc = next(
+        iter(
+            store.find_by_session(
+                session_id_hash=_sid(), doc_type=dm.SourceDocType.CONVERSATION_CHUNK
+            )
+        )
+    )
+
+    appended_docs = []
+    for index, chunk_id in ((1, "chunk_01"), (2, "chunk_02")):
+        chunk = TranscriptChunk.from_text(
+            chunk_id=chunk_id,
+            session_id_hash=_sid(),
+            provider="codex",
+            project="neurons",
+            turn_start_index=index,
+            turn_end_index=index,
+            text=f"turn {index}",
+        )
+        doc = dm.build_conversation_chunk_document(chunk=chunk)
+        store.put(doc)
+        appended_docs.append(doc)
+
+    # Another worker rebuilds coverage from the live store, including both
+    # appended chunks, after this delta verified the manifest revision but
+    # before it writes. Hook the delta's last read (the session document).
+    original_get = store.get
+    fired = False
+
+    def _get_with_external_rebuild(doc_id):
+        nonlocal fired
+        result = original_get(doc_id)
+        if not fired and doc_id == dm.session_doc_id(_sid()):
+            fired = True
+            external = dm.build_coverage_manifest_document(
+                session_id_hash=_sid(),
+                provider="codex",
+                project="neurons",
+                conversation_chunk_count=3,
+                tool_evidence_bundle_count=0,
+                conversation_content_hashes=[
+                    seed_doc["content_hash"],
+                    appended_docs[0]["content_hash"],
+                    appended_docs[1]["content_hash"],
+                ],
+                tool_evidence_coverage_hashes=[],
+            )
+            store.put(external)
+        return result
+
+    store.get = _get_with_external_rebuild  # type: ignore[method-assign]
+
+    result = update_coverage_with_tool_evidence(
+        session_id_hash=_sid(), store=store, appended_documents=(appended_docs[0],)
+    )
+
+    assert fired
+    assert result["conversation_chunk_count"] == 3
+    persisted = store.get(dm.coverage_manifest_doc_id(_sid()))
+    assert persisted["conversation_chunk_count"] == 3
+    assert persisted["source_hash"] == result["source_hash"]
+    assert store.get(dm.session_doc_id(_sid()))["source_hash"] == result["source_hash"]
+
+
+def test_coverage_delta_does_not_hold_cache_lock_during_store_io() -> None:
+    """CouchDB I/O in the delta path must not block other sessions' cache ops."""
+    import threading
+
+    from agent_knowledge.couchdb_source import session_memory_materializer as smm
+
+    class _BlockingStore(InMemoryCouchDBSourceStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.armed = False
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def get(self, doc_id):
+            if self.armed and doc_id == dm.coverage_manifest_doc_id(_sid()):
+                self.entered.set()
+                self.release.wait(timeout=30)
+            return super().get(doc_id)
+
+    store = _BlockingStore()
+    _seed_session(store)
+    smm._COVERAGE_AGGREGATES.clear()
+    update_coverage_with_tool_evidence(session_id_hash=_sid(), store=store)
+
+    chunk = TranscriptChunk.from_text(
+        chunk_id="chunk_97",
+        session_id_hash=_sid(),
+        provider="codex",
+        project="neurons",
+        turn_start_index=7,
+        turn_end_index=7,
+        text="blocking turn",
+    )
+    doc = dm.build_conversation_chunk_document(chunk=chunk)
+    store.put(doc)
+
+    store.armed = True
+    delta_thread = threading.Thread(
+        target=update_coverage_with_tool_evidence,
+        kwargs={
+            "session_id_hash": _sid(),
+            "store": store,
+            "appended_documents": (doc,),
+        },
+    )
+    cache_done = threading.Event()
+
+    def _cache_op() -> None:
+        smm._forget_coverage_aggregate("other-session")
+        smm._remember_coverage_aggregate(
+            session_id_hash="other-session",
+            manifest_rev="1-other",
+            chunks=(),
+            bundles=(),
+        )
+        cache_done.set()
+
+    cache_thread = threading.Thread(target=_cache_op)
+    try:
+        delta_thread.start()
+        assert store.entered.wait(timeout=10), "delta never reached the manifest read"
+        cache_thread.start()
+        assert cache_done.wait(timeout=10), (
+            "cache lock held during CouchDB I/O blocked another session"
+        )
+    finally:
+        store.release.set()
+        delta_thread.join(timeout=30)
+        cache_thread.join(timeout=30)
+    assert not delta_thread.is_alive()
+    assert not cache_thread.is_alive()
+
+
 def test_trusted_projection_hash_defers_to_newer_concurrent_coverage() -> None:
     """A stale trusted hash must not downgrade a newer PROJECTED state."""
     from agent_knowledge.couchdb_source import session_memory_materializer as smm
