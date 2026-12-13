@@ -369,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
                 "detail_kind",
                 "expected_count",
                 "actual_count",
+                "json_diag",
             ):
                 if key in diag:
                     error_report[key] = diag[key]

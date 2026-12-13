@@ -670,6 +670,96 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
     }
 )
 
+_SAFE_JSON_DIAG_DETAIL_KINDS: frozenset[str] = frozenset(
+    {
+        "pi_rpc_json_empty",
+        "pi_rpc_json_truncated",
+        "pi_rpc_json_malformed",
+    }
+)
+_SAFE_JSON_LENGTH_BUCKETS: frozenset[str] = frozenset(
+    {
+        "0",
+        "1_64",
+        "65_256",
+        "257_1024",
+        "1025_4096",
+        "4097_16384",
+        "16385_65536",
+        "65537_plus",
+    }
+)
+_SAFE_JSON_CHAR_CLASSES: frozenset[str] = frozenset(
+    {
+        "none",
+        "{",
+        "}",
+        "[",
+        "]",
+        "`",
+        '"',
+        "'",
+        "<",
+        ">",
+        "digit",
+        "punct",
+        "x",
+        "other",
+    }
+)
+_SAFE_JSON_DIAG_INT_FIELDS: tuple[str, ...] = (
+    "balanced_brace_count",
+    "parsed_object_count",
+    "schema_object_count",
+    "unclosed_brace_depth",
+)
+_SAFE_JSON_DIAG_STAGE_KEYS: tuple[str, ...] = (
+    "direct_parse",
+    "syntax_repair_changed",
+    "thinking_stripped",
+    "fenced_block_found",
+    "fenced_block_parsed",
+    "outer_span_attempted",
+    "outer_span_parsed",
+    "top_level_balanced",
+    "top_level_object_found",
+    "multi_object_merged",
+    "array_wrapper_parsed",
+    "preamble_scan_matched",
+    "looks_truncated",
+)
+
+
+def sanitize_safe_json_diag(raw: Any) -> dict[str, Any] | None:
+    """Return a closed-vocabulary JSON failure shape diagnostic without body text."""
+    if not isinstance(raw, Mapping):
+        return None
+    diag: dict[str, Any] = {}
+    length_bucket = raw.get("length_bucket")
+    if isinstance(length_bucket, str) and length_bucket in _SAFE_JSON_LENGTH_BUCKETS:
+        diag["length_bucket"] = length_bucket
+    for key in ("leading_char_class", "trailing_char_class"):
+        value = raw.get(key)
+        if isinstance(value, str) and value in _SAFE_JSON_CHAR_CLASSES:
+            diag[key] = value
+    for key in _SAFE_JSON_DIAG_INT_FIELDS:
+        value = raw.get(key)
+        if type(value) is int and value >= 0:
+            diag[key] = value
+    brace_balanced = raw.get("brace_balanced")
+    if type(brace_balanced) is bool:
+        diag["brace_balanced"] = brace_balanced
+    raw_stages = raw.get("stages")
+    if isinstance(raw_stages, Mapping):
+        stages = {
+            key: raw_stages[key]
+            for key in _SAFE_JSON_DIAG_STAGE_KEYS
+            if key in raw_stages and type(raw_stages[key]) is bool
+        }
+        if stages:
+            diag["stages"] = stages
+    return diag or None
+
 
 _MRO_FALLBACK_ERROR_CLASSES: frozenset[str] = frozenset(
     {
@@ -894,6 +984,10 @@ def _attach_safe_detail_fields(target: dict[str, Any], exc: BaseException) -> No
             value = getattr(exc, key, None)
             if type(value) is int and value >= 0:
                 target[key] = value
+        if detail_kind in _SAFE_JSON_DIAG_DETAIL_KINDS:
+            json_diag = sanitize_safe_json_diag(getattr(exc, "json_diag", None))
+            if json_diag is not None:
+                target["json_diag"] = json_diag
 
 
 def build_safe_gap_diagnostic(
