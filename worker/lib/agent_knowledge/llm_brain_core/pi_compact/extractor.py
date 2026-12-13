@@ -22,6 +22,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from ...public_safe_util import (
@@ -38,6 +39,7 @@ from .models import (
     ExtractionResult,
     ExtractionWindow,
     ModelEvidenceQuote,
+    SourceSpan,
     stable_fact_id,
     stable_operation_id,
 )
@@ -116,6 +118,10 @@ _DEFAULT_MAX_TRUNCATION_RETRIES = 2
 _DEFAULT_MAX_INVALID_JSON_RETRIES = 2
 _DEFAULT_RETRY_BACKOFF_SECONDS = 0.5
 _MAX_RETRY_BACKOFF_SECONDS = 5.0
+_DEFAULT_MAX_SPLIT_DEPTH = 4
+_MIN_SINGLE_RECORD_SPLIT_BYTES = 512
+_VALID_JSON_ESCAPES: frozenset[str] = frozenset({'"', "\\", "/", "b", "f", "n", "r", "t", "u"})
+_HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 _MAX_STDERR_CAPTURE_BYTES = 8192
 _BLOCKING_UI_METHODS: frozenset[str] = frozenset({"select", "confirm", "input", "editor"})
 _TRUNCATION_STOP_REASONS: frozenset[str] = frozenset(
@@ -850,9 +856,131 @@ _FENCED_JSON_BLOCK_RE = re.compile(
     re.DOTALL,
 )
 _INLINE_FENCED_JSON_BLOCK_RE = re.compile(
-    r"```(?:json)?[ \t]+(\{.*?\})[ \t]*```",
-    re.DOTALL | re.IGNORECASE,
+    r"```(?:[A-Za-z0-9_+-]+[ \t]*)?(\{.*?\})[ \t]*```",
+    re.DOTALL,
 )
+
+
+def _repair_safe_json_syntax(text: str) -> str | None:
+    """Repair only non-structural JSON syntax errors without closing truncated data.
+
+    Escapes invalid backslashes and unescaped ASCII control characters inside
+    already-closed JSON string literals, and strips trailing commas directly
+    preceding ``}`` or ``]``. Returns None if any string is unclosed or no change
+    is needed.
+    """
+    string_repaired: list[str] = []
+    in_string = False
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if in_string:
+            if ch == '"':
+                in_string = False
+                string_repaired.append(ch)
+                index += 1
+                continue
+            if ch == "\\":
+                if index + 1 >= length:
+                    return None
+                next_ch = text[index + 1]
+                if next_ch == "u":
+                    hex_slice = text[index + 2 : index + 6]
+                    if len(hex_slice) == 4 and all(digit in _HEX_DIGITS for digit in hex_slice):
+                        string_repaired.append("\\u")
+                    else:
+                        string_repaired.append("\\\\u")
+                elif next_ch in _VALID_JSON_ESCAPES:
+                    string_repaired.append("\\" + next_ch)
+                else:
+                    # Preserve literal backslashes (e.g. regex `\d+` or `\'`).
+                    string_repaired.append("\\\\" + next_ch)
+                index += 2
+                continue
+            codepoint = ord(ch)
+            if codepoint < 0x20:
+                if ch == "\n":
+                    string_repaired.append("\\n")
+                elif ch == "\r":
+                    string_repaired.append("\\r")
+                elif ch == "\t":
+                    string_repaired.append("\\t")
+                else:
+                    string_repaired.append(f"\\u{codepoint:04x}")
+                index += 1
+                continue
+            string_repaired.append(ch)
+            index += 1
+            continue
+        if ch == '"':
+            in_string = True
+        string_repaired.append(ch)
+        index += 1
+    if in_string:
+        return None
+
+    stage1 = "".join(string_repaired)
+    comma_repaired: list[str] = []
+    in_string = False
+    escaped = False
+    stage1_len = len(stage1)
+    for pos, ch in enumerate(stage1):
+        if in_string:
+            comma_repaired.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            comma_repaired.append(ch)
+            continue
+        if ch == ",":
+            look = pos + 1
+            while look < stage1_len and stage1[look] in " \t\r\n":
+                look += 1
+            if look < stage1_len and stage1[look] in "}]":
+                continue
+        comma_repaired.append(ch)
+    result = "".join(comma_repaired)
+    return result if result != text else None
+
+
+def _try_load_json_dict(candidate: str) -> dict[str, Any] | None:
+    """Decode a JSON object or safely repair non-structural syntax errors."""
+    text = candidate.strip()
+    if not text:
+        return None
+    variants = [text]
+    repaired = _repair_safe_json_syntax(text)
+    if repaired is not None:
+        variants.append(repaired)
+    for variant in variants:
+        try:
+            decoded = json.loads(variant)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(decoded, str):
+            inner = decoded.strip()
+            if inner.startswith("{") and inner.endswith("}"):
+                inner_variants = [inner]
+                inner_repaired = _repair_safe_json_syntax(inner)
+                if inner_repaired is not None:
+                    inner_variants.append(inner_repaired)
+                for inner_variant in inner_variants:
+                    try:
+                        inner_decoded = json.loads(inner_variant)
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if isinstance(inner_decoded, dict):
+                        return inner_decoded
+        if isinstance(decoded, dict):
+            return decoded
+    return None
 
 
 def _extract_top_level_json_objects(text: str) -> tuple[list[dict[str, Any]], bool]:
@@ -862,6 +990,7 @@ def _extract_top_level_json_objects(text: str) -> tuple[list[dict[str, Any]], bo
     depth = 0
     in_string = False
     escaped = False
+    obj_start: int | None = None
     index = 0
     length = len(text)
     while index < length:
@@ -884,6 +1013,7 @@ def _extract_top_level_json_objects(text: str) -> tuple[list[dict[str, Any]], bo
                 try:
                     decoded, end_index = decoder.raw_decode(text, index)
                 except json.JSONDecodeError:
+                    obj_start = index
                     depth += 1
                 else:
                     if isinstance(decoded, dict):
@@ -895,6 +1025,11 @@ def _extract_top_level_json_objects(text: str) -> tuple[list[dict[str, Any]], bo
         elif ch == "}":
             if depth > 0:
                 depth -= 1
+                if depth == 0 and obj_start is not None:
+                    repaired_obj = _try_load_json_dict(text[obj_start : index + 1])
+                    obj_start = None
+                    if isinstance(repaired_obj, dict):
+                        objects.append(repaired_obj)
             else:
                 return ([], False)
         index += 1
@@ -939,18 +1074,15 @@ def _looks_like_truncated_json(text: str) -> bool:
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
-    stripped = text.strip()
+    stripped = text.strip().lstrip("\ufeff").strip()
     if not stripped:
         raise PiRpcError(
             "pi rpc response contained no JSON object",
             reason_code=SafeReasonCode.PI_RPC_INVALID_JSON.value,
             detail_kind="pi_rpc_json_empty",
         )
-    try:
-        direct = json.loads(stripped)
-    except (json.JSONDecodeError, TypeError):
-        direct = None
-    if isinstance(direct, dict):
+    direct = _try_load_json_dict(stripped)
+    if direct is not None:
         return direct
 
     fenced_candidates: list[str] = []
@@ -969,10 +1101,7 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     for candidate in fenced_candidates:
         if not candidate:
             continue
-        try:
-            value = json.loads(candidate)
-        except (json.JSONDecodeError, TypeError):
-            continue
+        value = _try_load_json_dict(candidate)
         if isinstance(value, dict):
             fenced_dicts.append(value)
     if fenced_dicts:
@@ -985,10 +1114,7 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     if start >= 0 and end > start:
         tail = stripped[end + 1 :]
         if "{" not in tail and '"' not in tail:
-            try:
-                span_value = json.loads(stripped[start : end + 1])
-            except (json.JSONDecodeError, TypeError):
-                span_value = None
+            span_value = _try_load_json_dict(stripped[start : end + 1])
             if isinstance(span_value, dict):
                 return span_value
 
@@ -1015,7 +1141,7 @@ def _parse_json_object(text: str) -> dict[str, Any]:
 
 
 def _build_prompt(
-    window: ExtractionWindow,
+    window: Any,
     *,
     extractor_version: str,
     prompt_version: str,
@@ -1024,6 +1150,7 @@ def _build_prompt(
     compact_retry: bool = False,
     compact_level: int = 0,
     invalid_json_retry: bool = False,
+    invalid_json_level: int = 0,
 ) -> str:
     target_records = [
         {
@@ -1074,13 +1201,22 @@ def _build_prompt(
             "exact_quote substring (<=60 chars), deduplicate facts per slot_key, "
             "and omit all redundant entities. "
         )
-    json_instruction = (
-        "Previous response was not valid JSON. Return ONLY one complete, valid, "
-        "minified JSON object starting with '{' and ending with '}', with no prose, "
-        "no markdown fences, and valid JSON string escaping. "
-        if invalid_json_retry
-        else ""
-    )
+    json_level = max(int(invalid_json_level), 1 if invalid_json_retry else 0)
+    json_instruction = ""
+    if json_level == 1:
+        json_instruction = (
+            "Previous response was not valid JSON. Return ONLY one complete, valid, "
+            "minified JSON object starting with '{' and ending with '}', with no prose, "
+            "no markdown fences, no trailing commas, and valid JSON string escaping "
+            "(double-escape backslashes as \\\\ and encode newlines as \\n). "
+        )
+    elif json_level >= 2:
+        json_instruction = (
+            "Previous response was not valid JSON. Strict JSON mode: emit ONLY one "
+            "single-line RFC 8259 JSON object beginning with '{' and ending with '}' "
+            "and matching the schema, with every backslash and control character "
+            "escaped, no trailing commas, no markdown fences, and no explanatory text. "
+        )
     return (
         "Return one minified JSON object that matches the schema exactly. "
         "For every target_ordinal, decide whether it asserts a fact. If it does, emit a fact for it. "
@@ -1321,107 +1457,241 @@ def _source_time(refs: Sequence[EvidenceRef]) -> tuple[str | None, str]:
     return first.observed_at, str(first.timestamp_quality)
 
 
-def extract_window(
-    window: ExtractionWindow,
-    *,
-    client: PiPromptClient,
-    extractor_version: str,
-    prompt_version: str,
-    operation_kind: str,
-    correction_id: str | None = None,
-    max_truncation_retries: int = _DEFAULT_MAX_TRUNCATION_RETRIES,
-    max_invalid_json_retries: int = _DEFAULT_MAX_INVALID_JSON_RETRIES,
-    retry_backoff_seconds: float = _DEFAULT_RETRY_BACKOFF_SECONDS,
-    before_retry: Callable[[], None] | None = None,
-    sleep: Callable[[float], None] = time.sleep,
-) -> ExtractionResult:
-    """Extract one bounded window with one Pi request and verify its evidence.
+@dataclass(frozen=True, slots=True)
+class _SlicedRecord:
+    source_ordinal: int
+    redacted_text: str
+    observed_at: str | None
+    timestamp_quality: str
 
-    Context, summaries and other windows can never become evidence: only exact
-    quotes located inside this window's redacted target spans are attributed.
-    """
-    if not window.target_records or not window.target_spans:
-        raise PiRpcError("extraction window has no target records or spans")
-    for label, value in (
-        ("extractor_version", extractor_version),
-        ("prompt_version", prompt_version),
-        ("operation_kind", operation_kind),
-    ):
-        if not value:
-            raise PiRpcError(f"{label} is required")
-    records = {int(record.source_ordinal): record for record in window.target_records}
-    if len(records) != len(window.target_records):
-        raise PiRpcError("extraction window has duplicate source ordinals")
-    spans: dict[int, list[tuple[int, int]]] = {}
-    for span in window.target_spans:
-        lo, hi = int(span.redacted_utf8_start), int(span.redacted_utf8_end)
-        if lo < 0 or hi <= lo:
-            raise PiRpcError("extraction window has an invalid span")
-        spans.setdefault(int(span.source_ordinal), []).append((lo, hi))
 
-    base_intervals = _base_intervals(
-        window.target_records,
-        spans,
-        exact_first_base=_exact_first_base(window, spans),
-    )
-    if base_intervals is None:
-        raise PiRpcError("extraction window has indeterminate record bases")
+@dataclass(frozen=True, slots=True)
+class _ExtractionSlice:
+    window_id: str
+    target_records: tuple[Any, ...]
+    target_spans: tuple[SourceSpan, ...]
+    context_compaction_summary: str | None
+    context_prev_turn: str | None
+    context_known_entities: tuple[str, ...]
+    base_intervals: Mapping[int, tuple[int, int]]
 
-    truncation_limit = max(0, int(max_truncation_retries))
-    invalid_json_limit = max(0, int(max_invalid_json_retries))
-    raw_backoff = float(retry_backoff_seconds)
-    base_backoff = (
-        min(raw_backoff, _MAX_RETRY_BACKOFF_SECONDS) if raw_backoff > 0 else 0.0
-    )
-    truncation_retries = 0
-    invalid_json_retries = 0
-    total_retries = 0
-    value: dict[str, Any] | None = None
-    while True:
-        if total_retries > 0:
-            if base_backoff > 0:
-                delay = min(
-                    base_backoff * (2 ** (total_retries - 1)),
-                    _MAX_RETRY_BACKOFF_SECONDS,
-                )
-                if delay > 0:
-                    sleep(delay)
-            if before_retry is not None:
-                before_retry()
-        try:
-            raw_text = client.prompt(
-                _build_prompt(
-                    window,
-                    extractor_version=extractor_version,
-                    prompt_version=prompt_version,
-                    operation_kind=operation_kind,
-                    correction_id=correction_id,
-                    compact_retry=truncation_retries > 0,
-                    compact_level=truncation_retries,
-                    invalid_json_retry=invalid_json_retries > 0,
-                )
-            )
-            value = _parse_json_object(raw_text)
+
+@dataclass
+class _CallBudget:
+    max_calls: int
+    calls: int = 0
+    error_retries: int = 0
+
+    def remaining(self) -> int:
+        return max(0, self.max_calls - self.calls)
+
+
+def _find_utf8_split_offset(data: bytes) -> int | None:
+    """Return a clean UTF-8 byte offset near midpoint, preferring newlines."""
+    length = len(data)
+    if length < _MIN_SINGLE_RECORD_SPLIT_BYTES:
+        return None
+    mid = length // 2
+    window_lo = max(1, length // 4)
+    window_hi = min(length - 1, (3 * length) // 4)
+    best_nl: int | None = None
+    best_dist = length + 1
+    search_from = window_lo - 1
+    while search_from < window_hi:
+        nl = data.find(b"\n", search_from, window_hi)
+        if nl < 0:
             break
-        except PiRpcError as exc:
-            if (
-                exc.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
-                and truncation_retries < truncation_limit
-            ):
-                truncation_retries += 1
-                total_retries += 1
-                continue
-            if (
-                exc.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
-                and invalid_json_retries < invalid_json_limit
-            ):
-                invalid_json_retries += 1
-                total_retries += 1
-                continue
-            raise
-    assert value is not None
-    _validate_strict(value, PI_GRAPH_SCHEMA)
+        candidate = nl + 1
+        if window_lo <= candidate <= window_hi:
+            dist = abs(candidate - mid)
+            if dist < best_dist:
+                best_dist = dist
+                best_nl = candidate
+        search_from = nl + 1
+    if best_nl is not None:
+        return best_nl
+    left = mid
+    while left > 0 and (data[left] & 0xC0) == 0x80:
+        left -= 1
+    if 0 < left < length:
+        return left
+    right = mid + 1
+    while right < length and (data[right] & 0xC0) == 0x80:
+        right += 1
+    if 0 < right < length:
+        return right
+    return None
 
+
+def _split_extraction_slice(
+    current_slice: _ExtractionSlice,
+) -> tuple[_ExtractionSlice, _ExtractionSlice] | None:
+    """Split an oversized slice by balanced records or exact single-record UTF-8 spans."""
+    records = current_slice.target_records
+    if len(records) >= 2:
+        weights = [max(1, len(str(record.redacted_text).encode("utf-8"))) for record in records]
+        total_weight = sum(weights)
+        half_weight = total_weight / 2.0
+        default_split = len(records) // 2
+        best_split = default_split
+        best_score = (total_weight + 1.0, len(records) + 1)
+        prefix = 0
+        for index in range(1, len(records)):
+            prefix += weights[index - 1]
+            score = (abs(prefix - half_weight), abs(index - default_split))
+            if score < best_score:
+                best_score = score
+                best_split = index
+        left_records = tuple(records[:best_split])
+        right_records = tuple(records[best_split:])
+        left_ordinals = {int(record.source_ordinal) for record in left_records}
+        right_ordinals = {int(record.source_ordinal) for record in right_records}
+        left_spans = tuple(
+            span for span in current_slice.target_spans if int(span.source_ordinal) in left_ordinals
+        )
+        right_spans = tuple(
+            span for span in current_slice.target_spans if int(span.source_ordinal) in right_ordinals
+        )
+        if not left_spans or not right_spans:
+            return None
+        return (
+            _ExtractionSlice(
+                window_id=current_slice.window_id,
+                target_records=left_records,
+                target_spans=left_spans,
+                context_compaction_summary=current_slice.context_compaction_summary,
+                context_prev_turn=current_slice.context_prev_turn,
+                context_known_entities=current_slice.context_known_entities,
+                base_intervals={
+                    ord_: current_slice.base_intervals[ord_] for ord_ in left_ordinals
+                },
+            ),
+            _ExtractionSlice(
+                window_id=current_slice.window_id,
+                target_records=right_records,
+                target_spans=right_spans,
+                context_compaction_summary=current_slice.context_compaction_summary,
+                context_prev_turn=current_slice.context_prev_turn,
+                context_known_entities=current_slice.context_known_entities,
+                base_intervals={
+                    ord_: current_slice.base_intervals[ord_] for ord_ in right_ordinals
+                },
+            ),
+        )
+
+    if len(records) != 1:
+        return None
+    record = records[0]
+    ordinal = int(record.source_ordinal)
+    base_interval = current_slice.base_intervals.get(ordinal)
+    if base_interval is None or base_interval[0] != base_interval[1]:
+        return None
+    base = base_interval[0]
+    text_bytes = str(record.redacted_text).encode("utf-8")
+    record_spans = [
+        span for span in current_slice.target_spans if int(span.source_ordinal) == ordinal
+    ]
+    if not record_spans:
+        return None
+    span_lo = min(int(span.redacted_utf8_start) for span in record_spans)
+    span_hi = max(int(span.redacted_utf8_end) for span in record_spans)
+    local_lo = span_lo - base
+    local_hi = span_hi - base
+    if local_lo < 0 or local_hi > len(text_bytes) or local_hi <= local_lo:
+        return None
+    active_bytes = text_bytes[local_lo:local_hi]
+    split_local = _find_utf8_split_offset(active_bytes)
+    if split_local is None:
+        return None
+    mid_abs = span_lo + split_local
+    try:
+        left_text = active_bytes[:split_local].decode("utf-8")
+        right_text = active_bytes[split_local:].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    left_spans = tuple(
+        SourceSpan(
+            source_ordinal=ordinal,
+            redacted_utf8_start=max(int(span.redacted_utf8_start), span_lo),
+            redacted_utf8_end=min(int(span.redacted_utf8_end), mid_abs),
+        )
+        for span in record_spans
+        if min(int(span.redacted_utf8_end), mid_abs) > max(int(span.redacted_utf8_start), span_lo)
+    )
+    right_spans = tuple(
+        SourceSpan(
+            source_ordinal=ordinal,
+            redacted_utf8_start=max(int(span.redacted_utf8_start), mid_abs),
+            redacted_utf8_end=min(int(span.redacted_utf8_end), span_hi),
+        )
+        for span in record_spans
+        if min(int(span.redacted_utf8_end), span_hi) > max(int(span.redacted_utf8_start), mid_abs)
+    )
+    if not left_spans or not right_spans:
+        return None
+    left_record = _SlicedRecord(
+        source_ordinal=ordinal,
+        redacted_text=left_text,
+        observed_at=record.observed_at,
+        timestamp_quality=str(record.timestamp_quality),
+    )
+    right_record = _SlicedRecord(
+        source_ordinal=ordinal,
+        redacted_text=right_text,
+        observed_at=record.observed_at,
+        timestamp_quality=str(record.timestamp_quality),
+    )
+    return (
+        _ExtractionSlice(
+            window_id=current_slice.window_id,
+            target_records=(left_record,),
+            target_spans=left_spans,
+            context_compaction_summary=current_slice.context_compaction_summary,
+            context_prev_turn=current_slice.context_prev_turn,
+            context_known_entities=current_slice.context_known_entities,
+            base_intervals={ordinal: (span_lo, span_lo)},
+        ),
+        _ExtractionSlice(
+            window_id=current_slice.window_id,
+            target_records=(right_record,),
+            target_spans=right_spans,
+            context_compaction_summary=current_slice.context_compaction_summary,
+            context_prev_turn=current_slice.context_prev_turn,
+            context_known_entities=current_slice.context_known_entities,
+            base_intervals={ordinal: (mid_abs, mid_abs)},
+        ),
+    )
+
+
+def _evidence_sort_key(ref: EvidenceRef) -> tuple[int, int, int, str]:
+    return (
+        int(ref.source_ordinal),
+        int(ref.redacted_utf8_start),
+        int(ref.redacted_utf8_end),
+        str(ref.quote_sha256),
+    )
+
+
+def _merge_evidence_refs(
+    left: Sequence[EvidenceRef],
+    right: Sequence[EvidenceRef],
+) -> tuple[EvidenceRef, ...]:
+    merged: dict[tuple[int, int, int, str], EvidenceRef] = {}
+    for ref in (*left, *right):
+        key = _evidence_sort_key(ref)
+        if key not in merged:
+            merged[key] = ref
+    return tuple(merged[key] for key in sorted(merged))
+
+
+def _parse_and_build_items(
+    value: dict[str, Any],
+    *,
+    records: Mapping[int, Any],
+    spans: Mapping[int, Sequence[tuple[int, int]]],
+    base_intervals: Mapping[int, tuple[int, int]],
+) -> tuple[list[ExtractedEntity], list[ExtractedFact]]:
+    _validate_strict(value, PI_GRAPH_SCHEMA)
     entities: list[ExtractedEntity] = []
     for item in value["entities"]:
         evidence = _resolve_evidence(item["evidence"], records, spans, base_intervals)
@@ -1478,6 +1748,261 @@ def extract_window(
                 evidence=evidence,
             )
         )
+    return (entities, facts)
+
+
+def _merge_subwindow_outputs(
+    left: tuple[list[ExtractedEntity], list[ExtractedFact]],
+    right: tuple[list[ExtractedEntity], list[ExtractedFact]],
+) -> tuple[list[ExtractedEntity], list[ExtractedFact]]:
+    """Merge verified sub-window results while deduplicating split-boundary repeats."""
+    entities_by_key: dict[str, ExtractedEntity] = {}
+    for entity in (*left[0], *right[0]):
+        existing = entities_by_key.get(entity.canonical_key)
+        if existing is None:
+            entities_by_key[entity.canonical_key] = entity
+            continue
+        chosen_summary = (
+            existing.summary
+            if len(existing.summary) >= len(entity.summary)
+            else entity.summary
+        )
+        entities_by_key[entity.canonical_key] = ExtractedEntity(
+            canonical_key=existing.canonical_key,
+            name=existing.name or entity.name,
+            entity_type=existing.entity_type or entity.entity_type,
+            summary=chosen_summary,
+            evidence=_merge_evidence_refs(existing.evidence, entity.evidence),
+        )
+
+    facts_by_id: dict[str, ExtractedFact] = {}
+    for fact in (*left[1], *right[1]):
+        existing_fact = facts_by_id.get(fact.fact_id)
+        if existing_fact is None:
+            facts_by_id[fact.fact_id] = fact
+            continue
+        merged_evidence = _merge_evidence_refs(existing_fact.evidence, fact.evidence)
+        asserted_at, timestamp_quality = _source_time(merged_evidence)
+        facts_by_id[fact.fact_id] = ExtractedFact(
+            fact_id=existing_fact.fact_id,
+            slot_key=existing_fact.slot_key,
+            subject_key=existing_fact.subject_key,
+            predicate=existing_fact.predicate,
+            object_value=existing_fact.object_value,
+            object_entity_key=existing_fact.object_entity_key,
+            fact_text=existing_fact.fact_text,
+            slot_cardinality=existing_fact.slot_cardinality,
+            state_change=existing_fact.state_change,
+            prior_value_hint=existing_fact.prior_value_hint or fact.prior_value_hint,
+            asserted_at=asserted_at,
+            timestamp_quality=timestamp_quality,  # type: ignore[arg-type]
+            evidence=merged_evidence,
+        )
+    return (list(entities_by_key.values()), list(facts_by_id.values()))
+
+
+def extract_window(
+    window: ExtractionWindow,
+    *,
+    client: PiPromptClient,
+    extractor_version: str,
+    prompt_version: str,
+    operation_kind: str,
+    correction_id: str | None = None,
+    max_truncation_retries: int = _DEFAULT_MAX_TRUNCATION_RETRIES,
+    max_invalid_json_retries: int = _DEFAULT_MAX_INVALID_JSON_RETRIES,
+    max_split_depth: int = _DEFAULT_MAX_SPLIT_DEPTH,
+    retry_backoff_seconds: float = _DEFAULT_RETRY_BACKOFF_SECONDS,
+    before_retry: Callable[[], None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> ExtractionResult:
+    """Extract one bounded window with one Pi request and verify its evidence.
+
+    Context, summaries and other windows can never become evidence: only exact
+    quotes located inside this window's redacted target spans are attributed.
+    """
+    if not window.target_records or not window.target_spans:
+        raise PiRpcError("extraction window has no target records or spans")
+    for label, value in (
+        ("extractor_version", extractor_version),
+        ("prompt_version", prompt_version),
+        ("operation_kind", operation_kind),
+    ):
+        if not value:
+            raise PiRpcError(f"{label} is required")
+    records = {int(record.source_ordinal): record for record in window.target_records}
+    if len(records) != len(window.target_records):
+        raise PiRpcError("extraction window has duplicate source ordinals")
+    spans: dict[int, list[tuple[int, int]]] = {}
+    for span in window.target_spans:
+        lo, hi = int(span.redacted_utf8_start), int(span.redacted_utf8_end)
+        if lo < 0 or hi <= lo:
+            raise PiRpcError("extraction window has an invalid span")
+        spans.setdefault(int(span.source_ordinal), []).append((lo, hi))
+
+    base_intervals = _base_intervals(
+        window.target_records,
+        spans,
+        exact_first_base=_exact_first_base(window, spans),
+    )
+    if base_intervals is None:
+        raise PiRpcError("extraction window has indeterminate record bases")
+
+    truncation_limit = max(0, int(max_truncation_retries))
+    invalid_json_limit = max(0, int(max_invalid_json_retries))
+    split_depth_limit = max(0, int(max_split_depth))
+    raw_backoff = float(retry_backoff_seconds)
+    base_backoff = (
+        min(raw_backoff, _MAX_RETRY_BACKOFF_SECONDS) if raw_backoff > 0 else 0.0
+    )
+    min_root_calls = 1 + truncation_limit + invalid_json_limit
+    max_total_calls = max(
+        min_root_calls,
+        (1 << min(split_depth_limit, 6)) * (2 + min(invalid_json_limit, 2)) + 2,
+    )
+    budget = _CallBudget(max_calls=max_total_calls)
+    root_slice = _ExtractionSlice(
+        window_id=str(window.window_id),
+        target_records=tuple(window.target_records),
+        target_spans=tuple(window.target_spans),
+        context_compaction_summary=window.context_compaction_summary,
+        context_prev_turn=window.context_prev_turn,
+        context_known_entities=tuple(window.context_known_entities),
+        base_intervals=base_intervals,
+    )
+
+    def _extract_slice(
+        current_slice: _ExtractionSlice,
+        *,
+        split_depth: int,
+        initial_compact_level: int,
+        sleep_on_start: bool,
+        renew_on_start: bool,
+        trigger_exc: PiRpcError | None = None,
+    ) -> tuple[list[ExtractedEntity], list[ExtractedFact]]:
+        slice_records = {
+            int(record.source_ordinal): record for record in current_slice.target_records
+        }
+        slice_spans: dict[int, list[tuple[int, int]]] = {}
+        for span in current_slice.target_spans:
+            slice_spans.setdefault(int(span.source_ordinal), []).append(
+                (int(span.redacted_utf8_start), int(span.redacted_utf8_end))
+            )
+
+        split_children = (
+            _split_extraction_slice(current_slice)
+            if (split_depth < split_depth_limit and truncation_limit > 0)
+            else None
+        )
+        if split_children is not None:
+            local_truncation_limit = 1 if (split_depth == 0 and truncation_limit >= 2) else 0
+        else:
+            local_truncation_limit = (
+                truncation_limit if split_depth == 0 else min(truncation_limit, 1)
+            )
+
+        truncation_retries = 0
+        invalid_json_retries = 0
+        extra_compact_level = max(0, int(initial_compact_level))
+        sleep_before_next = sleep_on_start
+        renew_before_next = renew_on_start
+
+        while True:
+            if budget.calls > 0:
+                if budget.remaining() < 1:
+                    if trigger_exc is not None:
+                        raise trigger_exc
+                    raise PiRpcError(
+                        "pi rpc assistant response truncated",
+                        reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                        detail_kind="pi_rpc_stop_reason_length",
+                    )
+                if sleep_before_next and base_backoff > 0:
+                    delay = min(
+                        base_backoff * (2 ** min(max(0, budget.error_retries - 1), 10)),
+                        _MAX_RETRY_BACKOFF_SECONDS,
+                    )
+                    if delay > 0:
+                        sleep(delay)
+                if renew_before_next and before_retry is not None:
+                    before_retry()
+            budget.calls += 1
+            sleep_before_next = False
+            renew_before_next = False
+
+            compact_level = min(2, extra_compact_level + truncation_retries)
+            try:
+                raw_text = client.prompt(
+                    _build_prompt(
+                        current_slice,
+                        extractor_version=extractor_version,
+                        prompt_version=prompt_version,
+                        operation_kind=operation_kind,
+                        correction_id=correction_id,
+                        compact_retry=compact_level > 0,
+                        compact_level=compact_level,
+                        invalid_json_retry=invalid_json_retries > 0,
+                        invalid_json_level=invalid_json_retries,
+                    )
+                )
+                value = _parse_json_object(raw_text)
+                return _parse_and_build_items(
+                    value,
+                    records=slice_records,
+                    spans=slice_spans,
+                    base_intervals=current_slice.base_intervals,
+                )
+            except PiRpcError as exc:
+                if exc.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value:
+                    if truncation_retries < local_truncation_limit and budget.remaining() >= 1:
+                        truncation_retries += 1
+                        budget.error_retries += 1
+                        sleep_before_next = True
+                        renew_before_next = True
+                        continue
+                    if split_children is not None and budget.remaining() >= 2:
+                        budget.error_retries += 1
+                        left_slice, right_slice = split_children
+                        next_compact = max(1, extra_compact_level)
+                        left_items = _extract_slice(
+                            left_slice,
+                            split_depth=split_depth + 1,
+                            initial_compact_level=next_compact,
+                            sleep_on_start=True,
+                            renew_on_start=True,
+                            trigger_exc=exc,
+                        )
+                        right_items = _extract_slice(
+                            right_slice,
+                            split_depth=split_depth + 1,
+                            initial_compact_level=next_compact,
+                            sleep_on_start=False,
+                            renew_on_start=True,
+                            trigger_exc=exc,
+                        )
+                        return _merge_subwindow_outputs(left_items, right_items)
+                    raise
+                if (
+                    exc.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
+                    and invalid_json_retries < invalid_json_limit
+                    and budget.remaining() >= 1
+                ):
+                    invalid_json_retries += 1
+                    if exc.detail_kind == "pi_rpc_json_truncated":
+                        extra_compact_level = max(extra_compact_level, 1)
+                    budget.error_retries += 1
+                    sleep_before_next = True
+                    renew_before_next = True
+                    continue
+                raise
+
+    entities, facts = _extract_slice(
+        root_slice,
+        split_depth=0,
+        initial_compact_level=0,
+        sleep_on_start=False,
+        renew_on_start=False,
+    )
     return ExtractionResult(
         operation_id=stable_operation_id(
             str(window.window_id),

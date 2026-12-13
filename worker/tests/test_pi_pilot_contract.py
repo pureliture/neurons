@@ -499,9 +499,9 @@ def test_pipeline_fails_closed_without_writing_when_rpc_truncation_or_json_exhau
             self.calls += 1
             return '{"entities":[{"source_ordinal":0,"exact_quote":"a"}],"facts":[{"fact_id":'
 
-    for client, expected_reason, expected_detail in (
-        (_AlwaysTruncatedClient(), SafeReasonCode.PI_RPC_TRUNCATED.value, "pi_rpc_stop_reason_length"),
-        (_AlwaysBadJsonClient(), SafeReasonCode.PI_RPC_INVALID_JSON.value, "pi_rpc_json_truncated"),
+    for client, expected_reason, expected_detail, expected_calls in (
+        (_AlwaysTruncatedClient(), SafeReasonCode.PI_RPC_TRUNCATED.value, "pi_rpc_stop_reason_length", 4),
+        (_AlwaysBadJsonClient(), SafeReasonCode.PI_RPC_INVALID_JSON.value, "pi_rpc_json_truncated", 3),
     ):
         pg, store, _default_client = pilot_runner._runtime()
         snapshot = pilot_runner._snapshot(
@@ -515,9 +515,111 @@ def test_pipeline_fails_closed_without_writing_when_rpc_truncation_or_json_exhau
         assert pg.operations == {}
         assert pg.commit_calls == 0
         assert pg.graph_actions == {}
-        assert client.calls == 3
+        assert client.calls == expected_calls
         diag = report["error_diagnostics"]
         assert diag["stage"] == "extract"
         assert diag["reason_code"] == expected_reason
         assert diag["detail_kind"] == expected_detail
         assert diag["top_frame"].startswith("extractor.py:")
+
+
+def test_pipeline_recovers_stop_reason_length_via_split_and_fails_closed_on_half_failure(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact.extractor import PiRpcError
+
+    monkeypatch.setattr("agent_knowledge.llm_brain_core.pi_compact.extractor.time.sleep", lambda _s: None)
+
+    class _SplitRecoveryPilotClient:
+        def __init__(self, *, fail_ordinal: int | None = None) -> None:
+            self.calls = 0
+            self.fail_ordinal = fail_ordinal
+
+        def prompt(self, message: str) -> str:
+            self.calls += 1
+            payload = json.loads(message[message.index("{") :])
+            records = payload["target_records"]
+            if len(records) > 1:
+                raise PiRpcError(
+                    "pi rpc assistant response truncated",
+                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                    detail_kind="pi_rpc_stop_reason_length",
+                )
+            ordinal = int(records[0]["source_ordinal"])
+            if self.fail_ordinal is not None and ordinal == self.fail_ordinal:
+                raise PiRpcError(
+                    "pi rpc assistant response truncated",
+                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                    detail_kind="pi_rpc_stop_reason_length",
+                )
+            quote = f"PI_EVIDENCE_{ordinal}"
+            return json.dumps(
+                {
+                    "entities": [
+                        {
+                            "canonical_key": f"entity-{ordinal}",
+                            "name": f"Entity {ordinal}",
+                            "entity_type": "concept",
+                            "summary": f"summary {ordinal}",
+                            "evidence": [{"source_ordinal": ordinal, "exact_quote": quote}],
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "fact_id": f"fact-{ordinal}",
+                            "slot_key": f"slot-{ordinal}",
+                            "subject_key": f"entity-{ordinal}",
+                            "predicate": "records",
+                            "object_value": quote,
+                            "object_entity_key": None,
+                            "fact_text": f"records {quote}",
+                            "slot_cardinality": "single",
+                            "state_change": "asserted",
+                            "prior_value_hint": None,
+                            "evidence": [{"source_ordinal": ordinal, "exact_quote": quote}],
+                        }
+                    ],
+                },
+                ensure_ascii=True,
+            )
+
+    pg_ok, store_ok, _ = pilot_runner._runtime()
+    snapshot_ok = pilot_runner._snapshot(
+        (pilot_runner._record(0), pilot_runner._record(1)),
+        revision="pilot-rev-split-ok",
+    )
+    ok_client = _SplitRecoveryPilotClient()
+    ok_report = pilot_runner._run(snapshot_ok, pg_ok, store_ok, ok_client)
+    assert ok_report["status"] == "ok"
+    assert ok_report["counts"]["windows_promoted"] == 1
+    assert pg_ok.commit_calls == 1
+    assert len(pg_ok.outputs) == 1
+    assert ok_client.calls == 4
+
+    pg_fail, store_fail, _ = pilot_runner._runtime()
+    snapshot_fail = pilot_runner._snapshot(
+        (pilot_runner._record(0), pilot_runner._record(1)),
+        revision="pilot-rev-split-fail",
+    )
+    fail_client = _SplitRecoveryPilotClient(fail_ordinal=1)
+    fail_report = pilot_runner._run(snapshot_fail, pg_fail, store_fail, fail_client)
+    assert fail_report["status"] == "failed"
+    assert fail_report["reason_code"] == SafeReasonCode.PI_RPC_TRUNCATED.value
+    assert fail_report["error_diagnostics"]["detail_kind"] == "pi_rpc_stop_reason_length"
+    assert pg_fail.outputs == {}
+    assert pg_fail.operations == {}
+    assert pg_fail.commit_calls == 0
+    assert pg_fail.graph_actions == {}
+
+    monkeypatch.setenv("PI_RPC_MAX_SPLIT_DEPTH", "0")
+    pg_nosplit, store_nosplit, _ = pilot_runner._runtime()
+    no_split_client = _SplitRecoveryPilotClient()
+    nosplit_report = pilot_runner._run(
+        pilot_runner._snapshot(
+            (pilot_runner._record(0), pilot_runner._record(1)),
+            revision="pilot-rev-nosplit",
+        ),
+        pg_nosplit,
+        store_nosplit,
+        no_split_client,
+    )
+    assert nosplit_report["status"] == "failed"
+    assert no_split_client.calls == 3
