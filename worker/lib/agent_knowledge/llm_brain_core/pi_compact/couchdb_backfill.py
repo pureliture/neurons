@@ -243,6 +243,9 @@ def _project_timeline(
         return "failed", None, "pi_timeline_projection_failed"
 
 
+_FAIL_FAST_STOP_STATUSES = frozenset({"failed", "gap", "partial", "busy"})
+
+
 def run_couchdb_pi_backfill(
     *,
     source_store: Any,
@@ -264,6 +267,7 @@ def run_couchdb_pi_backfill(
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
     extractor_version: str = DEFAULT_EXTRACTOR_VERSION,
     prompt_version: str = DEFAULT_PROMPT_VERSION,
+    fail_fast: bool = False,
 ) -> dict[str, Any]:
     """Run Pi extraction plus timeline projection for eligible CouchDB sessions."""
 
@@ -353,6 +357,7 @@ def run_couchdb_pi_backfill(
     sessions: list[dict[str, Any]] = []
     timeline_gaps: list[str] = []
     timeline_events = 0
+    stopped_on_first_failure = False
     for candidate in selection.candidates:
         if hasattr(store, "session_timeline_is_current"):
             try:
@@ -417,6 +422,9 @@ def run_couchdb_pi_backfill(
                 report["status"] = "busy"
                 report["reason_code"] = reason
         sessions.append(report)
+        if fail_fast and str(report.get("status") or "") in _FAIL_FAST_STOP_STATUSES:
+            stopped_on_first_failure = True
+            break
 
     aggregate = aggregate_pi_run_report(sessions)
     result = aggregate.to_dict(
@@ -452,16 +460,21 @@ def run_couchdb_pi_backfill(
     if cursor_advance is None:
         cursor_advance = len(selection.candidates)
     next_cursor = selection.next_cursor
-    busy_index = next(
-        (index for index, item in enumerate(sessions) if str(item.get("status") or "") == "busy"),
+    hold_statuses = _FAIL_FAST_STOP_STATUSES if fail_fast else frozenset({"busy"})
+    hold_index = next(
+        (
+            index
+            for index, item in enumerate(sessions)
+            if str(item.get("status") or "") in hold_statuses
+        ),
         None,
     )
-    if busy_index is not None:
-        cursor_advance = busy_index
-        if busy_index == 0:
+    if hold_index is not None:
+        cursor_advance = hold_index
+        if hold_index == 0:
             next_cursor = FeedCursor.from_token(cursor)
         else:
-            previous = selection.candidates[busy_index - 1]
+            previous = selection.candidates[hold_index - 1]
             next_cursor = FeedCursor.from_scan_position(previous.project, previous.session_id_hash)
     result["scheduler"] = {
         "persistent_cursor_enabled": bool(next_cursor.token()),
@@ -471,6 +484,8 @@ def run_couchdb_pi_backfill(
         "next_cursor": next_cursor.token(),
         "run_id": safe_run_id,
     }
+    if fail_fast:
+        result["scheduler"]["stopped_on_first_failure"] = stopped_on_first_failure
     made_scan_progress = cursor_advance > 0 or not selection.truncated
     if not sessions and not scan_barrier and made_scan_progress:
         result["status"] = "no_work"

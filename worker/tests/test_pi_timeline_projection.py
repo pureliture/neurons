@@ -1230,3 +1230,93 @@ def test_timeline_paths_fail_closed_on_null_version_session_or_event() -> None:
         event_store.query_event_candidates(
             _PROJECT, "", version_key=_VERSION, generation=_GENERATION,
         )
+
+
+def _fail_fast_selection(*labels: str) -> FeedSelection:
+    candidates = tuple(_candidate(label) for label in labels)
+    last = candidates[-1]
+    return FeedSelection(
+        candidates=candidates,
+        exclusions=(),
+        next_cursor=FeedCursor.from_scan_position(last.project, last.session_id_hash),
+        truncated=False,
+        scanned_sessions=len(candidates),
+    )
+
+
+def test_fail_fast_first_failure_holds_initial_cursor(monkeypatch) -> None:
+    selection = _fail_fast_selection("ff-first", "ff-second", "ff-third")
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    calls = []
+
+    def _pipeline(**kwargs):
+        calls.append(kwargs)
+        return {
+            "status": "failed",
+            "reason_code": "pi_rpc_auth_error",
+            "counts": {},
+            "gaps": (),
+        }
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _pipeline)
+    initial_cursor = FeedCursor.from_scan_position(_PROJECT, _SESSION).token()
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=object(),
+        store=object(),
+        client=object(),
+        cursor=initial_cursor,
+        fail_fast=True,
+    )
+
+    assert len(calls) == 1
+    assert report["scheduler"]["cursor_advance"] == 0
+    assert report["scheduler"]["next_cursor"] == initial_cursor
+    assert report["scheduler"]["stopped_on_first_failure"] is True
+
+
+def test_fail_fast_second_failure_advances_only_through_prior_success(monkeypatch) -> None:
+    selection = _fail_fast_selection("ff-first", "ff-second", "ff-third")
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "_project_timeline",
+        lambda **kwargs: ("ok", None, ""),
+    )
+    outcomes = iter(
+        (
+            {"status": "ok", "counts": {}, "gaps": ()},
+            {"status": "failed", "reason_code": "pi_rpc_auth_error", "counts": {}, "gaps": ()},
+        )
+    )
+    calls = []
+
+    def _pipeline(**kwargs):
+        calls.append(kwargs)
+        return next(outcomes)
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _pipeline)
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=object(),
+        store=object(),
+        client=object(),
+        fail_fast=True,
+    )
+
+    first = selection.candidates[0]
+    assert len(calls) == 2
+    assert report["status"] == "partial"
+    assert report["scheduler"]["cursor_advance"] == 1
+    assert report["scheduler"]["next_cursor"] == FeedCursor.from_scan_position(
+        first.project, first.session_id_hash
+    ).token()
+    assert report["scheduler"]["stopped_on_first_failure"] is True
