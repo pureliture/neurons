@@ -281,6 +281,36 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_ORDINAL_RETRY_LIMIT,
         help="Bounded retries from the last confirmed bookmark when a session hits an ordinal anomaly (0-10).",
     )
+    parser.add_argument(
+        "--pi-scan-index",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Stream Pi enumeration through the forced pi_scan_session Mango "
+        "index in (pi_scan_project_key, pi_scan_session_key) cursor order "
+        "(--no-pi-scan-index keeps the legacy full-scan path; default defers "
+        "to PI_SCAN_INDEX_ENABLED). A missing index fails closed.",
+    )
+    parser.add_argument(
+        "--pi-dead-letter-file",
+        default="",
+        help="Durable dead-letter ledger file recording retry_later "
+        "quarantines (private ops artifact; never printed).",
+    )
+    parser.add_argument(
+        "--pi-dead-letter-reprocess",
+        action="store_true",
+        help="Select only eligible dead-letter ledger entries for this run "
+        "instead of the cursor scan (ignored with --dry-run-select).",
+    )
+    from .pi_compact.dead_letter import DEFAULT_MAX_DEAD_LETTER_ATTEMPTS
+
+    parser.add_argument(
+        "--pi-dead-letter-max-attempts",
+        type=int,
+        default=DEFAULT_MAX_DEAD_LETTER_ATTEMPTS,
+        help="Hard cap on dead-letter recording/reprocess attempts per "
+        "session (1-10); exhausted entries stay unresolved.",
+    )
     args = parser.parse_args(argv)
     if args.pi_couchdb:
         from .pi_compact.couchdb_backfill import run_couchdb_pi_backfill
@@ -322,6 +352,9 @@ def main(argv: list[str] | None = None) -> int:
                     run_id=str(args.run_id or ""),
                     dry_run_select=True,
                     ordinal_retry_limit=ordinal_retry_limit,
+                    pi_scan_index=args.pi_scan_index,
+                    dead_letter_path=str(args.pi_dead_letter_file or ""),
+                    dead_letter_max_attempts=int(args.pi_dead_letter_max_attempts),
                 )
                 _emit_pi_cursor_migration_warning(pi_report)
                 print(json.dumps(pi_report, sort_keys=True))
@@ -355,6 +388,10 @@ def main(argv: list[str] | None = None) -> int:
                 prompt_version=str(args.pi_prompt_version),
                 fail_fast=bool(args.pi_fail_fast),
                 ordinal_retry_limit=ordinal_retry_limit,
+                pi_scan_index=args.pi_scan_index,
+                dead_letter_path=str(args.pi_dead_letter_file or ""),
+                dead_letter_max_attempts=int(args.pi_dead_letter_max_attempts),
+                dead_letter_reprocess=bool(args.pi_dead_letter_reprocess),
             )
             if cursor_file is not None:
                 scheduler = pi_report.get("scheduler") if isinstance(pi_report, Mapping) else {}
