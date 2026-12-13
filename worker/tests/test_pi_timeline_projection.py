@@ -1530,3 +1530,443 @@ def test_query_event_candidates_accepts_merged_fact_support_but_rejects_target_m
         ).query_event_candidates(
             _PROJECT, "", session_id_hash=_SESSION, version_key=_VERSION, generation=_GENERATION,
         )
+
+
+def test_backfill_skips_timeline_when_all_operations_blocked_and_only_unpromoted_receipts_exist(
+    monkeypatch,
+) -> None:
+    from agent_knowledge.postgres_store.pi_checkpoint_store import PiTimelineReceiptError
+
+    blocked_candidate = _candidate("blocked-only")
+    clean_candidate = _candidate("clean-promoted")
+    selection = FeedSelection(
+        candidates=(blocked_candidate, clean_candidate),
+        exclusions=(),
+        next_cursor=FeedCursor.from_scan_position(_PROJECT, clean_candidate.session_id_hash),
+        truncated=False,
+        scanned_sessions=2,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    def _pipeline(**kwargs):
+        sid = kwargs["snapshot"]["attestation"]["session_id_hash"]
+        if sid == blocked_candidate.session_id_hash:
+            return {
+                "status": "ok",
+                "project": _PROJECT,
+                "session_ref": couchdb_backfill._safe_session_ref(sid),
+                "provider": "codex",
+                "counts": {"windows_blocked": 1, "windows_promoted": 0},
+                "gaps": (),
+                "skipped_operations": [
+                    {
+                        "operation_ref": "ref:" + "1" * 24,
+                        "window_ref": "ref:" + "2" * 24,
+                        "stage": "resume_stage",
+                        "reason_code": "PiFactOwnershipConflictError",
+                    }
+                ],
+            }
+        return {
+            "status": "ok",
+            "project": _PROJECT,
+            "session_ref": couchdb_backfill._safe_session_ref(sid),
+            "provider": "codex",
+            "counts": {"windows_blocked": 0, "windows_promoted": 1},
+            "gaps": (),
+            "skipped_operations": [],
+        }
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _pipeline)
+
+    class _PilotPg(_SupportPg):
+        def acquire_fenced_pi_lease(self, project, session_id_hash, *args, **kwargs):
+            return {"project": project, "session_id_hash": session_id_hash}
+
+        def find_fenced_timeline_receipt(self, lease):
+            if lease["session_id_hash"] == blocked_candidate.session_id_hash:
+                raise PiTimelineReceiptError(
+                    "PI timeline has no current promoted receipt",
+                    detail_kind="timeline_receipt_unpromoted_only",
+                    expected_count=1,
+                    actual_count=0,
+                )
+            return _hash("window"), _hash("operation")
+
+    store = _TimelineStore()
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_PilotPg(),
+        store=store,
+        client=object(),
+        fail_fast=True,
+    )
+
+    assert report["status"] == "ok"
+    assert "pi_timeline_projection_failed" not in report["pi"]["gaps"]
+    assert "gap_diagnostics" not in report["pi"]
+    assert len(report["pi"]["skipped_operations"]) == 1
+    assert report["pi"]["skipped_operations"][0]["operations"][0]["stage"] == "resume_stage"
+    assert (
+        report["pi"]["skipped_operations"][0]["operations"][0]["reason_code"]
+        == "PiFactOwnershipConflictError"
+    )
+    assert store.staged == 1
+    assert store.promoted == 1
+    assert report["scheduler"]["stopped_on_first_failure"] is False
+    assert report["scheduler"]["cursor_advance"] == 2
+
+
+def test_backfill_fails_closed_for_unpromoted_only_receipt_without_blocked_operations(
+    monkeypatch,
+) -> None:
+    from agent_knowledge.postgres_store.pi_checkpoint_store import PiTimelineReceiptError
+
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {
+            "status": "ok",
+            "counts": {"windows_blocked": 0, "windows_promoted": 0},
+            "gaps": (),
+            "skipped_operations": [],
+        },
+    )
+
+    class _UnblockedPg(_SupportPg):
+        def find_fenced_timeline_receipt(self, lease):
+            raise PiTimelineReceiptError(
+                "PI timeline has no current promoted receipt",
+                detail_kind="timeline_receipt_unpromoted_only",
+                expected_count=1,
+                actual_count=0,
+            )
+
+    store = _TimelineStore()
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_UnblockedPg(), store=store, client=object()
+    )
+
+    assert report["status"] == "failed"
+    assert "pi_timeline_projection_failed" in report["pi"]["gaps"]
+    assert report["pi"]["gap_diagnostics"] == [
+        {
+            "reason_code": "pi_timeline_projection_failed",
+            "error_class": "PiTimelineReceiptError",
+            "top_frame": "couchdb_backfill.py:_project_timeline",
+            "detail_kind": "timeline_receipt_unpromoted_only",
+            "expected_count": 1,
+            "actual_count": 0,
+            "stage": "timeline",
+        }
+    ]
+    assert store.staged == 0
+    assert store.promoted == 0
+
+
+@pytest.mark.parametrize(
+    "receipt_error_factory",
+    [
+        lambda cls: cls(
+            "PI timeline has no current promoted receipt",
+            detail_kind="timeline_receipt_output_join_mismatch",
+            expected_count=1,
+            actual_count=0,
+        ),
+        lambda cls: cls(
+            "PI timeline has no current promoted receipt",
+            detail_kind="timeline_receipt_epoch_ahead",
+            expected_count=1,
+            actual_count=0,
+        ),
+        lambda cls: cls(
+            "PI timeline has no current promoted receipt",
+            detail_kind="timeline_receipt_non_committed_only",
+            expected_count=1,
+            actual_count=0,
+        ),
+        lambda cls: cls(
+            "PI timeline has no current promoted receipt",
+            detail_kind="timeline_receipt_version_scope_mismatch",
+            expected_count=1,
+            actual_count=0,
+        ),
+        lambda cls: cls(
+            "PI timeline has no current promoted receipt",
+            detail_kind="timeline_receipt_missing",
+            expected_count=1,
+            actual_count=0,
+        ),
+        lambda _cls: RuntimeError("PI timeline has no current promoted receipt"),
+    ],
+)
+def test_backfill_fails_closed_for_non_unpromoted_receipt_errors_even_with_blocked_operations(
+    monkeypatch,
+    receipt_error_factory,
+) -> None:
+    from agent_knowledge.postgres_store.pi_checkpoint_store import PiTimelineReceiptError
+
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {
+            "status": "ok",
+            "counts": {"windows_blocked": 1, "windows_promoted": 0},
+            "gaps": (),
+            "skipped_operations": [
+                {
+                    "operation_ref": "ref:" + "3" * 24,
+                    "window_ref": "ref:" + "4" * 24,
+                    "stage": "graph_stage",
+                    "reason_code": "PiFactOwnershipConflictError",
+                }
+            ],
+        },
+    )
+    raised = receipt_error_factory(PiTimelineReceiptError)
+
+    class _OtherErrorPg(_SupportPg):
+        def find_fenced_timeline_receipt(self, lease):
+            raise raised
+
+    store = _TimelineStore()
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_OtherErrorPg(), store=store, client=object()
+    )
+
+    assert report["status"] == "failed"
+    assert "pi_timeline_projection_failed" in report["pi"]["gaps"]
+    diag = report["pi"]["gap_diagnostics"][0]
+    assert diag["reason_code"] == "pi_timeline_projection_failed"
+    assert diag["stage"] == "timeline"
+    if isinstance(raised, PiTimelineReceiptError):
+        assert diag["error_class"] == "PiTimelineReceiptError"
+        assert diag["detail_kind"] == raised.detail_kind
+        assert diag["expected_count"] == raised.expected_count
+        assert diag["actual_count"] == raised.actual_count
+    else:
+        assert diag["error_class"] == "RuntimeError"
+    assert store.staged == 0
+    assert store.promoted == 0
+
+
+def test_backfill_projects_timeline_when_partial_skip_still_has_promoted_receipt(
+    monkeypatch,
+) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {
+            "status": "ok",
+            "project": _PROJECT,
+            "session_ref": couchdb_backfill._safe_session_ref(_SESSION),
+            "provider": "codex",
+            "counts": {"windows_blocked": 1, "windows_promoted": 1},
+            "gaps": (),
+            "skipped_operations": [
+                {
+                    "operation_ref": "ref:" + "5" * 24,
+                    "window_ref": "ref:" + "6" * 24,
+                    "stage": "graph_stage",
+                    "reason_code": "PiFactOwnershipConflictError",
+                }
+            ],
+        },
+    )
+    store = _TimelineStore()
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_SupportPg(), store=store, client=object()
+    )
+
+    assert report["status"] == "ok"
+    assert store.staged == 1
+    assert store.promoted == 1
+    assert report["pi"]["timeline"]["events"] == 2
+    assert len(report["pi"]["skipped_operations"]) == 1
+
+
+def test_backfill_handles_real_checkpoint_store_unpromoted_receipt(monkeypatch) -> None:
+    from agent_knowledge.postgres_store.pgvector_store import PgVectorStore
+
+    candidate = _candidate("real-store-unpromoted")
+    version = couchdb_backfill.stable_pi_version_key(
+        couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+        couchdb_backfill.DEFAULT_PROMPT_VERSION,
+    )
+    prefix = "sha256:" + "b" * 64
+    cursor_doc = {"source_ordinal": 2, "redacted_utf8_offset": 10, "prefix_digest": prefix}
+
+    class _Cur:
+        def __init__(self, responses):
+            self.responses = responses
+            self.rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, _sql, _params=()):
+            self.rows = list(self.responses.pop(0)) if self.responses else []
+
+        def fetchone(self):
+            return self.rows.pop(0) if self.rows else None
+
+    class _Conn:
+        def __init__(self, responses):
+            self.responses = list(responses)
+
+        def cursor(self):
+            return _Cur(self.responses)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    def _make_pg():
+        responses = [
+            [{"write_version_key": version, "generation": 1, "transition_state": "stable"}],
+            [{"committed_cursor": cursor_doc}],
+            [],
+            [
+                {
+                    "scoped_ops": 1,
+                    "committed_ops": 1,
+                    "promoted_ops": 0,
+                    "epoch_eligible_promoted_ops": 0,
+                    "other_version_promoted_ops": 0,
+                }
+            ],
+        ]
+        pg = PgVectorStore(dsn="offline-test-only")
+        pg._open_connection = lambda: _Conn(responses)  # type: ignore[method-assign]
+        snapshot = SimpleNamespace(
+            project=_PROJECT,
+            active_version_key=version,
+            write_version_key=version,
+            generation=1,
+            registry_epoch=1,
+        )
+        pg.read_pi_version_snapshot = lambda _project: snapshot  # type: ignore[method-assign]
+        pg.acquire_fenced_pi_lease = lambda *_args, **_kwargs: {  # type: ignore[method-assign]
+            "project": _PROJECT,
+            "version_key": version,
+            "session_id_hash": candidate.session_id_hash,
+            "owner": "worker-1",
+            "generation": 1,
+            "lease_epoch": 1,
+            "committed_cursor": cursor_doc,
+        }
+        return pg
+
+    selection = FeedSelection(
+        candidates=(candidate,),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    pipeline_state = {"blocked": 0, "skipped": []}
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {
+            "status": "ok",
+            "project": _PROJECT,
+            "session_ref": couchdb_backfill._safe_session_ref(candidate.session_id_hash),
+            "provider": "codex",
+            "counts": {"windows_blocked": pipeline_state["blocked"], "windows_promoted": 0},
+            "gaps": (),
+            "skipped_operations": list(pipeline_state["skipped"]),
+        },
+    )
+
+    store_unblocked = _TimelineStore()
+    failed_report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_make_pg(), store=store_unblocked, client=object()
+    )
+    assert failed_report["status"] == "failed"
+    assert failed_report["pi"]["gap_diagnostics"] == [
+        {
+            "reason_code": "pi_timeline_projection_failed",
+            "error_class": "PiTimelineReceiptError",
+            "top_frame": "pi_checkpoint_store.py:find_fenced_timeline_receipt",
+            "detail_kind": "timeline_receipt_unpromoted_only",
+            "expected_count": 1,
+            "actual_count": 0,
+            "stage": "timeline",
+        }
+    ]
+    assert store_unblocked.staged == 0
+
+    pipeline_state["blocked"] = 1
+    pipeline_state["skipped"] = [
+        {
+            "operation_ref": "ref:" + "7" * 24,
+            "window_ref": "ref:" + "8" * 24,
+            "stage": "resume_stage",
+            "reason_code": "PiFactOwnershipConflictError",
+        }
+    ]
+    store_blocked = _TimelineStore()
+    ok_report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_make_pg(), store=store_blocked, client=object()
+    )
+    assert ok_report["status"] == "ok"
+    assert "pi_timeline_projection_failed" not in ok_report["pi"]["gaps"]
+    assert "gap_diagnostics" not in ok_report["pi"]
+    assert len(ok_report["pi"]["skipped_operations"]) == 1
+    assert store_blocked.staged == 0
+    assert store_blocked.promoted == 0
