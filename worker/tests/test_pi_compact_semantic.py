@@ -1403,3 +1403,376 @@ def test_extract_window_retries_truncation_and_invalid_json_with_backoff() -> No
         )
     assert ev_exc.value.reason_code == SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value
     assert len(bad_evidence_client.messages) == 1
+
+
+def _extract_prompt_payload(message: str) -> dict[str, Any]:
+    return json.loads(message[message.index("{") :])
+
+
+def test_parse_json_object_repairs_safe_syntax_and_rejects_truncated() -> None:
+    trailing_commas = '{"entities":[], "facts":[],}'
+    assert _parse_json_object(trailing_commas) == {"entities": [], "facts": []}
+
+    inline_no_space = 'Done:\n```json{"entities":[],"facts":[],}```\nend'
+    assert _parse_json_object(inline_no_space) == {"entities": [], "facts": []}
+
+    bom_wrapped = '\ufeff  {"entities":[],"facts":[]}'
+    assert _parse_json_object(bom_wrapped) == {"entities": [], "facts": []}
+
+    double_encoded = json.dumps('{"entities":[],"facts":[]}')
+    assert _parse_json_object(double_encoded) == {"entities": [], "facts": []}
+
+    unescaped_control = '{"entities":[],"facts":[{"fact_text":"line1\nline2\tcol"}]}'
+    assert _parse_json_object(unescaped_control) == {
+        "entities": [],
+        "facts": [{"fact_text": "line1\nline2\tcol"}],
+    }
+
+    prose_around_repaired = (
+        'Note {ignored prose} payload: {"entities":[{"a":1,},],"facts":[],} {tail}'
+    )
+    assert _parse_json_object(prose_around_repaired) == {
+        "entities": [{"a": 1}],
+        "facts": [],
+    }
+
+    regex_quote_text = r"regex \d+\s+items and \'q\' in \users"
+    window = _window(_record(4, regex_quote_text))
+    bad_escape_response = (
+        '{"entities":[{"canonical_key":"entity-re","name":"Regex","entity_type":"pattern",'
+        '"summary":"pattern","evidence":[{"source_ordinal":4,'
+        '"exact_quote":"regex \\d+\\s+items and \\\'q\\\' in \\users"}],}],'
+        '"facts":[{"fact_id":"f-re","slot_key":"regex-slot","subject_key":"entity-re",'
+        '"predicate":"matches","object_value":"digits","object_entity_key":null,'
+        '"fact_text":"regex rule","slot_cardinality":"single","state_change":"asserted",'
+        '"prior_value_hint":null,"evidence":[{"source_ordinal":4,'
+        '"exact_quote":"regex \\d+\\s+items and \\\'q\\\' in \\users"}],}],}'
+    )
+    recovered = extract_window(
+        window,  # type: ignore[arg-type]
+        client=_ScriptedPromptClient([bad_escape_response]),
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        retry_backoff_seconds=0.0,
+    )
+    assert recovered.entities[0].evidence[0].redacted_utf8_start == 0
+    assert recovered.entities[0].evidence[0].redacted_utf8_end == len(
+        regex_quote_text.encode("utf-8")
+    )
+
+    for truncated_payload in (
+        '{"entities":[{"a":1,"b":"unclosed',
+        '{"entities":[{"a":1,',
+        '```json\n{"entities":[{"a":1}',
+    ):
+        with pytest.raises(PiRpcError) as exc:
+            _parse_json_object(truncated_payload)
+        assert exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
+        assert exc.value.detail_kind == "pi_rpc_json_truncated"
+
+
+def test_extract_window_escalates_two_stage_strict_json_reprompt() -> None:
+    window = _window(_record(4, "alpha beta"))
+    client = _ScriptedPromptClient(
+        [
+            '{"entities":[{"source_ordinal":4}],"facts":[{"fact_id":',
+            "still not valid json",
+            json.dumps(_payload(), ensure_ascii=True),
+        ]
+    )
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        retry_backoff_seconds=0.0,
+    )
+    assert result.window_id
+    assert len(client.messages) == 3
+    assert "Previous response was not valid JSON." not in client.messages[0]
+    assert "Previous response was not valid JSON." in client.messages[1]
+    assert "no trailing commas" in client.messages[1]
+    assert "Previous response was truncated at the output token limit." in client.messages[1]
+    assert "Strict JSON mode:" in client.messages[2]
+    assert "RFC 8259" in client.messages[2]
+
+
+def test_extract_window_adaptive_split_recovers_multi_record_and_deduplicates() -> None:
+    window = _window(
+        _record(0, "alpha token PI_A"),
+        _record(1, "beta token PI_B"),
+    )
+
+    class _SplitMultiClient:
+        def __init__(self) -> None:
+            self.messages: list[str] = []
+
+        def prompt(self, message: str) -> str:
+            self.messages.append(message)
+            payload = _extract_prompt_payload(message)
+            ordinals = [int(item["source_ordinal"]) for item in payload["target_records"]]
+            if len(ordinals) > 1:
+                raise PiRpcError(
+                    "pi rpc assistant response truncated",
+                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                    detail_kind="pi_rpc_stop_reason_length",
+                )
+            ordinal = ordinals[0]
+            quote = "alpha token PI_A" if ordinal == 0 else "beta token PI_B"
+            unique_key = "ent-alpha" if ordinal == 0 else "ent-beta"
+            return json.dumps(
+                {
+                    "entities": [
+                        {
+                            "canonical_key": "ent-shared",
+                            "name": "Shared",
+                            "entity_type": "concept",
+                            "summary": "s" if ordinal == 0 else "shared longer summary",
+                            "evidence": [{"source_ordinal": ordinal, "exact_quote": quote}],
+                        },
+                        {
+                            "canonical_key": unique_key,
+                            "name": unique_key,
+                            "entity_type": "concept",
+                            "summary": unique_key,
+                            "evidence": [{"source_ordinal": ordinal, "exact_quote": quote}],
+                        },
+                    ],
+                    "facts": [
+                        {
+                            "fact_id": f"f-shared-{ordinal}",
+                            "slot_key": "shared-slot",
+                            "subject_key": "ent-shared",
+                            "predicate": "observed",
+                            "object_value": "yes",
+                            "object_entity_key": None,
+                            "fact_text": "shared assertion across split",
+                            "slot_cardinality": "single",
+                            "state_change": "asserted",
+                            "prior_value_hint": None,
+                            "evidence": [{"source_ordinal": ordinal, "exact_quote": quote}],
+                        }
+                    ],
+                },
+                ensure_ascii=True,
+            )
+
+    client = _SplitMultiClient()
+    renewals: list[int] = []
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        retry_backoff_seconds=0.0,
+        before_retry=lambda: renewals.append(1),
+    )
+    assert len(client.messages) == 4
+    assert len(renewals) == 3
+    assert result.window_id == window.window_id
+    assert result.operation_id == stable_operation_id(
+        window.window_id, "extractor-v1", "prompt-v1", "initial", None
+    )
+    assert len(result.entities) == 3
+    shared = next(ent for ent in result.entities if ent.canonical_key == "ent-shared")
+    assert shared.summary == "shared longer summary"
+    assert tuple(ref.source_ordinal for ref in shared.evidence) == (0, 1)
+    assert len(result.facts) == 1
+    assert tuple(ref.source_ordinal for ref in result.facts[0].evidence) == (0, 1)
+
+
+def test_extract_window_adaptive_split_handles_large_single_record_utf8() -> None:
+    first_chunk = ("한글 문맥 설명 " * 40) + "PREFIX_TOKEN_UNIQUE\n"
+    second_chunk = ("세부 내용 기록 " * 40) + "SUFFIX_TOKEN_UNIQUE\n"
+    full_text = first_chunk + second_chunk
+    full_bytes = full_text.encode("utf-8")
+    assert len(full_bytes) >= 512
+    window = _window(_record(4, full_text))
+
+    class _SplitSingleClient:
+        def __init__(self) -> None:
+            self.slices: list[str] = []
+
+        def prompt(self, message: str) -> str:
+            payload = _extract_prompt_payload(message)
+            slice_text = str(payload["target_records"][0]["redacted_text"])
+            self.slices.append(slice_text)
+            has_prefix = "PREFIX_TOKEN_UNIQUE" in slice_text
+            has_suffix = "SUFFIX_TOKEN_UNIQUE" in slice_text
+            if has_prefix and has_suffix:
+                raise PiRpcError(
+                    "pi rpc assistant response truncated",
+                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                    detail_kind="pi_rpc_stop_reason_length",
+                )
+            token = "PREFIX_TOKEN_UNIQUE" if has_prefix else "SUFFIX_TOKEN_UNIQUE"
+            slot = "prefix-slot" if has_prefix else "suffix-slot"
+            return json.dumps(
+                {
+                    "entities": [],
+                    "facts": [
+                        {
+                            "fact_id": f"f-{slot}",
+                            "slot_key": slot,
+                            "subject_key": "subj-unicode",
+                            "predicate": "contains",
+                            "object_value": token,
+                            "object_entity_key": None,
+                            "fact_text": f"contains {token}",
+                            "slot_cardinality": "single",
+                            "state_change": "asserted",
+                            "prior_value_hint": None,
+                            "evidence": [{"source_ordinal": 4, "exact_quote": token}],
+                        }
+                    ],
+                },
+                ensure_ascii=True,
+            )
+
+    client = _SplitSingleClient()
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        retry_backoff_seconds=0.0,
+    )
+    assert len(client.slices) == 4
+    assert len(result.facts) == 2
+    for fact, expected_token in zip(result.facts, ("PREFIX_TOKEN_UNIQUE", "SUFFIX_TOKEN_UNIQUE")):
+        ref = fact.evidence[0]
+        assert full_bytes[ref.redacted_utf8_start : ref.redacted_utf8_end] == expected_token.encode(
+            "utf-8"
+        )
+
+
+def test_extract_window_adaptive_split_fails_closed_and_respects_max_depth() -> None:
+    two_records = _window(_record(0, "left token"), _record(1, "right token"))
+
+    class _HalfFailClient:
+        def prompt(self, message: str) -> str:
+            payload = _extract_prompt_payload(message)
+            ordinals = [int(item["source_ordinal"]) for item in payload["target_records"]]
+            if len(ordinals) > 1 or ordinals[0] == 1:
+                raise PiRpcError(
+                    "pi rpc assistant response truncated",
+                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                    detail_kind="pi_rpc_stop_reason_length",
+                )
+            return json.dumps(
+                {
+                    "entities": [],
+                    "facts": [
+                        {
+                            "fact_id": "f-left",
+                            "slot_key": "left-slot",
+                            "subject_key": "subj-left",
+                            "predicate": "has",
+                            "object_value": "left",
+                            "object_entity_key": None,
+                            "fact_text": "left",
+                            "slot_cardinality": "single",
+                            "state_change": "asserted",
+                            "prior_value_hint": None,
+                            "evidence": [{"source_ordinal": 0, "exact_quote": "left token"}],
+                        }
+                    ],
+                },
+                ensure_ascii=True,
+            )
+
+    with pytest.raises(PiRpcError) as half_exc:
+        extract_window(
+            two_records,  # type: ignore[arg-type]
+            client=_HalfFailClient(),
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            retry_backoff_seconds=0.0,
+        )
+    assert half_exc.value.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+
+    four_records = _window(
+        _record(0, "t0"),
+        _record(1, "t1"),
+        _record(2, "t2"),
+        _record(3, "t3"),
+    )
+
+    class _LeafOnlyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def prompt(self, message: str) -> str:
+            self.calls += 1
+            payload = _extract_prompt_payload(message)
+            ordinals = [int(item["source_ordinal"]) for item in payload["target_records"]]
+            if len(ordinals) > 1:
+                raise PiRpcError(
+                    "pi rpc assistant response truncated",
+                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                    detail_kind="pi_rpc_stop_reason_length",
+                )
+            ord_idx = ordinals[0]
+            return json.dumps(
+                {
+                    "entities": [],
+                    "facts": [
+                        {
+                            "fact_id": f"f-{ord_idx}",
+                            "slot_key": f"slot-{ord_idx}",
+                            "subject_key": f"subj-{ord_idx}",
+                            "predicate": "has",
+                            "object_value": f"t{ord_idx}",
+                            "object_entity_key": None,
+                            "fact_text": f"t{ord_idx}",
+                            "slot_cardinality": "single",
+                            "state_change": "asserted",
+                            "prior_value_hint": None,
+                            "evidence": [{"source_ordinal": ord_idx, "exact_quote": f"t{ord_idx}"}],
+                        }
+                    ],
+                },
+                ensure_ascii=True,
+            )
+
+    no_split_client = _LeafOnlyClient()
+    with pytest.raises(PiRpcError):
+        extract_window(
+            two_records,  # type: ignore[arg-type]
+            client=no_split_client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            max_split_depth=0,
+            retry_backoff_seconds=0.0,
+        )
+    assert no_split_client.calls == 3
+
+    depth_one_client = _LeafOnlyClient()
+    with pytest.raises(PiRpcError):
+        extract_window(
+            four_records,  # type: ignore[arg-type]
+            client=depth_one_client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            max_split_depth=1,
+            retry_backoff_seconds=0.0,
+        )
+
+    depth_two_client = _LeafOnlyClient()
+    recovered = extract_window(
+        four_records,  # type: ignore[arg-type]
+        client=depth_two_client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        max_split_depth=2,
+        retry_backoff_seconds=0.0,
+    )
+    assert len(recovered.facts) == 4
