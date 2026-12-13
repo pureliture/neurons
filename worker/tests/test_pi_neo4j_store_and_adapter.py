@@ -1362,6 +1362,7 @@ class _RecordingGateStore:
         self.project = project
         self.fact_calls = 0
         self.event_calls = 0
+        self.event_as_of_values: list[object] = []
         from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
             PiFactCandidate,
             StoredSupportRef,
@@ -1406,7 +1407,24 @@ class _RecordingGateStore:
 
     def query_event_candidates(self, project, query, **kwargs):
         self.event_calls += 1
+        self.event_as_of_values.append(kwargs.get("as_of"))
         return ()
+
+
+def test_adapter_passes_as_of_to_event_query() -> None:
+    proj_a = "secret-allowed-proj-999"
+    pg = _StrictGatePg({_SUPPORT})
+    store = _RecordingGateStore(proj_a)
+    adapter = PiNeo4jGraphMemoryAdapter(
+        store, pg, read_allowlist=(proj_a,),
+    )
+
+    result = adapter.search_context(
+        brain_id=proj_a, query="allowed", as_of="2026-01-01T00:00:00Z"
+    )
+
+    assert result.status == "available"
+    assert store.event_as_of_values == ["2026-01-01T00:00:00Z"]
 
 
 def test_adapter_default_empty_allowlist_denies_all_with_zero_store_or_pg_calls() -> None:

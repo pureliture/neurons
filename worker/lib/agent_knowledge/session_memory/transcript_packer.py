@@ -168,6 +168,7 @@ def _evidence_section_lines(record: ToolEvidenceSummaryRecord) -> list[str]:
         f"### {record.evidence_index} {record.category}/{record.outcome}",
         f"- tool: {record.tool_name}",
         f"- command: {record.command_summary}",
+        f"- observed_at: {record.observed_at or ''}",
         f"- result: {record.redacted_summary}",
     ]
 

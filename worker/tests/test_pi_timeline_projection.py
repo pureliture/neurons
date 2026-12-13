@@ -36,6 +36,7 @@ from agent_knowledge.llm_brain_core.pi_compact.timeline import (
     SessionTimeline,
     TimelineEvent,
     _source_work_events,
+    _tool_events,
     stable_event_id,
 )
 
@@ -134,6 +135,60 @@ class _FakeDriver:
         if "RETURN e AS event" in cypher:
             return [{"event": {**event, "version_key": _VERSION, "generation": _GENERATION}, "session": scope} for event in self.events]
         return []
+
+
+def test_bundle_work_events_do_not_borrow_bundle_start_as_exact_time() -> None:
+    body = (
+        "### 1 test/passed\n"
+        "- tool: shell\n"
+        "- command: pytest -q\n"
+        "- result: 1 passed\n"
+        "### 2 test/passed\n"
+        "- tool: shell\n"
+        "- command: pytest -q\n"
+        "- observed_at: 2026-01-01T00:10:00Z\n"
+        "- result: 1 passed\n"
+    )
+    bundles = [
+        {
+            "session_id_hash": _SESSION,
+            "observed_at_start": "2026-01-01T00:00:00Z",
+            "body": body,
+        }
+    ]
+
+    events, gaps = _tool_events(
+        project=_PROJECT, provider="codex", session_id_hash=_SESSION, bundles=bundles
+    )
+
+    assert gaps == []
+    by_ordinal = {event.ordinal: event for event in events}
+    assert by_ordinal[1].observed_at is None
+    assert by_ordinal[1].timestamp_quality == "missing"
+    assert by_ordinal[2].observed_at == "2026-01-01T00:10:00Z"
+    assert by_ordinal[2].timestamp_quality == "exact_turn_ts"
+
+
+def test_query_event_candidates_applies_as_of_before_limit() -> None:
+    driver = _FakeDriver(current=1)
+    store = PiNeo4jStore(driver=driver, read_allowlist=(_PROJECT,))
+
+    result = store.query_event_candidates(
+        _PROJECT,
+        "",
+        version_key=_VERSION,
+        generation=_GENERATION,
+        as_of="2026-01-01T00:00:00Z",
+    )
+
+    assert result == ()
+    [(cypher, params)] = [
+        (call_cypher, call_params)
+        for call_cypher, call_params in driver.calls
+        if "RETURN e AS event" in call_cypher
+    ]
+    assert params["as_of"] == "2026-01-01T00:00:00Z"
+    assert cypher.index("e.observed_at <=") < cypher.index("LIMIT $limit")
 
 
 def _timeline() -> SessionTimeline:

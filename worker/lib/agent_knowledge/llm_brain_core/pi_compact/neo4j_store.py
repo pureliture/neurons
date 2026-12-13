@@ -845,6 +845,7 @@ WITH e, s
 WHERE e.status='PROMOTED'
   AND ($session_filter = '' OR e.session_id_hash = $session_filter)
   AND ($roles = [] OR e.role IN $roles)
+  AND ($as_of IS NULL OR coalesce(e.observed_at,'') = '' OR e.observed_at <= $as_of)
   AND (($exact AND e.event_id = $q)
        OR (NOT $exact AND ($q = ''
        OR e.event_id = $q
@@ -2581,9 +2582,12 @@ class PiNeo4jStore:
         version_key: str = "",
         generation: int = 0,
         exact: bool = False,
+        as_of: str | None = None,
     ) -> tuple[PiEventCandidate, ...]:
         project_name = require_non_empty(str(project or ""), "project")
         self._require_read_enabled(project_name)
+        if as_of is not None:
+            as_of = require_non_empty(str(as_of), "as_of")
         bounded = max(1, min(int(limit), 100))
         payload = {
             "project": project_name,
@@ -2593,6 +2597,7 @@ class PiNeo4jStore:
             "roles": [role for role in roles if role in ("prompt", "work", "response")],
             "limit": bounded,
             "session_filter": str(session_id_hash or ""),
+            "as_of": as_of,
         }
         with self._session() as session:
             rows = session.execute_read(
