@@ -1563,6 +1563,83 @@ class CouchDBHttpSourceStore:
             if not bookmark:
                 return
 
+    def find_session_page(
+        self,
+        *,
+        session_id_hash: str,
+        doc_type: str,
+        bookmark: str = "",
+        page_size: int = SESSION_QUERY_MAX_PAGE_SIZE,
+        fields: list[str] | None = None,
+        selector: dict | None = None,
+        max_page_bytes: int = COUCHDB_FIND_MAX_PAGE_RESPONSE_BYTES,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
+    ) -> tuple[list[dict], str]:
+        """Read one fresh session page from ``bookmark`` without reading/writing caches or ``update_seq``."""
+
+        if not session_id_hash or not doc_type:
+            raise ValueError("session query requires exact session and document type")
+        if max_page_bytes < 1:
+            raise ValueError("session query byte limit must be positive")
+        if not allow_fallback and not use_index:
+            raise ValueError("allow_fallback=False requires use_index")
+        extra_selector = dict(selector or {})
+        if "session_id_hash" in extra_selector or "doc_type" in extra_selector:
+            raise ValueError("session query selector cannot override its scope")
+        query_selector = {
+            **extra_selector,
+            "session_id_hash": session_id_hash,
+            "doc_type": doc_type,
+        }
+        size = min(SESSION_QUERY_MAX_PAGE_SIZE, max(1, int(page_size)))
+        normalized_fields = list(fields) if fields else None
+        current_bookmark = str(bookmark or "")
+        while True:
+            body: dict = {
+                "selector": query_selector,
+                "limit": size,
+            }
+            if normalized_fields:
+                body["fields"] = list(normalized_fields)
+            if use_index:
+                body["use_index"] = use_index
+                body["allow_fallback"] = bool(allow_fallback)
+            if current_bookmark:
+                body["bookmark"] = current_bookmark
+            try:
+                status, payload = self._request(
+                    "POST",
+                    f"/{self.db}/_find",
+                    json_body=body,
+                    max_response_bytes=max_page_bytes,
+                )
+            except CouchDBResponseTooLarge:
+                if size <= 1:
+                    raise
+                size = max(1, size // 2)
+                continue
+            if status != 200:
+                raise CouchDBError(f"_find by session failed: HTTP {status}", status_code=status)
+            docs = payload.get("docs") if isinstance(payload, dict) else None
+            if not isinstance(docs, list):
+                raise CouchDBError("_find by session returned an invalid page")
+            if len(docs) > size:
+                raise CouchDBError("_find by session exceeded its requested page size")
+            for doc in docs:
+                if not isinstance(doc, dict):
+                    raise CouchDBError("_find by session returned an invalid document")
+            if not docs:
+                return [], ""
+            next_bookmark = str(payload.get("bookmark") or "")
+            if not next_bookmark:
+                if len(docs) >= size:
+                    raise CouchDBError("_find by session omitted a required continuation bookmark")
+                return docs, ""
+            if next_bookmark == current_bookmark:
+                raise CouchDBError("_find by session bookmark did not advance")
+            return docs, next_bookmark
+
     def iter_by_session_descriptors(
         self,
         *,
