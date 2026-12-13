@@ -260,6 +260,11 @@ def test_safe_diagnostics_preserve_couch_feed_reasons_and_allowlisted_details():
         ("role_structure_missing", "feed_snapshot_ordinal_regressed"),
         ("no_dialogue_turns", "feed_snapshot_turns_empty"),
         ("conversation_chunks_missing", "feed_snapshot_turns_empty"),
+        ("feed_ordinal_retry_later", "feed_snapshot_ordinal_duplicate"),
+    )
+    assert (
+        ps.classify_safe_reason_code(ps.SafeReasonCode.FEED_ORDINAL_RETRY_LATER.value)
+        == ps.SafeReasonCode.FEED_ORDINAL_RETRY_LATER
     )
     for reason_code, detail_kind in feed_cases:
         exc = CouchFeedError(

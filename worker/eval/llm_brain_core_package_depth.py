@@ -113,11 +113,13 @@ OBJECT_SUBPACKAGE_MODULES = frozenset({
 
 PI_COMPACT_SUBPACKAGE_MODULES = frozenset({
     "adapter",
+    "completeness",
     "contract",
     "correction",
     "correction_cli",
     "couchdb_backfill",
     "couchdb_feed",
+    "dead_letter",
     "extractor",
     "models",
     "neo4j_store",

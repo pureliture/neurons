@@ -338,6 +338,7 @@ class SafeReasonCode(StrEnum):
     ROLE_STRUCTURE_MISSING = "role_structure_missing"
     NO_DIALOGUE_TURNS = "no_dialogue_turns"
     CONVERSATION_CHUNKS_MISSING = "conversation_chunks_missing"
+    FEED_ORDINAL_RETRY_LATER = "feed_ordinal_retry_later"
     UNKNOWN_REASON_CODE = "unknown_reason_code"
 
 

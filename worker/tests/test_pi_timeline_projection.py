@@ -536,6 +536,9 @@ def test_backfill_lease_refused_skips_projection_and_is_not_healthy(monkeypatch)
     assert report["pi"]["session_counts"] == {
         "total": 1,
         "healthy": 0,
+        "graph_promoted": 0,
+        "pg_only": 0,
+        "retry_later": 0,
         "lease_refused": 1,
         "failed": 0,
         "incomplete": 0,
@@ -585,6 +588,9 @@ def test_backfill_mixed_ok_and_lease_refused_is_partial_and_counted(monkeypatch)
     assert report["pi"]["session_counts"] == {
         "total": 2,
         "healthy": 1,
+        "graph_promoted": 1,
+        "pg_only": 0,
+        "retry_later": 0,
         "lease_refused": 1,
         "failed": 0,
         "incomplete": 0,
@@ -1080,6 +1086,9 @@ def test_scan_barrier_with_only_lease_refused_sessions_is_failed(monkeypatch) ->
     assert report["pi"]["session_counts"] == {
         "total": 1,
         "healthy": 0,
+        "graph_promoted": 0,
+        "pg_only": 0,
+        "retry_later": 0,
         "lease_refused": 1,
         "failed": 0,
         "incomplete": 0,
@@ -1697,6 +1706,9 @@ def test_backfill_skips_timeline_when_all_operations_blocked_and_only_unpromoted
     assert store.promoted == 1
     assert report["scheduler"]["stopped_on_first_failure"] is False
     assert report["scheduler"]["cursor_advance"] == 2
+    assert report["pi"]["session_counts"]["graph_promoted"] == 1
+    assert report["pi"]["session_counts"]["pg_only"] == 1
+    assert report["pi"]["session_counts"]["retry_later"] == 0
 
 
 def test_backfill_fails_closed_for_unpromoted_only_receipt_without_blocked_operations(

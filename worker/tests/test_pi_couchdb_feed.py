@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 
 import pytest
 
@@ -2293,7 +2294,10 @@ def test_pi_scan_index_scan_cap_peek_bounded_past_terminal_flood() -> None:
 
 
 def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_details() -> None:
-    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import CouchSessionCandidate
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchSessionCandidate,
+        ParsedTurn,
+    )
     from agent_knowledge.public_safe_util import extract_safe_error_diagnostics
 
     def _mixed_store(v1_turns: list[tuple[str, str]]) -> tuple[InMemoryCouchDBSourceStore, str]:
@@ -2359,12 +2363,43 @@ def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_
     selection = iter_eligible_session_candidates(
         regressed_store, allowlist_session_hashes=[regressed_hash], limit=10
     )
-    assert len(selection.candidates) == 1
-    candidate = selection.candidates[0]
-    assert [turn.ordinal for turn in candidate.turns] == [1, 2, 1, 2]
+    assert selection.candidates == ()
+    assert selection.truncated is True
+    assert len(selection.retry_later) == 1
+    regressed_item = selection.retry_later[0]
+    assert regressed_item.session_id_hash == regressed_hash
+    assert regressed_item.reason_code == "role_structure_missing"
+    assert regressed_item.detail_kind == "feed_snapshot_ordinal_regressed"
+    assert regressed_item.expected_count == 4
+    assert regressed_item.actual_count == 2
+    assert regressed_item.retry_attempts == 2
 
+    regressed_candidate = CouchSessionCandidate(
+        project="neurons",
+        provider="codex",
+        session_id_hash=regressed_hash,
+        source_hash=_hash("src-reg"),
+        source_locator_hash=_hash("loc-reg"),
+        session_doc_id="doc-reg",
+        observed_at_start="",
+        observed_at_end="",
+        turns=tuple(
+            ParsedTurn(
+                ordinal=ordinal,
+                role="user" if ordinal % 2 else "assistant",
+                redacted_text="safe",
+                observed_at=None,
+                timestamp_quality="missing",
+                part_index=1,
+                part_count=1,
+                chunk_id="c1",
+                chunk_body_hash=_hash(f"turn-{idx}"),
+            )
+            for idx, ordinal in enumerate((1, 2, 1, 2))
+        ),
+    )
     with pytest.raises(CouchFeedError) as excinfo:
-        build_source_snapshot(candidate)
+        build_source_snapshot(regressed_candidate)
     err = excinfo.value
     assert err.reason_code == "role_structure_missing"
     assert err.detail_kind == "feed_snapshot_ordinal_regressed"
@@ -2384,10 +2419,42 @@ def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_
     assert regressed_hash not in serialized
 
     dup_store, dup_hash = _mixed_store([("user", "SECRET_V1_SINGLE")])
-    dup_candidate = iter_eligible_session_candidates(
+    dup_selection = iter_eligible_session_candidates(
         dup_store, allowlist_session_hashes=[dup_hash], limit=10
-    ).candidates[0]
-    assert [turn.ordinal for turn in dup_candidate.turns] == [1, 1, 2]
+    )
+    assert dup_selection.candidates == ()
+    assert len(dup_selection.retry_later) == 1
+    dup_item = dup_selection.retry_later[0]
+    assert dup_item.reason_code == "role_structure_missing"
+    assert dup_item.detail_kind == "feed_snapshot_ordinal_duplicate"
+    assert dup_item.expected_count == 3
+    assert dup_item.actual_count == 1
+    assert dup_item.retry_attempts == 2
+
+    dup_candidate = CouchSessionCandidate(
+        project="neurons",
+        provider="codex",
+        session_id_hash=dup_hash,
+        source_hash=_hash("src-dup"),
+        source_locator_hash=_hash("loc-dup"),
+        session_doc_id="doc-dup",
+        observed_at_start="",
+        observed_at_end="",
+        turns=tuple(
+            ParsedTurn(
+                ordinal=ordinal,
+                role="user" if idx != 2 else "assistant",
+                redacted_text="safe",
+                observed_at=None,
+                timestamp_quality="missing",
+                part_index=1,
+                part_count=1,
+                chunk_id="c1",
+                chunk_body_hash=_hash(f"dup-turn-{idx}"),
+            )
+            for idx, ordinal in enumerate((1, 1, 2))
+        ),
+    )
     with pytest.raises(CouchFeedError) as dup_exc:
         build_source_snapshot(dup_candidate)
     assert dup_exc.value.reason_code == "role_structure_missing"
@@ -2780,3 +2847,1525 @@ def test_feed_cursor_errors_classify_detail_kind_and_counts() -> None:
     assert dict_exc.value.detail_kind == "feed_cursor_doc_shape"
     assert dict_exc.value.expected_count == 3
     assert dict_exc.value.actual_count == 0
+
+
+def test_ordinal_duplicate_retries_from_last_confirmed_bookmark_and_recovers() -> None:
+    from agent_knowledge.couchdb_source.couchdb_http_store import CouchDBHttpSourceStore
+    from agent_knowledge.transport_contract import ProxyResponse
+
+    session_hash = _hash("codex:paged-recover")
+    session_doc = build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:10:00Z",
+            source_locator_hash=_hash("/private/paged-recover.jsonl"),
+        )
+    )
+    chunk_1 = build_conversation_chunk_document(
+        chunk=TranscriptChunk.from_text(
+            chunk_id="chunk_1",
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            turn_start_index=1,
+            turn_end_index=2,
+            text=_chunk_body(session_hash, 1, [("user", "u1"), ("assistant", "a2")]),
+        )
+    )
+    chunk_dup = build_conversation_chunk_document(
+        chunk=TranscriptChunk.from_text(
+            chunk_id="chunk_2_bad",
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            turn_start_index=2,
+            turn_end_index=3,
+            text=_chunk_body(session_hash, 2, [("assistant", "a2-dup"), ("user", "u3")]),
+        )
+    )
+    chunk_ok = build_conversation_chunk_document(
+        chunk=TranscriptChunk.from_text(
+            chunk_id="chunk_2_ok",
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            turn_start_index=3,
+            turn_end_index=4,
+            text=_chunk_body(session_hash, 3, [("user", "u3"), ("assistant", "a4")]),
+        )
+    )
+
+    chunk_page_bookmarks: list[str] = []
+    db_info_calls = 0
+
+    def _transport(method, url, _headers, body):
+        nonlocal db_info_calls
+        if url.endswith("/transcript_source"):
+            db_info_calls += 1
+            return ProxyResponse(
+                status_code=200,
+                body=json.dumps({"db_name": "transcript_source", "update_seq": "99-seq"}).encode(),
+            )
+        if method == "GET" and "/active_source_revision" in url:
+            return ProxyResponse(status_code=404, body=b'{"error":"not_found"}')
+        if method == "POST" and url.endswith("/_find"):
+            req = json.loads(body.decode("utf-8"))
+            sel = req.get("selector") or {}
+            doc_type = sel.get("doc_type")
+            bm = str(req.get("bookmark") or "")
+            if doc_type == SourceDocType.TRANSCRIPT_SESSION:
+                return ProxyResponse(
+                    status_code=200,
+                    body=json.dumps({"docs": [session_doc], "bookmark": ""}).encode(),
+                )
+            if doc_type == SourceDocType.TOOL_EVIDENCE_BUNDLE:
+                return ProxyResponse(
+                    status_code=200,
+                    body=json.dumps({"docs": [], "bookmark": ""}).encode(),
+                )
+            if doc_type == SourceDocType.CONVERSATION_CHUNK:
+                chunk_page_bookmarks.append(bm)
+                if bm == "":
+                    return ProxyResponse(
+                        status_code=200,
+                        body=json.dumps({"docs": [chunk_1], "bookmark": "bm-1"}).encode(),
+                    )
+                if bm == "bm-1":
+                    bm1_count = sum(1 for item in chunk_page_bookmarks if item == "bm-1")
+                    if bm1_count <= 2:
+                        return ProxyResponse(
+                            status_code=200,
+                            body=json.dumps({"docs": [chunk_dup], "bookmark": ""}).encode(),
+                        )
+                    return ProxyResponse(
+                        status_code=200,
+                        body=json.dumps({"docs": [chunk_ok], "bookmark": ""}).encode(),
+                    )
+        raise AssertionError(f"unexpected HTTP call: {method} {url}")
+
+    http_store = CouchDBHttpSourceStore(
+        base_url="http://127.0.0.1:5984",
+        db="transcript_source",
+        transport=_transport,
+        readonly_request_max_retries=0,
+    )
+    selection = iter_eligible_session_candidates(
+        http_store,
+        allowlist_session_hashes=[session_hash],
+        limit=10,
+        ordinal_retry_limit=2,
+    )
+
+    assert db_info_calls == 0
+    assert chunk_page_bookmarks == ["", "bm-1", "bm-1", "bm-1"]
+    assert selection.ordinal_retry_recoveries == 1
+    assert selection.retry_later == ()
+    assert len(selection.candidates) == 1
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [1, 2, 3, 4]
+    snapshot = build_source_snapshot(selection.candidates[0])
+    assert snapshot["attestation"]["emitted_turn_records"] == 4
+
+
+def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_retry_later() -> None:
+    def _v2_body(start: int, count: int) -> str:
+        records = "\n".join(
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "timestamp": "2026-01-01T00:01:00Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user" if idx % 2 == 0 else "assistant",
+                        "content": [{"type": "input_text", "text": f"v2-{idx}"}],
+                    },
+                }
+            )
+            for idx in range(count)
+        )
+        return (
+            "---\n"
+            "schema_version: agent_knowledge_document.v2\n"
+            "result_type: conversation_chunk\n"
+            f"turn_start_index: {start}\n"
+            f"turn_end_index: {start + count - 1}\n"
+            "part_index: 1\n"
+            "part_count: 1\n"
+            "---\n"
+            "# Conversation Chunk\n"
+            "## Transcript\n"
+            f"{records}\n"
+        )
+
+    def _make_session_docs(label: str, *, mode: str):
+        sid = _hash(f"codex:{label}")
+        sdoc = build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=sid,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+            )
+        )
+        if mode == "ok":
+            chunks = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c1-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=1,
+                        turn_end_index=2,
+                        text=_chunk_body(sid, 1, [("user", "hi"), ("assistant", "yo")]),
+                    )
+                )
+            ]
+            return sid, sdoc, [chunks]
+        if mode == "dup_424_1":
+            p0 = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c1-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=1,
+                        turn_end_index=1,
+                        text=_chunk_body(sid, 1, [("user", "only-one")]),
+                    )
+                )
+            ]
+            p1 = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c2-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=2,
+                        turn_end_index=424,
+                        text=_v2_body(2, 423),
+                    )
+                )
+            ]
+            return sid, sdoc, [p0, p1]
+        if mode == "reg_350_11":
+            v1_turns = [
+                ("user" if idx % 2 == 0 else "assistant", f"t-{idx + 1}")
+                for idx in range(11)
+            ]
+            p0 = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c1-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=1,
+                        turn_end_index=11,
+                        text=_chunk_body(sid, 1, v1_turns),
+                    )
+                )
+            ]
+            p1 = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c2-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=12,
+                        turn_end_index=350,
+                        text=_v2_body(12, 339),
+                    )
+                )
+            ]
+            return sid, sdoc, [p0, p1]
+        raise AssertionError(mode)
+
+    candidates_by_key = sorted(
+        [
+            (_scan_order("neurons", _hash(f"codex:ordered-{idx}")), f"ordered-{idx}")
+            for idx in range(12)
+        ]
+    )
+    ok_before_label = candidates_by_key[0][1]
+    dup_label = candidates_by_key[1][1]
+    reg_label = candidates_by_key[2][1]
+    ok_after_label = candidates_by_key[3][1]
+
+    specs = [
+        _make_session_docs(ok_before_label, mode="ok"),
+        _make_session_docs(dup_label, mode="dup_424_1"),
+        _make_session_docs(reg_label, mode="reg_350_11"),
+        _make_session_docs(ok_after_label, mode="ok"),
+    ]
+    sid_by_label = {label: sid for label, (sid, _sdoc, _pages) in zip(
+        (ok_before_label, dup_label, reg_label, ok_after_label), specs
+    )}
+
+    class _FakePagedExactIndexStore:
+        def __init__(self, session_specs) -> None:
+            self._sessions = {sid: sdoc for sid, sdoc, _pages in session_specs}
+            self._chunk_pages = {sid: pages for sid, _sdoc, pages in session_specs}
+            self.chunk_bookmark_calls: dict[str, list[str]] = {}
+
+        def get(self, _doc_id: str):
+            return None
+
+        def explain_find(self, **_kwargs):
+            return {
+                "index": {
+                    "type": "json",
+                    "name": "pi_scan_session",
+                    "ddoc": "_design/pi_scan",
+                    "def": {
+                        "fields": [
+                            {"doc_type": "asc"},
+                            {"pi_scan_project_key": "asc"},
+                            {"pi_scan_session_key": "asc"},
+                        ]
+                    },
+                }
+            }
+
+        def iter_by_type(self, doc_type, **_kwargs):
+            assert doc_type == SourceDocType.TRANSCRIPT_SESSION
+            docs = sorted(
+                self._sessions.values(),
+                key=lambda d: (d["pi_scan_project_key"], d["pi_scan_session_key"]),
+            )
+            return iter(docs)
+
+        def find_session_page(
+            self,
+            *,
+            session_id_hash: str,
+            doc_type: str,
+            bookmark: str = "",
+            page_size: int = 128,
+            **_kwargs,
+        ):
+            del page_size
+            if doc_type == SourceDocType.TRANSCRIPT_SESSION:
+                doc = self._sessions.get(session_id_hash)
+                return ([doc] if doc else []), ""
+            if doc_type == SourceDocType.TOOL_EVIDENCE_BUNDLE:
+                return [], ""
+            if doc_type == SourceDocType.CONVERSATION_CHUNK:
+                self.chunk_bookmark_calls.setdefault(session_id_hash, []).append(bookmark)
+                pages = self._chunk_pages[session_id_hash]
+                if not bookmark:
+                    next_bm = "bm-1" if len(pages) > 1 else ""
+                    return list(pages[0]), next_bm
+                if bookmark == "bm-1":
+                    return list(pages[1]), ""
+            return [], ""
+
+    paged_store = _FakePagedExactIndexStore(specs)
+    selection = iter_eligible_session_candidates(
+        paged_store,
+        limit=10,
+        pi_scan_index=True,
+        ordinal_retry_limit=2,
+    )
+
+    dup_sid = sid_by_label[dup_label]
+    reg_sid = sid_by_label[reg_label]
+    ok_before_sid = sid_by_label[ok_before_label]
+    ok_after_sid = sid_by_label[ok_after_label]
+
+    assert [c.session_id_hash for c in selection.candidates] == [ok_before_sid, ok_after_sid]
+    assert selection.truncated is True
+    assert selection.next_cursor == FeedCursor.from_scan_position("neurons", ok_before_sid)
+    assert paged_store.chunk_bookmark_calls[dup_sid] == ["", "bm-1", "bm-1", "bm-1"]
+    assert paged_store.chunk_bookmark_calls[reg_sid] == ["", "bm-1", "bm-1", "bm-1"]
+
+    by_sid = {item.session_id_hash: item for item in selection.retry_later}
+    assert set(by_sid) == {dup_sid, reg_sid}
+    assert by_sid[dup_sid].detail_kind == "feed_snapshot_ordinal_duplicate"
+    assert by_sid[dup_sid].expected_count == 424
+    assert by_sid[dup_sid].actual_count == 1
+    assert by_sid[dup_sid].retry_attempts == 2
+    assert by_sid[dup_sid].last_confirmed_bookmark_present is True
+    assert by_sid[reg_sid].detail_kind == "feed_snapshot_ordinal_regressed"
+    assert by_sid[reg_sid].expected_count == 350
+    assert by_sid[reg_sid].actual_count == 11
+    assert by_sid[reg_sid].retry_attempts == 2
+    assert by_sid[reg_sid].last_confirmed_bookmark_present is True
+
+    with pytest.raises(ValueError, match="ordinal_retry_limit"):
+        iter_eligible_session_candidates(paged_store, ordinal_retry_limit=-1)
+    with pytest.raises(ValueError, match="ordinal_retry_limit"):
+        iter_eligible_session_candidates(paged_store, ordinal_retry_limit=11)
+
+
+def test_backfill_quarantines_retry_later_separates_pg_only_vs_graph_promoted_and_never_counts_retry_later_as_ok(
+    monkeypatch,
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchSessionCandidate,
+        FeedRetryLater,
+        FeedSelection,
+        ParsedTurn,
+    )
+
+    ordered = sorted(
+        (_scan_order("neurons", _hash(f"codex:bf-{idx}")), _hash(f"codex:bf-{idx}"))
+        for idx in range(10)
+    )
+    ok_sid = ordered[0][1]
+    pg_only_sid = ordered[1][1]
+    retry_sid = ordered[2][1]
+    after_sid = ordered[3][1]
+
+    def _cand(sid: str) -> CouchSessionCandidate:
+        return CouchSessionCandidate(
+            project="neurons",
+            provider="codex",
+            session_id_hash=sid,
+            source_hash=_hash(f"src:{sid}"),
+            source_locator_hash=_hash(f"loc:{sid}"),
+            session_doc_id=f"doc:{sid}",
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:05:00Z",
+            turns=(
+                ParsedTurn(1, "user", "hello", None, "missing", 1, 1, "c1", _hash("t1")),
+                ParsedTurn(2, "assistant", "hi", None, "missing", 1, 1, "c1", _hash("t2")),
+            ),
+        )
+
+    retry_item = FeedRetryLater(
+        session_id_hash=retry_sid,
+        project="neurons",
+        provider="codex",
+        reason_code="role_structure_missing",
+        detail_kind="feed_snapshot_ordinal_duplicate",
+        expected_count=424,
+        actual_count=1,
+        retry_attempts=2,
+        last_confirmed_bookmark_present=True,
+        top_frame="couchdb_feed.py:validate_turn_ordinals",
+    )
+    mixed_selection = FeedSelection(
+        candidates=(_cand(ok_sid), _cand(pg_only_sid), _cand(after_sid)),
+        exclusions=(),
+        next_cursor=FeedCursor.from_scan_position("neurons", pg_only_sid),
+        truncated=True,
+        scanned_sessions=4,
+        cursor_advance_count=2,
+        retry_later=(retry_item,),
+        ordinal_retry_recoveries=0,
+    )
+
+    def _pipeline(**kwargs):
+        sid = kwargs["snapshot"]["attestation"]["session_id_hash"]
+        if sid == pg_only_sid:
+            return {
+                "status": "ok",
+                "pg_committed": True,
+                "promotion_stage": "pg_only",
+                "counts": {"windows_blocked": 1, "windows_promoted": 0},
+                "gaps": (),
+                "skipped_operations": [
+                    {
+                        "operation_ref": "ref:" + "a" * 24,
+                        "window_ref": "ref:" + "b" * 24,
+                        "stage": "graph_stage",
+                        "reason_code": "PiFactOwnershipConflictError",
+                    }
+                ],
+            }
+        return {
+            "status": "ok",
+            "pg_committed": True,
+            "promotion_stage": "graph_promoted",
+            "counts": {"windows_promoted": 1, "windows_blocked": 0},
+            "gaps": (),
+            "skipped_operations": [],
+        }
+
+    class _FakePg:
+        def read_pi_version_snapshot(self, project):
+            from types import SimpleNamespace
+            from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+
+            version = stable_pi_version_key(
+                couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+                couchdb_backfill.DEFAULT_PROMPT_VERSION,
+            )
+            return SimpleNamespace(
+                project=project,
+                active_version_key=version,
+                write_version_key=version,
+                generation=1,
+            )
+
+        def acquire_fenced_pi_lease(self, project, sid, *_a, **_k):
+            return {"project": project, "session_id_hash": sid}
+
+        def find_fenced_timeline_receipt(self, lease):
+            if lease["session_id_hash"] == pg_only_sid:
+                from agent_knowledge.postgres_store.pi_checkpoint_store import (
+                    PiTimelineReceiptError,
+                )
+
+                raise PiTimelineReceiptError(
+                    "unpromoted only",
+                    detail_kind="timeline_receipt_unpromoted_only",
+                    expected_count=1,
+                    actual_count=0,
+                )
+            return _hash("win"), _hash("op")
+
+        def fenced_promoted_pi_support_ordinals(self, *_a, **_k):
+            return {1, 2}
+
+        def begin_fenced_pi_graph_action(self, *_a, phase="", action_id="", **_k):
+            return {"phase": phase, "action_id": action_id}
+
+        def finish_fenced_pi_graph_action(self, *_a, **_k):
+            return None
+
+    class _FakeTimelineStore:
+        def reconcile_session_action(self, *_a, **_k):
+            return True
+
+        def session_timeline_is_current(self, *_a, **_k):
+            return False
+
+        def stage_session_timeline(self, *_a, **_k):
+            pass
+
+        def promote_session_timeline(self, *_a, **_k):
+            pass
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _pipeline)
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: mixed_selection,
+    )
+    mixed_report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_FakePg(),
+        store=_FakeTimelineStore(),
+        client=object(),
+    )
+    assert mixed_report["status"] == "partial"
+    assert mixed_report["pi"]["session_counts"] == {
+        "total": 4,
+        "healthy": 3,
+        "graph_promoted": 2,
+        "pg_only": 1,
+        "retry_later": 1,
+        "lease_refused": 0,
+        "failed": 0,
+        "incomplete": 0,
+    }
+    assert mixed_report["projection"]["skipped_deferred"] == 1
+    assert mixed_report["selection"]["retry_later_sessions"] == 1
+    assert mixed_report["selection"]["unresolved_snapshots"] == 1
+    assert mixed_report["scheduler"]["next_cursor"] == FeedCursor.from_scan_position(
+        "neurons", pg_only_sid
+    ).token()
+    assert mixed_report["raw_paths_printed"] is False
+    serialized = json.dumps(mixed_report, sort_keys=True)
+    for sid in (ok_sid, pg_only_sid, retry_sid, after_sid):
+        assert sid not in serialized
+
+    only_retry_selection = FeedSelection(
+        candidates=(),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=True,
+        scanned_sessions=1,
+        cursor_advance_count=0,
+        retry_later=(retry_item,),
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: only_retry_selection,
+    )
+    only_retry_report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_FakePg(),
+        store=_FakeTimelineStore(),
+        client=object(),
+    )
+    assert only_retry_report["status"] == "failed"
+    assert only_retry_report["reason_code"] == "feed_ordinal_retry_later"
+    assert only_retry_report["pi"]["session_counts"]["healthy"] == 0
+    assert only_retry_report["pi"]["session_counts"]["graph_promoted"] == 0
+    assert only_retry_report["pi"]["session_counts"]["retry_later"] == 1
+
+
+def test_completeness_verifier_detects_missing_pg_only_retry_later_and_count_only_trap_without_hash_leaks(
+    tmp_path, capsys
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import completeness, pilot_runner
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
+    from agent_knowledge.llm_brain_core.pi_compact.pilot_fakes import _FakeDriver, _FakePg
+
+    project = pilot_runner._PROJECT
+    pg = _FakePg()
+    driver = _FakeDriver()
+    store = PiNeo4jStore(driver=driver, read_allowlist=(project,))
+    client = pilot_runner._FixtureClient()
+
+    s1 = _hash("complete-s1")
+    s2 = _hash("complete-s2")
+    s_missing = _hash("missing-equal-count")
+    s_pg_only = _hash("pg-only-s4")
+    s_retry = _hash("retry-later-s5")
+
+    source_store = InMemoryCouchDBSourceStore()
+
+    def _populate_complete(sid: str, label: str) -> list[str]:
+        doc_ids: list[str] = []
+        sdoc = build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=sid,
+                provider="codex",
+                project=project,
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+            )
+        )
+        cdoc = build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id=f"c-{label}",
+                session_id_hash=sid,
+                provider="codex",
+                project=project,
+                turn_start_index=1,
+                turn_end_index=2,
+                text=_chunk_body(sid, 1, [("user", "hi"), ("assistant", "ok")]),
+            )
+        )
+        source_store.put(sdoc)
+        source_store.put(cdoc)
+        doc_ids.extend([sdoc["_id"], cdoc["_id"]])
+        from agent_knowledge.couchdb_source.source_revision import (
+            resolve_active_source_revision,
+        )
+
+        src_hash = resolve_active_source_revision(
+            session_id_hash=sid, store=source_store
+        ).source_hash
+        snap = pilot_runner._snapshot(
+            (pilot_runner._record(0), pilot_runner._record(1)),
+            revision=src_hash,
+        )
+        snap["attestation"]["session_id_hash"] = sid
+        res = pilot_runner._run(snap, pg, store, client)
+        assert res["status"] == "ok"
+        driver.sessions[(project, sid)] = {
+            "project": project,
+            "version_key": pg.version,
+            "generation": pg.generation,
+            "session_id_hash": sid,
+            "status": "PROMOTED",
+            "source_hash": src_hash,
+        }
+        return doc_ids
+
+    docs_s1 = _populate_complete(s1, "cmp-1")
+    docs_s2 = _populate_complete(s2, "cmp-2")
+    all_docs = [*docs_s1, *docs_s2]
+
+    ok_report = completeness.verify_pi_completeness(
+        project=project,
+        target_session_hashes=[s1, s2],
+        pg=pg,
+        store=store,
+        source_store=source_store,
+        require_timeline=True,
+        expected_doc_ids=all_docs,
+        observed_doc_ids=all_docs,
+    )
+    assert ok_report["status"] == "complete"
+    assert ok_report["complete"] is True
+    assert ok_report["counts"]["graph_promoted_complete"] == 2
+    assert ok_report["counts"]["pg_only"] == 0
+    assert ok_report["counts"]["unresolved_total"] == 0
+    assert ok_report["document_sets"] == {
+        "expected_count": 4,
+        "observed_count": 4,
+        "matched_count": 4,
+        "missing_count": 0,
+        "extra_count": 0,
+    }
+
+    # Count-only trap: target has 2 sessions ({s1, s_missing}) while PG/Neo4j have 2 sessions ({s1, s2}),
+    # plus equal doc count (4 vs 4) with 1 swapped doc ID.
+    count_trap = completeness.verify_pi_completeness(
+        project=project,
+        target_session_hashes=[s1, s_missing],
+        pg=pg,
+        store=store,
+        require_timeline=True,
+        expected_doc_ids=all_docs,
+        observed_doc_ids=[*docs_s1, docs_s2[0], "doc-unexpected-swap"],
+    )
+    assert count_trap["complete"] is False
+    assert count_trap["status"] == "partial"
+    assert count_trap["counts"]["missing_from_pg"] == 1
+    assert count_trap["counts"]["extra_in_pg"] == 1
+    assert count_trap["counts"]["missing_from_neo4j"] == 1
+    assert count_trap["counts"]["extra_in_neo4j"] == 1
+    assert count_trap["document_sets"] == {
+        "expected_count": 4,
+        "observed_count": 4,
+        "matched_count": 3,
+        "missing_count": 1,
+        "extra_count": 1,
+    }
+    assert "doc_ids_missing" in count_trap["reason_codes"]
+    assert "doc_ids_extra" in count_trap["reason_codes"]
+
+    # PG-only session (committed in PG, unpromoted/absent in Neo4j) + retry_later.
+    lease_pg_only = pg.acquire_fenced_pi_lease(
+        project,
+        s_pg_only,
+        "worker",
+        300,
+        version_key=pg.version,
+        generation=pg.generation,
+    )
+    win_id = _hash("pg-only-win")
+    op_id = _hash("pg-only-op")
+    from types import SimpleNamespace
+    from agent_knowledge.llm_brain_core.pi_compact.models import SourceCursor
+
+    pg.outputs[(op_id, win_id)] = (
+        SimpleNamespace(operation_id=op_id, window_id=win_id, entities=(), facts=()),
+        "rev-pg-only",
+    )
+    pg.windows[(op_id, win_id)] = SimpleNamespace(
+        window_id=win_id, project=project, session_id_hash=s_pg_only
+    )
+    pg.commit_fenced_pi_window(
+        lease_pg_only,
+        win_id,
+        op_id,
+        SourceCursor(1, 10, _hash("cursor")),
+    )
+
+    partial_report = completeness.verify_pi_completeness(
+        project=project,
+        target_session_hashes=[s1, s2, s_pg_only, s_retry],
+        pg=pg,
+        store=store,
+        require_timeline=True,
+        retry_later_session_hashes=[s_retry],
+    )
+    assert partial_report["complete"] is False
+    assert partial_report["status"] == "partial"
+    assert partial_report["counts"]["graph_promoted_complete"] == 2
+    assert partial_report["counts"]["pg_only"] == 1
+    assert partial_report["counts"]["retry_later"] == 1
+    assert partial_report["counts"]["unresolved_total"] == 2
+    assert "pg_only_sessions_remain" in partial_report["reason_codes"]
+    assert "retry_later_sessions_remain" in partial_report["reason_codes"]
+
+    # Source hash mismatch detection when source_store mutated after timeline promotion.
+    driver.sessions[(project, s1)]["source_hash"] = _hash("stale-source-hash")
+    mismatch_report = completeness.verify_pi_completeness(
+        project=project,
+        target_session_hashes=[s1],
+        pg=pg,
+        store=store,
+        source_store=source_store,
+        require_timeline=True,
+    )
+    assert mismatch_report["complete"] is False
+    assert mismatch_report["counts"]["source_hash_mismatch_sessions"] == 1
+    assert "source_hash_mismatch" in mismatch_report["reason_codes"]
+    driver.sessions[(project, s1)]["source_hash"] = (
+        completeness.resolve_active_source_revision(
+            session_id_hash=s1, store=source_store
+        ).source_hash
+    )
+
+    # Strict leak check: never emit individual session hashes or doc IDs.
+    for report_obj in (ok_report, count_trap, partial_report, mismatch_report):
+        assert report_obj["individual_hashes_printed"] is False
+        assert report_obj["raw_paths_printed"] is False
+        dumped = json.dumps(report_obj, sort_keys=True)
+        for forbidden in (s1, s2, s_missing, s_pg_only, s_retry, *all_docs, "doc-unexpected-swap"):
+            assert forbidden not in dumped
+
+    # CLI check with fake PG/Neo4j via monkeypatch-free file inputs using direct helper call.
+    allow_file = tmp_path / "allow.txt"
+    allow_file.write_text(f"{s1}\n{s2}\n", encoding="utf-8")
+    exp_file = tmp_path / "exp.txt"
+    exp_file.write_text("\n".join(all_docs) + "\n", encoding="utf-8")
+    obs_file = tmp_path / "obs.txt"
+    obs_file.write_text("\n".join(all_docs) + "\n", encoding="utf-8")
+
+    orig_pg_cls = completeness.PgVectorStore
+    orig_adapter_cls = completeness.PiPgAuthorityAdapter
+    orig_neo4j_cls = completeness.PiNeo4jStore
+    try:
+        completeness.PgVectorStore = lambda **_kwargs: pg  # type: ignore[assignment]
+        completeness.PiPgAuthorityAdapter = lambda inner: inner  # type: ignore[assignment]
+        completeness.PiNeo4jStore = lambda **_kwargs: store  # type: ignore[assignment]
+        rc_ok = completeness.main(
+            [
+                "--project",
+                project,
+                "--allowlist-file",
+                str(allow_file),
+                "--expected-doc-ids-file",
+                str(exp_file),
+                "--observed-doc-ids-file",
+                str(obs_file),
+                "--pg-dsn",
+                "postgresql://offline.invalid/db",
+                "--neo4j-uri",
+                "bolt://offline.invalid:7687",
+            ]
+        )
+        assert rc_ok == 0
+        cli_ok = json.loads(capsys.readouterr().out)
+        assert cli_ok["complete"] is True
+        assert cli_ok["status"] == "complete"
+        assert s1 not in json.dumps(cli_ok)
+
+        retry_file = tmp_path / "retry.txt"
+        retry_file.write_text(f"{s_retry}\n", encoding="utf-8")
+        allow_file.write_text(f"{s1}\n{s2}\n{s_retry}\n", encoding="utf-8")
+        rc_partial = completeness.main(
+            [
+                "--project",
+                project,
+                "--allowlist-file",
+                str(allow_file),
+                "--retry-later-file",
+                str(retry_file),
+                "--pg-dsn",
+                "postgresql://offline.invalid/db",
+                "--neo4j-uri",
+                "bolt://offline.invalid:7687",
+            ]
+        )
+        assert rc_partial == 1
+        cli_partial = json.loads(capsys.readouterr().out)
+        assert cli_partial["complete"] is False
+        assert cli_partial["status"] == "partial"
+        assert cli_partial["counts"]["retry_later"] == 1
+    finally:
+        completeness.PgVectorStore = orig_pg_cls  # type: ignore[assignment]
+        completeness.PiPgAuthorityAdapter = orig_adapter_cls  # type: ignore[assignment]
+        completeness.PiNeo4jStore = orig_neo4j_cls  # type: ignore[assignment]
+
+
+def _dead_letter_bad_store() -> tuple[InMemoryCouchDBSourceStore, str]:
+    """Session whose v1+v2 chunks regress ordinals (bounded-retry quarantine)."""
+
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash("codex:mixed-v1-v2")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash("/private/mixed-v1-v2.jsonl"),
+            )
+        )
+    )
+    v1_turns = [("user", "hello"), ("assistant", "v1 reply")]
+    store.put(
+        build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_1_v1",
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                turn_start_index=1,
+                turn_end_index=len(v1_turns),
+                text=_chunk_body(session_hash, 1, v1_turns),
+            )
+        )
+    )
+    v2_body = (
+        "---\n"
+        "schema_version: agent_knowledge_document.v2\n"
+        "result_type: conversation_chunk\n"
+        "turn_start_index: 3\n"
+        "turn_end_index: 4\n"
+        "part_index: 1\n"
+        "part_count: 1\n"
+        "---\n"
+        "# Conversation Chunk\n"
+        "## Transcript\n"
+        '{"type":"response_item","timestamp":"2026-01-01T00:01:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"again"}]}}\n'
+    )
+    store.put(
+        build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_2_v2",
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                turn_start_index=3,
+                turn_end_index=4,
+                text=v2_body,
+            )
+        )
+    )
+    return store, session_hash
+
+
+def test_dead_letter_ledger_records_reprocesses_and_resolves_only_on_graph_promotion(
+    tmp_path,
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DEAD_LETTER_OUTCOME_CANDIDATE_RECOVERED,
+        DeadLetterLedger,
+        reprocess_dead_letter,
+    )
+
+    bad_store, bad_hash = _dead_letter_bad_store()
+    selection = iter_eligible_session_candidates(
+        bad_store, allowlist_session_hashes=[bad_hash], limit=10
+    )
+    assert len(selection.retry_later) == 1
+
+    ledger = DeadLetterLedger(
+        max_attempts=5, clock=lambda: "2026-12-14T00:00:00Z"
+    )
+    (entry,) = ledger.record(selection.retry_later)
+    assert entry.attempt_count == 1
+    assert entry.state == "quarantined"
+    assert entry.ordinal_retry_attempts == 2
+    assert entry.first_seen_at == entry.last_attempt_at == "2026-12-14T00:00:00Z"
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+    assert ledger.summary() == {
+        "entries": 1,
+        "quarantined": 1,
+        "exhausted": 0,
+        "resolved": 0,
+        "unresolved_total": 1,
+    }
+    assert bad_hash not in repr(entry)
+
+    still_bad = reprocess_dead_letter(
+        bad_store, ledger, now="2026-12-14T01:00:00Z"
+    )
+    assert still_bad.candidates == ()
+    assert still_bad.attempted_session_hashes == (bad_hash,)
+    assert still_bad.recovered_session_hashes == ()
+    assert ledger.get(bad_hash).attempt_count == 2
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+
+    good_store, good_hash = _store_with_session(label="mixed-v1-v2")
+    assert good_hash == bad_hash
+    recovered = reprocess_dead_letter(
+        good_store, ledger, now="2026-12-14T02:00:00Z"
+    )
+    assert len(recovered.candidates) == 1
+    assert recovered.recovered_session_hashes == (bad_hash,)
+    entry = ledger.get(bad_hash)
+    assert entry.attempt_count == 3
+    assert entry.last_outcome == DEAD_LETTER_OUTCOME_CANDIDATE_RECOVERED
+    # Candidate recovery alone never resolves the entry.
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+    assert ledger.mark_graph_promoted(()) == ()
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+
+    (resolved,) = ledger.mark_graph_promoted(
+        [bad_hash], now="2026-12-14T03:00:00Z"
+    )
+    assert resolved.state == "resolved"
+    assert resolved.resolved_at == "2026-12-14T03:00:00Z"
+    assert ledger.unresolved_session_hashes() == ()
+    assert ledger.eligible_entries() == ()
+
+    path = tmp_path / "dead-letter.json"
+    ledger.save(path)
+    loaded = DeadLetterLedger.load(path, max_attempts=5)
+    assert loaded.get(bad_hash).state == "resolved"
+    assert loaded.unresolved_session_hashes() == ()
+    assert loaded.summary()["resolved"] == 1
+
+
+def test_dead_letter_attempt_cap_exhausts_and_blocks_further_reprocess() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import FeedRetryLater
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterLedger,
+        reprocess_dead_letter,
+    )
+
+    bad_store, bad_hash = _dead_letter_bad_store()
+    item = FeedRetryLater(
+        session_id_hash=bad_hash,
+        project="neurons",
+        provider="codex",
+        reason_code="role_structure_missing",
+        detail_kind="feed_snapshot_ordinal_regressed",
+        retry_attempts=2,
+    )
+    ledger = DeadLetterLedger(max_attempts=2)
+    ledger.record([item])
+    assert ledger.get(bad_hash).state == "quarantined"
+
+    capped = reprocess_dead_letter(bad_store, ledger)
+    assert capped.candidates == ()
+    entry = ledger.get(bad_hash)
+    assert entry.attempt_count == 2
+    assert entry.state == "exhausted"
+    assert entry.unresolved is True
+
+    # At the cap the entry is never attempted again, even on a fixed store.
+    good_store, _ = _store_with_session(label="mixed-v1-v2")
+    blocked = reprocess_dead_letter(good_store, ledger)
+    assert blocked.attempted_session_hashes == ()
+    assert blocked.candidates == ()
+    assert blocked.exhausted_session_hashes == (bad_hash,)
+    assert ledger.get(bad_hash).attempt_count == 2
+    assert ledger.unresolved_session_hashes() == (bad_hash,)
+
+
+def test_completeness_reconciles_dead_letter_ledger_and_mismatch() -> None:
+    from types import SimpleNamespace
+
+    from agent_knowledge.llm_brain_core.pi_compact import completeness
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterEntry,
+        DeadLetterLedger,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+
+    s_complete = _hash("dl-complete")
+    s_dl = _hash("dl-quarantined")
+    version_key = stable_pi_version_key(
+        completeness.DEFAULT_EXTRACTOR_VERSION,
+        completeness.DEFAULT_PROMPT_VERSION,
+    )
+
+    class _Pg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(
+                active_version_key=version_key, generation=1
+            )
+
+        def summarize_pi_session_completeness(self, project, **_k):
+            return {
+                sid: {
+                    "committed_ops": 1,
+                    "promoted_ops": 1,
+                    "unpromoted_ops": 0,
+                    "inflight_actions": 0,
+                }
+                for sid in (s_complete, s_dl)
+            }
+
+    class _Neo:
+        def summarize_pi_session_completeness(self, project, **_k):
+            return {
+                sid: {
+                    "promoted_ops": 1,
+                    "staged_ops": 0,
+                    "timeline_promoted": True,
+                    "timeline_source_hash": "",
+                }
+                for sid in (s_complete, s_dl)
+            }
+
+    def _verify(**kwargs):
+        return completeness.verify_pi_completeness(
+            project="neurons",
+            target_session_hashes=[s_complete, s_dl],
+            pg=_Pg(),
+            store=_Neo(),
+            **kwargs,
+        )
+
+    # PG/Neo4j claim both promoted, but the ledger still holds s_dl unresolved.
+    ledger = DeadLetterLedger(
+        [DeadLetterEntry(session_id_hash=s_dl, state="quarantined")]
+    )
+    blocked = _verify(dead_letter_entries=ledger)
+    assert blocked["complete"] is False
+    assert blocked["counts"]["graph_promoted_complete"] == 1
+    assert blocked["counts"]["dead_letter_unresolved"] == 1
+    assert blocked["counts"]["retry_later"] == 1
+    assert "dead_letter_sessions_remain" in blocked["reason_codes"]
+    assert s_dl not in json.dumps(blocked, sort_keys=True)
+
+    resolved = _verify(
+        dead_letter_entries=[
+            DeadLetterEntry(session_id_hash=s_dl, state="resolved")
+        ]
+    )
+    assert resolved["complete"] is True
+    assert resolved["counts"]["dead_letter_resolved"] == 1
+    assert resolved["counts"]["dead_letter_unresolved"] == 0
+
+    # Explicit retry_later input disagreeing with the ledger is a mismatch.
+    mismatch = _verify(
+        retry_later_session_hashes=[s_complete],
+        dead_letter_entries=ledger.entries(),
+    )
+    assert mismatch["complete"] is False
+    assert "dead_letter_ledger_mismatch" in mismatch["reason_codes"]
+
+
+def test_backfill_dead_letter_records_and_reprocess_resolves_on_graph_promotion(
+    tmp_path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterLedger,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+
+    bad_store, bad_hash = _dead_letter_bad_store()
+    good_store, good_hash = _store_with_session(label="mixed-v1-v2")
+    assert good_hash == bad_hash
+    version = stable_pi_version_key(
+        couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+        couchdb_backfill.DEFAULT_PROMPT_VERSION,
+    )
+
+    class _FakePg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(
+                project=project,
+                active_version_key=version,
+                write_version_key=version,
+                generation=1,
+            )
+
+        def acquire_fenced_pi_lease(self, project, sid, *_a, **_k):
+            return {"project": project, "session_id_hash": sid}
+
+        def find_fenced_timeline_receipt(self, lease):
+            return _hash("win"), _hash("op")
+
+        def fenced_promoted_pi_support_ordinals(self, *_a, **_k):
+            return {1, 2}
+
+        def begin_fenced_pi_graph_action(self, *_a, phase="", action_id="", **_k):
+            return {"phase": phase, "action_id": action_id}
+
+        def finish_fenced_pi_graph_action(self, *_a, **_k):
+            return None
+
+    class _FakeTimelineStore:
+        def reconcile_session_action(self, *_a, **_k):
+            return True
+
+        def session_timeline_is_current(self, *_a, **_k):
+            return False
+
+        def stage_session_timeline(self, *_a, **_k):
+            pass
+
+        def promote_session_timeline(self, *_a, **_k):
+            pass
+
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **_k: {
+            "status": "ok",
+            "pg_committed": True,
+            "promotion_stage": "graph_promoted",
+            "counts": {"windows_promoted": 1, "windows_blocked": 0},
+            "gaps": (),
+            "skipped_operations": [],
+        },
+    )
+    ledger_path = str(tmp_path / "dead-letter.json")
+
+    first = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=bad_store,
+        pg=_FakePg(),
+        store=_FakeTimelineStore(),
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+    )
+    assert first["dead_letter"]["unresolved_total"] == 1
+    assert first["pi"]["session_counts"]["retry_later"] == 1
+    assert bad_hash not in json.dumps(first, sort_keys=True)
+    loaded = DeadLetterLedger.load(ledger_path)
+    assert loaded.unresolved_session_hashes() == (bad_hash,)
+    assert loaded.get(bad_hash).attempt_count == 1
+
+    second = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=good_store,
+        pg=_FakePg(),
+        store=_FakeTimelineStore(),
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+        dead_letter_reprocess=True,
+    )
+    assert second["dead_letter"]["reprocess"] is True
+    assert second["dead_letter"]["resolved"] == 1
+    assert second["dead_letter"]["unresolved_total"] == 0
+    assert second["pi"]["session_counts"]["graph_promoted"] == 1
+    assert second["scheduler"]["cursor_advance"] == 0
+    reloaded = DeadLetterLedger.load(ledger_path)
+    assert reloaded.get(bad_hash).state == "resolved"
+    assert reloaded.unresolved_session_hashes() == ()
+
+
+def _dead_letter_fake_runtime(monkeypatch):
+    """Fake PG/timeline store + graph-promoting pipeline (no live services)."""
+
+    from types import SimpleNamespace
+
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+
+    version = stable_pi_version_key(
+        couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+        couchdb_backfill.DEFAULT_PROMPT_VERSION,
+    )
+
+    class _FakePg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(
+                project=project,
+                active_version_key=version,
+                write_version_key=version,
+                generation=1,
+            )
+
+        def acquire_fenced_pi_lease(self, project, sid, *_a, **_k):
+            return {"project": project, "session_id_hash": sid}
+
+        def find_fenced_timeline_receipt(self, lease):
+            return _hash("win"), _hash("op")
+
+        def fenced_promoted_pi_support_ordinals(self, *_a, **_k):
+            return {1, 2}
+
+        def begin_fenced_pi_graph_action(self, *_a, phase="", action_id="", **_k):
+            return {"phase": phase, "action_id": action_id}
+
+        def finish_fenced_pi_graph_action(self, *_a, **_k):
+            return None
+
+    class _FakeTimelineStore:
+        def reconcile_session_action(self, *_a, **_k):
+            return True
+
+        def session_timeline_is_current(self, *_a, **_k):
+            return False
+
+        def stage_session_timeline(self, *_a, **_k):
+            pass
+
+        def promote_session_timeline(self, *_a, **_k):
+            pass
+
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **_k: {
+            "status": "ok",
+            "pg_committed": True,
+            "promotion_stage": "graph_promoted",
+            "counts": {"windows_promoted": 1, "windows_blocked": 0},
+            "gaps": (),
+            "skipped_operations": [],
+        },
+    )
+    return _FakePg(), _FakeTimelineStore()
+
+
+def test_dead_letter_reprocess_max_items_bounds_attempts_per_run() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterEntry,
+        DeadLetterLedger,
+        normalize_dead_letter_auto_max_items,
+        reprocess_dead_letter,
+    )
+
+    for invalid in (0, 101, True, "2"):
+        with pytest.raises(ValueError):
+            normalize_dead_letter_auto_max_items(invalid)  # type: ignore[arg-type]
+
+    hashes = [_hash(f"auto-cap-{index}") for index in range(3)]
+    ledger = DeadLetterLedger(
+        [
+            DeadLetterEntry(
+                session_id_hash=session_hash,
+                reason_code="role_structure_missing",
+                attempt_count=1,
+            )
+            for session_hash in hashes
+        ],
+        max_attempts=3,
+    )
+    result = reprocess_dead_letter(InMemoryCouchDBSourceStore(), ledger, max_items=2)
+    assert result.attempted_session_hashes == tuple(hashes[:2])
+    assert ledger.get(hashes[0]).attempt_count == 2
+    assert ledger.get(hashes[1]).attempt_count == 2
+    # Outside the per-run bound: untouched, still eligible next run.
+    untouched = ledger.get(hashes[2])
+    assert untouched.attempt_count == 1
+    assert untouched.state == "quarantined"
+    assert untouched in ledger.eligible_entries()
+
+    with pytest.raises(ValueError):
+        reprocess_dead_letter(InMemoryCouchDBSourceStore(), ledger, max_items=0)
+
+
+def test_backfill_dead_letter_auto_promotes_only_on_graph_promotion(
+    tmp_path, monkeypatch
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterLedger,
+    )
+
+    pg, timeline_store = _dead_letter_fake_runtime(monkeypatch)
+    bad_store, bad_hash = _dead_letter_bad_store()
+    good_store, good_hash = _store_with_session(label="mixed-v1-v2")
+    assert good_hash == bad_hash
+    ledger_path = str(tmp_path / "dead-letter.json")
+
+    # Auto without an explicit ledger path is fail-closed.
+    with pytest.raises(ValueError, match="requires dead_letter_path"):
+        couchdb_backfill.run_couchdb_pi_backfill(
+            source_store=good_store,
+            pg=pg,
+            store=timeline_store,
+            client=object(),
+            dead_letter_auto=True,
+        )
+
+    first = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=bad_store,
+        pg=pg,
+        store=timeline_store,
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+    )
+    assert first["dead_letter"]["auto"] is False
+    assert first["dead_letter"]["auto_attempted"] == 0
+    assert first["dead_letter_exhausted"] == 0
+    # retry_later is recorded unresolved, never as success.
+    assert first["pi"]["session_counts"]["retry_later"] == 1
+    assert first["dead_letter"]["unresolved_total"] == 1
+
+    second = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=good_store,
+        pg=pg,
+        store=timeline_store,
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+        dead_letter_auto=True,
+        dead_letter_auto_max_items=10,
+    )
+    assert second["dead_letter"]["auto"] is True
+    assert second["dead_letter"]["auto_attempted"] == 1
+    assert second["dead_letter"]["auto_max_items"] == 10
+    assert second["dead_letter"]["newly_exhausted"] == 0
+    assert second["dead_letter_exhausted"] == 0
+    assert second["dead_letter"]["resolved"] == 1
+    assert second["pi"]["session_counts"]["graph_promoted"] == 1
+    assert second["scheduler"]["cursor_advance"] == 0
+    assert bad_hash not in json.dumps(second, sort_keys=True)
+    reloaded = DeadLetterLedger.load(ledger_path)
+    assert reloaded.get(bad_hash).state == "resolved"
+
+
+def test_backfill_dead_letter_auto_exhaustion_event_and_cap(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterLedger,
+    )
+
+    pg, timeline_store = _dead_letter_fake_runtime(monkeypatch)
+    bad_store, bad_hash = _dead_letter_bad_store()
+    ledger_path = str(tmp_path / "dead-letter.json")
+    hook_lines: list[str] = []
+
+    first = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=bad_store,
+        pg=pg,
+        store=timeline_store,
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+        dead_letter_max_attempts=2,
+        dead_letter_exhausted_hook=hook_lines.append,
+    )
+    assert first["dead_letter_exhausted"] == 0
+    assert first["dead_letter"]["newly_exhausted"] == 0
+    assert hook_lines == []
+
+    with caplog.at_level(logging.INFO):
+        second = couchdb_backfill.run_couchdb_pi_backfill(
+            source_store=bad_store,
+            pg=pg,
+            store=timeline_store,
+            client=object(),
+            project="neurons",
+            dead_letter_path=ledger_path,
+            dead_letter_max_attempts=2,
+            dead_letter_auto=True,
+            dead_letter_exhausted_hook=hook_lines.append,
+        )
+    assert second["dead_letter"]["auto_attempted"] == 1
+    assert second["dead_letter"]["exhausted"] == 1
+    assert second["dead_letter"]["newly_exhausted"] == 1
+    assert second["dead_letter_exhausted"] == 1
+    # The reprocess outcome is retry_later again: unresolved, not success.
+    assert second["pi"]["session_counts"]["retry_later"] == 1
+    assert second["dead_letter"]["unresolved_total"] == 1
+    assert bad_hash not in json.dumps(second, sort_keys=True)
+
+    # Exactly one count-only machine-readable event, via log and hook.
+    assert len(hook_lines) == 1
+    line = hook_lines[0]
+    assert "\n" not in line.strip()
+    assert bad_hash not in line
+    event = json.loads(line)
+    assert event["event"] == "pi_dead_letter_exhausted"
+    assert event["state"] == "exhausted"
+    assert event["count"] == 1
+    assert sum(event["reason_codes"].values()) == 1
+    assert bad_hash not in json.dumps(event["reason_codes"])
+    assert any(record.getMessage() == line for record in caplog.records)
+
+    loaded = DeadLetterLedger.load(ledger_path, max_attempts=2)
+    assert loaded.get(bad_hash).state == "exhausted"
+    assert loaded.get(bad_hash).attempt_count == 2
+
+    # At the cap, auto attempts nothing again and emits no second event.
+    third = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=bad_store,
+        pg=pg,
+        store=timeline_store,
+        client=object(),
+        project="neurons",
+        dead_letter_path=ledger_path,
+        dead_letter_max_attempts=2,
+        dead_letter_auto=True,
+        dead_letter_exhausted_hook=hook_lines.append,
+    )
+    assert third["dead_letter"]["auto_attempted"] == 0
+    assert third["dead_letter"]["newly_exhausted"] == 0
+    assert third["dead_letter_exhausted"] == 1
+    assert len(hook_lines) == 1
+
+
+def test_backfill_dead_letter_corrupt_ledger_fails_closed(tmp_path, monkeypatch) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+
+    pg, timeline_store = _dead_letter_fake_runtime(monkeypatch)
+
+    class _NoTouchStore:
+        def __getattr__(self, _name):
+            raise AssertionError("source store must not be touched")
+
+    valid_entry = {"session_id_hash": _hash("corrupt-dup"), "attempt_count": 1}
+    cases = [
+        ("{not json", "unreadable"),
+        (
+            json.dumps(
+                {
+                    "schema_version": "neuron_pi_dead_letter.v1",
+                    "entries": [{"session_id_hash": "bad"}],
+                }
+            ),
+            "entry invalid",
+        ),
+        (
+            json.dumps(
+                {
+                    "schema_version": "neuron_pi_dead_letter.v1",
+                    "entries": [valid_entry, valid_entry],
+                }
+            ),
+            "entry invalid",
+        ),
+        (
+            json.dumps({"schema_version": "neuron_pi_dead_letter.v9", "entries": []}),
+            "shape invalid",
+        ),
+        (
+            json.dumps(
+                {"schema_version": "neuron_pi_dead_letter.v1", "entries": "nope"}
+            ),
+            "shape invalid",
+        ),
+    ]
+    for index, (content, message) in enumerate(cases):
+        path = tmp_path / f"corrupt-{index}.json"
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match=message):
+            couchdb_backfill.run_couchdb_pi_backfill(
+                source_store=_NoTouchStore(),
+                pg=pg,
+                store=timeline_store,
+                client=object(),
+                dead_letter_path=str(path),
+                dead_letter_auto=True,
+            )
+
+
+def test_backfill_pi_scan_index_passthrough_dry_run_matches_legacy() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+
+    store, _hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "bf-idx-a"},
+            {"project": "neurons", "label": "bf-idx-b"},
+        ]
+    )
+    legacy = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=store,
+        pg=None,
+        store=None,
+        client=None,
+        dry_run_select=True,
+        pi_scan_index=False,
+        project="neurons",
+    )
+    indexed_store = _IndexedScanStore(store)
+    indexed = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=indexed_store,
+        pg=None,
+        store=None,
+        client=None,
+        dry_run_select=True,
+        pi_scan_index=True,
+        project="neurons",
+    )
+    assert indexed["selection"]["selection_digest"] == legacy["selection"][
+        "selection_digest"
+    ]
+    assert indexed["selection"]["next_cursor"] == legacy["selection"]["next_cursor"]
+    assert indexed_store.legacy_calls == 0
+    assert len(indexed_store.explain_calls) == 1
+    call = indexed_store.iter_calls[0]
+    assert call["use_index"] == ["_design/pi_scan", "pi_scan_session"]
+    assert call["allow_fallback"] is False
+    assert "pi_scan_project_key" in call["fields"]
