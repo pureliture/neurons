@@ -619,3 +619,86 @@ def test_closed_allowlist_error_param_and_step_disambiguate_null_code_http400_wi
     assert "apollo" not in rendered
     assert trigger_report["step"]["error_param"] == "unknown_error_param"
     assert trigger_report["step"]["error_step"] == "unknown_error_step"
+
+
+def test_graph_trigger_preserves_allowlisted_detail_kind_and_drops_poisoned(tmp_path):
+    import sys
+    from agent_knowledge.llm_brain_core.graph_trigger_cli import (
+        parse_sanitized_child_error_report,
+        run_graph_trigger,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchSessionCandidate,
+        build_source_snapshot,
+    )
+    from agent_knowledge.public_safe_util import ensure_public_safe
+
+    allowed_stderr = json.dumps(
+        {
+            "schema_version": "llm_brain_couchdb_graph_projection.v1",
+            "status": "failed",
+            "error_class": "CouchFeedError",
+            "reason_code": "CouchFeedError:http_400:pi_scan_index_unavailable",
+            "http_status": 400,
+            "detail_kind": "feed_http_4xx",
+            "expected_count": 1,
+            "actual_count": 0,
+            "top_frame": "/Users/alice/secret.py:should_not_pass",
+        }
+    )
+    parsed = parse_sanitized_child_error_report(allowed_stderr)
+    ensure_public_safe(parsed, field="parsed_feed_detail")
+    assert parsed["reason_code"] == "CouchFeedError:http_400:pi_scan_index_unavailable"
+    assert parsed["detail_kind"] == "feed_http_4xx"
+    assert parsed["expected_count"] == 1
+    assert parsed["actual_count"] == 0
+    assert "top_frame" not in parsed
+    assert "alice" not in json.dumps(parsed)
+
+    poisoned_stderr = json.dumps(
+        {
+            "schema_version": "llm_brain_couchdb_graph_projection.v1",
+            "status": "failed",
+            "error_class": "CouchFeedError",
+            "reason_code": "role_structure_missing",
+            "detail_kind": "alice.kim:/Users/bob/raw_transcript",
+            "expected_count": 2,
+            "actual_count": 1,
+        }
+    )
+    poisoned_parsed = parse_sanitized_child_error_report(poisoned_stderr)
+    assert poisoned_parsed["reason_code"] == "role_structure_missing"
+    assert "detail_kind" not in poisoned_parsed
+    assert "expected_count" not in poisoned_parsed
+    assert "actual_count" not in poisoned_parsed
+    assert "alice" not in json.dumps(poisoned_parsed)
+
+    def _raise_feed_error(_argv):
+        build_source_snapshot(
+            CouchSessionCandidate(
+                project="neurons",
+                provider="codex",
+                session_id_hash="sha256:" + "1" * 64,
+                source_hash="sha256:" + "2" * 64,
+                source_locator_hash="sha256:" + "3" * 64,
+                session_doc_id="doc-1",
+                observed_at_start="",
+                observed_at_end="",
+                turns=(),
+            )
+        )
+
+    trigger_report = run_graph_trigger(
+        ledger_path=tmp_path / "ledger.sqlite3",
+        runtime_dir=tmp_path / "runtime",
+        execute=True,
+        graph_main=_raise_feed_error,
+    )
+    ensure_public_safe(trigger_report, field="trigger_direct_feed_exc")
+    assert trigger_report["step"]["error_class"] == "CouchFeedError"
+    assert trigger_report["step"]["reason_code"] == "conversation_chunks_missing"
+    assert trigger_report["step"]["detail_kind"] == "feed_snapshot_turns_empty"
+    assert trigger_report["step"]["expected_count"] == 1
+    assert trigger_report["step"]["actual_count"] == 0
+    assert trigger_report["step"]["top_frame"] == "couchdb_feed.py:build_source_snapshot"
+    assert sys.executable not in json.dumps(trigger_report)

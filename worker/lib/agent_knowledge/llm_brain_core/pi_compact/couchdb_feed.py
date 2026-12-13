@@ -110,7 +110,9 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from http.client import HTTPException
 from typing import Any
+from urllib.error import URLError
 
 from ...couchdb_source.document_model import (
     SourceDocType,
@@ -252,9 +254,103 @@ _SESSION_LINE_RE = re.compile(r"(?m)^session_id_hash: (?P<hash>sha256:[0-9a-f]{6
 class CouchFeedError(ValueError):
     """Fail-closed feed contract violation with a public-safe reason."""
 
-    def __init__(self, reason_code: str) -> None:
+    def __init__(
+        self,
+        reason_code: str,
+        *,
+        detail_kind: str = "",
+        expected_count: int | None = None,
+        actual_count: int | None = None,
+    ) -> None:
         super().__init__(reason_code)
         self.reason_code = reason_code
+        self.detail_kind = detail_kind
+        self.expected_count = expected_count
+        self.actual_count = actual_count
+
+
+_MAX_STORE_ERROR_CHAIN_DEPTH = 4
+_TIMEOUT_ERROR_CLASS_NAMES = frozenset(
+    {
+        "TimeoutException",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+    }
+)
+_RESPONSE_TOO_LARGE_CLASS_NAMES = frozenset(
+    {
+        "CouchDBResponseTooLarge",
+        "SourceStoreResponseTooLarge",
+    }
+)
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and len(chain) < _MAX_STORE_ERROR_CHAIN_DEPTH:
+        ident = id(current)
+        if ident in seen:
+            break
+        seen.add(ident)
+        chain.append(current)
+        next_exc = current.__cause__ if current.__cause__ is not None else current.__context__
+        current = next_exc if isinstance(next_exc, BaseException) else None
+    return chain
+
+
+def _extract_store_http_status(exc: BaseException) -> int | None:
+    for raw in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+        getattr(exc, "code", None),
+    ):
+        if isinstance(raw, int) and not isinstance(raw, bool) and 100 <= raw <= 599:
+            return raw
+    return None
+
+
+def _classify_store_exception(exc: BaseException) -> str:
+    """Classify a store failure into an allowlisted ``feed_*`` detail_kind without reading messages."""
+
+    chain = _iter_exception_chain(exc)
+    for item in chain:
+        if (
+            getattr(item, "code", None) == "couchdb_response_too_large"
+            or type(item).__name__ in _RESPONSE_TOO_LARGE_CLASS_NAMES
+        ):
+            return "feed_response_too_large"
+    for item in chain:
+        status = _extract_store_http_status(item)
+        if status is not None:
+            if 400 <= status <= 499:
+                return "feed_http_4xx"
+            if 500 <= status <= 599:
+                return "feed_http_5xx"
+            return "feed_http_status_unexpected"
+    for item in chain:
+        if (
+            isinstance(item, TimeoutError)
+            or type(item).__name__ in _TIMEOUT_ERROR_CLASS_NAMES
+            or (
+                isinstance(item, URLError)
+                and isinstance(getattr(item, "reason", None), TimeoutError)
+            )
+        ):
+            return "feed_timeout"
+    for item in chain:
+        if isinstance(item, (json.JSONDecodeError, UnicodeDecodeError)):
+            return "feed_parse_error"
+    for item in chain:
+        if isinstance(item, (URLError, ConnectionError, OSError, HTTPException)):
+            return "feed_transport_error"
+    for item in chain:
+        if isinstance(item, (TypeError, ValueError)):
+            return "feed_selector_invalid"
+    return "feed_store_error"
 
 
 def _is_hash(value: Any) -> bool:
@@ -455,8 +551,18 @@ def _require_pi_scan_index(store: Any, selectors: list[dict]) -> None:
 
     explain = getattr(store, "explain_find", None)
     if not callable(explain):
-        raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
-    for selector in selectors:
+        raise CouchFeedError(
+            PI_SCAN_INDEX_UNAVAILABLE,
+            detail_kind="feed_explain_method_missing",
+            expected_count=1,
+            actual_count=0,
+        )
+    required_fields = {
+        "doc_type",
+        "pi_scan_project_key",
+        "pi_scan_session_key",
+    }
+    for selector_index, selector in enumerate(selectors):
         try:
             payload = explain(
                 selector=dict(selector),
@@ -470,22 +576,40 @@ def _require_pi_scan_index(store: Any, selectors: list[dict]) -> None:
         except CouchFeedError:
             raise
         except Exception as exc:
-            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE) from exc
+            raise CouchFeedError(
+                PI_SCAN_INDEX_UNAVAILABLE,
+                detail_kind=_classify_store_exception(exc),
+                expected_count=len(selectors),
+                actual_count=selector_index,
+            ) from exc
         index = payload.get("index") if isinstance(payload, Mapping) else None
         if not isinstance(index, Mapping):
-            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
-        if (
-            str(index.get("type") or "") != "json"
-            or str(index.get("name") or "") != PI_SCAN_INDEX_NAME
-            or str(index.get("ddoc") or "") != PI_SCAN_INDEX_DESIGN_DOCUMENT
-        ):
-            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
-        if not {
-            "doc_type",
-            "pi_scan_project_key",
-            "pi_scan_session_key",
-        }.issubset(_pi_scan_index_field_names(index)):
-            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
+            raise CouchFeedError(
+                PI_SCAN_INDEX_UNAVAILABLE,
+                detail_kind="feed_explain_doc_shape",
+                expected_count=1,
+                actual_count=0,
+            )
+        matched_attrs = (
+            int(str(index.get("type") or "") == "json")
+            + int(str(index.get("name") or "") == PI_SCAN_INDEX_NAME)
+            + int(str(index.get("ddoc") or "") == PI_SCAN_INDEX_DESIGN_DOCUMENT)
+        )
+        if matched_attrs != 3:
+            raise CouchFeedError(
+                PI_SCAN_INDEX_UNAVAILABLE,
+                detail_kind="feed_explain_index_mismatch",
+                expected_count=3,
+                actual_count=matched_attrs,
+            )
+        matched_fields = len(required_fields & _pi_scan_index_field_names(index))
+        if matched_fields != len(required_fields):
+            raise CouchFeedError(
+                PI_SCAN_INDEX_UNAVAILABLE,
+                detail_kind="feed_explain_fields_missing",
+                expected_count=len(required_fields),
+                actual_count=matched_fields,
+            )
         definition = index.get("def")
         partial_filter_selector = (
             definition.get("partial_filter_selector")
@@ -493,7 +617,17 @@ def _require_pi_scan_index(store: Any, selectors: list[dict]) -> None:
             else index.get("partial_filter_selector")
         )
         if partial_filter_selector:
-            raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE)
+            partial_count = (
+                len(partial_filter_selector)
+                if isinstance(partial_filter_selector, Mapping)
+                else 1
+            )
+            raise CouchFeedError(
+                PI_SCAN_INDEX_UNAVAILABLE,
+                detail_kind="feed_explain_partial_index",
+                expected_count=0,
+                actual_count=partial_count,
+            )
 
 
 def _pi_scan_document_key(document: Mapping[str, Any]) -> tuple[str, str]:
@@ -507,7 +641,20 @@ def _pi_scan_document_key(document: Mapping[str, Any]) -> tuple[str, str]:
     stored_session = str(document.get("pi_scan_session_key") or "")
     if stored_project and stored_session:
         if (stored_project, stored_session) != computed:
-            raise CouchFeedError("pi_scan_index_key_mismatch")
+            project_match = stored_project == computed[0]
+            session_match = stored_session == computed[1]
+            if not project_match and session_match:
+                detail_kind = "feed_scan_project_key_mismatch"
+            elif project_match and not session_match:
+                detail_kind = "feed_scan_session_key_mismatch"
+            else:
+                detail_kind = "feed_scan_key_pair_mismatch"
+            raise CouchFeedError(
+                "pi_scan_index_key_mismatch",
+                detail_kind=detail_kind,
+                expected_count=2,
+                actual_count=int(project_match) + int(session_match),
+            )
         return (stored_project, stored_session)
     return computed
 
@@ -568,11 +715,20 @@ class FeedCursor:
     session_id_hash: str = ""
     cursor_migration_reason: str = field(default="", compare=False, repr=False)
 
+    def _invalid_key_error(self) -> CouchFeedError:
+        valid_keys = int(_is_hash(self.project)) + int(_is_hash(self.session_id_hash))
+        return CouchFeedError(
+            "pi_cursor_invalid",
+            detail_kind="feed_cursor_key_invalid",
+            expected_count=2,
+            actual_count=valid_keys,
+        )
+
     def __post_init__(self) -> None:
         if not self.project and not self.session_id_hash:
             return
         if not (_is_hash(self.project) and _is_hash(self.session_id_hash)):
-            raise CouchFeedError("pi_cursor_invalid")
+            raise self._invalid_key_error()
 
     @classmethod
     def from_scan_position(
@@ -605,7 +761,7 @@ class FeedCursor:
         if not self.project and not self.session_id_hash:
             return ""
         if not (_is_hash(self.project) and _is_hash(self.session_id_hash)):
-            raise CouchFeedError("pi_cursor_invalid")
+            raise self._invalid_key_error()
         raw = json.dumps(
             [_CURSOR_TOKEN_VERSION, self.project, self.session_id_hash],
             ensure_ascii=True,
@@ -619,12 +775,22 @@ class FeedCursor:
         if not text:
             return cls(), ""
         if len(text) > 512:
-            raise CouchFeedError("pi_cursor_invalid")
+            raise CouchFeedError(
+                "pi_cursor_invalid",
+                detail_kind="feed_cursor_too_long",
+                expected_count=512,
+                actual_count=len(text),
+            )
         try:
             raw = base64.b64decode(text.encode("ascii"), altchars=b"-_", validate=True)
             value = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
-            raise CouchFeedError("pi_cursor_invalid") from exc
+            raise CouchFeedError(
+                "pi_cursor_invalid",
+                detail_kind="feed_cursor_parse_error",
+                expected_count=1,
+                actual_count=0,
+            ) from exc
         if (
             isinstance(value, list)
             and len(value) == 2
@@ -647,7 +813,13 @@ class FeedCursor:
             or not _is_hash(value[1])
             or not _is_hash(value[2])
         ):
-            raise CouchFeedError("pi_cursor_invalid")
+            actual_count = len(value) if isinstance(value, list) else 0
+            raise CouchFeedError(
+                "pi_cursor_invalid",
+                detail_kind="feed_cursor_doc_shape",
+                expected_count=3,
+                actual_count=actual_count,
+            )
         return cls.from_wire_keys(value[1], value[2]), ""
 
     @classmethod
@@ -695,17 +867,37 @@ def _parse_v2_chunk(
     """Parse a v2 document whose ``## Transcript`` carries raw Codex JSONL."""
 
     if front.get("schema_version") != "agent_knowledge_document.v2":
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
     if front.get("result_type") != "conversation_chunk":
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
     marker = "## Transcript"
     index = body.find(marker)
     if index < 0:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
     try:
         start_ordinal = int(front.get("turn_start_index") or "0")
     except ValueError as exc:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING) from exc
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_parse_error",
+            expected_count=1,
+            actual_count=0,
+        ) from exc
     turns: list[ParsedTurn] = []
     for line in body[index + len(marker) :].splitlines():
         text = line.strip()
@@ -830,17 +1022,32 @@ def _parse_chunk(
 
     body = document.get("body")
     if not isinstance(body, str) or not body:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
     front = _v2_front_matter(body)
     if front.get("schema_version") == "agent_knowledge_document.v2":
         return _parse_v2_chunk(document, body, front)
     expected = str(document.get("session_id_hash") or "")
     session_match = _SESSION_LINE_RE.search(body)
     if session_match is None or session_match.group("hash") != expected:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
     turn_match = _TURN_HEADER_RE.search(body, session_match.end())
     if turn_match is None:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
     start_ordinal = int(turn_match.group("index"))
     part_match = _PART_INDEX_RE.search(body, session_match.end()) or _ALT_PART_INDEX_RE.search(
         body, session_match.end()
@@ -851,23 +1058,43 @@ def _parse_chunk(
     part_index = int(part_match.group("index")) if part_match else 1
     part_count = int(count_match.group("count")) if count_match else 1
     if part_index < 1 or part_count < part_index:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_doc_shape",
+            expected_count=max(1, part_index),
+            actual_count=max(0, part_count),
+        )
 
     # Consume the whole header block (turn_start_index, turn_part_*,
     # char_*, optional system metadata) up to the first blank line.
     header_end = body.find("\n\n", turn_match.end())
     if header_end < 0:
-        raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
+        raise CouchFeedError(
+            EXCLUSION_NO_DIALOGUE_TURNS,
+            detail_kind="feed_chunk_no_dialogue_turns",
+            expected_count=1,
+            actual_count=0,
+        )
     remainder = body[header_end + 2 :]
     # ``system_observed:`` is an explicit source label, not a role; skip the
     # block instead of guessing or treating its body as a turn.
     while remainder.startswith("system_observed:"):
         boundary = _SYSTEM_BLOCK_BOUNDARY_RE.search(remainder)
         if boundary is None:
-            raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
+            raise CouchFeedError(
+                EXCLUSION_NO_DIALOGUE_TURNS,
+                detail_kind="feed_chunk_no_dialogue_turns",
+                expected_count=1,
+                actual_count=0,
+            )
         remainder = remainder[boundary.end() :]
     if not remainder.strip():
-        raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
+        raise CouchFeedError(
+            EXCLUSION_NO_DIALOGUE_TURNS,
+            detail_kind="feed_chunk_no_dialogue_turns",
+            expected_count=1,
+            actual_count=0,
+        )
     role_match = _ROLE_RE.match(remainder)
     if part_count > 1:
         # Split-turn parts after the first are continuation text and may omit
@@ -877,7 +1104,12 @@ def _parse_chunk(
             role = role_match.group("role")
             text = role_match.group("text")
         elif part_index == 1:
-            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            raise CouchFeedError(
+                EXCLUSION_ROLE_STRUCTURE_MISSING,
+                detail_kind="feed_chunk_doc_shape",
+                expected_count=1,
+                actual_count=0,
+            )
         else:
             role = ""
             text = remainder
@@ -892,7 +1124,12 @@ def _parse_chunk(
             ),
         )
     if role_match is None:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
     role = role_match.group("role")
     text = role_match.group("text")
 
@@ -902,7 +1139,12 @@ def _parse_chunk(
     if part_count == 1:
         matches = list(_ROLE_LINE_RE.finditer(remainder))
         if not matches or matches[0].start() != 0:
-            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            raise CouchFeedError(
+                EXCLUSION_ROLE_STRUCTURE_MISSING,
+                detail_kind="feed_chunk_doc_shape",
+                expected_count=1,
+                actual_count=0,
+            )
         parsed: list[ParsedTurn] = []
         for offset, match in enumerate(matches):
             text_end = (
@@ -911,9 +1153,19 @@ def _parse_chunk(
                 else len(remainder)
             )
             if text_end < match.end():
-                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+                raise CouchFeedError(
+                    EXCLUSION_ROLE_STRUCTURE_MISSING,
+                    detail_kind="feed_chunk_doc_shape",
+                    expected_count=1,
+                    actual_count=0,
+                )
             if offset + 1 < len(matches) and remainder[text_end : matches[offset + 1].start()] != "\n\n":
-                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+                raise CouchFeedError(
+                    EXCLUSION_ROLE_STRUCTURE_MISSING,
+                    detail_kind="feed_chunk_doc_shape",
+                    expected_count=1,
+                    actual_count=0,
+                )
             parsed.append(
                 _turn(
                     document,
@@ -926,7 +1178,12 @@ def _parse_chunk(
             )
         return tuple(parsed)
 
-    raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    raise CouchFeedError(
+        EXCLUSION_ROLE_STRUCTURE_MISSING,
+        detail_kind="feed_chunk_doc_shape",
+        expected_count=1,
+        actual_count=0,
+    )
 
 
 def _turn(
@@ -940,7 +1197,12 @@ def _turn(
     observed_at: str | None = None,
 ) -> ParsedTurn:
     if not text:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_chunk_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
     if observed_at is not None:
         quality = "exact_turn_ts"
     else:
@@ -1251,7 +1513,8 @@ def iter_eligible_session_candidates(
 
     def indexed_stream_documents() -> Iterable[Mapping[str, Any]]:
         previous_key: tuple[str, str] | None = None
-        for selector in pi_scan_selectors:
+        yielded_count = 0
+        for selector_index, selector in enumerate(pi_scan_selectors):
             try:
                 iterator = store.iter_by_type(
                     SourceDocType.TRANSCRIPT_SESSION,
@@ -1265,19 +1528,35 @@ def iter_eligible_session_candidates(
             except CouchFeedError:
                 raise
             except Exception as exc:
-                raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE) from exc
+                raise CouchFeedError(
+                    PI_SCAN_INDEX_UNAVAILABLE,
+                    detail_kind=_classify_store_exception(exc),
+                    expected_count=len(pi_scan_selectors),
+                    actual_count=selector_index,
+                ) from exc
             try:
                 for document in iterator:
                     if isinstance(document, Mapping):
                         key = _pi_scan_document_key(document)
                         if previous_key is not None and key < previous_key:
-                            raise CouchFeedError("pi_scan_index_order_violation")
+                            raise CouchFeedError(
+                                "pi_scan_index_order_violation",
+                                detail_kind="feed_scan_order_violation",
+                                expected_count=yielded_count + 1,
+                                actual_count=yielded_count,
+                            )
                         previous_key = key
+                    yielded_count += 1
                     yield document
             except CouchFeedError:
                 raise
             except Exception as exc:
-                raise CouchFeedError(PI_SCAN_INDEX_UNAVAILABLE) from exc
+                raise CouchFeedError(
+                    PI_SCAN_INDEX_UNAVAILABLE,
+                    detail_kind=_classify_store_exception(exc),
+                    expected_count=yielded_count + 1,
+                    actual_count=yielded_count,
+                ) from exc
 
     def indexed_budgeted_documents() -> Iterable[Mapping[str, Any]]:
         nonlocal budgeted_scan_total, terminal_scan_exclusions, terminal_scan_max_key
@@ -1717,7 +1996,12 @@ def build_source_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]
     """Render the canonical Pi snapshot mapping for one candidate."""
 
     if not candidate.turns:
-        raise CouchFeedError(EXCLUSION_NO_CHUNKS)
+        raise CouchFeedError(
+            EXCLUSION_NO_CHUNKS,
+            detail_kind="feed_snapshot_turns_empty",
+            expected_count=1,
+            actual_count=0,
+        )
     records: list[dict[str, Any]] = []
     spans: list[dict[str, int]] = []
     digest = PI_SOURCE_PREFIX_SEED
@@ -1762,7 +2046,17 @@ def build_source_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]
         )
         byte_offset = end + 1
         if index and turn.ordinal <= candidate.turns[index - 1].ordinal:
-            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            detail_kind = (
+                "feed_snapshot_ordinal_duplicate"
+                if turn.ordinal == candidate.turns[index - 1].ordinal
+                else "feed_snapshot_ordinal_regressed"
+            )
+            raise CouchFeedError(
+                EXCLUSION_ROLE_STRUCTURE_MISSING,
+                detail_kind=detail_kind,
+                expected_count=len(candidate.turns),
+                actual_count=index,
+            )
 
     emitted = len(records)
     scanned_start = candidate.turns[0].ordinal

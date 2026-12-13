@@ -15,12 +15,14 @@ from ._util import (
     SafeErrorCode,
     SafeErrorType,
     SafeReasonCode,
+    classify_safe_detail_kind,
     classify_safe_error_class,
     classify_safe_error_code,
     classify_safe_error_param,
     classify_safe_error_step,
     classify_safe_error_type,
     extract_safe_error_diagnostics,
+    extract_safe_top_frame,
     sanitize_http_status,
     sanitize_structured_reason_code,
 )
@@ -82,6 +84,7 @@ def parse_sanitized_child_error_report(stderr_text: str) -> dict[str, Any]:
         error_type = classify_safe_error_type(parsed.get("error_type"))
         error_param = classify_safe_error_param(parsed.get("error_param"))
         error_step = classify_safe_error_step(parsed.get("error_step"))
+        detail_kind = classify_safe_detail_kind(parsed.get("detail_kind"))
         structured_reason = sanitize_structured_reason_code(parsed.get("reason_code"))
 
         if structured_reason and structured_reason != SafeReasonCode.UNKNOWN_REASON_CODE.value:
@@ -121,6 +124,12 @@ def parse_sanitized_child_error_report(stderr_text: str) -> dict[str, Any]:
             safe_report["error_param"] = error_param
         if error_step:
             safe_report["error_step"] = error_step
+        if detail_kind:
+            safe_report["detail_kind"] = detail_kind
+            for key in ("expected_count", "actual_count"):
+                count_val = parsed.get(key)
+                if type(count_val) is int and count_val >= 0:
+                    safe_report[key] = count_val
         return safe_report
     return {}
 
@@ -397,6 +406,9 @@ def _call_child(child_main: ChildMain, argv: list[str]) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001 - fail-closed without leaking raw text
             exit_code = 1
             child_diag = extract_safe_error_diagnostics(exc)
+            top_frame = extract_safe_top_frame(exc)
+            if top_frame:
+                child_diag["top_frame"] = top_frame
     stderr_text = stderr.getvalue()
     report = _parse_json(stdout.getvalue())
     if not report and stderr_text.strip():
@@ -411,11 +423,15 @@ def _call_child(child_main: ChildMain, argv: list[str]) -> dict[str, Any]:
     for key in (
         "error_class",
         "reason_code",
+        "top_frame",
         "http_status",
         "error_code",
         "error_type",
         "error_param",
         "error_step",
+        "detail_kind",
+        "expected_count",
+        "actual_count",
     ):
         if key in source_diag and source_diag[key] not in ("", None):
             step[key] = source_diag[key]

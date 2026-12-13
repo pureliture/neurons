@@ -25,6 +25,7 @@ def test_public_safe_util_has_helpers_and_util_reexports():
         "SafeErrorStep",
         "SafeErrorType",
         "SafeReasonCode",
+        "classify_safe_detail_kind",
         "classify_safe_error_class",
         "classify_safe_error_code",
         "classify_safe_error_param",
@@ -245,3 +246,87 @@ def test_safe_gap_diagnostic_allows_timeline_receipt_error_and_detail_kinds():
     assert "detail_kind" not in diagnostic
     assert "expected_count" not in diagnostic
     assert "actual_count" not in diagnostic
+
+
+def test_safe_diagnostics_classify_couch_feed_errors_and_details():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import CouchFeedError
+
+    feed_reasons = (
+        "pi_scan_index_unavailable",
+        "pi_scan_index_key_mismatch",
+        "pi_scan_index_order_violation",
+        "pi_cursor_invalid",
+        "role_structure_missing",
+        "no_dialogue_turns",
+        "conversation_chunks_missing",
+    )
+    for reason in feed_reasons:
+        assert ps.classify_safe_reason_code(reason) == reason
+        exc = CouchFeedError(
+            reason,
+            detail_kind="feed_snapshot_ordinal_regressed",
+            expected_count=3,
+            actual_count=1,
+        )
+        diag = ps.extract_safe_error_diagnostics(exc)
+        assert diag["error_class"] == "CouchFeedError"
+        assert diag["reason_code"] == reason
+        assert diag["detail_kind"] == "feed_snapshot_ordinal_regressed"
+        assert diag["expected_count"] == 3
+        assert diag["actual_count"] == 1
+
+        gap = ps.build_safe_gap_diagnostic(exc, stage="load_source")
+        assert gap["error_class"] == "CouchFeedError"
+        assert gap["reason_code"] == reason
+        assert gap["detail_kind"] == "feed_snapshot_ordinal_regressed"
+        assert gap["expected_count"] == 3
+        assert gap["actual_count"] == 1
+        assert gap["stage"] == "load_source"
+
+    class _HttpCause(RuntimeError):
+        def __init__(self, status_code: int) -> None:
+            super().__init__("/Users/secret/path")
+            self.status_code = status_code
+
+    try:
+        try:
+            raise _HttpCause(503)
+        except _HttpCause as cause:
+            raise CouchFeedError(
+                "pi_scan_index_unavailable",
+                detail_kind="feed_http_5xx",
+                expected_count=2,
+                actual_count=0,
+            ) from cause
+    except CouchFeedError as wrapped:
+        http_diag = ps.extract_safe_error_diagnostics(wrapped)
+        http_gap = ps.build_safe_gap_diagnostic(wrapped, stage="load_source")
+
+    assert http_diag["error_class"] == "CouchFeedError"
+    assert http_diag["http_status"] == 503
+    assert http_diag["reason_code"] == "CouchFeedError:http_503:pi_scan_index_unavailable"
+    assert http_diag["detail_kind"] == "feed_http_5xx"
+    assert http_diag["expected_count"] == 2
+    assert http_diag["actual_count"] == 0
+    assert (
+        ps.sanitize_structured_reason_code("CouchFeedError:http_503:pi_scan_index_unavailable")
+        == "CouchFeedError:http_503:pi_scan_index_unavailable"
+    )
+    assert http_gap["reason_code"] == "CouchFeedError:http_503:pi_scan_index_unavailable"
+    assert "/Users/" not in repr(http_diag)
+    assert "/Users/" not in repr(http_gap)
+
+    assert ps.classify_safe_detail_kind("feed_timeout") == "feed_timeout"
+    assert ps.classify_safe_detail_kind("raw:/Users/alice/secret") == ""
+    rejected = CouchFeedError(
+        "pi_cursor_invalid",
+        detail_kind="raw:/Users/alice/secret",
+        expected_count=1,
+        actual_count=0,
+    )
+    rejected_diag = ps.extract_safe_error_diagnostics(rejected)
+    assert "detail_kind" not in rejected_diag
+    assert "expected_count" not in rejected_diag
+    assert "actual_count" not in rejected_diag
+    assert "alice" not in repr(rejected_diag)
