@@ -184,7 +184,7 @@
 
 ### Gate
 
-- **G0 — live read path**: 실행할 release revision·image로 read-only 확인하며, PASS/FAIL은 private evidence로만 선언한다. scoped repair/import를 사용하지 않았는지도 함께 기록한다.
+- **G0 — live read path**: 실행할 release revision·image로 read-only 확인하며, PASS/FAIL은 private evidence로만 선언한다. scoped repair/import를 사용하지 않았는지도 함께 기록한다. 재실행 절차는 §12의 G0 재실행 절차를 따른다.
 - **G1 — PG promotion/commit**: 별도 gate다. PG write 경로와 commit receipt 검증이 필요하며, transcript/Pi authority 상태는 private evidence로 확인한다.
 - **G2 — Neo4j promotion**: 별도 gate다. `provider`/`source_hash` backfill과 timeline(`PiSession`/`PiEvent`) promotion 필요 여부를 private evidence로 확인한다.
 - **G3 — 20-session pilot 승인**: **PENDING.** allowlist/selector/scan bound/pending-only/manifest binding을 고정하고 별도 승인을 받아야 한다.
@@ -212,7 +212,7 @@
 1. **PG promotion/commit (별도 gate).** PG write 경로와 commit receipt 검증이 필요하다. transcript/Pi authority 상태와 project 분포는 private evidence로 확인한다.
 2. **Neo4j promotion (별도 gate).** `PiOperation`의 `provider`/`source_hash` 유무와 `PiSession`/`PiEvent` 승격 상태를 실행 전 확인한다. schema가 구형이면 backfill/re-promotion이 필요하다.
 3. **20-session pilot 승인.** selector 정렬, scanned docs 상한, `pending-only`, manifest digest binding을 고정하고 별도 승인을 받아야 한다. `role_structure_missing`·`source_locator_missing` 등 사유별 집계는 pilot scope 결정에 영향을 주며 private evidence에만 둔다.
-4. **Bundle/work evidence scope.** v2 source work event read path와 bundle 존재 여부를 실행 시점 private evidence로 선언한다. `source_locator_private_spool_only`처럼 원본 locator가 없는 세션은 복구 불가다. scoped repair/import와 scoped bundle 실험은 별도 승인 없이 하지 않는다.
+4. **Bundle/work evidence scope.** v2 source work event read path와 bundle 존재 여부를 실행 시점 private evidence로 선언한다. `source_locator_private_spool_only`처럼 원본 locator가 없는 세션은 곧바로 복구 불가로 분류하지 않는다. 이 상태는 검증된 locator가 없다는 뜻이지 원본이 없다는 증거는 아니므로, 원본과 검증 가능한 후보를 먼저 확인한 뒤 복구 경로가 없을 때만 복구 불가로 분류한다. scoped repair/import와 scoped bundle 실험은 별도 승인 없이 하지 않는다.
 5. **PG transcript projection.** projection 활성화 여부는 실행 전 최신 evidence로 확인한다. 꺼져 있으면 켜는 데 production change 승인이 필요하다.
 6. **Promotion 격리/backup.** PG test DB는 Pi schema 초기화 승인이 필요하고, Neo4j는 단일 DB라 별도 instance/namespace 없이는 격리할 수 없다. PG/Neo4j promotion 전 backup/restore rehearsal이 필요하다.
 7. **Runtime deployment.** deployment lane과 replica 구성은 본문에 복제하지 않고 실행 전 읽기 전용으로 확인한다. CLI read-only 경로의 PASS를 deployment lane 교체 근거로 쓰지 않는다.
@@ -247,6 +247,26 @@ echo $! > /tmp/pf-postgres.pid
 kubectl -n neurons port-forward svc/neurons-neo4j 17688:7687 &
 echo $! > /tmp/pf-neo4j.pid
 
+# 자격증명을 읽기·전송하기 전에 각 터널의 생존과 리스너 소유권을 확인한다.
+# 하나라도 확인되지 않으면 남은 터널을 종료하고 audit를 중단한다.
+# (다른 포트를 쓰는 것은 이 확인을 대체하지 않는다.)
+check_tunnel() {
+  _pid_file="$1"; _port="$2"; _pid="$(cat "$_pid_file")"
+  for _try in 1 2 3 4 5; do
+    kill -0 "$_pid" 2>/dev/null || return 1
+    [ "$(lsof -nP -iTCP:"$_port" -sTCP:LISTEN -t 2>/dev/null)" = "$_pid" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+if ! check_tunnel /tmp/pf-couchdb.pid 15984 \
+  || ! check_tunnel /tmp/pf-postgres.pid 15433 \
+  || ! check_tunnel /tmp/pf-neo4j.pid 17688; then
+  echo "tunnel check failed; stopping audit" >&2
+  kill "$(cat /tmp/pf-couchdb.pid)" "$(cat /tmp/pf-postgres.pid)" "$(cat /tmp/pf-neo4j.pid)" 2>/dev/null
+  exit 1
+fi
+
 set +x
 COUCH_DB=$(kubectl -n neurons get secret <runtime-secret> -o jsonpath='{.data.COUCHDB_DB}' | base64 --decode)
 COUCH_USER=$(kubectl -n neurons get secret <stateful-auth-secret> -o jsonpath='{.data.COUCHDB_USER}' | base64 --decode)
@@ -274,7 +294,29 @@ kill "$(cat /tmp/pf-couchdb.pid)" "$(cat /tmp/pf-postgres.pid)" "$(cat /tmp/pf-n
 
 별도 터미널에서 foreground로 띄운 터널은 각 터미널에서 `Ctrl-C`로 종료한다. 백그라운드 PID 파일을 쓰지 않았다면 `kill %1 %2 %3` 또는 해당 `kubectl port-forward` 프로세스를 종료하고, audit 종료 후 포트 리스너가 남지 않았는지 확인한다.
 
-`set -x`, `env`, `echo "$COUCH_PASS"`, secret YAML 출력은 금지한다. 포트가 이미 사용 중이면 다른 local port를 쓴다. audit 결과에는 원문, 전체 session hash, document id, URL, credential을 남기지 않는다.
+`set -x`, `env`, `echo "$COUCH_PASS"`, secret YAML 출력은 금지한다. 포트가 이미 사용 중이면 다른 local port를 쓸 수 있지만, 어느 경우든 위 터널 확인(PID 생존·리스너 소유권)을 먼저 통과해야 하며 대체 포트 사용이 그 확인을 대신하지 않는다. audit 결과에는 원문, 전체 session hash, document id, URL, credential을 남기지 않는다.
+
+### G0 재실행 절차 (실행할 release revision·image 기준)
+
+§9 G0는 아래 순서로 재실행한다. 이 절차는 쓰기(CouchDB/PG/Neo4j)와 모델 호출을 하지 않으며, secret 값을 출력하지 않는다.
+
+1. 실행할 release revision SHA와 image digest를 private evidence에 고정한다. §12.1 터널 확인을 통과한 뒤에만 아래 점검을 진행하고, revision·image가 바뀌면 §12 전체를 처음부터 다시 확인한다.
+2. 연결성만으로 G0 PASS를 선언하지 않는다. §12.1의 CouchDB 문서 수, `pi_*` 테이블 목록, Neo4j DB 목록은 연결 확인일 뿐, snapshot→window→query 증거가 아니다.
+3. snapshot/selection은 실제 읽기 전용 명령으로 확인한다 (`neuron-knowledge couchdb-graph-project`, `--dry-run-select`는 lease 획득·checkpoint/PG 쓰기·Neo4j 연결/쓰기·모델 호출을 하지 않고 `mutation_performed=false` 보고서를 낸다).
+
+   ```bash
+   COUCHDB_PASSWORD="$COUCH_PASS" neuron-knowledge couchdb-graph-project \
+     --ledger <private-ledger-path> \
+     --pi-couchdb --dry-run-select \
+     --couchdb-url http://127.0.0.1:15984 --couchdb-db "$COUCH_DB" \
+     --couchdb-user "$COUCH_USER" \
+     --project <approved-project> --provider <approved-provider> \
+     --pi-limit <bounded-limit> --pi-scan-limit <bounded-scan-limit> \
+     --run-id <approved-run-id>
+   ```
+
+   승인된 project·provider 범위를 명시하고 상한을 승인값으로 고정한다(범위를 넓히려고 값을 생략하지 않는다). 보고서에서 `dry_run=true`, `mutation_performed=false`, `status`, `selection.selection_digest`, `selection.exclusion_reasons`를 확인하고, 출력 전체는 private evidence에만 저장한다(본문·전체 session hash·credential을 남기지 않는다).
+4. window→query는 위 명령만으로 선언하지 않는다. 현재 head에는 pipeline 실행 없이 window→query 증거를 출력하는 독립 읽기 전용 CLI가 없으므로, window 수·gaps·`stream_complete` 상태와 `brain.resolve`/`brain.query` 검증 결과는 §12.2 표 기준으로 `neurons-ops`의 private 절차를 같은 release revision·image로 재실행해 private evidence에 기록한다. 그 private 절차를 같은 revision·image로 재실행할 수 없으면 G0는 PASS가 아니라 PENDING으로 남기고, 연결성·dry-run 결과만으로 PASS를 선언하지 않는다.
 
 ### 12.2 결과 기록 원칙
 
@@ -341,7 +383,7 @@ kill "$(cat /tmp/pf-couchdb.pid)" "$(cat /tmp/pf-postgres.pid)" "$(cat /tmp/pf-n
 ### 13.1 CouchDB tool evidence
 
 - `tool_evidence_bundle`의 body 유무와 provider 분포는 live 집계이므로 private evidence에만 기록한다.
-- `source_status=source_locator_private_spool_only`처럼 원본 locator가 없는 세션은 **복구 불가** 범주로 분류한다. 세션 식별자와 건수는 본 문서에 두지 않는다.
+- `source_status=source_locator_private_spool_only`처럼 원본 locator가 없는 세션은 곧바로 **복구 불가**로 분류하지 않는다. 이 상태는 검증된 locator가 없다는 뜻이지 원본 파일이 없다는 증거가 아니며(`docs/contracts/private-spool-couchdb-body-ingest.md` §1의 대상 세션 정의, roadmap의 legacy locator 복구 조건 참조), 원본 존재 여부와 검증 가능한 후보를 먼저 확인한 뒤 복구 경로가 없을 때만 복구 불가로 분류한다. 세션 식별자와 건수는 본 문서에 두지 않는다.
 - assistant-only 세션(사용자 turn 없음)은 현재 head의 `no_user_turn` 필터로 제외되어야 한다. 이전 live smoke에서 선택됐다면 필터 적용 여부를 live smoke 재실행으로 확인한다.
 
 ### 13.2 PG 상태 확인 절차
@@ -373,8 +415,8 @@ Neo4j 노드·라벨 건수와 실제 project 목록은 live 집계이므로 본
 
 1. Codex symlink root enumeration 수정(`resolve()` 또는 follow symlink).
 2. symlink enumeration과 write 없는 dry-run 경로가 필요하다.
-3. `source_locator_private_spool_only`처럼 원본 locator가 없는 세션은 **source_unavailable**; 복구 불가다.
+3. `source_locator_private_spool_only`처럼 원본 locator가 없는 세션은 곧바로 **source_unavailable**로 단정하지 않는다. 검증된 locator가 없을 뿐이므로 원본과 검증 가능한 후보를 먼저 확인하고, 확인 결과 복구 경로가 없을 때만 source_unavailable/복구 불가로 분류한다.
 4. PG transcript projection은 설정으로 꺼져 있을 수 있다. 켜려면 production change 승인이 필요하다.
 5. Neo4j `PiOperation`의 provenance 키와 `PiSession`/`PiEvent` 상태는 실행 전 확인한다. schema가 구형이면 re-promotion/backfill이 필요하다.
 6. assistant-only 세션 선택 문제는 현재 head의 `no_user_turn`으로 닫혔는지 live smoke 재실행으로 확인해야 한다.
-7. bodyless bundle이 많으면 raw source가 있는 세션은 재생성 가능하지만, source locator가 없는 세션은 불가능하다. 비율은 private evidence에만 기록한다.
+7. bodyless bundle이 많으면 raw source가 있는 세션은 재생성 가능하지만, source locator가 없는 세션은 원본·후보 확인 전에는 불가능으로 단정하지 않고, 확인 후 복구 경로가 없을 때만 불가능으로 분류한다. 비율은 private evidence에만 기록한다.
