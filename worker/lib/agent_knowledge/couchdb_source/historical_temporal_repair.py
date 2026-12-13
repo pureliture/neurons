@@ -37,6 +37,7 @@ from .migration_cli import (
     MIGRATION_PROVIDERS,
     _gemini_project_from_path,
     _grok_project_from_path,
+    _has_symlink_component_below,
     convert_gemini_json_to_fixture,
     extract_cwd,
 )
@@ -600,6 +601,8 @@ def _is_provider_source_file(provider: str, root: Path, path: Path) -> bool:
         relative = path.relative_to(root)
     except ValueError:
         return False
+    if _has_symlink_component_below(root, path):
+        return False
     if provider == "gemini":
         return (
             len(relative.parts) == 3
@@ -609,8 +612,8 @@ def _is_provider_source_file(provider: str, root: Path, path: Path) -> bool:
     if provider == "antigravity":
         return path.suffix == ".jsonl" and ".system_generated" in relative.parts[:-1]
     if provider == "grok":
-        return path.name == "updates.jsonl" and not path.is_symlink()
-    return path.suffix == ".jsonl" and not path.is_symlink()
+        return path.name == "updates.jsonl"
+    return path.suffix == ".jsonl"
 
 
 def _iter_provider_files(
