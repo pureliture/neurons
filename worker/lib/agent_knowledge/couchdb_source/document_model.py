@@ -172,6 +172,40 @@ def build_coverage_hash(content_hashes: Iterable[str]) -> str:
     return sha256_hash(joined)
 
 
+# --- Pi scan cursor-key digests (single implementation; the Pi feed imports ---
+
+PI_CURSOR_KEY_DOMAIN = "pi-couchdb-feed-cursor-key.v1"
+_PI_SCAN_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+
+
+def cursor_key_digest(component: str, value: str) -> str:
+    """Domain-separated digest of one normalized Pi scan-key component.
+
+    Single implementation shared by the Pi feed cursor ordering and the
+    persisted ``pi_scan_*`` document fields, so the stored index keys and the
+    in-memory scan keys can never drift apart.
+    """
+
+    material = json.dumps(
+        [PI_CURSOR_KEY_DOMAIN, component, value],
+        ensure_ascii=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(material).hexdigest()
+
+
+def pi_scan_position_keys(project: str, session_id_hash: str) -> tuple[str, str]:
+    """Normalized ``(project_key, session_key)`` pair for one session document."""
+
+    value = str(session_id_hash or "")
+    session_key = (
+        value
+        if _PI_SCAN_HASH_RE.fullmatch(value)
+        else cursor_key_digest("session", value)
+    )
+    return cursor_key_digest("project", str(project or "")), session_key
+
+
 def build_source_hash(
     conversation_content_hashes: Iterable[str],
     tool_evidence_coverage_hashes: Iterable[str],
@@ -934,6 +968,9 @@ def build_transcript_session_document(*, session: TranscriptSession) -> dict:
         source_locator_hash=session.source_locator_hash,
         redaction_version=REDACTION_VERSION,
     )
+    pi_scan_project_key, pi_scan_session_key = pi_scan_position_keys(
+        canonicalize_project(session.project), session.session_id_hash
+    )
     doc.update(
         {
             "started_at": session.started_at,
@@ -943,6 +980,8 @@ def build_transcript_session_document(*, session: TranscriptSession) -> dict:
             "source_hash": session.source_hash,
             "materialized_at": session.materialized_at,
             "source_status": session.source_status,
+            "pi_scan_project_key": pi_scan_project_key,
+            "pi_scan_session_key": pi_scan_session_key,
         }
     )
     if session.project_provenance:
