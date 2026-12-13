@@ -163,7 +163,8 @@ public class RawArchiveIngressController {
             return secured(ResponseEntity.status(status))
                 .body(RawArchiveEnqueueResponse.committed(contentSha256, result.snapshotCreated()));
         }
-        return reject(status, statusName(status), declaredLength, result.reasonCode());
+        return reject(status, statusName(status), declaredLength, result.reasonCode(),
+            result.retryAfterSeconds());
     }
     private ResponseEntity<RawArchiveEnqueueResponse> reject(int status, String name, long declaredLength) {
         return reject(status, name, declaredLength, null);
@@ -171,6 +172,12 @@ public class RawArchiveIngressController {
 
     private ResponseEntity<RawArchiveEnqueueResponse> reject(
             int status, String name, long declaredLength, String reasonCode) {
+        return reject(status, name, declaredLength, reasonCode, null);
+    }
+
+    private ResponseEntity<RawArchiveEnqueueResponse> reject(
+            int status, String name, long declaredLength, String reasonCode,
+            Integer retryAfterSeconds) {
         if (declaredLength >= 0) {
             LOG.info("raw_archive_enqueue status={} declaredBytes={}", status, declaredLength);
         } else {
@@ -179,8 +186,11 @@ public class RawArchiveIngressController {
         // Preserve the worker's safe reason code (e.g. hash_mismatch) when present; it is
         // allowlist-shaped ([a-z][a-z0-9_]{0,63}) by construction in the worker client.
         List<String> errors = isSafeReasonCode(reasonCode) ? List.of(reasonCode) : List.of(name);
-        return secured(ResponseEntity.status(status))
-            .body(RawArchiveEnqueueResponse.rejected(name, errors));
+        ResponseEntity.BodyBuilder builder = secured(ResponseEntity.status(status));
+        if (retryAfterSeconds != null && retryAfterSeconds > 0) {
+            builder.header("Retry-After", String.valueOf(retryAfterSeconds));
+        }
+        return builder.body(RawArchiveEnqueueResponse.rejected(name, errors));
     }
 
     private static boolean isSafeReasonCode(String reasonCode) {
