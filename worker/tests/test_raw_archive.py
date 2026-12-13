@@ -767,20 +767,18 @@ requires_pg = pytest.mark.skipif(not PG_DSN, reason="ATLAS_TEST_PG_DSN not set")
 def _can_create_schema() -> bool:
     """테스트 DB 가 스키마 생성 권한을 주는지 확인한다.
 
-    주지 않으면 PG 테스트를 skip 한다. 권한 없이 돌리면 매번 빨간 실패가 남아
-    진짜 회귀를 가린다.
+    권한이 없다는 사실이 확인될 때만 PG 테스트를 skip 한다. DSN이 설정됐는데
+    연결·조회가 실패하면 그대로 전파한다 — 설정된 실행이 조용히 skip으로
+    가려지면 안 된다.
     """
     if not PG_DSN:
         return False
     import psycopg
 
-    try:
-        with psycopg.connect(PG_DSN, connect_timeout=10) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT has_database_privilege(current_database(), 'CREATE')")
-                return bool(cur.fetchone()[0])
-    except Exception:
-        return False
+    with psycopg.connect(PG_DSN, connect_timeout=10) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT has_database_privilege(current_database(), 'CREATE')")
+            return bool(cur.fetchone()[0])
 
 
 @pytest.fixture()
@@ -862,13 +860,14 @@ def test_pg_schema_rejects_raw_retention_expiry_and_unknown_provider(
     with psycopg.connect(PG_DSN) as conn:
         with conn.cursor() as cur:
             cur.execute(f"SET search_path TO {pg_store.schema}")
-            with pytest.raises(psycopg.errors.Error):
+            conn.commit()
+            with pytest.raises(psycopg.errors.CheckViolation):
                 cur.execute(
                     "INSERT INTO retention_policy (name, tier, max_age_days) "
                     "VALUES ('bad', 'raw_immutable', 30)"
                 )
             conn.rollback()
-            with pytest.raises(psycopg.errors.Error):
+            with pytest.raises(psycopg.errors.CheckViolation):
                 cur.execute(
                     "INSERT INTO source_file (fingerprint, provider, machine_id, source_path) "
                     f"VALUES ('{'a' * 64}', 'unknown-cli', 'm', 'p')"
@@ -1041,9 +1040,19 @@ def test_cli_dry_run_lists_files_without_writing(tmp_path: Path, capsys) -> None
     assert "s1.jsonl" in out
 
 
-def test_cli_rejects_missing_configuration(tmp_path: Path, capsys) -> None:
+def test_cli_rejects_missing_configuration(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from agent_knowledge.raw_archive import main
 
+    for name in (
+        "RAW_ARCHIVE_S3_ENDPOINT",
+        "RAW_ARCHIVE_S3_BUCKET",
+        "RAW_ARCHIVE_S3_ACCESS_KEY",
+        "RAW_ARCHIVE_S3_SECRET_KEY",
+        "RAW_ARCHIVE_PG_DSN",
+    ):
+        monkeypatch.delenv(name, raising=False)
     _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
     rc = main(["--provider", "claude", "--machine-id", "m1", "--home", str(tmp_path)])
     assert rc == 2
