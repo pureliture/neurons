@@ -323,7 +323,7 @@ def test_build_pi_runtime_store_is_fail_closed_and_correction_scopes_project(mon
     assert callable(orig_build)
 
 
-def test_duplicate_fact_id_is_rejected_before_pg_save():
+def test_duplicate_fact_id_is_deduped_before_pg_save():
     pg, store, _client = pilot_runner._runtime()
 
     class _DuplicateFactClient(pilot_runner._FixtureClient):
@@ -337,17 +337,18 @@ def test_duplicate_fact_id_is_rejected_before_pg_save():
     )
     report = pilot_runner._run(snapshot, pg, store, _DuplicateFactClient())
 
-    assert report["status"] == "failed"
-    assert report["reason_code"] == "PiStoreError"
-    assert pg.outputs == {}
-    assert pg.operations == {}
-    assert pg.commit_calls == 0
-    assert pg.graph_actions == {}
-    diagnostic = report["error_diagnostics"]
-    assert diagnostic["error_class"] == "PiStoreError"
-    assert diagnostic["stage"] == "validate"
-    assert "/" not in diagnostic["top_frame"]
-    assert "\\" not in diagnostic["top_frame"]
+    # Repeated assertions of one semantic fact inside a window collapse to a
+    # single fact (evidence merged) instead of failing the whole window.
+    assert report["status"] == "ok"
+    assert report["counts"]["windows_promoted"] == 1
+    assert pg.commit_calls == 1
+    saved_facts = []
+    for output in pg.outputs.values():
+        result = output[0] if isinstance(output, tuple) else output
+        saved_facts.extend(getattr(result, "facts", []))
+    saved_ids = [fact.fact_id for fact in saved_facts]
+    assert len(saved_ids) == 2
+    assert len(set(saved_ids)) == len(saved_ids)
 
 
 def test_stage_inflight_action_recovers_without_model_call():
