@@ -44,7 +44,8 @@ def _bundle_body(records: list[ToolEvidenceSummaryRecord]) -> str:
         lines.append(f"### {record.evidence_index} {record.category}/{record.outcome}")
         lines.append(f"- tool: {record.tool_name}")
         lines.append(f"- command: {record.command_summary}")
-        lines.append(f"- observed_at: {record.observed_at or ''}")
+        if record.observed_at and record.observed_at.strip():
+            lines.append(f"- observed_at: {record.observed_at}")
         lines.append(f"- result: {record.redacted_summary}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
