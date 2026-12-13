@@ -973,6 +973,74 @@ def _session_graph_card_session(card: Mapping[str, Any]) -> str:
     return str(card.get("session_id_hash") or typed.get("session_id_hash") or "")
 
 
+def _item_session_id_hash(item: Any) -> str:
+    if not isinstance(item, Mapping):
+        return ""
+    direct = str(item.get("session_id_hash") or "")
+    if direct:
+        return direct
+    for key in ("typed_payload", "payload", "provenance"):
+        nested = item.get(key)
+        if isinstance(nested, Mapping):
+            value = str(nested.get("session_id_hash") or "")
+            if value:
+                return value
+    return ""
+
+
+def _restrict_brain_query_result_to_session(
+    result: dict[str, Any], session_id_hash: str
+) -> dict[str, Any]:
+    """세션 범위가 지정되면 기존 검색 레인도 같은 세션 provenance만 남긴다.
+
+    provenance가 없거나 다른 세션인 항목은 제외한다(fail-closed). compat
+    ``results``는 레인 항목의 ``typed_payload``를 보존하지 않으므로, 유지된
+    레인 항목의 ``memory_id``/``source_ref``와 일치할 때만 남긴다.
+    """
+    restricted = dict(result)
+    kept_ids: set[str] = set()
+    for lane in (
+        "current",
+        "accepted",
+        "archive",
+        "evidence_candidates",
+        "promotion_candidates",
+    ):
+        items = restricted.get(lane)
+        if not isinstance(items, list):
+            continue
+        kept = [item for item in items if _item_session_id_hash(item) == session_id_hash]
+        restricted[lane] = kept
+        for item in kept:
+            if isinstance(item, Mapping):
+                for field in ("memory_id", "source_ref"):
+                    value = str(item.get(field) or "")
+                    if value:
+                        kept_ids.add(value)
+    conflicts = restricted.get("conflicts")
+    if isinstance(conflicts, list):
+        restricted["conflicts"] = [
+            conflict
+            for conflict in conflicts
+            if isinstance(conflict, Mapping)
+            and str(conflict.get("memory_id") or "") in kept_ids
+        ]
+    results = restricted.get("results")
+    if isinstance(results, list):
+        def _keep_result(item: Any) -> bool:
+            if not isinstance(item, Mapping):
+                return False
+            if _item_session_id_hash(item) == session_id_hash:
+                return True
+            return any(
+                str(item.get(field) or "") in kept_ids
+                for field in ("memory_id", "source_ref")
+            )
+
+        restricted["results"] = [item for item in results if _keep_result(item)]
+    return restricted
+
+
 class KnowledgeSearchService:
     def __init__(
         self,
@@ -2299,6 +2367,10 @@ class KnowledgeSearchService:
         ensure_public_safe(facts, "brain.query session_graph")
         ensure_public_safe(events, "brain.query session_graph_events")
         response = dict(result)
+        if session_id_hash:
+            response = _restrict_brain_query_result_to_session(
+                response, session_id_hash
+            )
         response["session_graph"] = facts
         response["session_graph_events"] = events
         audit = dict(response.get("audit") or {})
