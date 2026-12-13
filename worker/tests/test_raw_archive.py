@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from agent_knowledge.raw_archive import (
+    DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MEDIA_TYPE,
     KNOWN_PROVIDERS,
     PROVIDER_CONSTRAINT_MIGRATION_SQL,
@@ -1013,3 +1014,94 @@ def test_cli_rejects_missing_configuration(tmp_path: Path, capsys) -> None:
     rc = main(["--provider", "claude", "--machine-id", "m1", "--home", str(tmp_path)])
     assert rc == 2
     assert "missing configuration" in capsys.readouterr().err
+
+
+def test_default_max_file_bytes_is_256_mib() -> None:
+    assert DEFAULT_MAX_FILE_BYTES == 256 * 1024 * 1024
+
+
+def _install_collect_main_fakes(monkeypatch: pytest.MonkeyPatch, captured: dict) -> None:
+    import agent_knowledge.raw_archive as ra
+
+    class _FakeS3:
+        def __init__(self, *args: object, timeout_seconds: float = 120.0) -> None:
+            captured["s3_timeout"] = timeout_seconds
+
+        def ensure_bucket(self) -> None:
+            return None
+
+    class _FakeStore:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            return None
+
+        def ensure_schema(self) -> None:
+            return None
+
+    def _fake_collect(**kwargs: object) -> CollectOutcome:
+        captured["collect_kwargs"] = kwargs
+        return CollectOutcome()
+
+    monkeypatch.setattr(ra, "S3ObjectStore", _FakeS3)
+    monkeypatch.setattr(ra, "ArchiveStore", _FakeStore)
+    monkeypatch.setattr(ra, "collect", _fake_collect)
+    monkeypatch.setenv("RAW_ARCHIVE_S3_ACCESS_KEY", "ak")
+    monkeypatch.setenv("RAW_ARCHIVE_S3_SECRET_KEY", "sk")
+
+
+def _collect_main_argv(tmp_path: Path, *extra: str) -> list[str]:
+    return [
+        "--provider", "claude", "--machine-id", "m1", "--home", str(tmp_path),
+        "--limit", "1", "--endpoint", "http://s3.invalid", "--bucket", "b",
+        "--dsn", "dsn", *extra,
+    ]
+
+
+def test_cli_env_max_file_bytes_and_s3_timeout_are_passed_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_knowledge.raw_archive import main
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    captured: dict = {}
+    _install_collect_main_fakes(monkeypatch, captured)
+    monkeypatch.setenv("RAW_ARCHIVE_MAX_FILE_BYTES", "12345")
+    monkeypatch.setenv("RAW_ARCHIVE_S3_TIMEOUT", "33.5")
+    assert main(_collect_main_argv(tmp_path)) == 0
+    assert captured["collect_kwargs"]["max_file_bytes"] == 12345
+    assert captured["s3_timeout"] == 33.5
+
+
+def test_cli_flags_override_env_max_file_bytes_and_s3_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_knowledge.raw_archive import main
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    captured: dict = {}
+    _install_collect_main_fakes(monkeypatch, captured)
+    monkeypatch.setenv("RAW_ARCHIVE_MAX_FILE_BYTES", "12345")
+    monkeypatch.setenv("RAW_ARCHIVE_S3_TIMEOUT", "33.5")
+    rc = main(_collect_main_argv(
+        tmp_path, "--max-file-bytes", "6789", "--s3-timeout", "12.25"))
+    assert rc == 0
+    assert captured["collect_kwargs"]["max_file_bytes"] == 6789
+    assert captured["s3_timeout"] == 12.25
+
+
+@pytest.mark.parametrize(
+    "extra,message",
+    [
+        (["--max-file-bytes", "0"], "--max-file-bytes"),
+        (["--s3-timeout", "0"], "--s3-timeout"),
+        (["--s3-timeout", "-1"], "--s3-timeout"),
+    ],
+)
+def test_cli_rejects_nonpositive_max_file_bytes_and_s3_timeout(
+    tmp_path: Path, capsys, extra: list[str], message: str
+) -> None:
+    from agent_knowledge.raw_archive import main
+
+    _write(tmp_path / ".claude" / "projects" / "p" / "s1.jsonl", b"x\n")
+    rc = main(_collect_main_argv(tmp_path, *extra))
+    assert rc == 2
+    assert message in capsys.readouterr().err

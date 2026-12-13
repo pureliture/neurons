@@ -75,6 +75,14 @@ class RawArchiveAdapterTest {
         }
     }
 
+    private static void respondWithRetryAfter(HttpExchange exchange, int status, String json,
+                                              String retryAfter) throws IOException {
+        if (retryAfter != null) {
+            exchange.getResponseHeaders().set("Retry-After", retryAfter);
+        }
+        respond(exchange, status, json);
+    }
+
     private static void respond(HttpExchange exchange, int status, String json) throws IOException {
         byte[] response = json.getBytes(StandardCharsets.UTF_8);
         try {
@@ -136,6 +144,63 @@ class RawArchiveAdapterTest {
             new ByteArrayInputStream("hi".getBytes(StandardCharsets.UTF_8)));
 
         assertThat(result.statusCode()).isEqualTo(409);
+    }
+
+    @Test
+    void worker503RetryAfterIsParsed() throws Exception {
+        startServer(exchange -> {
+            drainRequestBody(exchange);
+            respondWithRetryAfter(exchange, 503, "{\"status\":\"error\",\"error\":\"busy\"}", "5");
+        });
+
+        RawArchiveWorkerPort.Result result = client().enqueue(metadata(2),
+            new ByteArrayInputStream("hi".getBytes(StandardCharsets.UTF_8)));
+
+        assertThat(result.statusCode()).isEqualTo(503);
+        assertThat(result.reasonCode()).isEqualTo("busy");
+        assertThat(result.retryAfterSeconds()).isEqualTo(5);
+    }
+
+    @Test
+    void worker409RetryAfterIsParsed() throws Exception {
+        startServer(exchange -> {
+            drainRequestBody(exchange);
+            respondWithRetryAfter(exchange, 409,
+                "{\"status\":\"error\",\"error\":\"receive_in_progress\"}", "10");
+        });
+
+        RawArchiveWorkerPort.Result result = client().enqueue(metadata(2),
+            new ByteArrayInputStream("hi".getBytes(StandardCharsets.UTF_8)));
+
+        assertThat(result.statusCode()).isEqualTo(409);
+        assertThat(result.retryAfterSeconds()).isEqualTo(10);
+    }
+
+    @Test
+    void invalidRetryAfterValuesAreIgnored() throws Exception {
+        AtomicReference<String> retryAfter = new AtomicReference<>("abc");
+        startServer(exchange -> {
+            drainRequestBody(exchange);
+            respondWithRetryAfter(exchange, 503, "{\"status\":\"error\",\"error\":\"busy\"}",
+                retryAfter.get());
+        });
+
+        for (String bad : List.of("abc", "-3", "0", "999999")) {
+            retryAfter.set(bad);
+            RawArchiveWorkerPort.Result result = client().enqueue(metadata(2),
+                new ByteArrayInputStream("hi".getBytes(StandardCharsets.UTF_8)));
+            assertThat(result.statusCode()).isEqualTo(503);
+            assertThat(result.retryAfterSeconds()).as("Retry-After=%s", bad).isNull();
+        }
+    }
+
+    @Test
+    void rawArchivePropertiesDefaultsMatchUnifiedLimits() {
+        var properties = new RawArchiveProperties();
+
+        assertThat(properties.getMaxSizeBytes()).isEqualTo(268435456L);
+        assertThat(properties.getConnectTimeoutMs()).isEqualTo(5000);
+        assertThat(properties.getReadTimeoutMs()).isEqualTo(120000);
     }
 
     @Test
