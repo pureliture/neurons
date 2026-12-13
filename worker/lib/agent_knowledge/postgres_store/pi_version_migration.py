@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
@@ -636,7 +637,7 @@ def _verify_runtime_reads(conn: Any, graph: Any, project: str, version: str) -> 
         if verified != committed_undisputed:
             raise PiMigrationError("pi versioned support verification mismatch")
         verified_count = len(verified)
-    adapter = PiNeo4jGraphMemoryAdapter(graph, scoped)
+    adapter = PiNeo4jGraphMemoryAdapter(graph, scoped, read_allowlist=(project,))
     result = adapter.search_context(brain_id=project, query="", limit=100)
     if result.status != "available":
         raise PiMigrationError("pi versioned recall is unavailable after migration")
@@ -681,6 +682,7 @@ def commit_pi_migration(pg: Any, graph: Any, project: str, execution: Mapping[st
         version = require_sha256(str(execution.get("version_key") or ""), "version_key")
     except ValueError as exc:
         raise PiMigrationError("pi migration execution version unavailable") from exc
+    _require_online_identity_indexes(graph)
     with pg.transaction() as conn:
         with conn.cursor() as cur:
             # Project-scoped advisory serialization against rollback/execute.
@@ -827,3 +829,254 @@ def migrate_pi_project(
     committed = commit_pi_migration(pg, graph, project, execution)
     return {"project": project, "version_key": execution["version_key"], "generation": 1,
             "execute": execution, "verify": verification, "commit": committed, "status": "migrated"}
+
+
+@dataclass(frozen=True)
+class PiIdentityConstraintSpec:
+    name: str
+    label: str
+    properties: tuple[str, ...]
+    count_key: str
+    cypher: str
+
+
+def _identity_constraint_spec(
+    name: str, label: str, properties: tuple[str, ...], count_key: str,
+) -> PiIdentityConstraintSpec:
+    props = ", ".join(f"n.{prop}" for prop in properties)
+    return PiIdentityConstraintSpec(
+        name=name,
+        label=label,
+        properties=properties,
+        count_key=count_key,
+        cypher=f"CREATE CONSTRAINT {name} IF NOT EXISTS FOR (n:{label}) REQUIRE ({props}) IS UNIQUE",
+    )
+
+
+# Ordered Fence-4 -> Core-6 composite identity constraints expected by PiNeo4jStore.
+PI_IDENTITY_CONSTRAINT_SPECS: tuple[PiIdentityConstraintSpec, ...] = (
+    _identity_constraint_spec(
+        "pi_operation_fence_identity", "PiOperationFence", ("project", "operation_id"), "operation_fence_count",
+    ),
+    _identity_constraint_spec(
+        "pi_support_fence_identity", "PiSupportFence", ("project", "support_id"), "support_fence_count",
+    ),
+    _identity_constraint_spec(
+        "pi_timeline_fence_identity",
+        "PiTimelineFence",
+        ("project", "version_key", "session_id_hash"),
+        "timeline_fence_count",
+    ),
+    _identity_constraint_spec(
+        "pi_event_fence_identity", "PiEventFence", ("project", "version_key", "event_id"), "event_fence_count",
+    ),
+    _identity_constraint_spec(
+        "pi_operation_identity", "PiOperation", ("project", "operation_id"), "operation_count",
+    ),
+    _identity_constraint_spec(
+        "pi_support_identity", "PiSupport", ("project", "support_id"), "support_count",
+    ),
+    _identity_constraint_spec(
+        "pi_fact_identity", "PiFact", ("project", "version_key", "fact_id"), "fact_count",
+    ),
+    _identity_constraint_spec(
+        "pi_entity_identity", "PiEntity", ("project", "version_key", "canonical_key"), "entity_count",
+    ),
+    _identity_constraint_spec(
+        "pi_session_identity", "PiSession", ("project", "version_key", "session_id_hash"), "session_count",
+    ),
+    _identity_constraint_spec(
+        "pi_event_identity", "PiEvent", ("project", "version_key", "event_id"), "event_count",
+    ),
+)
+
+
+def _read_online_identity_index_counts(graph: Any) -> tuple[bool, dict[str, int]]:
+    from ..llm_brain_core.pi_compact.neo4j_store import _ONLINE_IDENTITY_INDEXES
+
+    with graph._session() as session:
+        row = session.execute_read(lambda tx: tx.run(_ONLINE_IDENTITY_INDEXES).single())
+    if row is None:
+        return False, {spec.count_key: 0 for spec in PI_IDENTITY_CONSTRAINT_SPECS}
+    mapping = row if isinstance(row, Mapping) else dict(row)
+    counts = {
+        spec.count_key: int(mapping.get(spec.count_key) or 0)
+        for spec in PI_IDENTITY_CONSTRAINT_SPECS
+    }
+    return True, counts
+
+
+def _require_online_identity_indexes(graph: Any) -> dict[str, int]:
+    present, counts = _read_online_identity_index_counts(graph)
+    if not present or any(counts[spec.count_key] < 1 for spec in PI_IDENTITY_CONSTRAINT_SPECS):
+        raise PiMigrationError("pi identity constraints are not online")
+    return counts
+
+
+def _audit_duplicate_and_null_cyphers(spec: PiIdentityConstraintSpec) -> tuple[str, str]:
+    non_null = " AND ".join(f"n.{prop} IS NOT NULL" for prop in spec.properties)
+    with_fields = ", ".join(f"n.{prop} AS p_{idx}" for idx, prop in enumerate(spec.properties))
+    null_pred = " OR ".join(f"n.{prop} IS NULL" for prop in spec.properties)
+    duplicate_cypher = (
+        f"MATCH (n:{spec.label}) WHERE {non_null} "
+        f"WITH {with_fields}, count(*) AS c WHERE c > 1 "
+        "RETURN count(*) AS duplicate_groups, coalesce(sum(c - 1), 0) AS excess_nodes"
+    )
+    null_cypher = f"MATCH (n:{spec.label}) WHERE {null_pred} RETURN count(n) AS null_key_nodes"
+    return duplicate_cypher, null_cypher
+
+
+def _constraint_matches_spec(constraint: Mapping[str, Any], spec: PiIdentityConstraintSpec) -> bool:
+    return (
+        constraint.get("type") in ("UNIQUENESS", "NODE_KEY")
+        and constraint.get("entityType") == "NODE"
+        and list(constraint.get("labelsOrTypes") or ()) == [spec.label]
+        and list(constraint.get("properties") or ()) == list(spec.properties)
+    )
+
+
+def audit_pi_identity_constraints(graph: Any) -> dict[str, Any]:
+    """Read-only aggregate audit for composite Pi identity constraints."""
+
+    inventory = graph.identity_schema_inventory()
+    constraints_by_name = {
+        str(item.get("name") or ""): item
+        for item in (inventory.get("constraints") or ())
+        if isinstance(item, Mapping)
+    }
+
+    def read_audit(tx: Any) -> tuple[list[dict[str, Any]], int]:
+        entries: list[dict[str, Any]] = []
+        conflicts = 0
+        for spec in PI_IDENTITY_CONSTRAINT_SPECS:
+            dup_cypher, null_cypher = _audit_duplicate_and_null_cyphers(spec)
+            dup_row = tx.run(dup_cypher).single()
+            null_row = tx.run(null_cypher).single()
+            duplicate_groups = int(_row_value(dup_row, "duplicate_groups", 0) or 0) if dup_row is not None else 0
+            excess_nodes = int(_row_value(dup_row, "excess_nodes", 1) or 0) if dup_row is not None else 0
+            null_key_nodes = int(_row_value(null_row, "null_key_nodes", 0) or 0) if null_row is not None else 0
+            existing = constraints_by_name.get(spec.name)
+            if existing is None:
+                constraint_status = "missing"
+            elif _constraint_matches_spec(existing, spec):
+                constraint_status = "present"
+            else:
+                constraint_status = "conflict"
+                conflicts += 1
+            entries.append(
+                {
+                    "constraint": spec.name,
+                    "label": spec.label,
+                    "constraint_status": constraint_status,
+                    "duplicate_groups": duplicate_groups,
+                    "excess_nodes": excess_nodes,
+                    "null_key_nodes": null_key_nodes,
+                }
+            )
+        return entries, conflicts
+
+    with graph._session() as session:
+        entries, conflicts = session.execute_read(read_audit)
+    _, online_counts = _read_online_identity_index_counts(graph)
+    passed = (
+        conflicts == 0
+        and all(entry["duplicate_groups"] == 0 and entry["null_key_nodes"] == 0 for entry in entries)
+    )
+    report: dict[str, Any] = {
+        "passed": passed,
+        "conflicting_constraints": conflicts,
+        "schema_fingerprint": inventory["fingerprint"],
+        "labels": entries,
+        "online_counts": online_counts,
+    }
+    ensure_public_safe(report, "pi_identity_constraint_audit")
+    return report
+
+
+def _require_no_active_pi_leases(pg: Any) -> None:
+    with pg._scope(write=False) as db:
+        with db.cursor() as cur:
+            cur.execute("SELECT count(*) AS n FROM pi_session_leases WHERE lease_until > clock_timestamp()")
+            if int(_row_value(cur.fetchone(), "n", 0) or 0):
+                raise PiMigrationError("pi writer fence active lease detected")
+            cur.execute("SELECT to_regclass(%s) AS reg", ("pi_version_session_leases",))
+            reg_row = cur.fetchone()
+            if _row_value(reg_row, "reg", 0) is not None:
+                cur.execute(
+                    "SELECT count(*) AS n FROM pi_version_session_leases WHERE lease_until > clock_timestamp()"
+                )
+                if int(_row_value(cur.fetchone(), "n", 0) or 0):
+                    raise PiMigrationError("pi writer fence active lease detected")
+
+
+def _verify_applied_constraints_online(graph: Any) -> tuple[dict[str, int], str]:
+    online_counts = _require_online_identity_indexes(graph)
+    post_inventory = graph.identity_schema_inventory()
+    constraints_by_name = {
+        str(item.get("name") or ""): item
+        for item in (post_inventory.get("constraints") or ())
+        if isinstance(item, Mapping)
+    }
+    indexes_by_name = {
+        str(item.get("name") or ""): item
+        for item in (post_inventory.get("indexes") or ())
+        if isinstance(item, Mapping)
+    }
+    for spec in PI_IDENTITY_CONSTRAINT_SPECS:
+        constraint = constraints_by_name.get(spec.name)
+        if constraint is None or not _constraint_matches_spec(constraint, spec):
+            raise PiMigrationError("pi identity constraints are not online")
+        owned_index = str(constraint.get("ownedIndex") or "")
+        index = indexes_by_name.get(owned_index)
+        if index is None or index.get("state") != "ONLINE":
+            raise PiMigrationError("pi identity constraints are not online")
+    return online_counts, str(post_inventory["fingerprint"])
+
+
+def apply_pi_identity_constraints(
+    graph: Any,
+    *,
+    pg: Any = None,
+    execute: bool = False,
+    await_indexes_seconds: int = 120,
+) -> dict[str, Any]:
+    """Audit and optionally apply the 10 fenced composite Pi identity constraints."""
+
+    audit = audit_pi_identity_constraints(graph)
+    if audit["conflicting_constraints"] > 0:
+        raise PiMigrationError("pi identity constraint definition conflict")
+    if any(entry["duplicate_groups"] > 0 for entry in audit["labels"]):
+        raise PiMigrationError("pi identity audit failed: duplicate composite keys")
+    if any(entry["null_key_nodes"] > 0 for entry in audit["labels"]):
+        raise PiMigrationError("pi identity audit failed: null identity keys")
+    statement_names = [spec.name for spec in PI_IDENTITY_CONSTRAINT_SPECS]
+    if not execute:
+        report: dict[str, Any] = {
+            "status": "dry_run",
+            "writes": "none",
+            "pre_fingerprint": audit["schema_fingerprint"],
+            "audit": audit,
+            "statements": statement_names,
+        }
+        ensure_public_safe(report, "pi_identity_constraint_dry_run")
+        return report
+
+    if pg is not None:
+        _require_no_active_pi_leases(pg)
+
+    with graph._session() as session:
+        for spec in PI_IDENTITY_CONSTRAINT_SPECS:
+            session.run(spec.cypher).consume()
+        session.run("CALL db.awaitIndexes($timeout)", timeout=int(await_indexes_seconds)).consume()
+
+    online_counts, post_fingerprint = _verify_applied_constraints_online(graph)
+    applied_report: dict[str, Any] = {
+        "status": "applied",
+        "pre_fingerprint": audit["schema_fingerprint"],
+        "post_fingerprint": post_fingerprint,
+        "audit": audit,
+        "online_counts": online_counts,
+        "constraints_applied": statement_names,
+    }
+    ensure_public_safe(applied_report, "pi_identity_constraint_apply")
+    return applied_report

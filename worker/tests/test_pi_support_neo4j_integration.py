@@ -233,7 +233,7 @@ def _stage(driver, payload):
 
 def test_schema_inventory_reads_real_constraints_and_online_indexes(isolated_graph):
     driver, project = isolated_graph
-    store = PiNeo4jStore(driver=driver)
+    store = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     first = store.identity_schema_inventory()
     second = store.identity_schema_inventory()
     assert first == second and first["fingerprint"].startswith("sha256:")
@@ -362,7 +362,7 @@ def test_fact_candidates_and_support_relationships_are_version_scoped(isolated_g
         _stage(driver, payload)
         with driver.session() as session:
             session.run("MATCH (o:PiOperation {project:$p, version_key:$v}) SET o.status='PROMOTED'", p=project, v=version).consume()
-    store = PiNeo4jStore(driver=driver)
+    store = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     for index, version in enumerate(("v1", "v2"), 1):
         rows = store.query_fact_candidates(project, "needle", version_key=version, generation=1)
         assert len(rows) == 1

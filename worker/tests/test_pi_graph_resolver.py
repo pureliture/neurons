@@ -258,3 +258,135 @@ def test_shadow_wrapper_without_probe_keeps_legacy_outbox_lag_behavior():
 
     assert result["metadata"]["graph_status"] == "projection_lag"
     assert result["metadata"]["projection_lag_ms"] == 3_600_000
+
+
+def test_real_pi_adapter_read_gate_isolates_resolver_and_brain_query() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
+        PiFactCandidate,
+        StoredSupportRef,
+    )
+
+    version_key = "sha256:" + "a" * 64
+    session_hash = "sha256:" + "b" * 64
+    support_id = "sha256:" + "c" * 64
+    quote_sha = "sha256:" + "d" * 64
+    window_id = "sha256:" + "f" * 64
+    operation_id = "sha256:" + "0" * 64
+
+    class _GateStore:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def query_fact_candidates(self, project, query, **kwargs):
+            self.calls.append(project)
+            return [
+                PiFactCandidate(
+                    fact_id="pi_fact:a",
+                    window_id=window_id,
+                    operation_id=operation_id,
+                    project=project,
+                    session_id_hash=session_hash,
+                    provider="codex",
+                    source_hash="sha256:" + "e" * 64,
+                    fact_text="deploy 상태가 정상이다",
+                    subject_key="deploy 상태",
+                    slot_key="deploy.status",
+                    predicate="is",
+                    object_value="정상",
+                    object_entity_key="",
+                    asserted_at="2026-08-01T10:00:00+00:00",
+                    timestamp_quality="exact_turn_ts",
+                    currentness="current",
+                    conflict=False,
+                    evidence_refs=(
+                        StoredSupportRef(
+                            support_id=support_id,
+                            source_ordinal=7,
+                            redacted_utf8_start=12,
+                            redacted_utf8_end=40,
+                            quote_sha256=quote_sha,
+                            observed_at="2026-08-01T10:00:00+00:00",
+                            timestamp_quality="exact_turn_ts",
+                        ),
+                    ),
+                    version_key=version_key,
+                    generation=1,
+                )
+            ]
+
+        def query_event_candidates(self, project, query, **kwargs):
+            self.calls.append(project)
+            return ()
+
+    class _GatePg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(
+                project=project,
+                active_version_key=version_key,
+                write_version_key=version_key,
+                generation=1,
+                registry_epoch=1,
+            )
+
+        def verify_fenced_pi_supports(self, project, triples, **kwargs):
+            return {support_id}
+
+    class _FallbackStore(Store):
+        _CARD = {
+            "id": "card_fallback",
+            "memory_id": "card_fallback",
+            "content_hash": "sha256:" + "1" * 64,
+            "card_type": "decision",
+            "project": "proj-b",
+            "title": "deploy 상태",
+            "summary": "deploy 상태 canonical fallback",
+            "semantic_score": 0.9,
+            "currentness": "current",
+            "lifecycle_state": "approved",
+            "authority_source": "canonical_memory_card",
+        }
+
+        def hybrid_search(self, **kwargs):
+            return [dict(self._CARD)]
+
+        def list_authorized_cards(self, **kwargs):
+            return [dict(self._CARD)]
+
+    gate_store = _GateStore()
+    adapter = PiNeo4jGraphMemoryAdapter(
+        gate_store, _GatePg(), read_allowlist=("proj-a",),
+    )
+
+    # Non-allowlisted project B -> Pi unavailable, zero store queries, canonical fallback serves
+    denied = GraphFirstResolver(
+        _FallbackStore(), adapter, embed_query=lambda _q: [0.1, 0.2],
+    ).resolve(
+        project="proj-b", query="deploy 상태",
+    )
+    assert denied["metadata"]["graph_status"] == "unavailable"
+    assert denied["metadata"]["retrieval_path"] == "pgvector_fallback"
+    assert denied["metadata"]["fallback_used"] is True
+    assert all(item.get("source") != "session_graph" for item in denied["items"])
+    assert any(item.get("id") == "card_fallback" for item in denied["items"])
+    assert gate_store.calls == []
+
+    denied_query = KnowledgeSearchService(
+        ledger=Ledger(),
+        retired_index_bridge=None,
+        dataset_ids=[],
+        graph_adapter=adapter,
+    ).brain_query(brain_id="/project/proj-b", query="deploy 상태")
+    assert denied_query["session_graph"] == []
+    assert denied_query["audit"]["session_graph_status"] == "error"
+    assert gate_store.calls == []
+
+    # Allowlisted project A -> PiFact cards via session_graph_fact_card
+    allowed = GraphFirstResolver(Store(), adapter).resolve(
+        project="proj-a", query="deploy 상태",
+    )
+    assert allowed["metadata"]["graph_status"] == "available"
+    assert allowed["metadata"]["retrieval_path"] == "session_graph"
+    assert allowed["items"][0]["source"] == "session_graph"
+    assert allowed["items"][0]["typed_payload"]["fact_id"] == "pi_fact:a"
+    assert gate_store.calls == ["proj-a", "proj-a"]

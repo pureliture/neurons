@@ -116,7 +116,7 @@
 2. 한 세션 안에서는 source ordinal/UTF-8 범위 순서를 지키고 compaction 경계를 합의된 window 규칙대로 처리한다. 모든 prompt·작업·응답 turn과 관련 tool evidence가 대상 또는 검증된 근거로 빠짐없이 반영되어야 한다. pilot allowlist에 포함된 세션이 `role_structure_missing`으로 빠지면 즉시 중단하고, 누락 사유·영향을 기록한다.
 3. 각 window는 추출 결과 공개 안전성 검사 → 정확한 evidence range/hash 검증 → PG durable extraction/commit → Neo4j stage/promote 순서로 처리한다. PG commit 전 cursor를 전진시키지 않는다.
 4. 첫 실패에서 run을 멈추고 부분 성공을 보고한다. 별도의 승인 없이 나머지 20개를 계속 처리하지 않는다. 미완료 항목은 pending 상태로 남기고, 원인 분류 후 동일 manifest로 재개하거나 수정된 manifest에 새 run-id를 사용한다.
-5. pilot data가 사용자 조회에 보이지 않도록, 격리된 Neo4j 대상 또는 검증된 project/read feature gate를 먼저 마련한다. 현재 구현이 Pi 승격 데이터를 실제 `brain.resolve`에서 가릴 수 없으면 production pilot은 **NO-GO**다. PiFact 단독 결과는 `role`/`action_kind`/`call_ref`/`outcome`을 노출하지 않으므로, pilot 검증은 timeline event lane을 포함하고 PiFact 단독 결과를 prompt/work/response 구분 PASS로 쓰지 않는다.
+5. pilot data가 사용자 조회에 보이지 않도록, 격리된 Neo4j 대상 또는 검증된 project/read feature gate를 먼저 마련한다. Pi 조회 노출은 `LLM_BRAIN_PI_GRAPH_ENABLED`(kill-switch)와 `LLM_BRAIN_PI_GRAPH_PROJECTS`(exact 쉼표 구분 allowlist, wildcard `*`/`?`/`[]` 금지, 미설정·빈 값 시 전면 거부)의 AND 조건으로 제어하며, `PiNeo4jGraphMemoryAdapter`와 `PiNeo4jStore`(`query_fact_candidates`/`query_event_candidates`) 양쪽 경계에서 PG version registry snapshot 및 `registry_epoch` 재검증과 함께 deny-by-default로 강제한다. `LLM_BRAIN_PI_GRAPH_PROJECTS`에 포함되지 않은 project에 대해서는 `brain.resolve`가 Pi lane을 차단하고 기존 비-Episodic/deterministic 경로로 폴백한다. PiFact 단독 결과는 `role`/`action_kind`/`call_ref`/`outcome`을 노출하지 않으므로, pilot 검증은 timeline event lane을 포함하고 PiFact 단독 결과를 prompt/work/response 구분 PASS로 쓰지 않는다.
 
 ### D. pilot 이후 프로젝트별 확장
 
@@ -171,17 +171,18 @@
 2. 모든 해당 project의 정상 세션 coverage와 미완료/보류 사유를 대조한다.
 3. 프로젝트별 query acceptance와 evidence/provenance 검증을 통과한다.
 4. Pi read path가 legacy Episodic을 절대 조회하지 않는지 확인한다.
-5. 새 Pi 결과를 project 단위로 노출하는 읽기 gate와 즉시 끌 수 있는 방법을 읽기 전용 설정 확인으로 검증한다.
+5. 새 Pi 결과를 project 단위로 노출하는 읽기 gate(`LLM_BRAIN_PI_GRAPH_ENABLED=true` AND `LLM_BRAIN_PI_GRAPH_PROJECTS`)와 즉시 끌 수 있는 방법을 읽기 전용 설정 확인으로 검증한다. 프로젝트별 활성화는 (a) 모든 Pi writer fencing 및 backup/restore 리허설 완료, (b) `pi-version-migrate --audit-ddl` 중복/NULL 감사 통과 후 `--apply-ddl`로 10개 composite `UNIQUENESS` constraint(`PI_IDENTITY_CONSTRAINT_SPECS`) 생성 및 `ONLINE` 확인, (c) 해당 project의 verified backfill 및 PG registry publication 완료, (d) `LLM_BRAIN_PI_GRAPH_PROJECTS`에 정확한 bare project key(예: `neurons`, `project:` 접두사 금지) 추가, (e) 위 3번의 `brain.resolve` 수용 검증 통과 순서로만 진행한다.
 6. 변경 전 승인에는 정확한 revision/image, 영향 project, backup ID, rollback 경로와 사용자 노출 영향을 명시한다. 현재 이 변경은 금지되어 있다.
 
 ### 중단·rollback 순서
 
 1. 모델 호출과 추가 backfill을 멈춘다. graph-trigger replicas는 0으로 유지한다.
 2. run을 `stopped/partial`로 표시하고 마지막으로 확인된 manifest, checkpoint cursor, committed/promoted windows와 불명 상태를 보존한다. checkpoint를 초기화하거나 파일·노드를 일괄 삭제하지 않는다.
-3. 아직 조회 cutover 전이면 Pi 결과 노출을 계속 막는다. 재시도는 PG/Neo4j 상태를 먼저 읽고 안정 operation으로 복구한다.
-4. cutover 후 문제가 나면 project/read gate를 끄고, **검증된 비-Episodic 기존 조회 경로**로 되돌린다. 그런 경로가 없으면 Pi 의미 검색을 unavailable로 표시하고 추정 답을 내지 않는다.
-5. 공유 Neo4j 전체를 pre-run backup으로 복원하지 않는다. 동시 writer의 새 데이터를 잃을 수 있다. Pi 전용 공간의 run-owned 데이터만 정리할 수 있는 소유권·참조 검증과 별도 승인이 확인될 때만 삭제한다. 그렇지 않으면 읽기만 차단하고 데이터를 격리 보존한다.
-6. restore가 불가피하면 모든 writer를 동결하고 정확한 target fingerprint 및 복원 시점의 손실 범위를 확인한 별도 승인 절차로 수행한다. 현재 턴에서 restore/삭제는 실행하지 않는다.
+3. 아직 조회 cutover 전이면 `LLM_BRAIN_PI_GRAPH_PROJECTS=""` 또는 `LLM_BRAIN_PI_GRAPH_ENABLED=false`로 Pi 결과 노출을 계속 막는다. 재시도는 PG/Neo4j 상태를 먼저 읽고 안정 operation으로 복구한다.
+4. cutover 후 문제가 나면 **즉시 노출 rollback**으로 `LLM_BRAIN_PI_GRAPH_PROJECTS`에서 해당 project를 제거(또는 빈 값/`LLM_BRAIN_PI_GRAPH_ENABLED=false` 설정)해 배포·데이터 변경 없이 deny-by-default를 재활성화하고 **검증된 비-Episodic 기존 조회 경로**로 되돌린다. 코드 롤백이 필요할 때는 먼저 환경변수 allowlist를 비운 뒤 롤백한다(allowlist가 남아 있는 상태에서 gate PR을 롤백하면 타 project 노출이 다시 열린다). 그런 경로가 없으면 Pi 의미 검색을 unavailable로 표시하고 추정 답을 내지 않는다.
+5. DDL rollback이 필요하면 모든 writer를 fence한 상태에서 10개 composite constraint(`pi_event_identity`, `pi_session_identity`, `pi_entity_identity`, `pi_fact_identity`, `pi_support_identity`, `pi_operation_identity`, `pi_event_fence_identity`, `pi_timeline_fence_identity`, `pi_support_fence_identity`, `pi_operation_fence_identity`)를 역순으로 `DROP CONSTRAINT`하고 `identity_schema_inventory()` fingerprint가 사전 기준선으로 복귀했는지 확인한다. 단, v1/v2 중복 논리 ID가 이미 공존하면 구 `(project, fact_id)` 제약을 재성립시키기 위해 노드를 삭제하지 않는다.
+6. 공유 Neo4j 전체를 pre-run backup으로 복원하지 않는다. 동시 writer의 새 데이터를 잃을 수 있다. Pi 전용 공간의 run-owned 데이터만 정리할 수 있는 소유권·참조 검증(`pi_version_migration` strip 경로 등)과 별도 승인이 확인될 때만 삭제한다. 그렇지 않으면 읽기만 차단하고 데이터를 격리 보존한다.
+7. restore가 불가피하면 모든 writer를 동결하고 정확한 target fingerprint 및 복원 시점의 손실 범위를 확인한 별도 승인 절차로 수행한다. 현재 턴에서 restore/삭제는 실행하지 않는다.
 
 ## 9. 승인 Gate 및 즉시 중단 조건
 
@@ -312,7 +313,7 @@ cypher-shell -a bolt://127.0.0.1:17688 -u "$NEO_USER" -p "$NEO_PASS" \
 
 - **PG:** `neurons_test` DB가 존재하고 비어 있으며 현재 user에 CREATE 권한이 있다. 다만 `pi_window_operations`, `pi_extraction_outputs`, `pi_fact_supports`, `pi_session_leases` schema가 없어 초기화가 필요하다. 이는 **test DB write**이므로 별도 승인 후 수행한다. production `neuron_ledger`는 건드리지 않는다.
 - **Neo4j:** `SHOW DATABASES` 결과 `neo4j`, `system`뿐이다. 별도 test database, test namespace, test instance가 없다. Community 단일 DB에 test project를 쓰는 것은 production graph write이므로 금지한다. 격리 검증에는 별도 Neo4j instance(새 StatefulSet/namespace 또는 승인된 external test instance)가 필요하다.
-- **결론:** PG는 격리 후보가 있고, Neo4j는 현재 **불가**다. G2는 승인/리소스 없이 통과할 수 없다.
+- **결론:** 2026-12-03 시점의 Community 단일 DB 구조 자체는 변하지 않았으므로, B4 완화 이후에도 **Neo4j Community 단일 DB(`neo4j`) 운영 모드**를 유지한다. 격리는 (1) `LLM_BRAIN_PI_GRAPH_PROJECTS` 기반 이중 경계 deny-by-default read gate(`adapter.py` + `neo4j_store.py`)와 PG version registry 격리, (2) 전역 writer fence 및 backup/restore 리허설 아래 `pi-version-migrate --audit-ddl` / `--apply-ddl`로만 실행하는 10개 composite `UNIQUENESS` constraint DDL window(`PiNeo4jStore` 런타임 자동 DDL 없음)로 달성한다. 승인·fencing·사전 중복/NULL 감사 없이 단일 DB에 쓰기/DDL을 실행하는 행위는 계속 금지한다.
 
 ### 12.6 남은 gate
 

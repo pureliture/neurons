@@ -145,3 +145,46 @@ def test_pi_graph_lane_still_takes_precedence_over_generic_backend(monkeypatch):
     }
 
     assert build_graph_adapter_from_env(env, enable_flag=True) is sentinel
+
+
+def test_pi_graph_requires_allowlist_and_forwards_read_allowlist(monkeypatch):
+    env_no_allowlist = {
+        "LLM_BRAIN_PI_GRAPH_ENABLED": "true",
+        "LLM_BRAIN_NEO4J_URI": "bolt://127.0.0.1:7687",
+        "NEURON_LBRAIN_PGVECTOR_DSN": "postgresql://postgres@127.0.0.1/db",
+    }
+    unavailable = build_graph_adapter_from_env(env_no_allowlist)
+    assert isinstance(unavailable, UnavailableGraphMemoryAdapter)
+
+    seen = {}
+
+    class FakeStore:
+        def __init__(self, **kwargs):
+            seen["store"] = kwargs
+
+    class FakePg:
+        def __init__(self, **kwargs):
+            seen["pg"] = kwargs
+
+    class FakeAdapter:
+        def __init__(self, **kwargs):
+            seen["adapter"] = kwargs
+
+    monkeypatch.setattr(
+        "agent_knowledge.llm_brain_core.pi_compact.neo4j_store.PiNeo4jStore",
+        FakeStore,
+    )
+    monkeypatch.setattr(
+        "agent_knowledge.postgres_store.pgvector_store.PgVectorStore",
+        FakePg,
+    )
+    monkeypatch.setattr(
+        "agent_knowledge.llm_brain_core.pi_compact.adapter.PiNeo4jGraphMemoryAdapter",
+        FakeAdapter,
+    )
+    adapter = build_graph_adapter_from_env(
+        {**env_no_allowlist, "LLM_BRAIN_PI_GRAPH_PROJECTS": "neurons"}
+    )
+    assert isinstance(adapter, FakeAdapter)
+    assert seen["store"]["read_allowlist"] == frozenset({"neurons"})
+    assert seen["adapter"]["read_allowlist"] == frozenset({"neurons"})

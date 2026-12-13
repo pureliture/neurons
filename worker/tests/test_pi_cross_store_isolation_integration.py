@@ -43,7 +43,7 @@ def _forged_ticket(project, version, lease, window, result, phase):
 
 
 def _read(graph, store, project):
-    result = PiNeo4jGraphMemoryAdapter(graph, store).search_context(
+    result = PiNeo4jGraphMemoryAdapter(graph, store, read_allowlist=(project,)).search_context(
         brain_id=project, query="synthetic", entity_types=["PiFact"])
     return {"status": result.status, "facts": [e.payload.get("fact_text") for e in result.episodes],
             "details": list(result.details)}
@@ -112,7 +112,7 @@ def test_legacy_graph_inventory_validates_pg_and_timeline_without_mutation(legac
     driver, _ = isolated_graph
     from agent_knowledge.postgres_store.pgvector_store import PgVectorStore
     store = PgVectorStore(dsn=dsn)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     session_id, window_id = "sha256:" + "1" * 64, "sha256:" + "2" * 64
     source, locator, content = ("sha256:" + digit * 64 for digit in ("6", "7", "8"))
     lease = store.acquire_pi_session_lease(project, session_id, "legacy-owner", 90)
@@ -183,7 +183,7 @@ def test_two_versions_really_stage_and_promote_without_overwriting(pg_project, i
     dsn, project, v1 = pg_project
     driver, _ = isolated_graph
     store, lease1, window, result1, cursor = _commit_case(dsn, project, v1, include_entity=True)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
 
     def project_operation(lease, version, generation, result):
         _project_operation(store, graph, project, window, cursor, lease, version, generation, result, "78")
@@ -219,7 +219,7 @@ def test_two_versions_really_stage_and_promote_without_overwriting(pg_project, i
             assert session.run("MATCH (s:PiSupport {project:$p}) RETURN count(s) AS n", p=project).single(strict=True)["n"] == 4
         assert len(graph.query_fact_candidates(project, "synthetic", version_key=v1, generation=1)) == 1
         assert len(graph.query_fact_candidates(project, "synthetic", version_key=v2, generation=2)) == 1
-        result = PiNeo4jGraphMemoryAdapter(graph, store).search_context(brain_id=project, query="synthetic", entity_types=["PiFact"])
+        result = PiNeo4jGraphMemoryAdapter(graph, store, read_allowlist=(project,)).search_context(brain_id=project, query="synthetic", entity_types=["PiFact"])
         assert len(result.episodes) == 1 and result.episodes[0].payload["fact_text"] == "synthetic second fact"
     finally:
         with driver.session() as session:
@@ -230,7 +230,7 @@ def test_pg_receipt_admits_only_matching_graph_stage_and_promotion(pg_project, i
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -274,7 +274,7 @@ def test_unpromoted_receipt_resumes_after_lease_expiry(pg_project, isolated_grap
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -301,7 +301,7 @@ def test_resume_rejects_graph_payload_hash_mismatch(pg_project, isolated_graph):
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -325,7 +325,7 @@ def test_drain_keeps_admitted_cross_store_action_visible(pg_project, isolated_gr
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     action = "sha256:" + "9" * 64
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
@@ -347,7 +347,7 @@ def test_waiting_stage_rechecks_expired_lease_after_graph_fence(pg_project, isol
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     action = "sha256:" + "9" * 64
     holder_session = driver.session()
     holder = holder_session.begin_transaction()
@@ -399,7 +399,7 @@ def test_dispute_deactivates_only_pg_verified_version_support(pg_project, isolat
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -448,7 +448,7 @@ def test_same_window_correction_replaces_only_fully_disputed_fact(pg_project, is
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_case(dsn, project, version)
     store.renew_fenced_pi_lease(lease, 180)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], original["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -527,7 +527,7 @@ def test_correction_retry_before_graph_deactivation_reuses_durable_action(pg_pro
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, result, cursor)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
@@ -563,7 +563,7 @@ def test_correction_retry_after_graph_commit_before_finish_is_idempotent(pg_proj
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, result, cursor)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
@@ -606,7 +606,7 @@ def test_resume_corrections_replays_inflight_dispute(pg_project, isolated_graph)
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, result, cursor)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
@@ -639,7 +639,7 @@ def test_inflight_dispute_action_cannot_be_claimed_by_other_correction(pg_projec
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, result, cursor)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
@@ -662,7 +662,7 @@ def test_correction_carryover_reextracts_unchanged_fact_in_superseded_window(pg_
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_two_fact_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, original, cursor)
         before = {row.fact_id: row for row in graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)}
@@ -751,7 +751,7 @@ def _assert_foreign_coverage_correction_rejected(pg_project, isolated_graph, *, 
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, original, cursor)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
@@ -790,7 +790,7 @@ def test_correction_carryover_accepts_live_support_in_covered_window(pg_project,
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, original, cursor)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]
@@ -853,11 +853,11 @@ def test_event_recall_excludes_deactivated_facts_without_failing_event(pg_projec
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_two_fact_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, original, cursor)
         _project_prompt_timeline(store, graph, project, version, lease, window, original)
-        adapter = PiNeo4jGraphMemoryAdapter(graph, store)
+        adapter = PiNeo4jGraphMemoryAdapter(graph, store, read_allowlist=(project,))
         before_rows = {row.fact_id: row for row in graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)}
         correct_fact(pg=store, store=graph, project=project, fact_id="fact-a",
                      support_ids=before_rows["fact-a"].supports, correction_id="pi-correction:external")
@@ -888,7 +888,7 @@ def test_event_recall_still_fails_closed_on_support_target_corruption(pg_project
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_two_fact_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, original, cursor)
         _project_prompt_timeline(store, graph, project, version, lease, window, original)
@@ -907,7 +907,7 @@ def test_timeline_event_fact_requires_scoped_pg_provenance(pg_project, isolated_
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -938,7 +938,7 @@ def test_timeline_event_fact_requires_scoped_pg_provenance(pg_project, isolated_
             else:
                 graph.promote_session_timeline(project, lease["session_id_hash"], version_key=version, generation=1, pg=store, ticket=ticket)
             store.finish_fenced_pi_graph_action(project, version, 1, window["window_id"], result["operation_id"], phase=phase, action_id=action)
-        adapter = PiNeo4jGraphMemoryAdapter(graph, store)
+        adapter = PiNeo4jGraphMemoryAdapter(graph, store, read_allowlist=(project,))
         found = adapter.search_context(brain_id=project, query="synthetic", entity_types=["PiTimelineEvent"])
         assert found.status == "available" and found.episodes[0].payload["fact_ids"] == ["fact"]
         with driver.session() as session:
@@ -955,7 +955,7 @@ def test_staged_fill_activation_and_rollback_use_transition_api(pg_project, isol
     dsn, project, v1 = pg_project
     driver, _ = isolated_graph
     store, lease1, window, result1, cursor = _commit_case(dsn, project, v1, include_entity=True)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     v2 = stable_pi_version_key("second-extractor", "synthetic-prompt")
     try:
         _project_operation(store, graph, project, window, cursor, lease1, v1, 1, result1, "78")
@@ -995,7 +995,7 @@ def test_crash_before_graph_write_blocks_takeover_until_revoked(pg_project, isol
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -1043,7 +1043,7 @@ def test_crash_after_graph_commit_before_pg_finish_recovers_applied(pg_project, 
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -1085,7 +1085,7 @@ def test_reconcile_waits_for_inflight_graph_lock_and_sees_applied(pg_project, is
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     entered = Event()
     release = Event()
     try:
@@ -1153,7 +1153,7 @@ def test_timeline_action_recovery_blocks_duplicate_and_validates_read(pg_project
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -1211,7 +1211,7 @@ def test_timeline_action_recovery_blocks_duplicate_and_validates_read(pg_project
         epoch = store.begin_pi_version_drain(project, 1)
         assert store.pi_version_drain_blockers(project, 1)["graph_actions"] == 0
         store.abort_pi_version_drain(project, registry_epoch=epoch)
-        adapter = PiNeo4jGraphMemoryAdapter(graph, store)
+        adapter = PiNeo4jGraphMemoryAdapter(graph, store, read_allowlist=(project,))
         found = adapter.search_context(brain_id=project, query="synthetic", entity_types=["PiTimelineEvent"])
         assert found.status == "available" and len(found.episodes) == 1
     finally:
@@ -1224,7 +1224,7 @@ def test_witness_mismatch_blocks_write_and_preserves_admission(pg_project, isola
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, result, cursor = _commit_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         store.commit_fenced_pi_window(lease, window["window_id"], result["operation_id"], cursor)
         lease["committed_cursor"] = cursor
@@ -1254,7 +1254,7 @@ def test_revision_reuse_stages_original_source_hash(pg_project, isolated_graph):
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store = PgVectorStore(dsn=dsn)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     session_id, window_id = "sha256:" + "1" * 64, "sha256:" + "2" * 64
     lease = store.acquire_fenced_pi_lease(project, session_id, "owner", 30, version_key=version, generation=1)
     window = {"project": project, "session_id_hash": session_id, "window_id": window_id,
@@ -1302,7 +1302,7 @@ def test_hold_cursor_correction_crash_before_finish_resumes_without_reextraction
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store = PgVectorStore(dsn=dsn)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     client = pilot_runner._FixtureClient()
     snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="rev-1")
     base = dict(pg=store, store=graph, client=client, snapshot=snapshot, project=project,
@@ -1453,7 +1453,7 @@ def test_resume_corrections_recovers_pending_and_inflight_disputes_during_drain(
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_two_fact_case(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, original, cursor)
         candidates = {row.fact_id: row for row in graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)}
@@ -1491,7 +1491,7 @@ def test_recovered_unpromoted_correction_is_reverified_without_reextraction(pg_p
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store = PgVectorStore(dsn=dsn)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     client = pilot_runner._FixtureClient()
     snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="rev-1")
     base = dict(pg=store, store=graph, client=client, snapshot=snapshot, project=project,
@@ -1590,7 +1590,7 @@ def test_rejected_correction_replay_is_revoked_without_blocking_or_deleting(pg_p
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store = PgVectorStore(dsn=dsn)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     client = _TwoEvidenceClient()
     snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="rev-1")
     base = dict(pg=store, store=graph, client=client, snapshot=snapshot, project=project,
@@ -1707,7 +1707,7 @@ def test_graph_fact_correction_retry_after_completion_reuses_terminal_receipt(pg
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store = PgVectorStore(dsn=dsn)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     client = pilot_runner._FixtureClient()
     snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="rev-1")
     base = dict(pg=store, store=graph, client=client, snapshot=snapshot, project=project,

@@ -197,7 +197,7 @@ def test_rejected_correction_replay_skips_without_inflight_or_failure(pg_project
     dsn, project, version = pg_project
     driver, _ = isolated_graph
     store, lease, window, original, cursor = _commit_two_support_fact(dsn, project, version)
-    graph = PiNeo4jStore(driver=driver)
+    graph = PiNeo4jStore(driver=driver, read_allowlist=(project,))
     try:
         _project_committed(store, graph, project, version, lease, window, original, cursor)
         candidate = graph.query_fact_candidates(project, "synthetic", version_key=version, generation=1)[0]

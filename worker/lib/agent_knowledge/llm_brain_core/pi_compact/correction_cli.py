@@ -9,7 +9,7 @@ leaves disputed evidence excluded and never moves a commit cursor.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import fields, replace
 import json
 import os
@@ -914,6 +914,7 @@ def build_pi_runtime(
     neo4j_password_env: str = "LLM_BRAIN_NEO4J_PASSWORD",
     provider: str = "",
     model: str = "",
+    read_allowlist: Iterable[str] | None = None,
 ) -> tuple[Any, Any, Any]:
     """Construct real runtime collaborators; configuration is never reported."""
     env = os.environ if environ is None else environ
@@ -930,6 +931,7 @@ def build_pi_runtime(
             uri=uri,
             user=str(neo4j_user or env.get("LLM_BRAIN_NEO4J_USER", "neo4j") or "neo4j"),
             password=str(env.get(str(neo4j_password_env or ""), "") or ""),
+            read_allowlist=read_allowlist,
         )
     if client is None:
         client = PiRpcClient(
@@ -997,6 +999,7 @@ def run_graph_fact_correction(
             neo4j_password_env=neo4j_password_env,
             provider=provider,
             model=model,
+            read_allowlist=(project,),
         )
         version_key = stable_pi_version_key(extractor_version, prompt_version)
         registry = pg.read_pi_version_snapshot(project)
