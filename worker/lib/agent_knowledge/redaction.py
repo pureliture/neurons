@@ -15,6 +15,16 @@ _REDACTION_CACHE_BYTES = 0
 _REDACTION_CACHE_LOCK = threading.Lock()
 
 
+def _utf8_size(text: str) -> int:
+    """Encoded byte length, matching the digest encoding above.
+
+    ``len(text)`` counts characters, so multi-byte text (Korean, emoji)
+    would understate the retained memory by up to 4x against the byte caps.
+    """
+
+    return len(text.encode("utf-8", "surrogatepass"))
+
+
 def _memoized_redaction(kind: str, text: str, compute) -> str:
     global _REDACTION_CACHE_BYTES
     digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
@@ -25,18 +35,22 @@ def _memoized_redaction(kind: str, text: str, compute) -> str:
             _REDACTION_CACHE.move_to_end(key)
             return cached
     result = compute()
-    size = len(result)
-    if size <= _REDACTION_CACHE_MAX_BYTES // 8:
-        with _REDACTION_CACHE_LOCK:
-            if key not in _REDACTION_CACHE:
-                _REDACTION_CACHE[key] = result
-                _REDACTION_CACHE_BYTES += size
-                while (
-                    len(_REDACTION_CACHE) > _REDACTION_CACHE_MAX_ENTRIES
-                    or _REDACTION_CACHE_BYTES > _REDACTION_CACHE_MAX_BYTES
-                ):
-                    _, evicted = _REDACTION_CACHE.popitem(last=False)
-                    _REDACTION_CACHE_BYTES -= len(evicted)
+    # UTF-8 needs at least one byte per character, so a result already over
+    # the per-item cap in characters cannot fit it in bytes either; only
+    # measure (and encode) results that may be retained.
+    if len(result) <= _REDACTION_CACHE_MAX_BYTES // 8:
+        size = _utf8_size(result)
+        if size <= _REDACTION_CACHE_MAX_BYTES // 8:
+            with _REDACTION_CACHE_LOCK:
+                if key not in _REDACTION_CACHE:
+                    _REDACTION_CACHE[key] = result
+                    _REDACTION_CACHE_BYTES += size
+                    while (
+                        len(_REDACTION_CACHE) > _REDACTION_CACHE_MAX_ENTRIES
+                        or _REDACTION_CACHE_BYTES > _REDACTION_CACHE_MAX_BYTES
+                    ):
+                        _, evicted = _REDACTION_CACHE.popitem(last=False)
+                        _REDACTION_CACHE_BYTES -= _utf8_size(evicted)
     return result
 
 
