@@ -74,7 +74,16 @@ class ReadOnlyFakeStore:
         self.session_ids = list(session_ids)
         self.iter_calls = 0
 
-    def iter_by_type(self, doc_type: str, *, fields, limit: int):
+    def iter_by_type(
+        self,
+        doc_type: str,
+        *,
+        fields,
+        limit: int,
+        sort=None,
+        use_index="",
+        allow_fallback: bool = True,
+    ):
         self.iter_calls += 1
         assert doc_type == "transcript_session"
         for session_id_hash in self.session_ids[:limit]:

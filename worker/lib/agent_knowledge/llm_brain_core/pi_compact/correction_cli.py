@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ...postgres_store.pgvector_store import PgVectorStore
-from ...public_safe_util import SafeReasonCode
+from ...public_safe_util import SafeReasonCode, build_safe_gap_diagnostic
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
 from . import contract, slicer
@@ -634,6 +634,7 @@ def run_pi_window_pipeline(
         "raw_paths_printed": False,
     }
     verified_support_count = 0
+    stage = "load_source"
     try:
         attestation, records = load_source_snapshot(snapshot)
         provider = str(attestation.provider)
@@ -648,6 +649,7 @@ def run_pi_window_pipeline(
             "redaction_version_ref": hash_payload_text(redaction_version),
         }
 
+        stage = "reconcile"
         version_key = stable_pi_version_key(extractor_version, prompt_version)
         registry = pg.read_pi_version_snapshot(project)
         generation = _field(registry, "generation")
@@ -655,7 +657,9 @@ def run_pi_window_pipeline(
             raise PiPipelineError("pi write version unavailable")
         if not store.reconcile_session_action(pg, project, version_key, generation, session_id_hash):
             report["status"] = "busy"
+            report["reason_code"] = SafeReasonCode.PI_GRAPH_ACTION_INFLIGHT.value
             return report
+        stage = "lease"
         pg_lease = pg.acquire_fenced_pi_lease(
             project, session_id_hash, owner, ttl_seconds,
             version_key=version_key, generation=generation,
@@ -709,9 +713,11 @@ def run_pi_window_pipeline(
         # policy: a hold-cursor correction can crash between graph commit and
         # PG finish exactly like an advance window can, and the durable
         # receipt must be promoted without re-extraction either way.
+        stage = "resume_stage"
         prior_entries: tuple[Any, ...] = tuple(pg.load_fenced_unpromoted_pi_operations(lease) or ())
         rejected_replacements: set[tuple[str, str]] = set()
         for entry in prior_entries:
+            stage = "resume_stage"
             window_id = str(_field(entry, "window_id", ""))
             operation_id = str(_field(entry, "operation_id", ""))
             receipt_lease = {**lease, "lease_epoch": int(_field(entry, "lease_epoch"))}
@@ -744,6 +750,7 @@ def run_pi_window_pipeline(
                 if not staged:
                     rejected_replacements.add((window_id, operation_id))
                     continue
+            stage = "resume_promote"
             graph_action("promote", window_id, operation_id, lambda ticket: store.promote_operation(
                 project, window_id, operation_id, int(_field(entry, "lease_epoch")),
                 superseded,
@@ -757,6 +764,7 @@ def run_pi_window_pipeline(
             str(_field(entry, "window_id", "")): entry for entry in prior_entries
             if (str(_field(entry, "window_id", "")), str(_field(entry, "operation_id", ""))) not in rejected_replacements
         }
+        stage = "slice"
         slice_result = slicer.slice_source_stream(
             records=records,
             attestation=_canonical_attestation(attestation),
@@ -837,6 +845,7 @@ def run_pi_window_pipeline(
             if extracted_now:
                 if cursor_policy == "advance":
                     pg.renew_fenced_pi_lease(lease, ttl_seconds)
+                stage = "extract"
                 result = extract_window(
                     window,
                     client=client,
@@ -851,17 +860,21 @@ def run_pi_window_pipeline(
                 raise PiPipelineError(
                     "pi extraction returned no facts for a window with candidate tokens"
                 )
+            stage = "validate"
             store.validate_output(lease, window, result)
             if extracted_now:
+                stage = "pg_save"
                 pg.save_fenced_pi_extraction(lease, window, result, new_cursor)
             else:
                 counts["windows_reused"] += 1
+            stage = "pg_commit"
             pg.commit_fenced_pi_window(
                 lease, window.window_id, operation_id, new_cursor,
                 tuple(superseded_window_ids),
             )
             lease["committed_cursor"] = new_cursor
             lease["prefix_digest"] = new_cursor.prefix_digest
+            stage = "graph_stage"
             staged = graph_action(
                 "stage", window.window_id, operation_id,
                 lambda ticket: store.stage_operation(lease, window, result, pg=pg, ticket=ticket),
@@ -871,6 +884,7 @@ def run_pi_window_pipeline(
                 raise PiPipelineError("pi correction replacement rejected")
             if cursor_policy == "advance":
                 counts["cursor_advances"] += 1
+            stage = "graph_promote"
             graph_action("promote", window.window_id, operation_id, lambda ticket: store.promote_operation(
                 project, window.window_id, operation_id, lease["lease_epoch"],
                 tuple(superseded_window_ids),
@@ -884,6 +898,9 @@ def run_pi_window_pipeline(
     except Exception as exc:
         report["status"] = "failed"
         report["reason_code"] = _safe_reason(exc)
+        report["error_diagnostics"] = build_safe_gap_diagnostic(
+            exc, reason_code=report["reason_code"], stage=stage
+        )
     return report
 
 

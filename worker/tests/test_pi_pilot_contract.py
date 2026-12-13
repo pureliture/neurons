@@ -299,3 +299,110 @@ def test_build_pi_runtime_store_is_fail_closed_and_correction_scopes_project(mon
     assert report["status"] == "failed"
     assert captured_allowlists == [("proj-a",)]
     assert callable(orig_build)
+
+
+def test_duplicate_fact_id_is_rejected_before_pg_save():
+    pg, store, _client = pilot_runner._runtime()
+
+    class _DuplicateFactClient(pilot_runner._FixtureClient):
+        def prompt(self, message: str) -> str:
+            payload = json.loads(super().prompt(message))
+            payload["facts"].append(dict(payload["facts"][0]))
+            return json.dumps(payload, separators=(",", ":"))
+
+    snapshot = pilot_runner._snapshot(
+        (pilot_runner._record(0), pilot_runner._record(1)), revision="pilot-rev-dup"
+    )
+    report = pilot_runner._run(snapshot, pg, store, _DuplicateFactClient())
+
+    assert report["status"] == "failed"
+    assert report["reason_code"] == "PiStoreError"
+    assert pg.outputs == {}
+    assert pg.operations == {}
+    assert pg.commit_calls == 0
+    assert pg.graph_actions == {}
+    diagnostic = report["error_diagnostics"]
+    assert diagnostic["error_class"] == "PiStoreError"
+    assert diagnostic["stage"] == "validate"
+    assert "/" not in diagnostic["top_frame"]
+    assert "\\" not in diagnostic["top_frame"]
+
+
+def test_stage_inflight_action_recovers_without_model_call():
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
+        PiNeo4jStore,
+        PiStoreError,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.pilot_fakes import _FakeDriver, _FakePg
+
+    class _InflightPg(_FakePg):
+        def __init__(self) -> None:
+            super().__init__()
+            self.expired = False
+            self.pending_ticket = None
+            self.reconciled: list[str] = []
+
+        def begin_fenced_pi_graph_action(self, lease, window_id, operation_id, *, phase, action_id, **kwargs):
+            ticket = super().begin_fenced_pi_graph_action(
+                lease, window_id, operation_id, phase=phase, action_id=action_id, **kwargs
+            )
+            self.pending_ticket = ticket
+            return ticket
+
+        def pending_pi_graph_action(self, project, version_key, generation, session_id_hash):
+            ticket = self.pending_ticket
+            if ticket is None:
+                return None
+            if self.graph_actions.get((ticket.window_id, ticket.operation_id, ticket.phase)) != ticket.action_id:
+                return None
+            return (ticket, self.expired)
+
+        def reconcile_expired_pi_graph_action(self, ticket, outcome):
+            self.reconciled.append(outcome)
+            self.graph_actions.pop((ticket.window_id, ticket.operation_id, ticket.phase), None)
+            if self.pending_ticket is ticket:
+                self.pending_ticket = None
+
+    pg = _InflightPg()
+    driver = _FakeDriver()
+    store = PiNeo4jStore(driver=driver, read_allowlist=(pilot_runner._PROJECT,))
+    client = pilot_runner._FixtureClient()
+    snapshot = pilot_runner._snapshot(
+        (pilot_runner._record(0), pilot_runner._record(1)), revision="pilot-rev-inflight"
+    )
+
+    real_stage = store.stage_operation
+
+    def _failing_stage(*_args, **_kwargs):
+        raise PiStoreError("synthetic stage failure")
+
+    store.stage_operation = _failing_stage  # type: ignore[method-assign]
+    first = pilot_runner._run(snapshot, pg, store, client)
+    store.stage_operation = real_stage  # type: ignore[method-assign]
+
+    assert first["status"] == "failed"
+    assert first["reason_code"] == "PiStoreError"
+    diagnostic = first["error_diagnostics"]
+    assert diagnostic["error_class"] == "PiStoreError"
+    assert diagnostic["stage"] == "graph_stage"
+    assert "/" not in diagnostic["top_frame"]
+    assert len(pg.outputs) == 1
+    assert len(pg.operations) == 1
+    assert next(iter(pg.operations.values()))["promoted"] is False
+    assert any(phase == "stage" for _, _, phase in pg.graph_actions)
+    assert driver.facts == {}
+    assert driver.operation_nodes == {}
+
+    second = pilot_runner._run(snapshot, pg, store, client)
+    assert second["status"] == "busy"
+    assert second["reason_code"] == "pi_graph_action_inflight"
+    assert second["counts"]["model_calls"] == 0
+
+    pg.expired = True
+    third = pilot_runner._run(snapshot, pg, store, client)
+    assert third["status"] == "ok"
+    assert third["counts"]["model_calls"] == 0
+    assert third["counts"]["windows_resumed"] == 1
+    assert pg.reconciled == ["revoked"]
+    assert driver.facts
+    assert next(iter(pg.operations.values()))["promoted"] is True

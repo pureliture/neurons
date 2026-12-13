@@ -1229,6 +1229,13 @@ class PiNeo4jStore:
                     )
                 )
 
+        seen_fact_ids: set[str] = set()
+        for fact_row in fact_payloads:
+            fact_id = fact_row["fact_id"]
+            if fact_id in seen_fact_ids:
+                raise PiStoreError("pi fact identity is duplicated in output")
+            seen_fact_ids.add(fact_id)
+
         entity_supports: list[dict[str, Any]] = []
         for entity, payload in zip(result_entities, entities, strict=True):
             for evidence in _field(entity, "evidence", ()) or ():

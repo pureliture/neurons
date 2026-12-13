@@ -24,7 +24,12 @@ import time
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from ...public_safe_util import OPAQUE_ID_RE, SafeReasonCode, ensure_public_safe
+from ...public_safe_util import (
+    OPAQUE_ID_RE,
+    SafeReasonCode,
+    ensure_public_safe,
+    sanitize_http_status,
+)
 from . import contract
 from .models import (
     EvidenceRef,
@@ -170,9 +175,15 @@ def _pi_rpc_reason(message: str) -> str:
 
 
 class PiRpcError(RuntimeError):
-    def __init__(self, message: str, reason_code: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        reason_code: str | None = None,
+        http_status: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.reason_code = reason_code or _pi_rpc_reason(message)
+        self.http_status = sanitize_http_status(http_status)
 
 
 @runtime_checkable
@@ -316,6 +327,45 @@ def _classify_provider_error(raw: Any) -> str | None:
     return SafeReasonCode.PI_RPC_PROVIDER_ERROR.value
 
 
+_PI_RPC_HTTP_STATUS_RE = re.compile(
+    r"\b(400|401|403|404|408|409|422|429|500|502|503|504)\b"
+)
+
+
+def _explicit_http_status(value: Any, *, depth: int = 0) -> int | None:
+    if not isinstance(value, Mapping) or depth > 1:
+        return None
+    for key in ("status", "status_code"):
+        item = value.get(key)
+        if isinstance(item, int) and not isinstance(item, bool):
+            status = sanitize_http_status(item)
+            if status is not None:
+                return status
+        elif isinstance(item, Mapping):
+            status = _explicit_http_status(item, depth=depth + 1)
+            if status is not None:
+                return status
+    for key in ("error", "errorMessage", "message"):
+        item = value.get(key)
+        if isinstance(item, Mapping):
+            status = _explicit_http_status(item, depth=depth + 1)
+            if status is not None:
+                return status
+    return None
+
+
+def _extract_safe_http_status(raw: Any) -> int | None:
+    """Extract only a closed HTTP status token from structured provider data."""
+    explicit = _explicit_http_status(raw)
+    if explicit is not None:
+        return explicit
+    text = _provider_error_text(raw)
+    if not text:
+        return None
+    match = _PI_RPC_HTTP_STATUS_RE.search(text)
+    return int(match.group(1)) if match else None
+
+
 class PiRpcClient:
     """One correlated Pi JSONL prompt command with a bounded process group."""
 
@@ -421,6 +471,7 @@ class PiRpcClient:
         final_text: str | None = None
         last_stop_reason: str = ""
         last_error_reason: str | None = None
+        last_http_status: int | None = None
         deadline = time.monotonic() + self._timeout_seconds
         try:
             try:
@@ -432,10 +483,12 @@ class PiRpcClient:
                 self._terminate(proc, graceful=False)
                 if stderr_reader is not None:
                     stderr_reader.join(timeout=1)
-                stderr_reason = _classify_provider_error("".join(stderr_chunks))
+                stderr_text = "".join(stderr_chunks)
+                stderr_reason = _classify_provider_error(stderr_text)
                 raise PiRpcError(
                     "pi rpc process could not accept prompt",
                     reason_code=stderr_reason or SafeReasonCode.PI_RPC_PROCESS.value,
+                    http_status=_extract_safe_http_status(stderr_text),
                 ) from None
             while True:
                 remaining = deadline - time.monotonic()
@@ -465,9 +518,19 @@ class PiRpcClient:
                         ):
                             raise PiRpcError("pi rpc text delta was not text")
                         if event.get("type") == "error":
+                            raw_error = event.get("error") or event.get("reason")
                             last_error_reason = _classify_provider_error(
-                                event.get("error") or event.get("reason")
+                                raw_error
                             ) or SafeReasonCode.PI_RPC_PROVIDER_ERROR.value
+                            last_http_status = (
+                                _extract_safe_http_status(raw_error) or last_http_status
+                            )
+                        if (
+                            event.get("type") == "done"
+                            and str(event.get("reason") or "").strip().lower() == "length"
+                        ):
+                            final_text = None
+                            last_stop_reason = "length"
                         event_text = _text_from_content_blocks(event.get("content"))
                         if event_text is not None:
                             final_text = event_text
@@ -492,7 +555,9 @@ class PiRpcClient:
                             else SafeReasonCode.PI_RPC_DECLINED.value
                         )
                         raise PiRpcError(
-                            "pi rpc prompt command failed", reason_code=reason_code
+                            "pi rpc prompt command failed",
+                            reason_code=reason_code,
+                            http_status=_extract_safe_http_status(record.get("error")),
                         )
                     data = record.get("data")
                     if isinstance(data, Mapping) and data.get("disposition") == "handled":
@@ -509,21 +574,31 @@ class PiRpcClient:
                             final_text = None
                             last_stop_reason = stop_reason
                             if stop_reason == "error":
+                                raw_error = message_record.get("errorMessage")
                                 last_error_reason = _classify_provider_error(
-                                    message_record.get("errorMessage")
+                                    raw_error
                                 ) or SafeReasonCode.PI_RPC_PROVIDER_ERROR.value
+                                last_http_status = (
+                                    _extract_safe_http_status(raw_error) or last_http_status
+                                )
                         else:
                             text = _message_end_text(record)
                             if text is not None:
                                 final_text = text
-                                last_stop_reason = stop_reason
-                                last_error_reason = None
+                                if not (last_stop_reason == "length" and not stop_reason):
+                                    last_stop_reason = stop_reason
+                                    last_error_reason = None
+                                    last_http_status = None
                 elif kind == "auto_retry_end":
                     if record.get("success") is False:
+                        raw_error = record.get("finalError")
                         last_error_reason = (
-                            _classify_provider_error(record.get("finalError"))
+                            _classify_provider_error(raw_error)
                             or last_error_reason
                             or SafeReasonCode.PI_RPC_PROVIDER_ERROR.value
+                        )
+                        last_http_status = (
+                            _extract_safe_http_status(raw_error) or last_http_status
                         )
                 elif kind == "extension_ui_request":
                     if str(record.get("method") or "") in _BLOCKING_UI_METHODS:
@@ -546,7 +621,8 @@ class PiRpcClient:
             if stderr_reader is not None:
                 stderr_reader.join(timeout=1)
         if stream_closed:
-            err_reason = last_error_reason or _classify_provider_error("".join(stderr_chunks))
+            stderr_text = "".join(stderr_chunks)
+            err_reason = last_error_reason or _classify_provider_error(stderr_text)
             reason_code = (
                 err_reason
                 if err_reason
@@ -558,7 +634,9 @@ class PiRpcClient:
                 else SafeReasonCode.PI_RPC_STREAM_CLOSED.value
             )
             raise PiRpcError(
-                "pi rpc stream closed before agent_settled", reason_code=reason_code
+                "pi rpc stream closed before agent_settled",
+                reason_code=reason_code,
+                http_status=last_http_status or _extract_safe_http_status(stderr_text),
             )
         if not response_ok:
             raise PiRpcError("pi rpc prompt command was not acknowledged")
@@ -580,12 +658,15 @@ class PiRpcClient:
             raise PiRpcError(
                 "pi rpc provider request failed",
                 reason_code=last_error_reason or SafeReasonCode.PI_RPC_PROVIDER_ERROR.value,
+                http_status=last_http_status,
             )
         if final_text is None:
             stderr_reason = _classify_provider_error("".join(stderr_chunks))
             if stderr_reason is not None:
                 raise PiRpcError(
-                    "pi rpc provider request failed", reason_code=stderr_reason
+                    "pi rpc provider request failed",
+                    reason_code=stderr_reason,
+                    http_status=_extract_safe_http_status("".join(stderr_chunks)),
                 )
             raise PiRpcError(
                 "pi rpc produced no final assistant result",
@@ -652,6 +733,7 @@ def _build_prompt(
     prompt_version: str,
     operation_kind: str,
     correction_id: str | None,
+    compact_retry: bool = False,
 ) -> str:
     target_records = [
         {
@@ -692,6 +774,14 @@ def _build_prompt(
         "Use the explicit entity token in the turn as canonical_key/name/object_value when present. "
         "Cite an exact_quote substring from that ordinal's redacted_text. "
         "Context is reference only and is never evidence. Do not emit observed_at or timestamp_quality.\n"
+        + (
+            "Previous response was truncated at the output token limit. "
+            "Return a strictly compact minified JSON object: keep summary and fact_text "
+            "concise (<=120 chars), cite the shortest unique exact_quote substring per ordinal, "
+            "and omit redundant entities. "
+            if compact_retry
+            else ""
+        )
         + json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     )
 
@@ -820,6 +910,7 @@ def extract_window(
     prompt_version: str,
     operation_kind: str,
     correction_id: str | None = None,
+    max_truncation_retries: int = 1,
 ) -> ExtractionResult:
     """Extract one bounded window with one Pi request and verify its evidence.
 
@@ -849,15 +940,28 @@ def extract_window(
     if bases is None:
         raise PiRpcError("extraction window has indeterminate record bases")
 
-    raw_text = client.prompt(
-        _build_prompt(
-            window,
-            extractor_version=extractor_version,
-            prompt_version=prompt_version,
-            operation_kind=operation_kind,
-            correction_id=correction_id,
-        )
-    )
+    retries = max(0, int(max_truncation_retries))
+    raw_text = ""
+    for attempt in range(retries + 1):
+        try:
+            raw_text = client.prompt(
+                _build_prompt(
+                    window,
+                    extractor_version=extractor_version,
+                    prompt_version=prompt_version,
+                    operation_kind=operation_kind,
+                    correction_id=correction_id,
+                    compact_retry=attempt > 0,
+                )
+            )
+            break
+        except PiRpcError as exc:
+            if (
+                exc.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+                and attempt < retries
+            ):
+                continue
+            raise
     value = _parse_json_object(raw_text)
     _validate_strict(value, PI_GRAPH_SCHEMA)
 

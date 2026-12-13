@@ -1320,3 +1320,37 @@ def test_fail_fast_second_failure_advances_only_through_prior_success(monkeypatc
         first.project, first.session_id_hash
     ).token()
     assert report["scheduler"]["stopped_on_first_failure"] is True
+
+
+def test_backfill_timeline_failure_records_safe_error_diagnostics(monkeypatch) -> None:
+    selection = FeedSelection(
+        candidates=(_candidate(),),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=False,
+        scanned_sessions=1,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {}, "gaps": ()},
+    )
+    store = _TimelineStore(fail=True)
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=_SupportPg(), store=store, client=object()
+    )
+
+    diagnostics = report["pi"]["gap_diagnostics"]
+    assert len(diagnostics) == 1
+    diagnostic = diagnostics[0]
+    assert diagnostic["stage"] == "timeline"
+    assert diagnostic["reason_code"] == "pi_timeline_projection_failed"
+    assert diagnostic["error_class"] == "RuntimeError"
+    assert "/" not in diagnostic["top_frame"]
+    assert "\\" not in diagnostic["top_frame"]

@@ -188,6 +188,16 @@ def _matches_selector(doc: dict, selector: dict) -> bool:
                         matches = actual is not None and actual < operand
                     except TypeError:
                         matches = False
+                elif operator == "$gt":
+                    try:
+                        matches = actual is not None and actual > operand
+                    except TypeError:
+                        matches = False
+                elif operator == "$gte":
+                    try:
+                        matches = actual is not None and actual >= operand
+                    except TypeError:
+                        matches = False
                 elif operator == "$eq":
                     matches = actual == operand
                 elif operator == "$in":
@@ -205,6 +215,21 @@ def _matches_selector(doc: dict, selector: dict) -> bool:
 
 def _project_fields(doc: dict, fields: list[str] | None) -> dict:
     return copy.deepcopy(doc) if not fields else {key: copy.deepcopy(doc.get(key)) for key in fields}
+
+
+def _apply_sort_spec(docs: list[dict], sort: list) -> list[dict]:
+    result = list(docs)
+    for spec in reversed(sort):
+        items = [(spec, "asc")] if isinstance(spec, str) else list(spec.items())
+        for field_name, direction in reversed(items):
+            result.sort(
+                key=lambda doc, f=str(field_name): (
+                    doc.get(f) is not None,
+                    str(doc.get(f) or ""),
+                ),
+                reverse=str(direction) == "desc",
+            )
+    return result
 
 
 SESSION_QUERY_MAX_PAGE_SIZE = 128
@@ -255,6 +280,9 @@ class CouchDBSourceStore(Protocol):
         selector: dict | None = None,
         limit: int = 0,
         page_size: int = 10000,
+        sort: list | None = None,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ) -> Iterator[dict]: ...
 
     def find_by_type(
@@ -265,6 +293,9 @@ class CouchDBSourceStore(Protocol):
         selector: dict | None = None,
         limit: int = 0,
         page_size: int = 10000,
+        sort: list | None = None,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ) -> list[dict]: ...
 
     def find_by_session(
@@ -1221,13 +1252,25 @@ class InMemoryCouchDBSourceStore:
         selector: dict | None = None,
         limit: int = 0,
         page_size: int = 10000,
+        sort: list | None = None,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ) -> Iterator[dict]:
         del page_size
+        if not allow_fallback and not use_index:
+            raise ValueError("allow_fallback=False requires use_index")
         selector = {**(selector or {}), "doc_type": doc_type}
+        docs = [
+            doc
+            for doc in sorted(
+                self._docs.values(), key=lambda item: str(item.get("_id") or "")
+            )
+            if _matches_selector(doc, selector)
+        ]
+        if sort:
+            docs = _apply_sort_spec(docs, sort)
         yielded = 0
-        for doc in sorted(self._docs.values(), key=lambda item: str(item.get("_id") or "")):
-            if not _matches_selector(doc, selector):
-                continue
+        for doc in docs:
             if limit > 0 and yielded >= limit:
                 break
             yielded += 1
@@ -1241,6 +1284,9 @@ class InMemoryCouchDBSourceStore:
         selector: dict | None = None,
         limit: int = 0,
         page_size: int = 10000,
+        sort: list | None = None,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ) -> list[dict]:
         return list(
             self.iter_by_type(
@@ -1249,6 +1295,9 @@ class InMemoryCouchDBSourceStore:
                 selector=selector,
                 limit=limit,
                 page_size=page_size,
+                sort=sort,
+                use_index=use_index,
+                allow_fallback=allow_fallback,
             )
         )
 

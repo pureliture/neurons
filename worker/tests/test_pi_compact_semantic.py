@@ -782,3 +782,130 @@ def test_early_stdout_eof_without_stderr_is_stream_closed() -> None:
     with pytest.raises(PiRpcError, match="stream closed before agent_settled") as exc:
         _prompt_with(_EarlyEOFProc())
     assert exc.value.reason_code == SafeReasonCode.PI_RPC_STREAM_CLOSED.value
+
+
+def test_message_update_done_length_is_truncated_when_message_end_omits_stop_reason() -> None:
+    records = [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "done", "reason": "length"},
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "partial output"}],
+            },
+        },
+        {"type": "agent_settled", "aborted": False},
+    ]
+    err = _reason_for_records(records)
+    assert err.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+
+
+def test_rpc_error_http_status_is_sanitized_and_closed() -> None:
+    assert PiRpcError("x", http_status=401).http_status == 401
+    assert PiRpcError("x", http_status=429).http_status == 429
+    assert PiRpcError("x", http_status=502).http_status == 502
+    assert PiRpcError("x", http_status=99).http_status is None
+    assert PiRpcError("x", http_status=600).http_status is None
+
+
+def test_provider_error_carries_http_status_without_raw_text() -> None:
+    records = _settled_error_records("HTTP 429 rate limit secret-value")
+    err = _reason_for_records(records)
+    assert err.reason_code == SafeReasonCode.PI_RPC_RATE_LIMITED.value
+    assert err.http_status == 429
+    assert "secret-value" not in str(err)
+
+
+class _ScriptedPromptClient:
+    def __init__(self, outcomes: list[object]) -> None:
+        self.outcomes = list(outcomes)
+        self.messages: list[str] = []
+
+    def prompt(self, message: str) -> str:
+        self.messages.append(message)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return str(outcome)
+
+
+def test_extract_window_retries_truncation_once_with_compact_prompt() -> None:
+    client = _ScriptedPromptClient(
+        [
+            PiRpcError("pi rpc assistant response truncated"),
+            json.dumps(_payload(), ensure_ascii=True),
+        ]
+    )
+    window = _window(_record(4, "alpha beta"))
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+    )
+    assert result.window_id
+    assert len(client.messages) == 2
+    assert "Previous response was truncated" not in client.messages[0]
+    assert "Previous response was truncated" in client.messages[1]
+    assert "strictly compact minified JSON" in client.messages[1]
+
+
+def test_extract_window_truncation_retry_bound_is_enforced() -> None:
+    client = _ScriptedPromptClient(
+        [
+            PiRpcError("pi rpc assistant response truncated"),
+            PiRpcError("pi rpc assistant response truncated"),
+        ]
+    )
+    window = _window(_record(4, "alpha beta"))
+    with pytest.raises(PiRpcError) as exc:
+        extract_window(
+            window,  # type: ignore[arg-type]
+            client=client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            max_truncation_retries=1,
+        )
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+    assert len(client.messages) == 2
+
+    client = _ScriptedPromptClient([PiRpcError("pi rpc assistant response truncated")])
+    with pytest.raises(PiRpcError):
+        extract_window(
+            window,  # type: ignore[arg-type]
+            client=client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            max_truncation_retries=0,
+        )
+    assert len(client.messages) == 1
+
+
+@pytest.mark.parametrize(
+    "reason_code",
+    [SafeReasonCode.PI_RPC_AUTH_ERROR.value, SafeReasonCode.PI_RPC_TIMEOUT.value],
+)
+def test_extract_window_never_retries_non_truncation_errors(reason_code: str) -> None:
+    client = _ScriptedPromptClient([PiRpcError("synthetic failure", reason_code=reason_code)])
+    with pytest.raises(PiRpcError):
+        extract_window(
+            _window(_record(4, "alpha beta")),  # type: ignore[arg-type]
+            client=client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+        )
+    assert len(client.messages) == 1

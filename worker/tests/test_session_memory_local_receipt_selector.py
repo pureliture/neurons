@@ -46,6 +46,9 @@ class _OrderedInMemoryCouchDBSourceStore(InMemoryCouchDBSourceStore):
         selector: dict | None = None,
         limit: int = 0,
         page_size: int = 10000,
+        sort: list | None = None,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ):
         documents = list(
             super().iter_by_type(
@@ -54,9 +57,12 @@ class _OrderedInMemoryCouchDBSourceStore(InMemoryCouchDBSourceStore):
                 selector=selector,
                 limit=0,
                 page_size=page_size,
+                sort=sort,
+                use_index=use_index,
+                allow_fallback=allow_fallback,
             )
         )
-        if doc_type == dm.SourceDocType.TRANSCRIPT_SESSION:
+        if doc_type == dm.SourceDocType.TRANSCRIPT_SESSION and not sort:
             documents.sort(
                 key=lambda document: self.session_order.get(
                     str(document.get("session_id_hash") or ""), len(self.session_order)

@@ -295,6 +295,10 @@ class SafeReasonCode(StrEnum):
     PI_RPC_INVALID_OUTPUT = "pi_rpc_invalid_output"
     PI_RPC_EVIDENCE_INVALID = "pi_rpc_evidence_invalid"
     PI_RPC_PRECONDITION_FAILED = "pi_rpc_precondition_failed"
+    PI_GRAPH_ACTION_INFLIGHT = "pi_graph_action_inflight"
+    PI_TIMELINE_PROJECTION_FAILED = "pi_timeline_projection_failed"
+    PI_PIPELINE_ERROR = "pi_pipeline_error"
+    PI_PIPELINE_FAILED = "pi_pipeline_failed"
     PI_RPC_AUTH_ERROR = "pi_rpc_auth_error"
     PI_RPC_RATE_LIMITED = "pi_rpc_rate_limited"
     PI_RPC_MODEL_NOT_FOUND = "pi_rpc_model_not_found"
@@ -485,6 +489,10 @@ class SafeErrorClass(StrEnum):
     COOKIE_CONFLICT = "CookieConflict"
     STREAM_ERROR = "StreamError"
     # Neo4j / Graphiti
+    CYPHER_SYNTAX_ERROR = "CypherSyntaxError"
+    CYPHER_TYPE_ERROR = "CypherTypeError"
+    CONSTRAINT_ERROR = "ConstraintError"
+    GQL_ERROR = "GqlError"
     NEO4J_ERROR = "Neo4jError"
     TRANSIENT_ERROR = "TransientError"
     CLIENT_ERROR = "ClientError"
@@ -508,12 +516,21 @@ class SafeErrorClass(StrEnum):
     ENTITY_TYPE_VALIDATION_ERROR = "EntityTypeValidationError"
     GROUP_ID_VALIDATION_ERROR = "GroupIdValidationError"
     NODE_LABEL_VALIDATION_ERROR = "NodeLabelValidationError"
+    # PEP-249 / PostgreSQL / psycopg
+    OPERATIONAL_ERROR = "OperationalError"
+    PROGRAMMING_ERROR = "ProgrammingError"
+    INTEGRITY_ERROR = "IntegrityError"
+    INTERFACE_ERROR = "InterfaceError"
+    DATA_ERROR = "DataError"
+    INTERNAL_ERROR = "InternalError"
+    NOT_SUPPORTED_ERROR = "NotSupportedError"
     # Repository domain exceptions
     APPROVAL_ERROR = "ApprovalError"
     CANARY_EXECUTION_ERROR = "CanaryExecutionError"
     CANDIDATE_INTAKE_CONFIG_ERROR = "CandidateIntakeConfigError"
     CANONICAL_EMBEDDING_AGGREGATION_ERROR = "CanonicalEmbeddingAggregationError"
     CANONICAL_EMBEDDING_INPUT_ERROR = "CanonicalEmbeddingInputError"
+    COUCH_FEED_ERROR = "CouchFeedError"
     COMMUNITY_DISABLED_IN_LOCAL_MODE_ERROR = "CommunityDisabledInLocalModeError"
     COUCHDB_ERROR = "CouchDBError"
     COUCHDB_RESPONSE_TOO_LARGE = "CouchDBResponseTooLarge"
@@ -544,6 +561,13 @@ class SafeErrorClass(StrEnum):
     PERMISSION_AUDIT_MARKER_ENVIRONMENT_ERROR = "PermissionAuditMarkerEnvironmentError"
     PERMISSION_AUDIT_MARKER_RUNTIME_ERROR = "PermissionAuditMarkerRuntimeError"
     PERMISSION_AUDIT_STORE_ERROR = "PermissionAuditStoreError"
+    PI_FACT_OWNERSHIP_CONFLICT_ERROR = "PiFactOwnershipConflictError"
+    PI_OPERATION_STATE_ERROR = "PiOperationStateError"
+    PI_PIPELINE_ERROR = "PiPipelineError"
+    PI_PUBLIC_SAFE_ERROR = "PiPublicSafeError"
+    PI_RPC_ERROR = "PiRpcError"
+    PI_STALE_EPOCH_ERROR = "PiStaleEpochError"
+    PI_STORE_ERROR = "PiStoreError"
     POLICY_VIOLATION = "PolicyViolation"
     POSTGRES_EXACT_MUTATION_MARKER_ERROR = "PostgresExactMutationMarkerError"
     PRODUCT_MARKER_ACTIVATION_CLI_ERROR = "ProductMarkerActivationCliError"
@@ -578,6 +602,25 @@ _KNOWN_REASON_CODES: frozenset[str] = frozenset(
 )
 _KNOWN_ERROR_CLASSES: frozenset[str] = frozenset(
     member.value for member in SafeErrorClass if member is not SafeErrorClass.UNCLASSIFIED_ERROR
+)
+_MRO_FALLBACK_ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        "ClientError",
+        "DatabaseError",
+        "TransientError",
+        "Neo4jError",
+        "PiStoreError",
+        "APIStatusError",
+        "APIError",
+        "HTTPError",
+        "OperationalError",
+        "ProgrammingError",
+        "IntegrityError",
+        "InterfaceError",
+        "DataError",
+        "InternalError",
+        "NotSupportedError",
+    }
 )
 _KNOWN_ERROR_PARAMS: frozenset[str] = frozenset(
     member.value for member in SafeErrorParam if member is not SafeErrorParam.UNKNOWN_ERROR_PARAM
@@ -670,6 +713,11 @@ def classify_safe_error_class(value: object) -> str:
         return ""
     if name in _KNOWN_ERROR_CLASSES:
         return name
+    if isinstance(value, BaseException):
+        for base in type(value).__mro__[1:]:
+            base_name = base.__name__
+            if base_name in _MRO_FALLBACK_ERROR_CLASSES and base_name in _KNOWN_ERROR_CLASSES:
+                return base_name
     return SafeErrorClass.UNCLASSIFIED_ERROR.value
 
 
@@ -719,6 +767,90 @@ def _extract_body_raw_field(body: object, field_name: str) -> object:
     if isinstance(nested, Mapping) and nested.get(field_name) is not None:
         return nested.get(field_name)
     return body.get(field_name)
+
+
+_SAFE_FRAME_BASENAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+_SAFE_FRAME_FUNC_RE = re.compile(r"^[A-Za-z0-9_<>.-]{1,80}$")
+_SAFE_PI_STAGES: frozenset[str] = frozenset(
+    {
+        "load_source",
+        "reconcile",
+        "lease",
+        "resume_stage",
+        "resume_promote",
+        "slice",
+        "extract",
+        "validate",
+        "pg_save",
+        "pg_commit",
+        "graph_stage",
+        "graph_promote",
+        "timeline",
+        "pipeline",
+    }
+)
+
+
+def extract_safe_top_frame(exc: BaseException) -> str:
+    """Return basename-only innermost traceback frame metadata, never a path."""
+    frames: list[tuple[str, str]] = []
+    tb = exc.__traceback__
+    while tb is not None and len(frames) < 64:
+        frame = tb.tb_frame
+        frames.append((str(frame.f_code.co_filename), str(frame.f_code.co_name)))
+        tb = tb.tb_next
+    if not frames:
+        return ""
+    selected: tuple[str, str] | None = None
+    for item in reversed(frames):
+        if "agent_knowledge" in item[0].replace("\\", "/"):
+            selected = item
+            break
+    if selected is None:
+        selected = frames[-1]
+    basename = selected[0].replace("\\", "/").rsplit("/", 1)[-1]
+    func = selected[1]
+    if not _SAFE_FRAME_BASENAME_RE.fullmatch(basename):
+        return ""
+    if not _SAFE_FRAME_FUNC_RE.fullmatch(func):
+        return ""
+    return f"{basename}:{func}"
+
+
+def build_safe_gap_diagnostic(
+    exc: BaseException, *, reason_code: str = "", stage: str = ""
+) -> dict[str, Any]:
+    """Build a closed-vocabulary gap diagnostic without raw messages or paths."""
+    base = extract_safe_error_diagnostics(exc)
+    error_class = str(base.get("error_class") or SafeErrorClass.UNCLASSIFIED_ERROR.value)
+    resolved_reason = (
+        sanitize_structured_reason_code(reason_code)
+        if reason_code
+        else str(base.get("reason_code") or SafeReasonCode.UNKNOWN_REASON_CODE.value)
+    )
+    http_status = base.get("http_status")
+    http_from_attr = False
+    if http_status is None:
+        http_status = sanitize_http_status(getattr(exc, "http_status", None))
+        http_from_attr = http_status is not None
+    if http_from_attr and not reason_code:
+        parts = resolved_reason.split(":")
+        token = f"http_{http_status}"
+        if parts and parts[0] == error_class and token not in parts:
+            parts.insert(1, token)
+            resolved_reason = ":".join(parts)
+    top_frame = extract_safe_top_frame(exc)
+    diagnostic: dict[str, Any] = {
+        "reason_code": resolved_reason,
+        "error_class": error_class,
+    }
+    if top_frame:
+        diagnostic["top_frame"] = top_frame
+    if isinstance(http_status, int) and 100 <= http_status <= 599:
+        diagnostic["http_status"] = http_status
+    if stage in _SAFE_PI_STAGES:
+        diagnostic["stage"] = stage
+    return diagnostic
 
 
 def extract_safe_error_diagnostics(exc: BaseException) -> dict[str, Any]:

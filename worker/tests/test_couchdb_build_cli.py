@@ -44,7 +44,10 @@ from agent_knowledge.couchdb_source.source_revision import (
     build_revision_scoped_source_documents,
     resolve_active_source_revision,
 )
-from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
+from agent_knowledge.couchdb_source.source_store import (
+    InMemoryCouchDBSourceStore,
+    _apply_sort_spec,
+)
 from agent_knowledge.llm_brain_core.runtime import (
     session_source_revision_from_couchdb_source,
 )
@@ -227,9 +230,16 @@ class RecordingSelectionStore(InMemoryCouchDBSourceStore):
         selector: dict | None = None,
         limit: int = 0,
         page_size: int = 10000,
+        sort: list | None = None,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ) -> list[dict]:
+        if not allow_fallback and not use_index:
+            raise ValueError("allow_fallback=False requires use_index")
         self._record_call(self.find_calls, doc_type, fields, selector, limit, page_size)
         docs = self._matching_docs(doc_type, selector=selector, fields=fields)
+        if sort:
+            docs = _apply_sort_spec(docs, sort)
         return docs[:limit] if limit > 0 else docs
 
     def iter_by_type(
@@ -240,10 +250,18 @@ class RecordingSelectionStore(InMemoryCouchDBSourceStore):
         selector: dict | None = None,
         limit: int = 0,
         page_size: int = 10000,
+        sort: list | None = None,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ):
+        if not allow_fallback and not use_index:
+            raise ValueError("allow_fallback=False requires use_index")
         self._record_call(self.iter_calls, doc_type, fields, selector, limit, page_size)
+        docs = self._matching_docs(doc_type, selector=selector, fields=fields)
+        if sort:
+            docs = _apply_sort_spec(docs, sort)
         yielded = 0
-        for doc in self._matching_docs(doc_type, selector=selector, fields=fields):
+        for doc in docs:
             if limit > 0 and yielded >= limit:
                 break
             yielded += 1
