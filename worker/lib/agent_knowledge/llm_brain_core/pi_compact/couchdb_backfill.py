@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, cast
 from uuid import uuid4
 
-from .._util import public_safe_text
+from .._util import build_safe_gap_diagnostic, public_safe_text
 from .couchdb_feed import (
     COUCHDB_FEED_SCHEMA_VERSION,
     EXCLUSION_CLASSIFICATIONS,
@@ -148,12 +148,15 @@ def _pipeline_report(
             extractor_version=extractor_version,
             prompt_version=prompt_version,
         )
-    except Exception:
+    except Exception as exc:
         return {
             "status": "failed",
             "reason_code": "pi_pipeline_error",
             "counts": {},
             "gaps": [],
+            "error_diagnostics": build_safe_gap_diagnostic(
+                exc, reason_code="pi_pipeline_error", stage="pipeline"
+            ),
         }
     rendered = dict(report)
     rendered["project"] = candidate.project
@@ -197,6 +200,7 @@ def _project_timeline(
     ttl_seconds: int,
     extractor_version: str,
     prompt_version: str,
+    diagnostic_sink: list[dict[str, Any]] | None = None,
 ) -> tuple[str, SessionTimeline | None, str]:
     if not hasattr(store, "stage_session_timeline"):
         return "skipped", None, "pi_timeline_store_unavailable"
@@ -239,7 +243,13 @@ def _project_timeline(
         if pg.read_pi_version_snapshot(candidate.project) != registry:
             raise RuntimeError("pi timeline registry changed")
         return "ok", timeline, ""
-    except Exception:
+    except Exception as exc:
+        if diagnostic_sink is not None:
+            diagnostic_sink.append(
+                build_safe_gap_diagnostic(
+                    exc, reason_code="pi_timeline_projection_failed", stage="timeline"
+                )
+            )
         return "failed", None, "pi_timeline_projection_failed"
 
 
@@ -356,6 +366,7 @@ def run_couchdb_pi_backfill(
         return report
     sessions: list[dict[str, Any]] = []
     timeline_gaps: list[str] = []
+    timeline_diag: list[dict[str, Any]] = []
     timeline_events = 0
     stopped_on_first_failure = False
     for candidate in selection.candidates:
@@ -405,10 +416,11 @@ def run_couchdb_pi_backfill(
             prompt_version=prompt_version,
         )
         if str(report.get("status") or "") in _HEALTHY:
+            timeline_diag.clear()
             status, timeline, reason = _project_timeline(
                 candidate=candidate, snapshot=snapshot, store=store, pg=pg,
                 owner=owner, ttl_seconds=ttl_seconds, extractor_version=extractor_version,
-                prompt_version=prompt_version,
+                prompt_version=prompt_version, diagnostic_sink=timeline_diag,
             )
             report["timeline_status"] = status
             if timeline is not None:
@@ -417,6 +429,8 @@ def run_couchdb_pi_backfill(
             if status == "failed":
                 report["status"] = "partial"
                 report["reason_code"] = reason
+                if timeline_diag:
+                    report["error_diagnostics"] = timeline_diag[-1]
                 timeline_gaps.append(reason)
             elif status == "busy":
                 report["status"] = "busy"
