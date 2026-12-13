@@ -31,6 +31,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -314,9 +315,27 @@ def extract_cwd_from_bytes(provider: str, raw_bytes: bytes, *, suffix: str = ".j
         try:
             import zstandard
 
-            raw = zstandard.ZstdDecompressor().decompress(
-                raw_bytes, max_output_size=64 * 1024 * 1024
-            )
+            max_output = 64 * 1024 * 1024
+            decompressor = zstandard.ZstdDecompressor()
+            frame_obj = decompressor.decompressobj()
+            parts: list[bytes] = []
+            total = 0
+            feed = raw_bytes
+            while feed:
+                if frame_obj.eof:
+                    frame_obj = decompressor.decompressobj()
+                piece_input, feed = feed[:8192], feed[8192:]
+                piece = frame_obj.decompress(piece_input)
+                if frame_obj.eof:
+                    feed = frame_obj.unused_data + feed
+                total += len(piece)
+                if total > max_output:
+                    return ""
+                if piece:
+                    parts.append(piece)
+            if not frame_obj.eof:
+                return ""
+            raw = b"".join(parts)
         except Exception:
             return ""
         return _extract_cwd_from_records(_iter_jsonl_bytes(raw, _CWD_SCAN_MAX_LINES))
@@ -464,9 +483,10 @@ def convert_gemini_json_to_fixture(
     runtime_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(runtime_dir, 0o700)
     path_digest = hashlib.sha256(str(path).encode("utf-8")).hexdigest()[:16]
-    out = runtime_dir / f"gemini-{path_digest}.json"
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
+    fd, raw_out = tempfile.mkstemp(
+        prefix=f"gemini-{path_digest}-", suffix=".json", dir=runtime_dir
+    )
+    out = Path(raw_out)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -1463,7 +1483,7 @@ def main(argv: list[str] | None = None) -> int:
             }, sort_keys=True))
             return 2
         root_path = Path(root)
-        root_alias = args.manifest_root_alias or f"{provider}_root"
+        root_alias = args.manifest_root_alias or provider
         source_paths = enumerate_provider_files(provider, root_path)
         if args.manifest_source_suffix:
             suffixes = tuple(
@@ -1508,10 +1528,14 @@ def main(argv: list[str] | None = None) -> int:
             os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
             0o600,
         )
+        try:
+            os.fchmod(fd, 0o600)
+        except Exception:
+            os.close(fd)
+            raise
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, sort_keys=True, indent=2)
             handle.write("\n")
-        os.chmod(output_path, 0o600)
         print(json.dumps({
             "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
             "status": "ok",
@@ -1602,13 +1626,9 @@ def main(argv: list[str] | None = None) -> int:
             }, sort_keys=True))
             return 2
         try:
-            store = (
-                InMemoryCouchDBSourceStore()
-                if args.dry_run
-                else build_store_from_env(
-                    ensure_db=False,
-                    request_timeout_seconds=args.request_timeout_sec,
-                )
+            store = build_store_from_env(
+                ensure_db=False,
+                request_timeout_seconds=args.request_timeout_sec,
             )
         except ValueError as exc:
             print(json.dumps({
@@ -1646,7 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             report = run_validate_only(
                 roots=roots,
-                providers=args.provider or ([target_manifest.provider] if target_manifest else list(MIGRATION_PROVIDERS)),
+                providers=args.provider or ([target_manifest.provider] if target_manifest else [p for p in MIGRATION_PROVIDERS if p != "hermes"]),
                 manifest=target_manifest,
                 session_allowlist=session_allowlist or None,
                 offset=args.offset,
@@ -1844,14 +1864,22 @@ def main(argv: list[str] | None = None) -> int:
         if approval_error is not None:
             print(json.dumps(approval_error, sort_keys=True))
             return 1
-        store = (
-            InMemoryCouchDBSourceStore()
-            if args.dry_run
-            else build_store_from_env(
+        try:
+            store = build_store_from_env(
                 ensure_db=False,
                 request_timeout_seconds=args.request_timeout_sec,
             )
-        )
+        except ValueError as exc:
+            print(json.dumps({
+                "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+                "status": "error",
+                "error_class": "store_configuration_invalid",
+                "reason": str(exc),
+                "dry_run": bool(args.dry_run),
+                "mutation_performed": False,
+                "network_used": False,
+            }, sort_keys=True))
+            return 2
         report = reconcile_coverage(
             store,
             session_id_hashes=session_allowlist,
@@ -2158,6 +2186,17 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             if ledger_ctx_entered and ledger_handle is not None:
                 ledger_handle.__exit__(None, None, None)
+
+    if session_allowlist:
+        print(json.dumps({
+            "schema_version": MIGRATION_CLI_SCHEMA_VERSION,
+            "status": "error",
+            "error_class": "session_id_hash_requires_target_manifest",
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": False,
+            "network_used": False,
+        }, sort_keys=True))
+        return 2
 
     approval_error = _live_approval_error(args.approval, dry_run=args.dry_run, effective_argv=effective_argv)
     if approval_error is not None:

@@ -692,7 +692,10 @@ def test_gemini_json_deterministic_across_hash_seeds_and_no_disk_writes(tmp_path
     res2 = json.loads(
         subprocess.check_output([sys.executable, "-c", script], env=env2, text=True)
     )
-    assert res1 == res2
+    assert {k: v for k, v in res1.items() if k != "name"} == {
+        k: v for k, v in res2.items() if k != "name"
+    }
+    assert res1["name"] != res2["name"]
     assert res1["sp"] == "" and res1["csp"] == ""
     assert res1["loc"] == dm.build_source_locator_hash(str(gem_file))
     assert "synth-secret-session-tag-01" not in res1["name"]
@@ -6798,3 +6801,173 @@ def test_round20_resume_snapshot_mismatch_rejected_for_owned_and_external_handle
     assert none_2["skipped_already_imported"] == 1
     assert none_2["imported"] == 1
     assert none_store.get(dm.session_doc_id(none_entries[1]["session_id_hash"])) is not None
+
+
+# --- PK-503 B-16 regression tests ---
+
+
+def test_b16_preclassified_conflict_threshold_prevents_next_write(tmp_path):
+    _, roots, entries = _build_codex_manifest(tmp_path, ("b16c1", "b16c2"))
+    payload_entries = json.loads(json.dumps(entries))
+    payload_entries[0]["pre_classification"] = "CONFLICT"
+    payload = bc.build_target_manifest_payload(
+        provider="codex",
+        wave="b16",
+        root_aliases={"codex": "synthetic://codex_root"},
+        entries=payload_entries,
+        created_at_utc="2026-06-17T00:00:00Z",
+    )
+    mpath = tmp_path / "b16-conflict.json"
+    mpath.write_text(json.dumps(payload), encoding="utf-8")
+    res = bc.run_manifest_migration(
+        store=InMemoryCouchDBSourceStore(),
+        manifest=bc.load_target_manifest(mpath),
+        roots=roots,
+        batch_id="b16-pre",
+        strict_put_if_absent=True,
+        ledger_out=tmp_path / "b16-pre.jsonl",
+        stop_on_error=False,
+        max_errors=10,
+        max_conflicts=0,
+    )
+    assert res["stopped_reason"] == "conflict_threshold_reached"
+    assert res["processed"] == 1
+    assert res["docs_written"] == 0
+
+
+def test_b16_uncertain_write_reports_mutation_without_confirmed_docs(tmp_path):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path, ("b16u1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    inner = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-b16u")
+
+    class _FailBeforeCommit:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put_if_absent(self, _doc):
+            raise CouchDBError("timeout before commit", status_code=504)
+
+    res = bc.run_manifest_migration(
+        store=_FailBeforeCommit(inner),
+        manifest=manifest,
+        roots=roots,
+        batch_id="b16-u",
+        strict_put_if_absent=True,
+        ledger_out=tmp_path / "b16-u.jsonl",
+    )
+    assert res["stopped_reason"] == "write_outcome_uncertain"
+    assert res["uncertain_writes"] == 1
+    assert res["docs_written"] == 0
+    assert res["mutation_performed"] is True
+
+
+def test_b16_gemini_fixture_contexts_are_unique(tmp_path):
+    gem_file = tmp_path / "gem" / "chats" / "s.json"
+    _write_gemini_json(gem_file, "b16-gem")
+    rt = tmp_path / "rt"
+    with cli.temporary_gemini_fixture(gem_file, rt) as p1:
+        with cli.temporary_gemini_fixture(gem_file, rt) as p2:
+            assert p1 != p2
+            assert p1.exists() and p2.exists()
+            assert stat.S_IMODE(p1.stat().st_mode) == 0o600
+            assert stat.S_IMODE(p2.stat().st_mode) == 0o600
+        assert not p2.exists()
+        assert p1.exists()
+    assert list(rt.iterdir()) == []
+
+
+def test_b16_legacy_rejects_session_scope(tmp_path, capsys):
+    sid = dm.build_session_id_hash("codex", "b16-legacy")
+    rc = cli.main(
+        [
+            "--dry-run",
+            "--provider",
+            "codex",
+            "--source-root",
+            f"codex={tmp_path}",
+            "--session-id-hash",
+            sid,
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert out["error_class"] == "session_id_hash_requires_target_manifest"
+
+
+def test_b16_explicit_empty_session_list_rejected(tmp_path):
+    empty = tmp_path / "empty.json"
+    empty.write_text("[]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="session_list_empty"):
+        bc.load_session_id_hashes(empty, None)
+
+
+def test_b16_validate_only_default_excludes_hermes(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "default_source_roots", lambda: {})
+    rc = cli.main(["--validate-only"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["status"] == "ok"
+
+
+def test_b16_resolve_uncertain_dry_run_inspects_configured_store(tmp_path, monkeypatch, capsys):
+    manifest_path, roots, _entries = _build_codex_manifest(tmp_path, ("b16r1",))
+    manifest = bc.load_target_manifest(manifest_path)
+    inner = InMemoryCouchDBSourceStore(db_name="transcript_source", instance_start_time="inst-b16r")
+
+    class _CommitThenDrop:
+        def __init__(self, wrapped):
+            self._wrapped = wrapped
+
+        def __getattr__(self, name):
+            return getattr(self._wrapped, name)
+
+        def put_if_absent(self, document):
+            self._wrapped.put_if_absent(document)
+            raise CouchDBError("dropped response after commit", status_code=504)
+
+    ledger = tmp_path / "b16-r.jsonl"
+    bc.run_manifest_migration(
+        store=_CommitThenDrop(inner),
+        manifest=manifest,
+        roots=roots,
+        batch_id="b16-r",
+        strict_put_if_absent=True,
+        ledger_out=ledger,
+    )
+    captured: dict[str, object] = {}
+
+    def _fake_build_store(**kwargs):
+        captured.update(kwargs)
+        return inner
+
+    monkeypatch.setattr(cli, "build_store_from_env", _fake_build_store)
+    capsys.readouterr()
+    rc = cli.main(["--resolve-uncertain", "--dry-run", "--ledger-out", str(ledger)])
+    out = json.loads(capsys.readouterr().out)
+    assert captured.get("ensure_db") is False
+    assert rc == 1
+    assert out["sessions_present_blocked"] == 1
+    assert out["sessions_absent_observed"] == 0
+
+
+def test_b16_reconcile_dry_run_inspects_configured_store(monkeypatch, capsys):
+    store = InMemoryCouchDBSourceStore()
+    sid, sess, chunk, cov = _make_session_docs("codex", "b16rec1")
+    cov["conversation_chunk_count"] = 0
+    for doc in (sess, chunk, cov):
+        store.put(doc)
+    captured: dict[str, object] = {}
+
+    def _fake_build_store(**kwargs):
+        captured.update(kwargs)
+        return store
+
+    monkeypatch.setattr(cli, "build_store_from_env", _fake_build_store)
+    rc = cli.main(["--reconcile-coverage", "--dry-run", "--session-id-hash", sid])
+    out = json.loads(capsys.readouterr().out)
+    assert captured.get("ensure_db") is False
+    assert rc == 0
+    assert out["would_reconcile"] == 1
