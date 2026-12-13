@@ -291,6 +291,48 @@ def test_compaction_ranges_are_grouped_when_under_budget() -> None:
     assert "compact-2" not in all_target_text
 
 
+
+def test_ungrouped_reslice_restores_window_displaced_by_later_grouping() -> None:
+    first_records, first_attestation = _stream(
+        [(0, "A"), (1, "compact-1", "compaction_complete", "SUMMARY-1")]
+    )
+    _index_offsets(first_records)
+    first = _slice(first_records, first_attestation)
+    assert not first.gaps and len(first.windows) == 1
+    original = first.windows[0]
+    assert [span.source_ordinal for span in original.target_spans] == [0]
+
+    grown_records, grown_attestation = _stream(
+        [
+            (0, "A"),
+            (1, "compact-1", "compaction_complete", "SUMMARY-1"),
+            (2, "B"),
+        ]
+    )
+    _index_offsets(grown_records)
+    grouped = _slice(grown_records, grown_attestation)
+    assert not grouped.gaps
+    assert original.window_id not in {window.window_id for window in grouped.windows}
+
+    restored = slice_source_stream(
+        records=grown_records,
+        attestation=grown_attestation,
+        project="project",
+        provider="pi",
+        session_id_hash=_SESSION_HASH,
+        source_locator_hash=_SOURCE_HASH,
+        redaction_version="redaction-1",
+        committed_cursor=None,
+        budget_bytes=4096,
+        context_known_entities=("entity-a",),
+        group_adjacent_units=False,
+    )
+    assert not restored.gaps
+    by_id = {window.window_id: window for window in restored.windows}
+    assert original.window_id in by_id
+    assert by_id[original.window_id].target_spans == original.target_spans
+    assert by_id[original.window_id].boundary_anchor == original.boundary_anchor
+    assert by_id[original.window_id].slice_content_hash == original.slice_content_hash
 def test_zero_compaction_complete_stream_yields_residual_window() -> None:
     records, attestation = _stream([(0, "only-turn")])
     _index_offsets(records)

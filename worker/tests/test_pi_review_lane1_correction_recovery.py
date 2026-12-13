@@ -154,6 +154,65 @@ def test_resume_corrections_skips_dispute_completed_during_admission():
     assert recovered == 0
     assert calls == [("begin", _CORRECTION)]
 
+
+def test_pipeline_filtered_window_restored_by_ungrouped_reslice(monkeypatch):
+    # The grouped re-slice displaced the correction target window; the
+    # pipeline must re-slice without unit grouping and restore the original
+    # window range instead of failing after the dispute was recorded.
+    attestation = SimpleNamespace(
+        provider="synthetic", session_id_hash="sha256:" + "a" * 64,
+        source_locator_hash="sha256:" + "a" * 64, source_revision="rev",
+        redaction_version="v1",
+    )
+    target = SimpleNamespace(window_id=_WINDOW)
+    grouped_other = SimpleNamespace(window_id="sha256:" + "f" * 64)
+    slice_calls: list[object] = []
+
+    def fake_slice(**kwargs):
+        slice_calls.append(kwargs.get("group_adjacent_units"))
+        windows = (target,) if kwargs.get("group_adjacent_units") is False else (grouped_other,)
+        return SimpleNamespace(windows=windows, gaps=())
+
+    monkeypatch.setattr(correction_cli, "load_source_snapshot", lambda payload: (attestation, ()))
+    monkeypatch.setattr(correction_cli, "_canonical_attestation", lambda value: value)
+    monkeypatch.setattr(correction_cli.slicer, "slice_source_stream", fake_slice)
+    monkeypatch.setattr(correction_cli, "canonical_window", lambda window, **kwargs: window)
+
+    class Pg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(generation=1, write_version_key=_VERSION)
+
+        def acquire_fenced_pi_lease(self, *args, **kwargs):
+            return {"lease_epoch": 1, "committed_cursor": {}}
+
+        def load_fenced_unpromoted_pi_operations(self, lease):
+            return ()
+
+        def load_fenced_committed_pi_receipt(self, lease, window_id, operation_id):
+            return SimpleNamespace(
+                lease_epoch=1, window=target, result=SimpleNamespace(), promoted=True,
+            )
+
+    class Store:
+        def reconcile_session_action(self, *args, **kwargs):
+            return True
+
+        def fenced_operation_status(self, *args, **kwargs):
+            return "PROMOTED"
+
+        def receipt_payload_hash(self, *args, **kwargs):
+            return "sha256:" + "0" * 64
+
+    report = correction_cli.run_pi_window_pipeline(
+        pg=Pg(), store=Store(), client=None, snapshot={}, project="project",
+        operation_kind="correction", cursor_policy="hold",
+        window_id_filter=_WINDOW, verify_supports=False,
+    )
+
+    assert slice_calls == [None, False]
+    assert report["status"] == "ok"
+    assert report["counts"]["windows_resumed"] == 1
+    assert report["counts"]["windows_sliced"] == 1
 def test_pipeline_filtered_window_absent_from_reslice_fails_not_ok(monkeypatch):
     # A correction target window published under an older budget re-slices to a
     # different window id; the pipeline must fail instead of reporting ok with

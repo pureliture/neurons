@@ -275,6 +275,7 @@ def slice_source_stream(
     committed_cursor: SourceCursor | None,
     budget_bytes: int,
     context_known_entities: Iterable[str] = (),
+    group_adjacent_units: bool = True,
 ) -> SliceResult:
     """Slice new, verified source records into stable extraction windows."""
     genesis = SourceCursor(
@@ -454,7 +455,15 @@ def slice_source_stream(
             unit_cursor = _piece_end_cursor(group, offsets, chain)
 
     windows: list[ExtractionWindow] = []
-    for group_units in _group_units(units, budget_bytes):
+    # group_adjacent_units=False emits one window per unit. The correction
+    # path uses it to restore a target window that a later snapshot grouped
+    # together with following units (which changes its anchor/window_id).
+    unit_groups = (
+        _group_units(units, budget_bytes)
+        if group_adjacent_units
+        else [[unit] for unit in units]
+    )
+    for group_units in unit_groups:
         pieces = tuple(piece for unit in group_units for piece in unit.pieces)
         if len(group_units) == 1:
             anchor = group_units[0].anchor

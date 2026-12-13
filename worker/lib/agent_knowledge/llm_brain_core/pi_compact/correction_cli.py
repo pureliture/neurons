@@ -812,6 +812,40 @@ def run_pi_window_pipeline(
             report["gaps"] = sorted(set(gap for gap in gaps if gap))
             return report
 
+        if (
+            window_id_filter
+            and not filtered_window_handled
+            and all(str(_field(w, "window_id", "")) != window_id_filter for w in slice_windows)
+        ):
+            # A later snapshot can group the target unit with following
+            # units, displacing its window_id. Re-slice without unit
+            # grouping to restore the original window range; if the target
+            # is still absent the fail-closed check below still applies.
+            restored_result = slicer.slice_source_stream(
+                records=records,
+                attestation=_canonical_attestation(attestation),
+                project=project,
+                provider=provider,
+                session_id_hash=session_id_hash,
+                source_locator_hash=source_locator_hash,
+                redaction_version=redaction_version,
+                committed_cursor=(
+                    cursor_from_mapping(lease["committed_cursor"]) if cursor_policy == "advance" else None
+                ),
+                budget_bytes=int(budget_bytes),
+                context_known_entities=(),
+                group_adjacent_units=False,
+            )
+            restored_windows = tuple(_field(restored_result, "windows", ()) or ())
+            restored_gaps = tuple(
+                str(_field(gap, "reason", "")) for gap in (_field(restored_result, "gaps", ()) or ())
+            )
+            if not restored_gaps and any(
+                str(_field(w, "window_id", "")) == window_id_filter for w in restored_windows
+            ):
+                slice_windows = restored_windows
+                counts["windows_sliced"] = len(slice_windows)
+
         for slice_window in slice_windows:
             window = canonical_window(
                 slice_window,
