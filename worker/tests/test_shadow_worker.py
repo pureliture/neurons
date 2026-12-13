@@ -560,7 +560,7 @@ def test_live_consume_does_not_accumulate_results():
     from agent_knowledge.rag_ingress import shadow_worker
 
     source = inspect.getsource(shadow_worker.run_consume)
-    bounded_guard = "if max_messages is not None:\n                results.append(status)"
+    bounded_guard = "if max_messages is not None:\n                    results.append(status)"
     assert bounded_guard in source, "results must be retained only in bounded test mode"
 
 
@@ -1316,3 +1316,191 @@ def test_run_consume_never_fetches_more_than_it_can_start(tmp_path, monkeypatch)
     assert requested[0] == 2, "the first fetch must not exceed the configured concurrency"
     assert set(worker_limits) == {2}, "the blocking pool must be sized to the concurrency"
     assert result["processed"] == 3
+
+
+def _fake_run_consume_harness(monkeypatch, subscription, connection):
+    from agent_knowledge.rag_ingress import shadow_worker
+
+    class FakeJetStream:
+        async def stream_info(self, _stream):
+            return object()
+
+        async def pull_subscribe(self, _subject, *, durable, stream):
+            del durable, stream
+            return subscription
+
+    connection.jetstream = lambda: FakeJetStream()
+
+    async def connect(_url):
+        return connection
+
+    monkeypatch.setitem(sys.modules, "nats", SimpleNamespace(connect=connect))
+    return shadow_worker
+
+
+class _FakeConsumeMessage:
+    def __init__(self, tag: str, sequence: int):
+        self.data = __import__("json").dumps({"tag": tag}).encode("utf-8")
+        self.metadata = SimpleNamespace(
+            num_delivered=1, sequence=SimpleNamespace(stream=sequence)
+        )
+        self.ack_calls = 0
+        self.nak_calls = 0
+
+    async def ack(self):
+        self.ack_calls += 1
+
+    async def nak(self, delay=None):
+        del delay
+        self.nak_calls += 1
+
+
+def test_run_consume_bounded_waits_for_inflight_handler_before_returning(
+    tmp_path, monkeypatch
+):
+    """max_messages=2 must not return at processed=1 with one handler pending."""
+    slow_entered = threading.Event()
+    release_slow = threading.Event()
+    fast = _FakeConsumeMessage("fast", 1)
+    slow = _FakeConsumeMessage("slow", 2)
+
+    class FakeSubscription:
+        def __init__(self):
+            self.used = False
+
+        async def fetch(self, _count, timeout):
+            del timeout
+            if self.used:
+                raise TimeoutError("idle")
+            self.used = True
+            return [fast, slow]
+
+    class FakeConnection:
+        drained = False
+
+        async def drain(self):
+            self.drained = True
+
+    shadow_worker = _fake_run_consume_harness(
+        monkeypatch, FakeSubscription(), FakeConnection()
+    )
+
+    def fake_process(payload, store=None, backend=None, deliver=False, lease_owner=None):
+        del store, backend, deliver, lease_owner
+        if payload["tag"] == "slow":
+            slow_entered.set()
+            release_slow.wait(timeout=30)
+        return SimpleNamespace(status="delivered", delivered=True)
+
+    monkeypatch.setattr(shadow_worker, "process_payload", fake_process)
+    store = IngestStateStore(tmp_path / "ingress.sqlite")
+
+    async def consume():
+        task = asyncio.create_task(
+            shadow_worker.run_consume(
+                nats_url="nats://fake",
+                stream="RAG_INGRESS_SHADOW",
+                subject="rag.shadow.>",
+                durable="shadow-bounded-wait-test",
+                store=store,
+                backend=None,
+                deliver=False,
+                max_messages=2,
+                idle_timeout=0.01,
+                fetch_batch=2,
+                concurrency=2,
+                log=lambda _line: None,
+            )
+        )
+        try:
+            for _ in range(500):
+                if fast.ack_calls or task.done():
+                    break
+                await asyncio.sleep(0.01)
+            release_slow.set()
+            return await task
+        finally:
+            release_slow.set()
+
+    result = asyncio.run(consume())
+
+    assert result["processed"] == 2
+    assert result["statuses"] == ["delivered", "delivered"]
+    assert fast.ack_calls == 1
+    assert slow.ack_calls == 1
+
+
+def test_run_consume_cancellation_cancels_handlers_and_drains(
+    tmp_path, monkeypatch
+):
+    """Cancelling run_consume during asyncio.wait must not orphan handlers."""
+    slow_entered = threading.Event()
+    release_slow = threading.Event()
+    slow = _FakeConsumeMessage("slow", 1)
+
+    class FakeSubscription:
+        def __init__(self):
+            self.used = False
+
+        async def fetch(self, _count, timeout):
+            del timeout
+            if self.used:
+                raise TimeoutError("idle")
+            self.used = True
+            return [slow]
+
+    class FakeConnection:
+        drained = False
+
+        async def drain(self):
+            self.drained = True
+
+    connection = FakeConnection()
+    shadow_worker = _fake_run_consume_harness(
+        monkeypatch, FakeSubscription(), connection
+    )
+
+    def fake_process(payload, store=None, backend=None, deliver=False, lease_owner=None):
+        del payload, store, backend, deliver, lease_owner
+        slow_entered.set()
+        release_slow.wait(timeout=30)
+        return SimpleNamespace(status="delivered", delivered=True)
+
+    monkeypatch.setattr(shadow_worker, "process_payload", fake_process)
+    store = IngestStateStore(tmp_path / "ingress.sqlite")
+
+    async def consume():
+        task = asyncio.create_task(
+            shadow_worker.run_consume(
+                nats_url="nats://fake",
+                stream="RAG_INGRESS_SHADOW",
+                subject="rag.shadow.>",
+                durable="shadow-cancel-test",
+                store=store,
+                backend=None,
+                deliver=False,
+                max_messages=None,
+                idle_timeout=0.01,
+                fetch_batch=1,
+                concurrency=1,
+                log=lambda _line: None,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(slow_entered.wait, 5)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            drained_at_cancel = connection.drained
+            release_slow.set()
+            await asyncio.sleep(0.3)
+            return drained_at_cancel, slow.ack_calls
+        finally:
+            release_slow.set()
+
+    drained_at_cancel, ack_calls_after = asyncio.run(consume())
+
+    assert drained_at_cancel
+    assert ack_calls_after == 0
