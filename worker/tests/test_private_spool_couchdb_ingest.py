@@ -2189,6 +2189,159 @@ def test_storage_layout_change_reuses_existing_layout_without_double_write():
     assert conn2.rows == rows_after_split
 
 
+def _insert_existing_part(
+    pg, *, sid, base_id, index, piece, source_status=PRIVATE_SPOOL_SOURCE_STATUS
+):
+    pg.insert_chunk(
+        SessionChunk(
+            chunk_id=derived_chunk_id(base_id, index),
+            session_id_hash=sid,
+            project="neurons",
+            provider="hermes",
+            content_markdown=piece,
+            content_hash=sha256_hash(piece),
+            embedding_model=LOCAL_EMBEDDING_MODEL,
+            source_status=source_status,
+            source_locator_hash="",
+        )
+    )
+
+
+def _base_id_for(sid, body):
+    return derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid,
+        content_hash=sha256_hash(body),
+    )
+
+
+def _joined_parts(pg, part_ids):
+    return "".join(pg.get_chunk(part_id).content_markdown for part_id in part_ids)
+
+
+def test_incomplete_prefix_split_completed_on_single_path_without_base_row():
+    sid = _sid("incomplete-prefix-single")
+    body = "user: incomplete\n\nassistant: " + ("abcdefghij" * 10000)
+    pieces_s1 = split_oversized_utf8(body, max_bytes=65536)
+    assert len(pieces_s1) == 2
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="c_big", body=body))
+    conn = _FakePgConnection()
+    pg = PgVectorStore(connection=conn)
+    base_id = _base_id_for(sid, body)
+    part_ids = tuple(derived_chunk_id(base_id, i) for i in range(2))
+    _insert_existing_part(pg, sid=sid, base_id=base_id, index=0, piece=pieces_s1[0])
+    assert set(conn.rows) == {part_ids[0]}
+
+    planned = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid, source_store=store, pg_store=pg, dry_run=True
+    )
+    assert planned.chunk_outcomes[0].status == "planned_oversized_split"
+    assert planned.chunk_outcomes[0].stored_chunk_ids == part_ids
+    assert set(conn.rows) == {part_ids[0]}
+
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid, source_store=store, pg_store=pg
+    )
+    outcome = result.chunk_outcomes[0]
+    assert outcome.status == "ingested_oversized_split"
+    assert outcome.stored_chunk_ids == part_ids
+    assert base_id not in conn.rows
+    assert set(conn.rows) == set(part_ids)
+    assert _joined_parts(pg, part_ids) == body
+
+    rows_after_completion = dict(conn.rows)
+    rerun = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid, source_store=store, pg_store=pg
+    )
+    assert rerun.status == "skipped_duplicate"
+    assert rerun.mutation_performed is False
+    assert conn.rows == rows_after_completion
+
+
+def test_incomplete_prefix_split_completed_at_different_split_size():
+    sid = _sid("incomplete-prefix-diff-size")
+    body = "user: incomplete-diff\n\nassistant: " + ("abcdefghij" * 20000)
+    pieces_s1 = split_oversized_utf8(body, max_bytes=65536)
+    assert len(pieces_s1) >= 3
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="c_a", body=body, turn_start_index=1))
+    store.put(_make_chunk_doc(sid, chunk_id="c_b", body=body, turn_start_index=2))
+    conn = _FakePgConnection()
+    pg = PgVectorStore(connection=conn)
+    base_id = _base_id_for(sid, body)
+    _insert_existing_part(
+        pg, sid=sid, base_id=base_id, index=0, piece=pieces_s1[0], source_status=""
+    )
+
+    planned = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=pg,
+        storage_max_bytes=131072,
+        dry_run=True,
+    )
+    assert planned.chunk_outcomes[0].status == "planned_oversized_split"
+    assert set(conn.rows) == {derived_chunk_id(base_id, 0)}
+
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=pg,
+        storage_max_bytes=131072,
+    )
+    first, second = result.chunk_outcomes
+    # S1 part_0 (64KiB) reused; remainder split at 128KiB -> part_1, part_2.
+    part_ids = tuple(derived_chunk_id(base_id, i) for i in range(3))
+    assert first.status == "ingested_oversized_split"
+    assert first.stored_chunk_ids == part_ids
+    assert base_id not in conn.rows
+    assert set(conn.rows) == set(part_ids)
+    assert _joined_parts(pg, part_ids) == body
+    assert second.status == "skipped_duplicate"
+    assert second.existing_source_status == ""
+    assert second.existing_source_locator_hash == ""
+    assert second.notes == (REASON_DUPLICATE_PROVENANCE_MISMATCH,)
+
+
+def test_gap_incomplete_split_rejected_fail_closed_without_mutation():
+    sid = _sid("incomplete-gap")
+    body = "user: incomplete-gap\n\nassistant: " + ("abcdefghij" * 20000)
+    pieces_s1 = split_oversized_utf8(body, max_bytes=65536)
+    assert len(pieces_s1) >= 3
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="c_big", body=body))
+    conn = _FakePgConnection()
+    pg = PgVectorStore(connection=conn)
+    base_id = _base_id_for(sid, body)
+    _insert_existing_part(pg, sid=sid, base_id=base_id, index=2, piece=pieces_s1[2])
+    rows_before = dict(conn.rows)
+
+    single = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid, source_store=store, pg_store=pg
+    )
+    assert single.chunk_outcomes[0].status == "rejected"
+    assert single.chunk_outcomes[0].reason_code == REASON_PG_CHUNK_IDENTITY_CONFLICT
+    assert single.mutation_performed is False
+    assert conn.rows == rows_before
+    assert base_id not in conn.rows
+
+    split = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=pg,
+        storage_max_bytes=131072,
+    )
+    assert split.chunk_outcomes[0].status == "rejected"
+    assert split.chunk_outcomes[0].reason_code == REASON_PG_CHUNK_IDENTITY_CONFLICT
+    assert split.mutation_performed is False
+    assert conn.rows == rows_before
+
+
 def test_split_partial_reuse_propagates_provenance_to_seen_cache():
     sid = _sid("split-partial-provenance")
     big_body = "user: split\n\nassistant: " + (

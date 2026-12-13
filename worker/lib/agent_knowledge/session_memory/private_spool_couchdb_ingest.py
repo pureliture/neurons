@@ -451,6 +451,12 @@ class _ExistingSplitLayout:
     rows: tuple[Any, ...]
 
 
+@dataclass(frozen=True)
+class _IncompleteSplitLayout:
+    found_by_index: dict[int, Any]
+    contiguous_prefix_len: int
+
+
 def _probe_complete_split_layout(
     pg_store: Any,
     *,
@@ -460,17 +466,18 @@ def _probe_complete_split_layout(
     session_id_hash: str,
     project: str,
     provider: str,
-) -> _ExistingSplitLayout | str | None:
-    """Detect a complete previously-written split layout for this body.
+) -> _ExistingSplitLayout | _IncompleteSplitLayout | str | None:
+    """Detect a previously-written split layout for this body.
 
     Part ids are ``derived_chunk_id(base_chunk_id, i)`` regardless of the
-    ``storage_max_bytes`` used when they were written, so complete layouts
-    written at any split size can be probed without knowing that size.
+    ``storage_max_bytes`` used when they were written, so layouts written
+    at any split size can be probed without knowing that size.
     Returns the layout when contiguous parts reconstruct ``canonical_body``
-    exactly, ``"conflict"`` when parts exist but diverge from the canonical
-    body or carry mismatched identity, and ``None`` when no complete layout
-    exists, including a proper-prefix incomplete layout, which the caller
-    handles through its own part-fill path.
+    exactly, ``_IncompleteSplitLayout`` when some but not all parts exist
+    (a contiguous proper prefix, or a non-contiguous gap),
+    ``"conflict"`` when parts exist but carry mismatched identity or
+    diverge from the canonical body, and ``None`` only when no derived
+    part exists at all.
     """
     if canonical_bytes <= 4:
         return None
@@ -494,8 +501,6 @@ def _probe_complete_split_layout(
     if not found:
         return None
     indexes = sorted(found)
-    if indexes != list(range(len(indexes))):
-        return None
     ordered_rows = tuple(found[index] for index in indexes)
     for row in ordered_rows:
         piece = str(getattr(row, "content_markdown", "") or "")
@@ -506,6 +511,14 @@ def _probe_complete_split_layout(
             str(getattr(row, "content_hash", "") or ""),
         ) != (session_id_hash, project, provider, sha256_hash(piece)):
             return "conflict"
+    if indexes != list(range(len(indexes))):
+        contiguous_prefix_len = 0
+        while contiguous_prefix_len in found:
+            contiguous_prefix_len += 1
+        return _IncompleteSplitLayout(
+            found_by_index=dict(found),
+            contiguous_prefix_len=contiguous_prefix_len,
+        )
     concatenated = "".join(
         str(getattr(row, "content_markdown", "") or "") for row in ordered_rows
     )
@@ -517,7 +530,10 @@ def _probe_complete_split_layout(
             rows=ordered_rows,
         )
     if canonical_body.startswith(concatenated):
-        return None
+        return _IncompleteSplitLayout(
+            found_by_index=dict(found),
+            contiguous_prefix_len=len(indexes),
+        )
     return "conflict"
 
 
@@ -1513,6 +1529,130 @@ class CouchDBPrivateSpoolIngestor:
                 ),
                 False,
             )
+        if isinstance(layout_probe, _IncompleteSplitLayout):
+            found = layout_probe.found_by_index
+            if any(index >= len(part_ids) for index in found):
+                return (
+                    PrivateSpoolChunkOutcome(
+                        source_chunk_id=source_chunk_id,
+                        status="rejected",
+                        reason_code=REASON_PG_CHUNK_IDENTITY_CONFLICT,
+                        content_hash=canonical_hash,
+                        split_part_count=len(pieces),
+                        body_bytes=canonical_bytes,
+                        notes=notes,
+                    ),
+                    False,
+                )
+            matches_current = all(
+                _row_matches_identity(
+                    row,
+                    session_id_hash=session_id_hash,
+                    project=project,
+                    provider=provider,
+                    content_hash=part_hashes[index],
+                    content_markdown=pieces[index],
+                )
+                for index, row in found.items()
+            )
+            if not matches_current:
+                is_contiguous_prefix = (
+                    layout_probe.contiguous_prefix_len == len(found)
+                    and layout_probe.contiguous_prefix_len > 0
+                )
+                if not is_contiguous_prefix:
+                    return (
+                        PrivateSpoolChunkOutcome(
+                            source_chunk_id=source_chunk_id,
+                            status="rejected",
+                            reason_code=REASON_PG_CHUNK_IDENTITY_CONFLICT,
+                            content_hash=canonical_hash,
+                            split_part_count=len(pieces),
+                            body_bytes=canonical_bytes,
+                            notes=notes,
+                        ),
+                        False,
+                    )
+                # Different split size: keep the existing prefix parts and
+                # complete the layout from the remaining suffix, part by
+                # part, instead of writing a fresh base/single layout.
+                ordered_found = sorted(found.items())
+                concatenated = "".join(
+                    str(getattr(row, "content_markdown", "") or "")
+                    for _index, row in ordered_found
+                )
+                remainder_pieces = split_oversized_utf8(
+                    canonical_body[len(concatenated) :],
+                    max_bytes=self.storage_max_bytes,
+                )
+                existing_ids = tuple(
+                    derived_chunk_id(base_chunk_id, index)
+                    for index, _row in ordered_found
+                )
+                new_ids = tuple(
+                    derived_chunk_id(
+                        base_chunk_id, layout_probe.contiguous_prefix_len + offset
+                    )
+                    for offset in range(len(remainder_pieces))
+                )
+                stored_ids = existing_ids + new_ids
+                existing_rows_by_id = {
+                    chunk_id: row
+                    for chunk_id, (_index, row) in zip(existing_ids, ordered_found)
+                }
+                if dry_run:
+                    seen_content_hashes[canonical_hash] = (
+                        _combined_split_seen_provenance(existing_rows_by_id)
+                    )
+                    return (
+                        PrivateSpoolChunkOutcome(
+                            source_chunk_id=source_chunk_id,
+                            status="planned_oversized_split",
+                            reason_code=REASON_OVERSIZED_SPLIT_APPLIED,
+                            stored_chunk_ids=stored_ids,
+                            content_hash=canonical_hash,
+                            split_part_count=len(stored_ids),
+                            body_bytes=canonical_bytes,
+                            notes=notes,
+                        ),
+                        False,
+                    )
+                for new_id, piece in zip(new_ids, remainder_pieces):
+                    part_chunk = _build_session_chunk(
+                        chunk_id=new_id,
+                        session_id_hash=session_id_hash,
+                        project=project,
+                        provider=provider,
+                        chunk_index=chunk_index,
+                        content_markdown=piece,
+                        content_hash=sha256_hash(piece),
+                        embedding_model=embedding_model,
+                        observed_at=observed_at,
+                    )
+                    _write_pg_chunk(
+                        self.pg_store,
+                        part_chunk,
+                        outbox_mode=self.outbox_mode,
+                        insert_only=True,
+                    )
+                seen_content_hashes[canonical_hash] = _combined_split_seen_provenance(
+                    existing_rows_by_id
+                )
+                return (
+                    PrivateSpoolChunkOutcome(
+                        source_chunk_id=source_chunk_id,
+                        status="ingested_oversized_split",
+                        reason_code=REASON_OVERSIZED_SPLIT_APPLIED,
+                        stored_chunk_ids=stored_ids,
+                        content_hash=canonical_hash,
+                        split_part_count=len(stored_ids),
+                        body_bytes=canonical_bytes,
+                        notes=notes,
+                    ),
+                    True,
+                )
+            # Every found part matches the current pieces at its index:
+            # fall through to the existing same-size part-fill path below.
         existing_rows = _load_existing_chunks(self.pg_store, part_ids)
         for part_id, piece, part_hash in zip(part_ids, pieces, part_hashes):
             existing = existing_rows.get(part_id)
@@ -1828,6 +1968,103 @@ class CouchDBPrivateSpoolIngestor:
                     existing_source_locator_hash=existing_locator,
                 ),
                 False,
+            )
+
+        if isinstance(layout_probe, _IncompleteSplitLayout):
+            found = layout_probe.found_by_index
+            is_contiguous_prefix = (
+                layout_probe.contiguous_prefix_len == len(found)
+                and layout_probe.contiguous_prefix_len > 0
+            )
+            if not is_contiguous_prefix:
+                # A gap layout cannot be completed without restoring the
+                # original split boundaries; fail closed instead of
+                # writing a single base row next to the surviving parts.
+                return (
+                    PrivateSpoolChunkOutcome(
+                        source_chunk_id=source_chunk_id,
+                        status="rejected",
+                        reason_code=REASON_PG_CHUNK_IDENTITY_CONFLICT,
+                        content_hash=canonical_hash,
+                        body_bytes=canonical_bytes,
+                        notes=notes,
+                    ),
+                    False,
+                )
+            ordered_found = sorted(found.items())
+            concatenated = "".join(
+                str(getattr(row, "content_markdown", "") or "")
+                for _index, row in ordered_found
+            )
+            remainder_pieces = split_oversized_utf8(
+                canonical_body[len(concatenated) :],
+                max_bytes=self.storage_max_bytes,
+            )
+            existing_ids = tuple(
+                derived_chunk_id(base_chunk_id, index)
+                for index, _row in ordered_found
+            )
+            new_ids = tuple(
+                derived_chunk_id(
+                    base_chunk_id, layout_probe.contiguous_prefix_len + offset
+                )
+                for offset in range(len(remainder_pieces))
+            )
+            stored_ids = existing_ids + new_ids
+            existing_rows_by_id = {
+                chunk_id: row
+                for chunk_id, (_index, row) in zip(existing_ids, ordered_found)
+            }
+            if dry_run:
+                seen_content_hashes[canonical_hash] = _combined_split_seen_provenance(
+                    existing_rows_by_id
+                )
+                return (
+                    PrivateSpoolChunkOutcome(
+                        source_chunk_id=source_chunk_id,
+                        status="planned_oversized_split",
+                        reason_code=REASON_OVERSIZED_SPLIT_APPLIED,
+                        stored_chunk_ids=stored_ids,
+                        content_hash=canonical_hash,
+                        split_part_count=len(stored_ids),
+                        body_bytes=canonical_bytes,
+                        notes=notes,
+                    ),
+                    False,
+                )
+            for new_id, piece in zip(new_ids, remainder_pieces):
+                part_chunk = _build_session_chunk(
+                    chunk_id=new_id,
+                    session_id_hash=session_id_hash,
+                    project=project,
+                    provider=provider,
+                    chunk_index=chunk_index,
+                    content_markdown=piece,
+                    content_hash=sha256_hash(piece),
+                    embedding_model=embedding_model,
+                    observed_at=observed_at,
+                )
+                _write_pg_chunk(
+                    self.pg_store,
+                    part_chunk,
+                    outbox_mode=self.outbox_mode,
+                    insert_only=True,
+                )
+            seen_content_hashes[canonical_hash] = _combined_split_seen_provenance(
+                existing_rows_by_id
+            )
+            return (
+                PrivateSpoolChunkOutcome(
+                    source_chunk_id=source_chunk_id,
+                    status="ingested_oversized_split",
+                    reason_code=REASON_OVERSIZED_SPLIT_APPLIED,
+                    stored_chunk_ids=stored_ids,
+                    content_hash=canonical_hash,
+                    split_part_count=len(stored_ids),
+                    body_bytes=canonical_bytes,
+                    notes=notes,
+                ),
+                True,
             )
 
         if dry_run:
