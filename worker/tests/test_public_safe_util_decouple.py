@@ -68,3 +68,79 @@ def test_public_safe_util_stays_leaf_without_llm_brain_or_cli_dependencies():
 
     assert violations == []
     assert not (source_path.parent / "llm_brain_core" / "error_codes.py").exists()
+
+
+def test_safe_gap_diagnostic_and_error_class_fallbacks_are_closed():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import (
+        PiFactOwnershipConflictError,
+        PiStoreError,
+    )
+
+    assert ps.classify_safe_error_class(PiStoreError("synthetic")) == "PiStoreError"
+    assert ps.classify_safe_error_class(PiFactOwnershipConflictError("synthetic")) == "PiFactOwnershipConflictError"
+
+    class CypherSyntaxError(Exception):
+        pass
+
+    class OperationalError(Exception):
+        pass
+
+    class ClientError(Exception):
+        pass
+
+    class SyntheticClientFailure(ClientError):
+        pass
+
+    AliceKimDiabetesLeakError = type("AliceKimDiabetesLeakError", (Exception,), {})
+    assert ps.classify_safe_error_class(CypherSyntaxError("synthetic")) == "CypherSyntaxError"
+    assert ps.classify_safe_error_class(OperationalError("synthetic")) == "OperationalError"
+    assert ps.classify_safe_error_class(SyntheticClientFailure("synthetic")) == "ClientError"
+    assert ps.classify_safe_error_class(AliceKimDiabetesLeakError("synthetic")) == "UnclassifiedError"
+
+    secret = "synthetic-secret-value"
+    try:
+        try:
+            raise PiStoreError(secret)
+        except PiStoreError as exc:
+            raise PiStoreError("outer") from exc
+    except PiStoreError as exc:
+        exc.http_status = 429
+        diagnostic = ps.build_safe_gap_diagnostic(exc, stage="graph_stage")
+
+    assert diagnostic["error_class"] == "PiStoreError"
+    assert diagnostic["reason_code"] == "PiStoreError:http_429"
+    assert diagnostic["http_status"] == 429
+    assert diagnostic["stage"] == "graph_stage"
+    assert "top_frame" in diagnostic
+    assert "/" not in diagnostic["top_frame"]
+    assert "\\" not in diagnostic["top_frame"]
+    assert diagnostic["top_frame"].count(":") == 1
+    serialized = repr(diagnostic)
+    assert secret not in serialized
+    assert "agent_knowledge" not in diagnostic["top_frame"]
+
+
+def test_safe_gap_diagnostic_helpers_are_reexported():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core import _util
+
+    assert _util.build_safe_gap_diagnostic is ps.build_safe_gap_diagnostic
+    assert _util.extract_safe_top_frame is ps.extract_safe_top_frame
+
+
+def test_safe_gap_diagnostic_preserves_explicit_reason_codes():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core.pi_compact.extractor import PiRpcError
+
+    rate_limited = ps.build_safe_gap_diagnostic(
+        PiRpcError("x", reason_code="pi_rpc_rate_limited", http_status=429)
+    )
+    assert rate_limited["reason_code"] == "pi_rpc_rate_limited"
+    assert rate_limited["http_status"] == 429
+
+    pipeline = ps.build_safe_gap_diagnostic(
+        RuntimeError("x"), reason_code="pi_pipeline_error", stage="pipeline"
+    )
+    assert pipeline["reason_code"] == "pi_pipeline_error"
+    assert pipeline["stage"] == "pipeline"

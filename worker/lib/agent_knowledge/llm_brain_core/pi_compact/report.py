@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import json
 from typing import Any
 
 PI_RUN_COUNT_KEYS: tuple[str, ...] = (
@@ -42,6 +43,7 @@ class PiRunReport:
     failures: int
     healthy: int
     lease_refused: int
+    gap_diagnostics: tuple[dict[str, Any], ...] = ()
 
     @property
     def status(self) -> str:
@@ -72,7 +74,7 @@ class PiRunReport:
     ) -> dict[str, Any]:
         """Render the same public report shape as the projection CLI."""
         total = len(self.sessions)
-        return {
+        data = {
             "schema_version": schema_version,
             "projection_schema_version": projection_schema_version,
             "status": self.status,
@@ -137,6 +139,20 @@ class PiRunReport:
             },
             "raw_paths_printed": False,
         }
+        if self.gap_diagnostics:
+            data["pi"]["gap_diagnostics"] = [dict(item) for item in self.gap_diagnostics]
+        return data
+
+
+def _gap_diagnostic_key(item: Mapping[str, Any]) -> tuple[str, str, str, str, int]:
+    http_status = item.get("http_status")
+    return (
+        str(item.get("reason_code") or ""),
+        str(item.get("error_class") or ""),
+        str(item.get("stage") or ""),
+        str(item.get("top_frame") or ""),
+        int(http_status) if isinstance(http_status, int) and not isinstance(http_status, bool) else 0,
+    )
 
 
 def aggregate_pi_run_report(
@@ -151,12 +167,22 @@ def aggregate_pi_run_report(
     failures = sum(1 for item_status in statuses if item_status in _FAILED_STATUSES)
     counts = {key: 0 for key in PI_RUN_COUNT_KEYS}
     gaps: list[str] = []
+    diagnostics: list[dict[str, Any]] = []
+    seen_diagnostics: set[str] = set()
     for item in sessions:
         for key in PI_RUN_COUNT_KEYS:
             counts[key] += int((item.get("counts") or {}).get(key, 0) or 0)
         gaps.extend(str(value) for value in item.get("gaps", ()) if value)
         if item.get("status") in _FAILED_STATUSES and item.get("reason_code"):
             gaps.append(str(item["reason_code"]))
+        diagnostic = item.get("error_diagnostics")
+        if isinstance(diagnostic, Mapping) and diagnostic:
+            rendered = dict(diagnostic)
+            fingerprint = json.dumps(rendered, sort_keys=True, separators=(",", ":"), default=str)
+            if fingerprint not in seen_diagnostics:
+                seen_diagnostics.add(fingerprint)
+                diagnostics.append(rendered)
+    diagnostics.sort(key=_gap_diagnostic_key)
     return PiRunReport(
         sessions=tuple(sessions),
         counts=counts,
@@ -164,4 +190,5 @@ def aggregate_pi_run_report(
         failures=failures,
         healthy=healthy,
         lease_refused=lease_refused,
+        gap_diagnostics=tuple(diagnostics),
     )

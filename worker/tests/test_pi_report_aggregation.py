@@ -295,3 +295,35 @@ def test_empty_run_matches_expected_report() -> None:
     assert report["status"] == "failed"
     assert report["projection"]["failure_rate"] == 0.0
     assert report["pi"]["gaps"] == []
+
+
+def test_gap_diagnostics_are_aggregated_sorted_and_deduplicated() -> None:
+    first = {
+        "reason_code": "PiStoreError",
+        "error_class": "PiStoreError",
+        "stage": "graph_stage",
+        "top_frame": "neo4j_store.py:stage_operation",
+        "http_status": 500,
+    }
+    second = {
+        "reason_code": "pi_timeline_projection_failed",
+        "error_class": "RuntimeError",
+        "stage": "timeline",
+        "top_frame": "couchdb_backfill.py:_project_timeline",
+    }
+    sessions = [
+        {"status": "failed", "counts": {}, "gaps": [], "error_diagnostics": second},
+        {"status": "failed", "counts": {}, "gaps": [], "error_diagnostics": first},
+        {"status": "failed", "counts": {}, "gaps": [], "error_diagnostics": dict(first)},
+    ]
+    report = aggregate_pi_run_report(sessions).to_dict(**META)
+    assert report["pi"]["gap_diagnostics"] == sorted(
+        [first, second], key=lambda item: (item["reason_code"], item["error_class"], item.get("stage", ""), item.get("top_frame", ""), item.get("http_status", 0))
+    )
+
+
+def test_gap_diagnostics_key_is_omitted_when_absent() -> None:
+    report = aggregate_pi_run_report([
+        {"status": "ok", "counts": {}, "gaps": []},
+    ]).to_dict(**META)
+    assert "gap_diagnostics" not in report["pi"]
