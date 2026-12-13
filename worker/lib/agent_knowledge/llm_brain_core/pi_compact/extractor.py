@@ -38,6 +38,7 @@ from .models import (
     ExtractionResult,
     ExtractionWindow,
     ModelEvidenceQuote,
+    stable_fact_id,
     stable_operation_id,
 )
 
@@ -981,17 +982,34 @@ def extract_window(
     for item in value["facts"]:
         evidence = _resolve_evidence(item["evidence"], records, spans, bases)
         asserted_at, timestamp_quality = _source_time(evidence)
+        # Untrusted LLM fact_id is checked only for public safety; the stored
+        # identity is derived deterministically from semantic content keys.
+        _safe_text(item["fact_id"], "fact_id")
+        slot_key = _safe_opaque_id(item["slot_key"], "slot_key")
+        subject_key = _safe_opaque_id(item["subject_key"], "subject_key")
+        predicate = _safe_text(item["predicate"], "predicate")
+        object_value = _safe_optional_text(item["object_value"], "object_value")
+        object_entity_key = _safe_optional_opaque_id(
+            item["object_entity_key"], "object_entity_key"
+        )
+        fact_text = _safe_text(item["fact_text"], "fact_text")
+        fact_id = stable_fact_id(
+            slot_key=slot_key,
+            subject_key=subject_key,
+            predicate=predicate,
+            object_value=object_value,
+            object_entity_key=object_entity_key,
+            fact_text=fact_text,
+        )
         facts.append(
             ExtractedFact(
-                fact_id=_safe_opaque_id(item["fact_id"], "fact_id"),
-                slot_key=_safe_opaque_id(item["slot_key"], "slot_key"),
-                subject_key=_safe_opaque_id(item["subject_key"], "subject_key"),
-                predicate=_safe_text(item["predicate"], "predicate"),
-                object_value=_safe_optional_text(item["object_value"], "object_value"),
-                object_entity_key=_safe_optional_opaque_id(
-                    item["object_entity_key"], "object_entity_key"
-                ),
-                fact_text=_safe_text(item["fact_text"], "fact_text"),
+                fact_id=fact_id,
+                slot_key=slot_key,
+                subject_key=subject_key,
+                predicate=predicate,
+                object_value=object_value,
+                object_entity_key=object_entity_key,
+                fact_text=fact_text,
                 slot_cardinality=_safe_text(item["slot_cardinality"], "slot_cardinality"),
                 state_change=contract.normalize_state_change(
                     _safe_text(item["state_change"], "state_change")

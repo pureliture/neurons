@@ -34,6 +34,7 @@ from agent_knowledge.llm_brain_core.pi_compact.models import (
     SourcePosition,
     SourceRecord,
     SourceSpan,
+    stable_fact_id,
     stable_operation_id,
     stable_window_id,
 )
@@ -909,3 +910,54 @@ def test_extract_window_never_retries_non_truncation_errors(reason_code: str) ->
             operation_kind="initial",
         )
     assert len(client.messages) == 1
+
+
+def test_extract_window_derives_deterministic_semantic_fact_id_ignoring_llm_id() -> None:
+    payload_a = _payload()
+    payload_a["facts"][0]["fact_id"] = "fact-1"  # matches OPAQUE_ID_RE
+    payload_b = _payload()
+    payload_b["facts"][0]["fact_id"] = "fact-999"  # different valid opaque id
+    payload_c = _payload()
+    payload_c["facts"][0]["fact_id"] = "free form untrusted fact id"  # non-opaque
+
+    expected = stable_fact_id(
+        slot_key="slot-1",
+        subject_key="pi-rpc",
+        predicate="feeds",
+        object_value="graph",
+        object_entity_key="graph-key",
+        fact_text="Pi RPC feeds the graph",
+    )
+    res_a, _ = _run(payload_a)
+    res_b, _ = _run(payload_b)
+    res_c, _ = _run(payload_c)
+    assert res_a.facts[0].fact_id == expected
+    assert res_b.facts[0].fact_id == expected
+    assert res_c.facts[0].fact_id == expected
+    assert OPAQUE_ID_RE.fullmatch(expected)
+
+    # Same untrusted LLM fact_id with different semantic content -> distinct fact_ids.
+    payload_diff = _payload()
+    payload_diff["facts"][0]["fact_id"] = "fact-1"
+    payload_diff["facts"][0]["fact_text"] = "Pi RPC feeds a different target"
+    res_diff, _ = _run(payload_diff)
+    assert res_diff.facts[0].fact_id != expected
+
+    # Correction lane with same semantic content keeps the exact same fact_id.
+    corr_result = extract_window(
+        _window(_record(4, "alpha beta")),  # type: ignore[arg-type]
+        client=_FakeClient(payload_a),
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="correction",
+        correction_id="pi-correction:" + "4" * 64,
+    )
+    assert corr_result.facts[0].fact_id == expected
+
+    # Secret inside untrusted LLM fact_id is still rejected by public safety gate.
+    payload_secret = _payload()
+    payload_secret["facts"][0]["fact_id"] = "API_KEY: s3cr3t"
+    with pytest.raises(PiRpcError) as exc:
+        _run(payload_secret)
+    assert str(exc.value) == "pi rpc output failed public safety gate"
+    assert "s3cr3t" not in str(exc.value)

@@ -1544,7 +1544,13 @@ def _shared_fact_snapshot(session_id_hash: str, *, revision: str):
 
 
 class _SharedFactScriptedClient:
-    def __init__(self, *, fact_text: str = "synthetic shared pi fact") -> None:
+    def __init__(
+        self,
+        *,
+        llm_fact_id: str = "pi_fact:shared001",
+        fact_text: str = "synthetic shared pi fact",
+    ) -> None:
+        self.llm_fact_id = llm_fact_id
         self.fact_text = fact_text
 
     def prompt(self, message: str) -> str:
@@ -1559,7 +1565,7 @@ class _SharedFactScriptedClient:
                 "entities": [],
                 "facts": [
                     {
-                        "fact_id": "pi_fact:shared001",
+                        "fact_id": self.llm_fact_id,
                         "slot_key": "shared_slot",
                         "subject_key": "pi_subject:shared",
                         "predicate": "records",
@@ -1575,6 +1581,29 @@ class _SharedFactScriptedClient:
             },
             separators=(",", ":"),
         )
+
+
+def _seed_legacy_conflicting_fact(
+    driver, project: str, *, owner_op: str, conflict_fact_id: str,
+) -> None:
+    owner_fact = next(iter(driver.facts.values()))
+    owner_support = next(
+        s for s in driver.supports.values() if s.get("operation_id") == owner_op
+    )
+    legacy_support_id = "sha256:" + "f9" * 32
+    driver.facts[(project, conflict_fact_id)] = {
+        **owner_fact,
+        "fact_id": conflict_fact_id,
+        "fact_text": "legacy conflicting fact text",
+    }
+    driver.supports[legacy_support_id] = {
+        **owner_support,
+        "support_id": legacy_support_id,
+        "fact_id": conflict_fact_id,
+        "entity_key": "",
+        "active": True,
+        "disputed": False,
+    }
 
 
 def test_guarded_merge_promotion_still_rejects_unverified_new_support() -> None:
@@ -1657,6 +1686,7 @@ def test_guarded_merge_promotion_still_rejects_unverified_new_support() -> None:
 def test_pipeline_cross_session_guarded_merge_and_conflict_revocation() -> None:
     from agent_knowledge.llm_brain_core.pi_compact import pilot_runner
     from agent_knowledge.llm_brain_core.pi_compact.correction_cli import run_pi_window_pipeline
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_fact_id
     from agent_knowledge.llm_brain_core.pi_compact.pilot_fakes import _FakeDriver, _FakePg
 
     pg = _FakePg()
@@ -1665,18 +1695,34 @@ def test_pipeline_cross_session_guarded_merge_and_conflict_revocation() -> None:
     session_a = "sha256:" + "11" * 32
     session_b = "sha256:" + "22" * 32
     session_c = "sha256:" + "33" * 32
+    shared_fact_id = stable_fact_id(
+        slot_key="shared_slot",
+        subject_key="pi_subject:shared",
+        predicate="records",
+        object_value="shared_value",
+        object_entity_key=None,
+        fact_text="synthetic shared pi fact",
+    )
+    conflict_fact_id = stable_fact_id(
+        slot_key="shared_slot",
+        subject_key="pi_subject:shared",
+        predicate="records",
+        object_value="shared_value",
+        object_entity_key=None,
+        fact_text="conflicting pi fact text",
+    )
 
     res_a = run_pi_window_pipeline(
-        pg=pg, store=store, client=_SharedFactScriptedClient(),
+        pg=pg, store=store, client=_SharedFactScriptedClient(llm_fact_id="fact-1"),
         snapshot=_shared_fact_snapshot(session_a, revision="rev-a"),
         project=pilot_runner._PROJECT, owner="worker-1",
     )
     assert res_a["status"] == "ok"
     assert res_a["counts"]["windows_promoted"] == 1
-    owner_op = driver.facts[(pilot_runner._PROJECT, "pi_fact:shared001")]["operation_id"]
+    owner_op = driver.facts[(pilot_runner._PROJECT, shared_fact_id)]["operation_id"]
 
     res_b = run_pi_window_pipeline(
-        pg=pg, store=store, client=_SharedFactScriptedClient(),
+        pg=pg, store=store, client=_SharedFactScriptedClient(llm_fact_id="fact-999"),
         snapshot=_shared_fact_snapshot(session_b, revision="rev-b"),
         project=pilot_runner._PROJECT, owner="worker-1",
     )
@@ -1685,16 +1731,19 @@ def test_pipeline_cross_session_guarded_merge_and_conflict_revocation() -> None:
     assert res_b["counts"]["windows_blocked"] == 0
     assert pg.graph_actions == {}
     assert len(driver.facts) == 1
-    assert driver.facts[(pilot_runner._PROJECT, "pi_fact:shared001")]["operation_id"] == owner_op
+    assert driver.facts[(pilot_runner._PROJECT, shared_fact_id)]["operation_id"] == owner_op
     assert len(driver.supports) == 2
 
     candidates = store.query_fact_candidates(
         pilot_runner._PROJECT, "shared", version_key=pg.version, generation=pg.generation,
     )
     assert len(candidates) == 1
-    assert candidates[0].fact_id == "pi_fact:shared001"
+    assert candidates[0].fact_id == shared_fact_id
     assert candidates[0].operation_id == owner_op
 
+    _seed_legacy_conflicting_fact(
+        driver, pilot_runner._PROJECT, owner_op=owner_op, conflict_fact_id=conflict_fact_id,
+    )
     res_c = run_pi_window_pipeline(
         pg=pg, store=store,
         client=_SharedFactScriptedClient(fact_text="conflicting pi fact text"),
@@ -1706,7 +1755,7 @@ def test_pipeline_cross_session_guarded_merge_and_conflict_revocation() -> None:
     assert res_c["counts"]["windows_promoted"] == 0
     assert pg.graph_actions == {}
     assert any(w["outcome"] == "revoked" for w in driver.witnesses.values())
-    assert driver.facts[(pilot_runner._PROJECT, "pi_fact:shared001")]["fact_text"] == "synthetic shared pi fact"
+    assert driver.facts[(pilot_runner._PROJECT, conflict_fact_id)]["fact_text"] == "legacy conflicting fact text"
     unpromoted_c = [
         row for row in pg.operations.values()
         if row.get("session_id_hash") == session_c and not row["promoted"]
@@ -1745,6 +1794,7 @@ def test_pipeline_cross_session_guarded_merge_and_conflict_revocation() -> None:
 def test_pipeline_ownership_conflict_skips_operation_and_continues_session() -> None:
     from agent_knowledge.llm_brain_core.pi_compact import pilot_runner
     from agent_knowledge.llm_brain_core.pi_compact.correction_cli import run_pi_window_pipeline
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_fact_id
     from agent_knowledge.llm_brain_core.pi_compact.pilot_fakes import _FakeDriver, _FakePg
 
     class _MultiWindowConflictClient:
@@ -1790,6 +1840,30 @@ def test_pipeline_ownership_conflict_skips_operation_and_continues_session() -> 
     store = PiNeo4jStore(driver=driver, read_allowlist=(pilot_runner._PROJECT,))
     session_a = "sha256:" + "11" * 32
     session_c = "sha256:" + "33" * 32
+    shared_fact_id = stable_fact_id(
+        slot_key="shared_slot",
+        subject_key="pi_subject:shared",
+        predicate="records",
+        object_value="shared_value",
+        object_entity_key=None,
+        fact_text="synthetic shared pi fact",
+    )
+    conflict_fact_id = stable_fact_id(
+        slot_key="shared_slot",
+        subject_key="pi_subject:shared",
+        predicate="records",
+        object_value="shared_value",
+        object_entity_key=None,
+        fact_text="conflicting pi fact text",
+    )
+    clean_fact_id = stable_fact_id(
+        slot_key="clean_slot",
+        subject_key="pi_subject:clean",
+        predicate="records",
+        object_value="clean_value",
+        object_entity_key=None,
+        fact_text="synthetic clean second window fact",
+    )
 
     res_a = run_pi_window_pipeline(
         pg=pg, store=store, client=_SharedFactScriptedClient(),
@@ -1797,6 +1871,10 @@ def test_pipeline_ownership_conflict_skips_operation_and_continues_session() -> 
         project=pilot_runner._PROJECT, owner="worker-1",
     )
     assert res_a["status"] == "ok"
+    owner_op = driver.facts[(pilot_runner._PROJECT, shared_fact_id)]["operation_id"]
+    _seed_legacy_conflicting_fact(
+        driver, pilot_runner._PROJECT, owner_op=owner_op, conflict_fact_id=conflict_fact_id,
+    )
 
     snap_c = pilot_runner._snapshot((pilot_runner._record(0), pilot_runner._record(1)), revision="rev-c-2w")
     snap_c["attestation"]["session_id_hash"] = session_c
@@ -1818,11 +1896,11 @@ def test_pipeline_ownership_conflict_skips_operation_and_continues_session() -> 
     assert pg.graph_actions == {}
     session_c_ops = [row for row in pg.operations.values() if row.get("session_id_hash") == session_c]
     assert sorted(bool(row["promoted"]) for row in session_c_ops) == [False, True]
-    assert driver.facts[(pilot_runner._PROJECT, "pi_fact:shared001")]["fact_text"] == "synthetic shared pi fact"
-    assert driver.facts[(pilot_runner._PROJECT, "pi_fact:clean002")]["status"] == "PROMOTED"
+    assert driver.facts[(pilot_runner._PROJECT, conflict_fact_id)]["fact_text"] == "legacy conflicting fact text"
+    assert driver.facts[(pilot_runner._PROJECT, clean_fact_id)]["status"] == "PROMOTED"
 
     res_corr = run_pi_window_pipeline(
-        pg=pg, store=store, client=_SharedFactScriptedClient(fact_text="conflicting correction text"),
+        pg=pg, store=store, client=_SharedFactScriptedClient(fact_text="conflicting pi fact text"),
         snapshot=_shared_fact_snapshot(session_c, revision="rev-corr"),
         project=pilot_runner._PROJECT, owner="worker-1",
         operation_kind="correction", correction_id="pi-correction:" + "4" * 64,
@@ -1830,3 +1908,46 @@ def test_pipeline_ownership_conflict_skips_operation_and_continues_session() -> 
     )
     assert res_corr["status"] == "failed"
     assert res_corr["reason_code"] == "PiPipelineError"
+
+
+def test_pipeline_different_operations_same_llm_fact_id_different_content_store_distinct_facts() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import pilot_runner
+    from agent_knowledge.llm_brain_core.pi_compact.correction_cli import run_pi_window_pipeline
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_fact_id
+    from agent_knowledge.llm_brain_core.pi_compact.pilot_fakes import _FakeDriver, _FakePg
+
+    pg = _FakePg()
+    driver = _FakeDriver()
+    store = PiNeo4jStore(driver=driver, read_allowlist=(pilot_runner._PROJECT,))
+    session_a = "sha256:" + "11" * 32
+    session_b = "sha256:" + "22" * 32
+
+    res_a = run_pi_window_pipeline(
+        pg=pg, store=store,
+        client=_SharedFactScriptedClient(llm_fact_id="fact-1", fact_text="first distinct fact text"),
+        snapshot=_shared_fact_snapshot(session_a, revision="rev-a"),
+        project=pilot_runner._PROJECT, owner="worker-1",
+    )
+    res_b = run_pi_window_pipeline(
+        pg=pg, store=store,
+        client=_SharedFactScriptedClient(llm_fact_id="fact-1", fact_text="second distinct fact text"),
+        snapshot=_shared_fact_snapshot(session_b, revision="rev-b"),
+        project=pilot_runner._PROJECT, owner="worker-1",
+    )
+
+    assert res_a["status"] == "ok" and res_b["status"] == "ok"
+    assert res_a["counts"]["windows_blocked"] == 0 and res_b["counts"]["windows_blocked"] == 0
+    assert res_a["skipped_operations"] == [] and res_b["skipped_operations"] == []
+    assert pg.graph_actions == {}
+    id_a = stable_fact_id(
+        slot_key="shared_slot", subject_key="pi_subject:shared", predicate="records",
+        object_value="shared_value", object_entity_key=None, fact_text="first distinct fact text",
+    )
+    id_b = stable_fact_id(
+        slot_key="shared_slot", subject_key="pi_subject:shared", predicate="records",
+        object_value="shared_value", object_entity_key=None, fact_text="second distinct fact text",
+    )
+    assert id_a != id_b
+    assert set(driver.facts) == {(pilot_runner._PROJECT, id_a), (pilot_runner._PROJECT, id_b)}
+    assert driver.facts[(pilot_runner._PROJECT, id_a)]["fact_text"] == "first distinct fact text"
+    assert driver.facts[(pilot_runner._PROJECT, id_b)]["fact_text"] == "second distinct fact text"
