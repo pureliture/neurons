@@ -77,13 +77,18 @@ def effective_source_id(
     ``X-Session-Id``가 있으면 (provider, machine, source, session)을 해시해
     접는다: SQLite처럼 한 locator 아래 여러 세션이 섞이는 클라이언트도
     세션별 intent/snapshot으로 갈리고, 409 범위도 세션으로 좁혀진다.
-    세션 원값은 저장·로그에 남지 않고 해시 결과만 남는다. 없으면 기존
-    ``source_id``를 그대로 써 하위호환을 유지한다(additive 계약).
+    세션 원값은 저장·로그에 남지 않고 해시 결과만 남는다. 세션이 없어도
+    (provider, machine, source)를 같은 방식으로 해시한다 — 원 ``source_id``는
+    intent/snapshot에 저장하지 않는다(raw-archive-ingress.md 계약). 구 계약으로
+    저장된 no-session 행과는 fingerprint가 달라 새 revision으로 쌓인다.
     클라이언트가 이미 composite source_id를 보내도 이 해시는 결정적이라
     이중 적용해도 안전하다.
     """
     if not session_id:
-        return source_id
+        payload = "\x00".join(
+            ("raw-archive-source-v1", provider, machine_id, source_id)
+        ).encode("utf-8")
+        return sha256_hex(payload)
     payload = "\x00".join(
         ("raw-archive-session-v1", provider, machine_id, source_id, session_id)
     ).encode("utf-8")
@@ -393,7 +398,7 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
                     size_bytes=total,
                     objects=server.objects,
                     store=server.store,
-                    now=observed_at,
+                    observed_at=observed_at,
                 )
             except IntentInProgress as exc:
                 self._fail(409, "intent_in_progress", retry_after=exc.retry_after_seconds)

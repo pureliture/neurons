@@ -755,6 +755,73 @@ def test_http_session_id_splits_source_identity(tmp_path: Path) -> None:
     assert server.leftovers() == []
 
 
+def test_http_no_session_source_id_is_hashed_not_raw(tmp_path: Path) -> None:
+    server = _Server(tmp_path)
+    try:
+        status, _payload = server.post(b"no-session-body", session_id="")
+        assert status == 201
+        raw = "locator-hash-1"
+        eff = http_module.effective_source_id(
+            provider="claude", machine_id="machine-1",
+            source_id=raw, session_id=None,
+        )
+        assert eff != raw
+        assert {record.key.source_id for record in server.store.intents.values()} == {eff}
+        assert {snap.identity.source_path for snap in server.store.snapshots} == {eff}
+    finally:
+        server.close()
+    assert server.leftovers() == []
+
+
+def test_http_lease_uses_server_clock_not_observed_at(tmp_path: Path) -> None:
+    class _CommitFailsOnce(_RecordingStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.commit_failures_remaining = 1
+
+        def commit_intent(self, key, snapshot):  # type: ignore[override]
+            if self.commit_failures_remaining > 0:
+                self.commit_failures_remaining -= 1
+                raise RuntimeError("pg commit failed (injected)")
+            return super().commit_intent(key, snapshot)
+
+    server = _Server(tmp_path, store=_CommitFailsOnce())
+    try:
+        body = b"lease-clock-body"
+        observed = "2020-01-01T00:00:00+00:00"
+        status, _payload = server.post(
+            body, session_id="session-a", headers={"X-Observed-At": observed}
+        )
+        assert status == 503
+        (record,) = server.store.intents.values()
+        assert record.status == "pending"
+        real_now = datetime.datetime.now(datetime.timezone.utc)
+        # Lease는 관측 시각이 아닌 서버 현재 시각 기준이어야 한다.
+        assert real_now - datetime.timedelta(seconds=5) <= record.lease_expires_at
+        assert record.lease_expires_at <= real_now + datetime.timedelta(seconds=305)
+
+        # lease 만료(서버 시각 경과)를 흉내내고 같은 헤더로 재시도하면 복구된다.
+        key = record.key
+        server.store.intents[key] = dataclasses.replace(
+            record,
+            lease_expires_at=real_now - datetime.timedelta(seconds=1),
+        )
+        status2, payload2 = server.post(
+            body, session_id="session-a", headers={"X-Observed-At": observed}
+        )
+        assert status2 == 201
+        assert payload2["snapshot_created"] is True
+        assert [data for _, data in server.objects.put] == [body]
+        assert server.store.intents[key].status == "committed"
+        # snapshot 관측 시각은 X-Observed-At를 그대로 보존한다.
+        assert server.store.snapshots[-1].observed_at == datetime.datetime(
+            2020, 1, 1, tzinfo=datetime.timezone.utc
+        )
+    finally:
+        server.close()
+    assert server.leftovers() == []
+
+
 def test_http_aba_replay_creates_new_revision(tmp_path: Path) -> None:
     server = _Server(tmp_path)
     try:
@@ -797,12 +864,14 @@ def test_http_pg_failure_after_put_retry_commits_without_reput(tmp_path: Path) -
         assert [data for _, data in server.objects.put] == [body]
         assert [r.status for r in server.store.intents.values()] == ["pending"]
 
-        later = (
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=600)
-        ).isoformat()
-        status2, payload2 = server.post(
-            body, session_id="session-a", headers={"X-Observed-At": later}
+        # lease 만료(서버 시각 경과)를 흉내낸다 — 관측 헤더를 바꾸지 않는다.
+        (pending_key, pending_record) = next(iter(server.store.intents.items()))
+        server.store.intents[pending_key] = dataclasses.replace(
+            pending_record,
+            lease_expires_at=datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(seconds=1),
         )
+        status2, payload2 = server.post(body, session_id="session-a")
         assert status2 == 201
         assert payload2["snapshot_created"] is True
         # 재시도는 S3 PUT을 건너뛰고 PG committed만 기록했다.
