@@ -285,6 +285,8 @@ class CouchDBSourceStore(Protocol):
         selector: dict | None = None,
         page_size: int = 128,
         max_page_bytes: int = 524288,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ) -> Iterator[dict]: ...
 
     def delete(self, doc_id: str) -> bool: ...
@@ -1091,9 +1093,13 @@ class InMemoryCouchDBSourceStore:
         selector: dict | None = None,
         page_size: int = SESSION_QUERY_MAX_PAGE_SIZE,
         max_page_bytes: int = 524288,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ) -> Iterator[dict]:
         if not session_id_hash or not doc_type:
             raise SourceStoreError("session query requires exact session and document type")
+        if not allow_fallback and not use_index:
+            raise ValueError("allow_fallback=False requires use_index")
         size = min(SESSION_QUERY_MAX_PAGE_SIZE, max(1, int(page_size)))
         extra_selector = dict(selector or {})
         if "session_id_hash" in extra_selector or "doc_type" in extra_selector:

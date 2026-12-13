@@ -169,6 +169,8 @@ def _process_chunk(
             embedding_state="pending",
             embedding_revision=1,
             observed_at=getattr(chunk, "observed_at", None),
+            source_status=str(getattr(chunk, "source_status", "") or ""),
+            source_locator_hash=str(getattr(chunk, "source_locator_hash", "") or ""),
         )
         store.insert_chunk_with_local_outbox(
             new_chunk,

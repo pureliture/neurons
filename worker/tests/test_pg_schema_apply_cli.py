@@ -47,6 +47,8 @@ def test_plan_mode_lists_review_bundle_objects(capsys):
     assert "memory_cards.freshness_next_check_after" in report["columns"]
     assert "memory_cards.source_hash" in report["columns"]
     assert "memory_cards.observed_at" in report["columns"]
+    assert "session_memory_chunks.source_status" in report["columns"]
+    assert "session_memory_chunks.source_locator_hash" in report["columns"]
     assert "idx_memory_cards_freshness" in report["indexes"]
 
 

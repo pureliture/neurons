@@ -170,3 +170,24 @@ def test_recovery_caps_piece_size_at_storage_limit_for_idempotent_ids():
     )
     assert again["inserted_chunks"] == 0
     assert again["skipped_existing"] == len(expected)
+
+
+def test_recovery_preserves_private_spool_provenance():
+    store = FakeStore()
+    big = "m" * 600000
+    orig = FakeChunk(chunk_id="prov-orig", content_markdown=big, content_hash=sha256_hash(big))
+    orig.source_status = "source_locator_private_spool_only"
+    orig.source_locator_hash = ""
+    store.add(orig)
+
+    report = recover_oversized_session_memory_chunks(
+        store,
+        target_chunk_ids=["prov-orig"],
+        dry_run=False,
+    )
+
+    assert report["inserted_chunks"] > 1
+    assert all(
+        chunk.source_status == "source_locator_private_spool_only" and chunk.source_locator_hash == ""
+        for chunk, _profile in store.insert_calls
+    )

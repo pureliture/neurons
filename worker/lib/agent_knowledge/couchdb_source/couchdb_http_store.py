@@ -1319,6 +1319,8 @@ class CouchDBHttpSourceStore:
         selector: dict | None = None,
         page_size: int = SESSION_QUERY_MAX_PAGE_SIZE,
         max_page_bytes: int = 524288,
+        use_index: str | list[str] = "",
+        allow_fallback: bool = True,
     ) -> Iterator[dict]:
         """Yield a bounded session-scoped query; projected pages are fenced and reused."""
 
@@ -1326,6 +1328,8 @@ class CouchDBHttpSourceStore:
             raise ValueError("session query requires exact session and document type")
         if max_page_bytes < 1:
             raise ValueError("session query byte limit must be positive")
+        if not allow_fallback and not use_index:
+            raise ValueError("allow_fallback=False requires use_index")
         extra_selector = dict(selector or {})
         if "session_id_hash" in extra_selector or "doc_type" in extra_selector:
             raise ValueError("session query selector cannot override its scope")
@@ -1336,9 +1340,9 @@ class CouchDBHttpSourceStore:
         }
         size = min(SESSION_QUERY_MAX_PAGE_SIZE, max(1, int(page_size)))
         normalized_fields = list(fields) if fields else None
-        # A projected page is small enough to retain; a full-body scan keeps the
-        # original streaming behaviour and never enters the shared page cache.
-        cacheable = bool(normalized_fields)
+        # A projected metadata page is small enough to retain; body-carrying
+        # reads and full-document scans stream without entering the shared cache.
+        cacheable = bool(normalized_fields) and "body" not in normalized_fields
         cache_key = (
             self.base_url,
             self.db,
@@ -1346,6 +1350,8 @@ class CouchDBHttpSourceStore:
             doc_type,
             _session_query_digest(normalized_fields),
             _session_query_digest(extra_selector),
+            _session_query_digest(use_index),
+            bool(allow_fallback),
             size,
             max_page_bytes,
         )
@@ -1388,6 +1394,9 @@ class CouchDBHttpSourceStore:
                 }
                 if normalized_fields:
                     body["fields"] = list(normalized_fields)
+                if use_index:
+                    body["use_index"] = use_index
+                    body["allow_fallback"] = bool(allow_fallback)
                 if bookmark:
                     body["bookmark"] = bookmark
                 status, payload = self._request(

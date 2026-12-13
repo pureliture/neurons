@@ -63,6 +63,7 @@ def test_lazy_command_handlers_import_their_targets_only_when_dispatched(monkeyp
         "pi-pilot": (".llm_brain_core.pi_compact.pilot_runner", "main"),
         "couchdb-projection-invalidation-canary": (".rag_ingress.projection_invalidation_canary", "main"),
         "couchdb-temporal-revision-rebuild": (".rag_ingress.temporal_revision_rebuild", "main"),
+        "couchdb-private-spool-ingest": (".session_memory.private_spool_couchdb_ingest", "main"),
         "local-embedding": (".local_embedding.cli", "main"),
     }
     argv = ["--sentinel"]

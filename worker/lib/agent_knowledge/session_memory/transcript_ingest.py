@@ -9,6 +9,16 @@ from pathlib import Path
 from ..ledger import Ledger
 from ..project_scope import canonicalize_project_scope_kind
 from ..redaction import redact_public_ingress_text
+from .private_spool_couchdb_ingest import (
+    DEFAULT_MAX_BODY_BYTES,
+    PRIVATE_SPOOL_SOURCE_STATUS,
+    ROLELESS_BODY_POLICY_EXCLUDE,
+    ROLELESS_BODY_POLICY_INDEX,
+    CouchDBPrivateSpoolIngestor,
+    PrivateSpoolChunkOutcome,
+    PrivateSpoolSessionIngestResult,
+    ingest_private_spool_session_from_couchdb,
+)
 from .tool_evidence_sync import DEFAULT_TRANSCRIPT_TARGET_PROFILE
 from .transcript_chunking import build_transcript_chunks, knowledge_id_for_chunk
 from .transcript_model import TranscriptChunk
