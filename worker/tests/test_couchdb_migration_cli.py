@@ -1279,6 +1279,27 @@ def test_migration_providers_includes_grok():
     assert "grok" in default_source_roots()
 
 
+def test_enumerate_provider_files_excludes_intermediate_symlink_dirs(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "external.jsonl").write_text("{}\n", encoding="utf-8")
+    (outside / "chats").mkdir()
+    (outside / "chats" / "external.jsonl").write_text("{}\n", encoding="utf-8")
+
+    claude_root = tmp_path / "home" / ".claude" / "projects"
+    claude_root.mkdir(parents=True)
+    (claude_root / "p").symlink_to(outside, target_is_directory=True)
+    real = claude_root / "real" / "session.jsonl"
+    real.parent.mkdir()
+    real.write_text("{}\n", encoding="utf-8")
+    assert enumerate_provider_files("claude", claude_root) == [real]
+
+    gemini_root = tmp_path / "home" / ".gemini" / "tmp"
+    gemini_root.mkdir(parents=True)
+    (gemini_root / "proj").symlink_to(outside, target_is_directory=True)
+    assert enumerate_provider_files("gemini", gemini_root) == []
+
+
 def test_enumerate_and_extract_cwd_grok(tmp_path):
     root = tmp_path / "sessions"
     encoded = quote("/Users/x/Projects/neurons", safe="")
