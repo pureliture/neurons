@@ -96,6 +96,8 @@ class _FakePgCursor:
             ]
         elif "INSERT INTO session_memory_chunks" in sql:
             chunk_id = params[0]
+            if chunk_id in self.conn.fail_on_chunk_ids:
+                raise RuntimeError("simulated pg write error")
             if chunk_id in self.conn.rows and "ON CONFLICT" not in sql:
                 raise RuntimeError(f"duplicate primary key {chunk_id}")
             self.conn.rows[chunk_id] = params
@@ -148,19 +150,62 @@ class _FakePgCursor:
 
 
 class _FakePgConnection:
-    def __init__(self, *, schema_columns: set[str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        schema_columns: set[str] | None = None,
+        fail_on_chunk_ids: set[str] | None = None,
+    ) -> None:
         self.rows: dict[str, tuple] = {}
         self.insert_calls: list[str] = []
         self.local_outbox: list[tuple] = []
         self.default_outbox: list[tuple] = []
+        self.fail_on_chunk_ids = set(fail_on_chunk_ids or set())
+        self.commit_count = 0
+        self.rollback_count = 0
+        self.close_count = 0
+        self.closed = False
+        self.events: list[str] = []
+        self._committed_rows: dict[str, tuple] = {}
+        self._committed_local_outbox: list[tuple] = []
+        self._committed_default_outbox: list[tuple] = []
         self.schema_columns: set[str] = (
             {"source_status", "source_locator_hash"}
             if schema_columns is None
             else set(schema_columns)
         )
 
+    def _restore_committed_state(self) -> None:
+        self.rows = dict(self._committed_rows)
+        self.local_outbox = list(self._committed_local_outbox)
+        self.default_outbox = list(self._committed_default_outbox)
+
     def cursor(self) -> _FakePgCursor:
+        if self.closed:
+            raise RuntimeError("connection is closed")
         return _FakePgCursor(self)
+
+    def commit(self) -> None:
+        if self.closed:
+            raise RuntimeError("connection is closed")
+        self._committed_rows = dict(self.rows)
+        self._committed_local_outbox = list(self.local_outbox)
+        self._committed_default_outbox = list(self.default_outbox)
+        self.commit_count += 1
+        self.events.append("commit")
+
+    def rollback(self) -> None:
+        if self.closed:
+            raise RuntimeError("connection is closed")
+        self._restore_committed_state()
+        self.rollback_count += 1
+        self.events.append("rollback")
+
+    def close(self) -> None:
+        self._restore_committed_state()
+        self.closed = True
+        self.close_count += 1
+        self.events.append("close")
 
 
 class _RecordingCouchTransport:
@@ -1591,3 +1636,256 @@ def test_duplicate_hit_records_existing_provenance_and_flags_mismatch():
     assert res_split_dup.status == "skipped_duplicate"
     assert res_split_dup.chunk_outcomes[0].existing_source_status == ""
     assert res_split_dup.chunk_outcomes[0].notes == (REASON_DUPLICATE_PROVENANCE_MISMATCH,)
+
+
+def test_cli_dsn_reuses_single_pg_connection_with_per_session_commit_and_partial_write_rollback(
+    monkeypatch, capsys
+):
+    sid_1 = _sid("dsn-single-conn-ok-1")
+    sid_2 = _sid("dsn-single-conn-partial")
+    sid_3 = _sid("dsn-single-conn-ok-3")
+    body_1a = "user: one alpha\n\nassistant: reply one alpha"
+    body_1b = "user: one beta\n\nassistant: reply one beta"
+    body_2a = "user: two alpha\n\nassistant: reply two alpha"
+    body_2b = "user: two beta\n\nassistant: reply two beta"
+    body_3a = "user: three alpha\n\nassistant: reply three alpha"
+
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid_1))
+    store.put(_make_chunk_doc(sid_1, chunk_id="c1a", body=body_1a, turn_start_index=1))
+    store.put(_make_chunk_doc(sid_1, chunk_id="c1b", body=body_1b, turn_start_index=2))
+    store.put(_make_session_doc(sid_2))
+    store.put(_make_chunk_doc(sid_2, chunk_id="c2a", body=body_2a, turn_start_index=1))
+    store.put(_make_chunk_doc(sid_2, chunk_id="c2b", body=body_2b, turn_start_index=2))
+    store.put(_make_session_doc(sid_3))
+    store.put(_make_chunk_doc(sid_3, chunk_id="c3a", body=body_3a))
+
+    pg_id_2a = derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid_2,
+        content_hash=sha256_hash(body_2a),
+    )
+    pg_id_2b = derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid_2,
+        content_hash=sha256_hash(body_2b),
+    )
+    fake_conn = _FakePgConnection(fail_on_chunk_ids={pg_id_2b})
+    connect_calls: list[tuple[str, dict]] = []
+
+    import psycopg
+
+    def fake_connect(dsn, **kwargs):
+        connect_calls.append((dsn, kwargs))
+        return fake_conn
+
+    monkeypatch.setattr(psycopg, "connect", fake_connect)
+
+    rc = main(
+        [
+            "--session-id-hash",
+            sid_1,
+            "--session-id-hash",
+            sid_2,
+            "--session-id-hash",
+            sid_3,
+            "--pg-dsn",
+            "postgresql://unit-test/db",
+        ],
+        source_store=store,
+    )
+
+    assert len(connect_calls) == 1
+    assert connect_calls[0][0] == "postgresql://unit-test/db"
+    assert "row_factory" in connect_calls[0][1]
+    assert rc == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "partial_or_failed"
+    assert report["sessions_requested"] == 3
+    assert report["session_status_counts"] == {"failed": 1, "ingested": 2}
+    assert report["chunks_ingested"] == 3
+    assert report["reason_counts"] == {"RuntimeError": 1}
+    assert pg_id_2a in fake_conn.insert_calls
+    assert pg_id_2a not in fake_conn.rows
+    assert pg_id_2b not in fake_conn.rows
+    assert len(fake_conn.rows) == 3
+    assert len(fake_conn.local_outbox) == 3
+    assert fake_conn.commit_count == 2
+    assert fake_conn.rollback_count == 1
+    assert fake_conn.close_count == 1
+    assert fake_conn.closed is True
+    assert fake_conn.events == ["commit", "rollback", "commit", "close"]
+
+    dry_conn = _FakePgConnection()
+    dry_connect_calls: list[tuple[str, dict]] = []
+
+    def dry_connect(dsn, **kwargs):
+        dry_connect_calls.append((dsn, kwargs))
+        return dry_conn
+
+    monkeypatch.setattr(psycopg, "connect", dry_connect)
+    dry_rc = main(
+        [
+            "--session-id-hash",
+            sid_1,
+            "--session-id-hash",
+            sid_3,
+            "--pg-dsn",
+            "postgresql://unit-test/db",
+            "--dry-run",
+        ],
+        source_store=store,
+    )
+
+    assert len(dry_connect_calls) == 1
+    assert dry_rc == 0
+    json.loads(capsys.readouterr().out)
+    assert dry_conn.commit_count == 2
+    assert dry_conn.rollback_count == 0
+    assert dry_conn.close_count == 1
+    assert dry_conn.closed is True
+    assert dry_conn.rows == {}
+
+
+def test_cli_dsn_closes_connection_on_early_returns_and_preserves_injected_pg_store(
+    monkeypatch, capsys
+):
+    import psycopg
+
+    store = InMemoryCouchDBSourceStore()
+
+    schema_conn = _FakePgConnection(schema_columns={"source_status"})
+    connect_calls: list[tuple[str, dict]] = []
+
+    def schema_connect(dsn, **kwargs):
+        connect_calls.append((dsn, kwargs))
+        return schema_conn
+
+    monkeypatch.setattr(psycopg, "connect", schema_connect)
+    rc = main(
+        [
+            "--session-id-hash",
+            _sid("dsn-schema-missing"),
+            "--pg-dsn",
+            "postgresql://unit-test/db",
+        ],
+        source_store=store,
+    )
+    assert rc == 2
+    json.loads(capsys.readouterr().out)
+    assert len(connect_calls) == 1
+    assert schema_conn.close_count == 1
+    assert schema_conn.closed is True
+    assert schema_conn.commit_count == 0
+
+    setup_conn = _FakePgConnection()
+    connect_calls = []
+
+    def setup_connect(dsn, **kwargs):
+        connect_calls.append((dsn, kwargs))
+        return setup_conn
+
+    monkeypatch.setattr(psycopg, "connect", setup_connect)
+    rc = main(
+        [
+            "--session-id-hash",
+            _sid("dsn-setup-error"),
+            "--pg-dsn",
+            "postgresql://unit-test/db",
+            "--max-body-bytes",
+            "0",
+        ],
+        source_store=store,
+    )
+    assert rc == 1
+    json.loads(capsys.readouterr().out)
+    assert len(connect_calls) == 1
+    assert setup_conn.close_count == 1
+    assert setup_conn.closed is True
+    assert setup_conn.commit_count == 0
+
+    class _CommitFailingConnection(_FakePgConnection):
+        def commit(self) -> None:
+            if self.closed:
+                raise RuntimeError("connection is closed")
+            raise RuntimeError("commit boom")
+
+    commit_conn = _CommitFailingConnection()
+    connect_calls = []
+
+    def commit_connect(dsn, **kwargs):
+        connect_calls.append((dsn, kwargs))
+        return commit_conn
+
+    monkeypatch.setattr(psycopg, "connect", commit_connect)
+    sid_commit = _sid("dsn-commit-failure")
+    commit_store = InMemoryCouchDBSourceStore()
+    commit_store.put(_make_session_doc(sid_commit))
+    commit_store.put(
+        _make_chunk_doc(
+            sid_commit,
+            chunk_id="commit_chunk",
+            body="user: commit\n\nassistant: failure",
+        )
+    )
+    rc = main(
+        [
+            "--session-id-hash",
+            sid_commit,
+            "--pg-dsn",
+            "postgresql://unit-test/db",
+        ],
+        source_store=commit_store,
+    )
+    assert rc == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["sessions_requested"] == 1
+    assert report["session_status_counts"] == {"failed": 1}
+    assert report["mutation_performed"] is False
+    assert commit_conn.rollback_count == 1
+    assert commit_conn.close_count == 1
+    assert commit_conn.closed is True
+    assert commit_conn.rows == {}
+
+    def forbidden_connect(*_args, **_kwargs):
+        raise AssertionError("must not open new connection")
+
+    monkeypatch.setattr(psycopg, "connect", forbidden_connect)
+    sid_injected_ok = _sid("injected-pg-ok")
+    sid_injected_fail = _sid("injected-pg-fail")
+    injected_store = InMemoryCouchDBSourceStore()
+    ok_body = "user: injected ok\n\nassistant: owned by caller"
+    fail_body = "user: injected fail\n\nassistant: rollback caller owned"
+    injected_store.put(_make_session_doc(sid_injected_ok))
+    injected_store.put(
+        _make_chunk_doc(sid_injected_ok, chunk_id="injected_ok", body=ok_body)
+    )
+    injected_store.put(_make_session_doc(sid_injected_fail))
+    injected_store.put(
+        _make_chunk_doc(sid_injected_fail, chunk_id="injected_fail", body=fail_body)
+    )
+    fail_pg_id = derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid_injected_fail,
+        content_hash=sha256_hash(fail_body),
+    )
+    injected_conn = _FakePgConnection(fail_on_chunk_ids={fail_pg_id})
+    rc = main(
+        [
+            "--session-id-hash",
+            sid_injected_ok,
+            "--session-id-hash",
+            sid_injected_fail,
+        ],
+        source_store=injected_store,
+        pg_store=PgVectorStore(connection=injected_conn),
+    )
+    assert rc == 1
+    json.loads(capsys.readouterr().out)
+    assert injected_conn.commit_count == 0
+    assert injected_conn.rollback_count == 0
+    assert injected_conn.close_count == 0
+    assert injected_conn.closed is False

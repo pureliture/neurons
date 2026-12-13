@@ -1746,6 +1746,7 @@ def main(
         )
 
     resolved_pg = pg_store
+    owned_pg_conn = None
     if resolved_pg is None:
         dsn = _resolve_pg_dsn(str(args.pg_dsn or ""), env)
         if not dsn:
@@ -1761,112 +1762,131 @@ def main(
                 }
             )
             return 2
-        from ..postgres_store.pgvector_store import PgVectorStore
-
-        resolved_pg = PgVectorStore(dsn=dsn)
-
     try:
-        ingestor = CouchDBPrivateSpoolIngestor(
-            source_store=resolved_source,
-            pg_store=resolved_pg,
-            use_index=str(args.couchdb_index),
-            max_body_bytes=int(args.max_body_bytes),
-            storage_max_bytes=int(args.storage_max_bytes),
-            roleless_body_policy=str(args.roleless_body_policy),
-            outbox_mode=str(args.outbox_mode),
-        )
-        missing_columns = _check_pg_provenance_schema(resolved_pg)
-    except Exception as exc:
-        _emit_cli_json(
-            {
-                "schema_version": PRIVATE_SPOOL_INGEST_SCHEMA_VERSION,
-                "status": "failed",
-                "reason_code": type(exc).__name__,
-                "mutation_performed": False,
-                "raw_paths_printed": False,
-                "raw_bodies_printed": False,
-                "raw_session_hashes_printed": False,
-            }
-        )
-        return 1
-
-    if missing_columns:
-        _emit_cli_json(
-            {
-                "schema_version": PRIVATE_SPOOL_INGEST_SCHEMA_VERSION,
-                "status": "schema_migration_required",
-                "reason_code": REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING,
-                "missing_columns": missing_columns,
-                "required_action": "Run neuron-knowledge pg-schema-apply --execute before running couchdb-private-spool-ingest.",
-                "mutation_performed": False,
-                "raw_paths_printed": False,
-                "raw_bodies_printed": False,
-                "raw_session_hashes_printed": False,
-            }
-        )
-        return 2
-
-    results: list[PrivateSpoolSessionIngestResult] = []
-    for sid in session_hashes:
         try:
-            results.append(ingestor.ingest_session(sid, dry_run=bool(args.dry_run)))
-        except Exception as exc:
-            err_code = type(exc).__name__
-            results.append(
-                PrivateSpoolSessionIngestResult(
-                    session_id_hash=sid,
-                    status="failed",
-                    reason_code=err_code,
-                    roleless_body_policy=ingestor.roleless_body_policy,
-                    max_body_bytes=ingestor.max_body_bytes,
-                    storage_max_bytes=ingestor.storage_max_bytes,
-                    dry_run=bool(args.dry_run),
-                    mutation_performed=False,
-                    reason_counts={err_code: 1},
-                )
+            if resolved_pg is None:
+                import psycopg
+                from psycopg.rows import dict_row
+                from ..postgres_store.pgvector_store import PgVectorStore
+
+                owned_pg_conn = psycopg.connect(dsn, row_factory=dict_row)
+                resolved_pg = PgVectorStore(connection=owned_pg_conn)
+
+            ingestor = CouchDBPrivateSpoolIngestor(
+                source_store=resolved_source,
+                pg_store=resolved_pg,
+                use_index=str(args.couchdb_index),
+                max_body_bytes=int(args.max_body_bytes),
+                storage_max_bytes=int(args.storage_max_bytes),
+                roleless_body_policy=str(args.roleless_body_policy),
+                outbox_mode=str(args.outbox_mode),
             )
+            missing_columns = _check_pg_provenance_schema(resolved_pg)
+        except Exception as exc:
+            _emit_cli_json(
+                {
+                    "schema_version": PRIVATE_SPOOL_INGEST_SCHEMA_VERSION,
+                    "status": "failed",
+                    "reason_code": type(exc).__name__,
+                    "mutation_performed": False,
+                    "raw_paths_printed": False,
+                    "raw_bodies_printed": False,
+                    "raw_session_hashes_printed": False,
+                }
+            )
+            return 1
 
-    status_counts = Counter(result.status for result in results)
-    reason_counts: Counter[str] = Counter()
-    for result in results:
-        if result.reason_counts:
-            reason_counts.update(result.reason_counts)
-        elif result.reason_code:
-            reason_counts[result.reason_code] += 1
+        if missing_columns:
+            _emit_cli_json(
+                {
+                    "schema_version": PRIVATE_SPOOL_INGEST_SCHEMA_VERSION,
+                    "status": "schema_migration_required",
+                    "reason_code": REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING,
+                    "missing_columns": missing_columns,
+                    "required_action": "Run neuron-knowledge pg-schema-apply --execute before running couchdb-private-spool-ingest.",
+                    "mutation_performed": False,
+                    "raw_paths_printed": False,
+                    "raw_bodies_printed": False,
+                    "raw_session_hashes_printed": False,
+                }
+            )
+            return 2
 
-    failed_count = status_counts.get("failed", 0)
-    if failed_count:
-        report_status = "failed" if failed_count == len(results) else "partial_or_failed"
-        exit_code = 1
-    elif status_counts.get("rejected"):
-        report_status = "partial_or_rejected"
-        exit_code = 0
-    else:
-        report_status = "ok"
-        exit_code = 0
+        results: list[PrivateSpoolSessionIngestResult] = []
+        for sid in session_hashes:
+            try:
+                result = ingestor.ingest_session(sid, dry_run=bool(args.dry_run))
+                if owned_pg_conn is not None:
+                    owned_pg_conn.commit()
+                results.append(result)
+            except Exception as exc:
+                if owned_pg_conn is not None:
+                    try:
+                        owned_pg_conn.rollback()
+                    except Exception:
+                        pass
+                err_code = type(exc).__name__
+                results.append(
+                    PrivateSpoolSessionIngestResult(
+                        session_id_hash=sid,
+                        status="failed",
+                        reason_code=err_code,
+                        roleless_body_policy=ingestor.roleless_body_policy,
+                        max_body_bytes=ingestor.max_body_bytes,
+                        storage_max_bytes=ingestor.storage_max_bytes,
+                        dry_run=bool(args.dry_run),
+                        mutation_performed=False,
+                        reason_counts={err_code: 1},
+                    )
+                )
 
-    report = {
-        "schema_version": PRIVATE_SPOOL_INGEST_SCHEMA_VERSION,
-        "status": report_status,
-        "dry_run": bool(args.dry_run),
-        "mutation_performed": any(result.mutation_performed for result in results),
-        "max_body_bytes": ingestor.max_body_bytes,
-        "sessions_requested": len(results),
-        "session_status_counts": dict(sorted(status_counts.items())),
-        "chunks_examined": sum(result.chunks_examined for result in results),
-        "chunks_ingested": sum(result.chunks_ingested for result in results),
-        "chunks_oversized_split": sum(result.chunks_oversized_split for result in results),
-        "chunks_oversized_routed": sum(result.chunks_oversized_routed for result in results),
-        "chunks_duplicate": sum(result.chunks_duplicate for result in results),
-        "chunks_skipped": sum(result.chunks_skipped for result in results),
-        "chunks_rejected": sum(result.chunks_rejected for result in results),
-        "reason_counts": dict(sorted(reason_counts.items())),
-        "raw_paths_printed": False,
-        "raw_bodies_printed": False,
-        "raw_session_hashes_printed": False,
-    }
-    _emit_cli_json(report)
-    return exit_code
+        status_counts = Counter(result.status for result in results)
+        reason_counts: Counter[str] = Counter()
+        for result in results:
+            if result.reason_counts:
+                reason_counts.update(result.reason_counts)
+            elif result.reason_code:
+                reason_counts[result.reason_code] += 1
+
+        failed_count = status_counts.get("failed", 0)
+        if failed_count:
+            report_status = "failed" if failed_count == len(results) else "partial_or_failed"
+            exit_code = 1
+        elif status_counts.get("rejected"):
+            report_status = "partial_or_rejected"
+            exit_code = 0
+        else:
+            report_status = "ok"
+            exit_code = 0
+
+        report = {
+            "schema_version": PRIVATE_SPOOL_INGEST_SCHEMA_VERSION,
+            "status": report_status,
+            "dry_run": bool(args.dry_run),
+            "mutation_performed": any(result.mutation_performed for result in results),
+            "max_body_bytes": ingestor.max_body_bytes,
+            "sessions_requested": len(results),
+            "session_status_counts": dict(sorted(status_counts.items())),
+            "chunks_examined": sum(result.chunks_examined for result in results),
+            "chunks_ingested": sum(result.chunks_ingested for result in results),
+            "chunks_oversized_split": sum(result.chunks_oversized_split for result in results),
+            "chunks_oversized_routed": sum(result.chunks_oversized_routed for result in results),
+            "chunks_duplicate": sum(result.chunks_duplicate for result in results),
+            "chunks_skipped": sum(result.chunks_skipped for result in results),
+            "chunks_rejected": sum(result.chunks_rejected for result in results),
+            "reason_counts": dict(sorted(reason_counts.items())),
+            "raw_paths_printed": False,
+            "raw_bodies_printed": False,
+            "raw_session_hashes_printed": False,
+        }
+        _emit_cli_json(report)
+        return exit_code
+    finally:
+        if owned_pg_conn is not None:
+            try:
+                owned_pg_conn.close()
+            except Exception:
+                pass
 
 
 __all__ = [
