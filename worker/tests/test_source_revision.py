@@ -1361,6 +1361,38 @@ def test_legacy_stream_resolution_matches_full_hash_without_source_bodies() -> N
     assert all("body" not in bundle for bundle in streamed.tool_evidence_bundles)
 
 
+def test_legacy_metadata_projection_retains_coverage_identity_fields() -> None:
+    store = _StreamTrackingStore()
+    sid = _session_id_hash()
+    locator_hash = dm.sha256_hash("revision-contract-locator")
+    chunk_doc = _conversation_chunk_document()
+    chunk_doc.update(
+        provider="codex",
+        project="neurons",
+        source_locator_hash=locator_hash,
+    )
+    bundle_doc = _tool_evidence_bundle_document()
+    bundle_doc.update(
+        provider="codex",
+        project="neurons",
+        source_locator_hash=locator_hash,
+    )
+    store.put(_session_document())
+    store.put(chunk_doc)
+    store.put(bundle_doc)
+
+    streamed = resolve_legacy_source_metadata(store=store, session_id_hash=sid)
+
+    assert streamed is not None
+    for projected in (
+        streamed.conversation_chunks[0],
+        streamed.tool_evidence_bundles[0],
+    ):
+        assert projected.get("provider") == "codex"
+        assert projected.get("project") == "neurons"
+        assert projected.get("source_locator_hash") == locator_hash
+
+
 def test_legacy_stream_resolution_handles_many_chunks_without_full_scan() -> None:
     store = _StreamTrackingStore()
     sid = _session_id_hash()
