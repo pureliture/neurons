@@ -31,6 +31,11 @@ from .correction_cli import (
     _pick_env,
     hash_payload_text,
 )
+from .dead_letter import (
+    DEAD_LETTER_STATE_EXHAUSTED,
+    DEAD_LETTER_STATE_RESOLVED,
+    DeadLetterLedger,
+)
 from .models import stable_pi_version_key
 from .neo4j_store import PiNeo4jStore
 
@@ -73,8 +78,17 @@ def verify_pi_completeness(
     observed_doc_ids: Iterable[str] | None = None,
     retry_later_session_hashes: Iterable[str] = (),
     failed_session_hashes: Iterable[str] = (),
+    dead_letter_entries: Iterable[Any] | DeadLetterLedger | None = None,
 ) -> dict[str, Any]:
-    """Independently cross-check PG/Neo4j/document identifier sets against target allowlist."""
+    """Independently cross-check PG/Neo4j/document identifier sets against target allowlist.
+
+    ``dead_letter_entries`` (entries, mappings, plain hashes, or a whole
+    ``DeadLetterLedger``) is reconciled against the target set: unresolved
+    ledger sessions inside the target count as unresolved ``retry_later``
+    even when PG/Neo4j claim promotion, resolved entries do not, and an
+    explicit ``retry_later_session_hashes`` input that disagrees with the
+    ledger inside the target is a mismatch (incomplete).
+    """
 
     project_name = str(project or "").strip()
     if not project_name:
@@ -85,6 +99,41 @@ def verify_pi_completeness(
         retry_later_session_hashes
     )
     failed_set, invalid_failed_count = _normalize_hash_set(failed_session_hashes)
+
+    ledger_unresolved_set: set[str] = set()
+    ledger_resolved_set: set[str] = set()
+    ledger_exhausted_set: set[str] = set()
+    invalid_dead_letter_count = 0
+    dead_letter_supplied = dead_letter_entries is not None
+    if dead_letter_supplied:
+        ledger_items: Iterable[Any]
+        if isinstance(dead_letter_entries, DeadLetterLedger):
+            ledger_items = dead_letter_entries.entries()
+        else:
+            ledger_items = dead_letter_entries  # type: ignore[assignment]
+        for entry in ledger_items or ():
+            if isinstance(entry, Mapping):
+                token = str(entry.get("session_id_hash") or "")
+                entry_state = str(entry.get("state") or "")
+            elif isinstance(entry, str):
+                token = entry
+                entry_state = ""
+            else:
+                token = str(getattr(entry, "session_id_hash", "") or "")
+                entry_state = str(getattr(entry, "state", "") or "")
+            if not SHA256_RE.fullmatch(token):
+                invalid_dead_letter_count += 1
+                continue
+            if entry_state == DEAD_LETTER_STATE_RESOLVED:
+                ledger_resolved_set.add(token)
+            elif entry_state in ("", "quarantined", DEAD_LETTER_STATE_EXHAUSTED):
+                ledger_unresolved_set.add(token)
+                if entry_state == DEAD_LETTER_STATE_EXHAUSTED:
+                    ledger_exhausted_set.add(token)
+            else:
+                # Unknown ledger state: fail closed as unresolved.
+                invalid_dead_letter_count += 1
+                ledger_unresolved_set.add(token)
 
     version_key = stable_pi_version_key(extractor_version, prompt_version)
     registry = pg.read_pi_version_snapshot(project_name)
@@ -212,6 +261,7 @@ def verify_pi_completeness(
     graph_promoted_complete_set = (
         (target_set & pg_promoted_set & neo4j_complete_set)
         - retry_later_set
+        - ledger_unresolved_set
         - failed_set
         - source_hash_mismatch_sessions
     )
@@ -225,8 +275,18 @@ def verify_pi_completeness(
     extra_in_neo4j_set = neo4j_any_promoted_or_timeline - target_set
     unresolved_sessions_set = target_set - graph_promoted_complete_set
 
-    effective_retry_later_count = len(retry_later_set) + invalid_retry_later_count
+    effective_retry_later_count = (
+        len(retry_later_set | (ledger_unresolved_set & target_set))
+        + invalid_retry_later_count
+        + invalid_dead_letter_count
+    )
     effective_failed_count = len(failed_set) + invalid_failed_count
+    dead_letter_ledger_mismatch = bool(
+        dead_letter_supplied
+        and len(retry_later_set) > 0
+        and (ledger_unresolved_set & target_set)
+        != (retry_later_set & target_set)
+    )
 
     reasons: list[str] = []
     if len(target_set) == 0:
@@ -243,6 +303,12 @@ def verify_pi_completeness(
         reasons.append("missing_from_neo4j")
     if effective_retry_later_count > 0:
         reasons.append("retry_later_sessions_remain")
+    if len(ledger_unresolved_set & target_set) > 0:
+        reasons.append("dead_letter_sessions_remain")
+    if invalid_dead_letter_count > 0:
+        reasons.append("dead_letter_ledger_invalid")
+    if dead_letter_ledger_mismatch:
+        reasons.append("dead_letter_ledger_mismatch")
     if effective_failed_count > 0:
         reasons.append("failed_sessions_remain")
     if len(source_missing_sessions) > 0:
@@ -250,9 +316,9 @@ def verify_pi_completeness(
     if len(source_hash_mismatch_sessions) > 0:
         reasons.append("source_hash_mismatch")
     if doc_check_enabled and missing_doc_count > 0:
-        reasons.append("document_ids_missing")
+        reasons.append("doc_ids_missing")
     if doc_check_enabled and extra_doc_count > 0:
-        reasons.append("document_ids_extra")
+        reasons.append("doc_ids_extra")
 
     complete = (
         len(target_set) > 0
@@ -261,6 +327,9 @@ def verify_pi_completeness(
         and len(pg_only_set) == 0
         and len(neo4j_only_orphan_set) == 0
         and effective_retry_later_count == 0
+        and invalid_dead_letter_count == 0
+        and not dead_letter_ledger_mismatch
+        and len(ledger_unresolved_set & target_set) == 0
         and effective_failed_count == 0
         and len(source_missing_sessions) == 0
         and len(source_hash_mismatch_sessions) == 0
@@ -302,6 +371,13 @@ def verify_pi_completeness(
             "extra_in_pg": len(extra_in_pg_set),
             "extra_in_neo4j": len(extra_in_neo4j_set),
             "retry_later": effective_retry_later_count,
+            "dead_letter_unresolved": len(ledger_unresolved_set & target_set),
+            "dead_letter_unresolved_outside_target": len(
+                ledger_unresolved_set - target_set
+            ),
+            "dead_letter_resolved": len(ledger_resolved_set & target_set),
+            "dead_letter_exhausted": len(ledger_exhausted_set & target_set),
+            "invalid_dead_letter_entries": invalid_dead_letter_count,
             "unresolved_failed": effective_failed_count,
             "unresolved_total": len(unresolved_sessions_set),
             "source_checked_sessions": source_checked_sessions,
@@ -329,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-doc-ids-file", default="")
     parser.add_argument("--observed-doc-ids-file", default="")
     parser.add_argument("--retry-later-file", default="")
+    parser.add_argument("--dead-letter-file", default="")
     parser.add_argument("--failed-file", default="")
     parser.add_argument("--pg-dsn", default="")
     parser.add_argument("--neo4j-uri", default="")
@@ -369,6 +446,13 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
         retry_later_hashes = _read_identifier_file(args.retry_later_file)
+        dead_letter_entries = (
+            DeadLetterLedger.load(
+                str(args.dead_letter_file), missing_ok=False
+            ).entries()
+            if str(args.dead_letter_file or "").strip()
+            else None
+        )
         failed_hashes = _read_identifier_file(args.failed_file)
         report = verify_pi_completeness(
             project=str(args.project),
@@ -382,6 +466,7 @@ def main(argv: list[str] | None = None) -> int:
             observed_doc_ids=observed_docs,
             retry_later_session_hashes=retry_later_hashes,
             failed_session_hashes=failed_hashes,
+            dead_letter_entries=dead_letter_entries,
         )
     except Exception as exc:
         diag = extract_safe_error_diagnostics(exc)
