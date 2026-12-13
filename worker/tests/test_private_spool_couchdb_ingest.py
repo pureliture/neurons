@@ -907,6 +907,170 @@ def test_hard_5mib_cap_and_response_too_large_oversized_routing():
     assert chunk_finds[1]["allow_fallback"] is False
 
 
+class _HeadProbeHttpStore(CouchDBHttpSourceStore):
+    """Fallback store: body page overflows, HEAD size stubbed per doc_id.
+
+    ``head_sizes`` values may be an int, ``None``, an exception instance
+    (raised), or a callable taking doc_id.
+    """
+
+    def __init__(self, *args, head_sizes=None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._head_sizes = dict(head_sizes or {})
+        self.head_calls: list[str] = []
+        self.get_bounded_calls: list[str] = []
+
+    def iter_by_session(self, *args, max_page_bytes=524288, fields=None, **kwargs):
+        if fields and "body" in fields:
+            return super().iter_by_session(
+                *args,
+                fields=fields,
+                max_page_bytes=min(int(max_page_bytes), 2048),
+                **kwargs,
+            )
+        return super().iter_by_session(
+            *args,
+            fields=fields,
+            max_page_bytes=max_page_bytes,
+            **kwargs,
+        )
+
+    def head_document_size(self, doc_id: str):
+        self.head_calls.append(doc_id)
+        result = self._head_sizes.get(doc_id)
+        if isinstance(result, Exception):
+            raise result
+        if callable(result):
+            return result(doc_id)
+        return result
+
+    def get_bounded(self, doc_id: str, *, max_response_bytes: int):
+        self.get_bounded_calls.append(doc_id)
+        return super().get_bounded(
+            doc_id, max_response_bytes=min(int(max_response_bytes), 2048)
+        )
+
+
+def _make_head_fallback_case(*, label: str, over_head_size, ok_head_size):
+    sid = _sid(label)
+    transport = _RecordingCouchTransport()
+    transport.put_doc(_make_session_doc(sid))
+    over_doc = _make_chunk_doc(
+        sid,
+        chunk_id="chunk_01_over",
+        body="user: over\n\nassistant: " + ("z" * 4096),
+        turn_start_index=1,
+    )
+    ok_doc = _make_chunk_doc(
+        sid,
+        chunk_id="chunk_02_ok",
+        body="user: normal\n\nassistant: fine",
+        turn_start_index=2,
+    )
+    transport.put_doc(over_doc)
+    transport.put_doc(ok_doc)
+    store = _HeadProbeHttpStore(
+        base_url="http://127.0.0.1:1",
+        db="transcript_source",
+        transport=transport,
+        head_sizes={
+            over_doc["_id"]: over_head_size,
+            ok_doc["_id"]: ok_head_size,
+        },
+    )
+    routed_calls: list[dict] = []
+
+    def handler(meta: dict) -> bool:
+        routed_calls.append(meta)
+        return True
+
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=PgVectorStore(connection=_FakePgConnection()),
+        max_body_bytes=1024,
+        storage_max_bytes=512,
+        oversized_handler=handler,
+    )
+    return result, store, routed_calls, over_doc, ok_doc
+
+
+def test_fallback_head_size_over_cap_skips_get_bounded_and_routes_oversized():
+    # Bounded-GET cap = max_body_bytes (1024) + _DOC_OVERHEAD_BYTES (65_536).
+    result, store, routed_calls, over_doc, ok_doc = _make_head_fallback_case(
+        label="fallback-head-over-cap",
+        over_head_size=1024 + 65_536 + 1,
+        ok_head_size=10,
+    )
+
+    assert over_doc["_id"] in store.head_calls
+    assert store.get_bounded_calls == [ok_doc["_id"]]
+    assert result.status == "partial"
+    assert result.chunks_ingested == 1
+    assert result.chunks_oversized_routed == 1
+    assert result.reason_counts == {REASON_OVERSIZED_HANDLER_ROUTED: 1}
+    assert [call["source_chunk_id"] for call in routed_calls] == ["chunk_01_over"]
+
+
+def test_fallback_head_size_none_falls_through_to_bounded_get():
+    result, store, routed_calls, over_doc, ok_doc = _make_head_fallback_case(
+        label="fallback-head-none",
+        over_head_size=None,
+        ok_head_size=None,
+    )
+
+    assert store.get_bounded_calls == [over_doc["_id"], ok_doc["_id"]]
+    assert result.status == "partial"
+    assert result.chunks_ingested == 1
+    assert result.chunks_oversized_routed == 1
+    assert [call["source_chunk_id"] for call in routed_calls] == ["chunk_01_over"]
+
+
+def test_fallback_head_probe_failure_falls_through_to_bounded_get():
+    result, store, routed_calls, over_doc, ok_doc = _make_head_fallback_case(
+        label="fallback-head-failure",
+        over_head_size=RuntimeError("head probe failed"),
+        ok_head_size=RuntimeError("head probe failed"),
+    )
+
+    assert store.get_bounded_calls == [over_doc["_id"], ok_doc["_id"]]
+    assert result.status == "partial"
+    assert result.chunks_ingested == 1
+    assert result.chunks_oversized_routed == 1
+    assert [call["source_chunk_id"] for call in routed_calls] == ["chunk_01_over"]
+
+
+def test_fallback_head_size_at_or_below_cap_uses_bounded_get():
+    result, store, routed_calls, over_doc, ok_doc = _make_head_fallback_case(
+        label="fallback-head-at-or-below-cap",
+        over_head_size=1024,
+        ok_head_size=1024,
+    )
+
+    assert store.get_bounded_calls == [over_doc["_id"], ok_doc["_id"]]
+    assert result.status == "partial"
+    assert result.chunks_ingested == 1
+    assert result.chunks_oversized_routed == 1
+    assert [call["source_chunk_id"] for call in routed_calls] == ["chunk_01_over"]
+
+
+def test_fallback_head_size_between_body_limit_and_cap_uses_bounded_get():
+    # Content-Length > max_body_bytes (1024) but <= bounded-GET cap: the doc
+    # may still fit the body limit once per-document overhead is excluded, so
+    # HEAD must not block it; the bounded GET decides.
+    result, store, routed_calls, over_doc, ok_doc = _make_head_fallback_case(
+        label="fallback-head-between-limit-and-cap",
+        over_head_size=1024 + 65_536,
+        ok_head_size=1024 + 30_000,
+    )
+
+    assert store.get_bounded_calls == [over_doc["_id"], ok_doc["_id"]]
+    assert result.status == "partial"
+    assert result.chunks_ingested == 1
+    assert result.chunks_oversized_routed == 1
+    assert [call["source_chunk_id"] for call in routed_calls] == ["chunk_01_over"]
+
+
 def test_roleless_body_policy_exclude_default_and_index_opt_in():
     sid = _sid("roleless-pilot-session")
     roleless_text = "x" * 1228  # Matches pilot 1,228-byte single part without user:/assistant: lines

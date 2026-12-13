@@ -335,6 +335,50 @@ def test_bounded_get_reads_only_limit_plus_one_before_json_decode(monkeypatch):
     assert response.read_sizes == [65]
 
 
+def test_head_document_size_uses_content_length_header():
+    calls: list[tuple[str, str]] = []
+
+    def transport(method, url, headers, body):
+        calls.append((method, url))
+        return ProxyResponse(200, b"", {"Content-Length": "12345"})
+
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=transport,
+    )
+
+    assert store.head_document_size("some-doc") == 12345
+    assert calls[0][0] == "HEAD"
+    assert "some-doc" in calls[0][1]
+
+
+def test_head_document_size_fail_open_returns_none():
+    responses = [
+        ProxyResponse(404, b'{"error":"not_found"}', {"Content-Length": "999"}),
+        ProxyResponse(200, b"", {}),
+        ProxyResponse(200, b"", {"content-length": "not-a-number"}),
+        ProxyResponse(200, b"", {"Content-Length": "-1"}),
+    ]
+    for response in responses:
+        store = CouchDBHttpSourceStore(
+            base_url="http://couch.test:5984",
+            db="transcript_source",
+            transport=lambda *args, _response=response, **kwargs: _response,
+        )
+        assert store.head_document_size("doc") is None
+
+    def failing_transport(method, url, headers, body):
+        raise CouchDBError("connection failed")
+
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=failing_transport,
+    )
+    assert store.head_document_size("doc") is None
+
+
 def test_put_is_idempotent_for_identical_content():
     fake = FakeCouch()
     store = _store(fake)

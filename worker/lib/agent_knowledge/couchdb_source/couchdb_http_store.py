@@ -204,14 +204,14 @@ class CouchDBHttpSourceStore:
 
     # --- HTTP plumbing --------------------------------------------------------
 
-    def _request(
+    def _send(
         self,
         method: str,
         path: str,
         *,
         json_body: dict | None = None,
         max_response_bytes: int | None = None,
-    ) -> tuple[int, dict]:
+    ) -> ProxyResponse:
         headers = {"Accept": "application/json"}
         body = b""
         if json_body is not None:
@@ -230,7 +230,7 @@ class CouchDBHttpSourceStore:
             # injected transport is a test seam and may allocate its response
             # before returning; the post-return check below is not a hard
             # allocation bound for arbitrary injected transports.
-            response = self.transport(
+            return self.transport(
                 method,
                 self.base_url + path,
                 headers,
@@ -238,8 +238,22 @@ class CouchDBHttpSourceStore:
                 timeout_seconds=timeout_seconds,
                 max_response_bytes=max_response_bytes,
             )
-        else:
-            response = self.transport(method, self.base_url + path, headers, body)
+        return self.transport(method, self.base_url + path, headers, body)
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict | None = None,
+        max_response_bytes: int | None = None,
+    ) -> tuple[int, dict]:
+        response = self._send(
+            method,
+            path,
+            json_body=json_body,
+            max_response_bytes=max_response_bytes,
+        )
         if max_response_bytes is not None and len(response.body) > int(max_response_bytes):
             raise CouchDBResponseTooLarge("CouchDB response exceeded configured byte limit")
         try:
@@ -502,6 +516,33 @@ class CouchDBHttpSourceStore:
             raise CouchDBError("bounded GET returned an invalid document")
         return payload
 
+    def head_document_size(self, doc_id: str) -> int | None:
+        """Return the document's ``Content-Length`` via HEAD, else ``None``.
+
+        Fail-open by contract: transport errors, non-200 statuses, and a
+        missing/invalid/negative ``Content-Length`` all yield ``None`` so
+        callers fall back to the existing bounded-GET path. The value is the
+        whole serialized document size, not the body size alone.
+        """
+
+        try:
+            response = self._send("HEAD", self._doc_path(doc_id))
+        except Exception:
+            return None
+        if response.status_code != 200:
+            return None
+        headers = response.headers or {}
+        raw = next(
+            (value for key, value in headers.items() if key.lower() == "content-length"),
+            None,
+        )
+        if raw is None:
+            return None
+        try:
+            size = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return None
+        return size if size >= 0 else None
 
     def open_document_spool(
         self,

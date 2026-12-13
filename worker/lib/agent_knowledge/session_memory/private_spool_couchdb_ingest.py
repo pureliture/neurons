@@ -486,6 +486,27 @@ def _fetch_bounded_chunk(
     return _project_fields(raw, CHUNK_QUERY_FIELDS) if isinstance(raw, Mapping) else None
 
 
+def _head_document_size(source_store: Any, doc_id: str) -> int | None:
+    """Best-effort HEAD size probe for the bounded-metadata fallback.
+
+    Fail-open: stores without ``head_document_size``, raising probes, and
+    non-int/negative results all yield ``None`` so the existing bounded GET
+    decides. The returned ``Content-Length`` is the whole serialized
+    document size, not the body size alone.
+    """
+
+    head = getattr(source_store, "head_document_size", None)
+    if not callable(head):
+        return None
+    try:
+        size = head(doc_id)
+    except Exception:
+        return None
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        return None
+    return size
+
+
 class CouchDBPrivateSpoolIngestor:
     """Canonicalize private-spool-only sessions from CouchDB chunk bodies into PG."""
 
@@ -789,6 +810,21 @@ class CouchDBPrivateSpoolIngestor:
                 )
                 continue
             try:
+                # HEAD pre-check (fallback only, never the primary page path):
+                # Content-Length covers the whole serialized document, so only
+                # block when it exceeds the bounded-GET cap
+                # (max_body_bytes + _DOC_OVERHEAD_BYTES) -- i.e. when the GET
+                # would certainly raise TooLarge. Raising here reuses the
+                # oversized routing below unchanged (reason codes preserved);
+                # None / at-or-below-cap sizes fall through to the bounded GET.
+                head_size = _head_document_size(self.source_store, doc_id)
+                if (
+                    head_size is not None
+                    and head_size > self.max_body_bytes + _DOC_OVERHEAD_BYTES
+                ):
+                    raise CouchDBResponseTooLarge(
+                        "HEAD document size exceeds bounded GET cap"
+                    )
                 loaded = _fetch_bounded_chunk(
                     self.source_store,
                     doc_id,
