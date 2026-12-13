@@ -1285,11 +1285,22 @@ def iter_eligible_session_candidates(
         stream = iter(indexed_stream_documents())
 
         def peek_budgeted_exists() -> bool:
-            for document in stream:
+            # Bounded lookahead: inspect at most ``scan_cap + 1`` raw streamed
+            # documents.  A budgeted document or end-of-stream inside the
+            # bound is conclusive; exhausting the bound without either is
+            # inconclusive and reported as truncated (the safe direction:
+            # coverage is never claimed complete over an unexamined suffix).
+            # Without this bound a long terminal/provider-mismatch suffix
+            # would reintroduce O(store) transport per call.
+            for _ in range(scan_cap + 1):
+                try:
+                    document = next(stream)
+                except StopIteration:
+                    return False
                 kind, _key, _provider, _reason = indexed_classify(document)
                 if kind == "budgeted":
                     return True
-            return False
+            return True
 
         for document in stream:
             kind, key, session_provider, metadata_reason = indexed_classify(document)
@@ -1321,9 +1332,9 @@ def iter_eligible_session_candidates(
                 continue
             budgeted_scan_total += 1
             if scan_cap and budgeted_scan_total >= scan_cap:
-                # limit+1 detection: one budgeted lookahead decides
-                # scan_truncated before the capped document is yielded; the
-                # lookahead itself is never consumed or counted.
+                # Bounded limit+1 lookahead decides scan_truncated before
+                # the capped document is yielded; peeked documents are
+                # never consumed or counted.
                 scan_truncated = peek_budgeted_exists()
                 if scan_truncated:
                     truncated = True

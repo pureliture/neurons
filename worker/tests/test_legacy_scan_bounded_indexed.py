@@ -127,9 +127,20 @@ class _RecordingStore:
                 },
             )
         )
-        # The in-memory store does not implement Mango transport options.
+        # Forward the Mango transport options the in-memory store now accepts
+        # (sort/use_index validation); it has no actual Mango indexes.
+        forwarded = {
+            name: extra[name]
+            for name in ("sort", "use_index", "allow_fallback")
+            if name in extra
+        }
         return self.inner.iter_by_type(
-            doc_type, fields=fields, selector=selector, limit=limit, page_size=page_size
+            doc_type,
+            fields=fields,
+            selector=selector,
+            limit=limit,
+            page_size=page_size,
+            **forwarded,
         )
 
     def __getattr__(self, name: str) -> Any:

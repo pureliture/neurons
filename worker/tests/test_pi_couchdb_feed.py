@@ -2095,3 +2095,83 @@ def test_pi_scan_index_order_violation_fails_closed() -> None:
         )
 
     assert excinfo.value.reason_code == "pi_scan_index_order_violation"
+
+
+def test_pi_scan_index_scan_cap_exact_stream_end_is_not_truncated() -> None:
+    store, hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "cap-end-a"},
+            {"project": "neurons", "label": "cap-end-b"},
+        ]
+    )
+    last_key = max(_scan_order("neurons", h) for h in hashes.values())
+    terminal_label, _terminal_hash = _label_with_key(
+        "neurons", lambda key: key > last_key, "cap-end-t"
+    )
+    terminal_store, _t = _store_with_session(
+        project="neurons", label=terminal_label, source_status="abandoned"
+    )
+    _copy_store_documents(store, terminal_store)
+    indexed_store = _IndexedScanStore(store)
+
+    selection = iter_eligible_session_candidates(
+        indexed_store, limit=10, scan_limit=2, pi_scan_index=True
+    )
+
+    assert len(selection.candidates) == 2
+    assert selection.scan_truncated is False
+    assert selection.truncated is False
+    # Peek confirmed end-of-stream after inspecting only the terminal.
+    assert indexed_store.yielded == 3
+
+
+def test_pi_scan_index_scan_cap_peek_bounded_past_terminal_flood() -> None:
+    store, hashes = _indexed_fixture(
+        [
+            {"project": "neurons", "label": "flood-a"},
+            {"project": "neurons", "label": "flood-b"},
+        ]
+    )
+    valid_hashes = sorted(hashes.values())
+    capped_key = _scan_order("neurons", valid_hashes[1])
+    pool: list[tuple[tuple[str, str], str]] = []
+    for index in range(500):
+        label = f"flood-t-{index}"
+        key = _scan_order("neurons", _hash(f"codex:{label}"))
+        if key > capped_key:
+            pool.append((key, label))
+    pool.sort()
+    assert len(pool) >= 11
+    terminal_labels = [label for _key, label in pool[:10]]
+    final_label = pool[10][1]
+    final_hash = _hash(f"codex:{final_label}")
+    for label in terminal_labels:
+        other, _h = _store_with_session(
+            project="neurons", label=label, source_status="abandoned"
+        )
+        _copy_store_documents(store, other)
+    final_store, _fh = _store_with_session(project="neurons", label=final_label)
+    _copy_store_documents(store, final_store)
+
+    indexed_store = _IndexedScanStore(store)
+    first = iter_eligible_session_candidates(
+        indexed_store, limit=10, scan_limit=2, pi_scan_index=True
+    )
+
+    assert [c.session_id_hash for c in first.candidates] == valid_hashes
+    # Bounded lookahead is inconclusive past the terminal flood: truncated,
+    # never a false "coverage complete".
+    assert first.scan_truncated is True
+    assert first.truncated is True
+    # 2 consumed + scan_cap+1=3 peeked raw documents; the remaining 7
+    # terminals behind the bound were never pulled (no O(store) rescan).
+    assert indexed_store.yielded == 5
+
+    resumed = iter_eligible_session_candidates(
+        _IndexedScanStore(store),
+        limit=10,
+        cursor=first.next_cursor.token(),
+        pi_scan_index=True,
+    )
+    assert [c.session_id_hash for c in resumed.candidates] == [final_hash]
+    assert dict(resumed.exclusion_reason_counts)[EXCLUSION_STATUS] == 10
