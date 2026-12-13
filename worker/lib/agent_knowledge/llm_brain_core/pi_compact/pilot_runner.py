@@ -186,10 +186,10 @@ class _FixtureClient:
                     {
                         "fact_id": "pi_fact:"
                         + hashlib.sha256(f"{window_id}:{ordinal}".encode("utf-8")).hexdigest()[:12],
-                        "slot_key": "pi_slot",
+                        "slot_key": f"pi_slot:{ordinal}",
                         "subject_key": "pi_subject:" + digest,
                         "predicate": "records",
-                        "object_value": "pi_value",
+                        "object_value": f"pi_value:{ordinal}",
                         "object_entity_key": None,
                         "fact_text": "synthetic pi fact",
                         "slot_cardinality": "one",
