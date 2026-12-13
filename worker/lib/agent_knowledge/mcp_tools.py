@@ -435,7 +435,7 @@ def list_admin_tools() -> list[dict]:
                         "type": "string",
                         "maxLength": 80,
                         "pattern": r"^(sha256:[0-9a-f]{64})$",
-                        "description": "Pi 시멘틱 그래프를 단일 세션으로 제한한다. provenance 없는 session_graph 항목은 제외한다.",
+                        "description": "Pi 시멘틱 그래프와 brain.query 전 검색 레인을 단일 세션으로 제한한다. 세션 provenance가 없는 항목은 제외한다.",
                     },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 8},
                 },
