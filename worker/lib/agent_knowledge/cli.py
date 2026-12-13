@@ -162,6 +162,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "brain-import": _lazy_handler(".llm_brain_core.portable_cli", "import_main"),
     "brain-project": _lazy_handler(".llm_brain_core.projection_cli"),
     "graph-fact-correct": _lazy_handler(".llm_brain_core.pi_compact.correction_cli"),
+    "pi-completeness-verify": _lazy_handler(".llm_brain_core.pi_compact.completeness"),
     "pi-pilot": _lazy_handler(".llm_brain_core.pi_compact.pilot_runner"),
     "backfill": _pending_server_command("backfill"),
     "context-for-prompt": _pending_server_command("context-for-prompt"),
@@ -293,6 +294,11 @@ COMMAND_METADATA: dict[str, dict[str, object]] = {
         "runtime_category": "human_gated_additive_repair",
         "deletion_candidate": False,
         "live_mutation_requires_approval": True,
+    },
+    "pi-completeness-verify": {
+        "runtime_category": "read_only",
+        "deletion_candidate": False,
+        "live_mutation_requires_approval": False,
     },
 }
 

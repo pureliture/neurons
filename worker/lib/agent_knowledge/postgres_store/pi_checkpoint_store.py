@@ -1653,6 +1653,83 @@ class PiCheckpointStore:
                     (project, generation, project, generation))
                 return int(_row_value(cur.fetchone(), "n", 0) or 0)
 
+    def summarize_pi_session_completeness(
+        self,
+        project: str,
+        *,
+        version_key: str,
+        generation: int,
+        session_id_hashes: Sequence[str] | None = None,
+    ) -> dict[str, dict[str, int]]:
+        """Read-only per-session PG operation and inflight action counts."""
+
+        project = _pi_require_text(project, "project")
+        version = require_sha256(version_key, "version_key")
+        if type(generation) is not int or generation < 1:
+            raise ValueError("PI generation must be a positive integer")
+        scoped_sessions: list[str] | None = None
+        if session_id_hashes is not None:
+            scoped_sessions = list(
+                dict.fromkeys(
+                    require_sha256(item, "session_id_hash")
+                    for item in session_id_hashes
+                )
+            )
+            if not scoped_sessions:
+                return {}
+        summary: dict[str, dict[str, int]] = {}
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                op_sql = """SELECT session_id_hash,
+                                   count(*) AS committed_ops,
+                                   coalesce(sum(CASE WHEN promoted_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS promoted_ops,
+                                   coalesce(sum(CASE WHEN state='committed' AND promoted_at IS NULL THEN 1 ELSE 0 END), 0) AS unpromoted_ops
+                              FROM pi_version_window_operations
+                             WHERE project=%s AND version_key=%s AND generation=%s AND state='committed'"""
+                op_params: list[Any] = [project, version, generation]
+                if scoped_sessions is not None:
+                    op_sql += " AND session_id_hash=ANY(%s::text[])"
+                    op_params.append(scoped_sessions)
+                op_sql += " GROUP BY session_id_hash"
+                cur.execute(op_sql, tuple(op_params))
+                for row in cur.fetchall() or ():
+                    sid = str(_row_value(row, "session_id_hash", 0) or "")
+                    if not sid:
+                        continue
+                    summary[sid] = {
+                        "committed_ops": int(_row_value(row, "committed_ops", 1) or 0),
+                        "promoted_ops": int(_row_value(row, "promoted_ops", 2) or 0),
+                        "unpromoted_ops": int(_row_value(row, "unpromoted_ops", 3) or 0),
+                        "inflight_actions": 0,
+                    }
+
+                action_sql = """SELECT session_id_hash, count(*) AS inflight_actions
+                                  FROM pi_version_graph_actions
+                                 WHERE project=%s AND version_key=%s AND generation=%s AND state='inflight'"""
+                action_params: list[Any] = [project, version, generation]
+                if scoped_sessions is not None:
+                    action_sql += " AND session_id_hash=ANY(%s::text[])"
+                    action_params.append(scoped_sessions)
+                action_sql += " GROUP BY session_id_hash"
+                cur.execute(action_sql, tuple(action_params))
+                for row in cur.fetchall() or ():
+                    sid = str(_row_value(row, "session_id_hash", 0) or "")
+                    if not sid:
+                        continue
+                    entry = summary.setdefault(
+                        sid,
+                        {
+                            "committed_ops": 0,
+                            "promoted_ops": 0,
+                            "unpromoted_ops": 0,
+                            "inflight_actions": 0,
+                        },
+                    )
+                    entry["inflight_actions"] = int(
+                        _row_value(row, "inflight_actions", 1) or 0
+                    )
+        return summary
+
     def ensure_fenced_pi_dispute(
         self, project: str, fact_id: str, support_ids: Sequence[str], reason_code: str, *,
         version_key: str, generation: int,

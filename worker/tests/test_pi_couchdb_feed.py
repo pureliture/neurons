@@ -2293,7 +2293,10 @@ def test_pi_scan_index_scan_cap_peek_bounded_past_terminal_flood() -> None:
 
 
 def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_details() -> None:
-    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import CouchSessionCandidate
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchSessionCandidate,
+        ParsedTurn,
+    )
     from agent_knowledge.public_safe_util import extract_safe_error_diagnostics
 
     def _mixed_store(v1_turns: list[tuple[str, str]]) -> tuple[InMemoryCouchDBSourceStore, str]:
@@ -2359,12 +2362,43 @@ def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_
     selection = iter_eligible_session_candidates(
         regressed_store, allowlist_session_hashes=[regressed_hash], limit=10
     )
-    assert len(selection.candidates) == 1
-    candidate = selection.candidates[0]
-    assert [turn.ordinal for turn in candidate.turns] == [1, 2, 1, 2]
+    assert selection.candidates == ()
+    assert selection.truncated is True
+    assert len(selection.retry_later) == 1
+    regressed_item = selection.retry_later[0]
+    assert regressed_item.session_id_hash == regressed_hash
+    assert regressed_item.reason_code == "role_structure_missing"
+    assert regressed_item.detail_kind == "feed_snapshot_ordinal_regressed"
+    assert regressed_item.expected_count == 4
+    assert regressed_item.actual_count == 2
+    assert regressed_item.retry_attempts == 2
 
+    regressed_candidate = CouchSessionCandidate(
+        project="neurons",
+        provider="codex",
+        session_id_hash=regressed_hash,
+        source_hash=_hash("src-reg"),
+        source_locator_hash=_hash("loc-reg"),
+        session_doc_id="doc-reg",
+        observed_at_start="",
+        observed_at_end="",
+        turns=tuple(
+            ParsedTurn(
+                ordinal=ordinal,
+                role="user" if ordinal % 2 else "assistant",
+                redacted_text="safe",
+                observed_at=None,
+                timestamp_quality="missing",
+                part_index=1,
+                part_count=1,
+                chunk_id="c1",
+                chunk_body_hash=_hash(f"turn-{idx}"),
+            )
+            for idx, ordinal in enumerate((1, 2, 1, 2))
+        ),
+    )
     with pytest.raises(CouchFeedError) as excinfo:
-        build_source_snapshot(candidate)
+        build_source_snapshot(regressed_candidate)
     err = excinfo.value
     assert err.reason_code == "role_structure_missing"
     assert err.detail_kind == "feed_snapshot_ordinal_regressed"
@@ -2384,10 +2418,42 @@ def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_
     assert regressed_hash not in serialized
 
     dup_store, dup_hash = _mixed_store([("user", "SECRET_V1_SINGLE")])
-    dup_candidate = iter_eligible_session_candidates(
+    dup_selection = iter_eligible_session_candidates(
         dup_store, allowlist_session_hashes=[dup_hash], limit=10
-    ).candidates[0]
-    assert [turn.ordinal for turn in dup_candidate.turns] == [1, 1, 2]
+    )
+    assert dup_selection.candidates == ()
+    assert len(dup_selection.retry_later) == 1
+    dup_item = dup_selection.retry_later[0]
+    assert dup_item.reason_code == "role_structure_missing"
+    assert dup_item.detail_kind == "feed_snapshot_ordinal_duplicate"
+    assert dup_item.expected_count == 3
+    assert dup_item.actual_count == 1
+    assert dup_item.retry_attempts == 2
+
+    dup_candidate = CouchSessionCandidate(
+        project="neurons",
+        provider="codex",
+        session_id_hash=dup_hash,
+        source_hash=_hash("src-dup"),
+        source_locator_hash=_hash("loc-dup"),
+        session_doc_id="doc-dup",
+        observed_at_start="",
+        observed_at_end="",
+        turns=tuple(
+            ParsedTurn(
+                ordinal=ordinal,
+                role="user" if idx != 2 else "assistant",
+                redacted_text="safe",
+                observed_at=None,
+                timestamp_quality="missing",
+                part_index=1,
+                part_count=1,
+                chunk_id="c1",
+                chunk_body_hash=_hash(f"dup-turn-{idx}"),
+            )
+            for idx, ordinal in enumerate((1, 1, 2))
+        ),
+    )
     with pytest.raises(CouchFeedError) as dup_exc:
         build_source_snapshot(dup_candidate)
     assert dup_exc.value.reason_code == "role_structure_missing"
@@ -2780,3 +2846,823 @@ def test_feed_cursor_errors_classify_detail_kind_and_counts() -> None:
     assert dict_exc.value.detail_kind == "feed_cursor_doc_shape"
     assert dict_exc.value.expected_count == 3
     assert dict_exc.value.actual_count == 0
+
+
+def test_ordinal_duplicate_retries_from_last_confirmed_bookmark_and_recovers() -> None:
+    from agent_knowledge.couchdb_source.couchdb_http_store import CouchDBHttpSourceStore
+    from agent_knowledge.transport_contract import ProxyResponse
+
+    session_hash = _hash("codex:paged-recover")
+    session_doc = build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:10:00Z",
+            source_locator_hash=_hash("/private/paged-recover.jsonl"),
+        )
+    )
+    chunk_1 = build_conversation_chunk_document(
+        chunk=TranscriptChunk.from_text(
+            chunk_id="chunk_1",
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            turn_start_index=1,
+            turn_end_index=2,
+            text=_chunk_body(session_hash, 1, [("user", "u1"), ("assistant", "a2")]),
+        )
+    )
+    chunk_dup = build_conversation_chunk_document(
+        chunk=TranscriptChunk.from_text(
+            chunk_id="chunk_2_bad",
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            turn_start_index=2,
+            turn_end_index=3,
+            text=_chunk_body(session_hash, 2, [("assistant", "a2-dup"), ("user", "u3")]),
+        )
+    )
+    chunk_ok = build_conversation_chunk_document(
+        chunk=TranscriptChunk.from_text(
+            chunk_id="chunk_2_ok",
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            turn_start_index=3,
+            turn_end_index=4,
+            text=_chunk_body(session_hash, 3, [("user", "u3"), ("assistant", "a4")]),
+        )
+    )
+
+    chunk_page_bookmarks: list[str] = []
+    db_info_calls = 0
+
+    def _transport(method, url, _headers, body):
+        nonlocal db_info_calls
+        if url.endswith("/transcript_source"):
+            db_info_calls += 1
+            return ProxyResponse(
+                status_code=200,
+                body=json.dumps({"db_name": "transcript_source", "update_seq": "99-seq"}).encode(),
+            )
+        if method == "GET" and "/active_source_revision" in url:
+            return ProxyResponse(status_code=404, body=b'{"error":"not_found"}')
+        if method == "POST" and url.endswith("/_find"):
+            req = json.loads(body.decode("utf-8"))
+            sel = req.get("selector") or {}
+            doc_type = sel.get("doc_type")
+            bm = str(req.get("bookmark") or "")
+            if doc_type == SourceDocType.TRANSCRIPT_SESSION:
+                return ProxyResponse(
+                    status_code=200,
+                    body=json.dumps({"docs": [session_doc], "bookmark": ""}).encode(),
+                )
+            if doc_type == SourceDocType.TOOL_EVIDENCE_BUNDLE:
+                return ProxyResponse(
+                    status_code=200,
+                    body=json.dumps({"docs": [], "bookmark": ""}).encode(),
+                )
+            if doc_type == SourceDocType.CONVERSATION_CHUNK:
+                chunk_page_bookmarks.append(bm)
+                if bm == "":
+                    return ProxyResponse(
+                        status_code=200,
+                        body=json.dumps({"docs": [chunk_1], "bookmark": "bm-1"}).encode(),
+                    )
+                if bm == "bm-1":
+                    bm1_count = sum(1 for item in chunk_page_bookmarks if item == "bm-1")
+                    if bm1_count <= 2:
+                        return ProxyResponse(
+                            status_code=200,
+                            body=json.dumps({"docs": [chunk_dup], "bookmark": ""}).encode(),
+                        )
+                    return ProxyResponse(
+                        status_code=200,
+                        body=json.dumps({"docs": [chunk_ok], "bookmark": ""}).encode(),
+                    )
+        raise AssertionError(f"unexpected HTTP call: {method} {url}")
+
+    http_store = CouchDBHttpSourceStore(
+        base_url="http://127.0.0.1:5984",
+        db="transcript_source",
+        transport=_transport,
+        readonly_request_max_retries=0,
+    )
+    selection = iter_eligible_session_candidates(
+        http_store,
+        allowlist_session_hashes=[session_hash],
+        limit=10,
+        ordinal_retry_limit=2,
+    )
+
+    assert db_info_calls == 0
+    assert chunk_page_bookmarks == ["", "bm-1", "bm-1", "bm-1"]
+    assert selection.ordinal_retry_recoveries == 1
+    assert selection.retry_later == ()
+    assert len(selection.candidates) == 1
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [1, 2, 3, 4]
+    snapshot = build_source_snapshot(selection.candidates[0])
+    assert snapshot["attestation"]["emitted_turn_records"] == 4
+
+
+def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_retry_later() -> None:
+    def _v2_body(start: int, count: int) -> str:
+        records = "\n".join(
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "timestamp": "2026-01-01T00:01:00Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user" if idx % 2 == 0 else "assistant",
+                        "content": [{"type": "input_text", "text": f"v2-{idx}"}],
+                    },
+                }
+            )
+            for idx in range(count)
+        )
+        return (
+            "---\n"
+            "schema_version: agent_knowledge_document.v2\n"
+            "result_type: conversation_chunk\n"
+            f"turn_start_index: {start}\n"
+            f"turn_end_index: {start + count - 1}\n"
+            "part_index: 1\n"
+            "part_count: 1\n"
+            "---\n"
+            "# Conversation Chunk\n"
+            "## Transcript\n"
+            f"{records}\n"
+        )
+
+    def _make_session_docs(label: str, *, mode: str):
+        sid = _hash(f"codex:{label}")
+        sdoc = build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=sid,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+            )
+        )
+        if mode == "ok":
+            chunks = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c1-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=1,
+                        turn_end_index=2,
+                        text=_chunk_body(sid, 1, [("user", "hi"), ("assistant", "yo")]),
+                    )
+                )
+            ]
+            return sid, sdoc, [chunks]
+        if mode == "dup_424_1":
+            p0 = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c1-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=1,
+                        turn_end_index=1,
+                        text=_chunk_body(sid, 1, [("user", "only-one")]),
+                    )
+                )
+            ]
+            p1 = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c2-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=2,
+                        turn_end_index=424,
+                        text=_v2_body(2, 423),
+                    )
+                )
+            ]
+            return sid, sdoc, [p0, p1]
+        if mode == "reg_350_11":
+            v1_turns = [
+                ("user" if idx % 2 == 0 else "assistant", f"t-{idx + 1}")
+                for idx in range(11)
+            ]
+            p0 = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c1-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=1,
+                        turn_end_index=11,
+                        text=_chunk_body(sid, 1, v1_turns),
+                    )
+                )
+            ]
+            p1 = [
+                build_conversation_chunk_document(
+                    chunk=TranscriptChunk.from_text(
+                        chunk_id=f"c2-{label}",
+                        session_id_hash=sid,
+                        provider="codex",
+                        project="neurons",
+                        turn_start_index=12,
+                        turn_end_index=350,
+                        text=_v2_body(12, 339),
+                    )
+                )
+            ]
+            return sid, sdoc, [p0, p1]
+        raise AssertionError(mode)
+
+    candidates_by_key = sorted(
+        [
+            (_scan_order("neurons", _hash(f"codex:ordered-{idx}")), f"ordered-{idx}")
+            for idx in range(12)
+        ]
+    )
+    ok_before_label = candidates_by_key[0][1]
+    dup_label = candidates_by_key[1][1]
+    reg_label = candidates_by_key[2][1]
+    ok_after_label = candidates_by_key[3][1]
+
+    specs = [
+        _make_session_docs(ok_before_label, mode="ok"),
+        _make_session_docs(dup_label, mode="dup_424_1"),
+        _make_session_docs(reg_label, mode="reg_350_11"),
+        _make_session_docs(ok_after_label, mode="ok"),
+    ]
+    sid_by_label = {label: sid for label, (sid, _sdoc, _pages) in zip(
+        (ok_before_label, dup_label, reg_label, ok_after_label), specs
+    )}
+
+    class _FakePagedExactIndexStore:
+        def __init__(self, session_specs) -> None:
+            self._sessions = {sid: sdoc for sid, sdoc, _pages in session_specs}
+            self._chunk_pages = {sid: pages for sid, _sdoc, pages in session_specs}
+            self.chunk_bookmark_calls: dict[str, list[str]] = {}
+
+        def get(self, _doc_id: str):
+            return None
+
+        def explain_find(self, **_kwargs):
+            return {
+                "index": {
+                    "type": "json",
+                    "name": "pi_scan_session",
+                    "ddoc": "_design/pi_scan",
+                    "def": {
+                        "fields": [
+                            {"doc_type": "asc"},
+                            {"pi_scan_project_key": "asc"},
+                            {"pi_scan_session_key": "asc"},
+                        ]
+                    },
+                }
+            }
+
+        def iter_by_type(self, doc_type, **_kwargs):
+            assert doc_type == SourceDocType.TRANSCRIPT_SESSION
+            docs = sorted(
+                self._sessions.values(),
+                key=lambda d: (d["pi_scan_project_key"], d["pi_scan_session_key"]),
+            )
+            return iter(docs)
+
+        def find_session_page(
+            self,
+            *,
+            session_id_hash: str,
+            doc_type: str,
+            bookmark: str = "",
+            page_size: int = 128,
+            **_kwargs,
+        ):
+            del page_size
+            if doc_type == SourceDocType.TRANSCRIPT_SESSION:
+                doc = self._sessions.get(session_id_hash)
+                return ([doc] if doc else []), ""
+            if doc_type == SourceDocType.TOOL_EVIDENCE_BUNDLE:
+                return [], ""
+            if doc_type == SourceDocType.CONVERSATION_CHUNK:
+                self.chunk_bookmark_calls.setdefault(session_id_hash, []).append(bookmark)
+                pages = self._chunk_pages[session_id_hash]
+                if not bookmark:
+                    next_bm = "bm-1" if len(pages) > 1 else ""
+                    return list(pages[0]), next_bm
+                if bookmark == "bm-1":
+                    return list(pages[1]), ""
+            return [], ""
+
+    paged_store = _FakePagedExactIndexStore(specs)
+    selection = iter_eligible_session_candidates(
+        paged_store,
+        limit=10,
+        pi_scan_index=True,
+        ordinal_retry_limit=2,
+    )
+
+    dup_sid = sid_by_label[dup_label]
+    reg_sid = sid_by_label[reg_label]
+    ok_before_sid = sid_by_label[ok_before_label]
+    ok_after_sid = sid_by_label[ok_after_label]
+
+    assert [c.session_id_hash for c in selection.candidates] == [ok_before_sid, ok_after_sid]
+    assert selection.truncated is True
+    assert selection.next_cursor == FeedCursor.from_scan_position("neurons", ok_before_sid)
+    assert paged_store.chunk_bookmark_calls[dup_sid] == ["", "bm-1", "bm-1", "bm-1"]
+    assert paged_store.chunk_bookmark_calls[reg_sid] == ["", "bm-1", "bm-1", "bm-1"]
+
+    by_sid = {item.session_id_hash: item for item in selection.retry_later}
+    assert set(by_sid) == {dup_sid, reg_sid}
+    assert by_sid[dup_sid].detail_kind == "feed_snapshot_ordinal_duplicate"
+    assert by_sid[dup_sid].expected_count == 424
+    assert by_sid[dup_sid].actual_count == 1
+    assert by_sid[dup_sid].retry_attempts == 2
+    assert by_sid[dup_sid].last_confirmed_bookmark_present is True
+    assert by_sid[reg_sid].detail_kind == "feed_snapshot_ordinal_regressed"
+    assert by_sid[reg_sid].expected_count == 350
+    assert by_sid[reg_sid].actual_count == 11
+    assert by_sid[reg_sid].retry_attempts == 2
+    assert by_sid[reg_sid].last_confirmed_bookmark_present is True
+
+    with pytest.raises(ValueError, match="ordinal_retry_limit"):
+        iter_eligible_session_candidates(paged_store, ordinal_retry_limit=-1)
+    with pytest.raises(ValueError, match="ordinal_retry_limit"):
+        iter_eligible_session_candidates(paged_store, ordinal_retry_limit=11)
+
+
+def test_backfill_quarantines_retry_later_separates_pg_only_vs_graph_promoted_and_never_counts_retry_later_as_ok(
+    monkeypatch,
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchSessionCandidate,
+        FeedRetryLater,
+        FeedSelection,
+        ParsedTurn,
+    )
+
+    ordered = sorted(
+        (_scan_order("neurons", _hash(f"codex:bf-{idx}")), _hash(f"codex:bf-{idx}"))
+        for idx in range(10)
+    )
+    ok_sid = ordered[0][1]
+    pg_only_sid = ordered[1][1]
+    retry_sid = ordered[2][1]
+    after_sid = ordered[3][1]
+
+    def _cand(sid: str) -> CouchSessionCandidate:
+        return CouchSessionCandidate(
+            project="neurons",
+            provider="codex",
+            session_id_hash=sid,
+            source_hash=_hash(f"src:{sid}"),
+            source_locator_hash=_hash(f"loc:{sid}"),
+            session_doc_id=f"doc:{sid}",
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:05:00Z",
+            turns=(
+                ParsedTurn(1, "user", "hello", None, "missing", 1, 1, "c1", _hash("t1")),
+                ParsedTurn(2, "assistant", "hi", None, "missing", 1, 1, "c1", _hash("t2")),
+            ),
+        )
+
+    retry_item = FeedRetryLater(
+        session_id_hash=retry_sid,
+        project="neurons",
+        provider="codex",
+        reason_code="role_structure_missing",
+        detail_kind="feed_snapshot_ordinal_duplicate",
+        expected_count=424,
+        actual_count=1,
+        retry_attempts=2,
+        last_confirmed_bookmark_present=True,
+        top_frame="couchdb_feed.py:validate_turn_ordinals",
+    )
+    mixed_selection = FeedSelection(
+        candidates=(_cand(ok_sid), _cand(pg_only_sid), _cand(after_sid)),
+        exclusions=(),
+        next_cursor=FeedCursor.from_scan_position("neurons", pg_only_sid),
+        truncated=True,
+        scanned_sessions=4,
+        cursor_advance_count=2,
+        retry_later=(retry_item,),
+        ordinal_retry_recoveries=0,
+    )
+
+    def _pipeline(**kwargs):
+        sid = kwargs["snapshot"]["attestation"]["session_id_hash"]
+        if sid == pg_only_sid:
+            return {
+                "status": "ok",
+                "pg_committed": True,
+                "promotion_stage": "pg_only",
+                "counts": {"windows_blocked": 1, "windows_promoted": 0},
+                "gaps": (),
+                "skipped_operations": [
+                    {
+                        "operation_ref": "ref:" + "a" * 24,
+                        "window_ref": "ref:" + "b" * 24,
+                        "stage": "graph_stage",
+                        "reason_code": "PiFactOwnershipConflictError",
+                    }
+                ],
+            }
+        return {
+            "status": "ok",
+            "pg_committed": True,
+            "promotion_stage": "graph_promoted",
+            "counts": {"windows_promoted": 1, "windows_blocked": 0},
+            "gaps": (),
+            "skipped_operations": [],
+        }
+
+    class _FakePg:
+        def read_pi_version_snapshot(self, project):
+            from types import SimpleNamespace
+            from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+
+            version = stable_pi_version_key(
+                couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+                couchdb_backfill.DEFAULT_PROMPT_VERSION,
+            )
+            return SimpleNamespace(
+                project=project,
+                active_version_key=version,
+                write_version_key=version,
+                generation=1,
+            )
+
+        def acquire_fenced_pi_lease(self, project, sid, *_a, **_k):
+            return {"project": project, "session_id_hash": sid}
+
+        def find_fenced_timeline_receipt(self, lease):
+            if lease["session_id_hash"] == pg_only_sid:
+                from agent_knowledge.postgres_store.pi_checkpoint_store import (
+                    PiTimelineReceiptError,
+                )
+
+                raise PiTimelineReceiptError(
+                    "unpromoted only",
+                    detail_kind="timeline_receipt_unpromoted_only",
+                    expected_count=1,
+                    actual_count=0,
+                )
+            return _hash("win"), _hash("op")
+
+        def fenced_promoted_pi_support_ordinals(self, *_a, **_k):
+            return {1, 2}
+
+        def begin_fenced_pi_graph_action(self, *_a, phase="", action_id="", **_k):
+            return {"phase": phase, "action_id": action_id}
+
+        def finish_fenced_pi_graph_action(self, *_a, **_k):
+            return None
+
+    class _FakeTimelineStore:
+        def reconcile_session_action(self, *_a, **_k):
+            return True
+
+        def session_timeline_is_current(self, *_a, **_k):
+            return False
+
+        def stage_session_timeline(self, *_a, **_k):
+            pass
+
+        def promote_session_timeline(self, *_a, **_k):
+            pass
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _pipeline)
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: mixed_selection,
+    )
+    mixed_report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_FakePg(),
+        store=_FakeTimelineStore(),
+        client=object(),
+    )
+    assert mixed_report["status"] == "partial"
+    assert mixed_report["pi"]["session_counts"] == {
+        "total": 4,
+        "healthy": 3,
+        "graph_promoted": 2,
+        "pg_only": 1,
+        "retry_later": 1,
+        "lease_refused": 0,
+        "failed": 0,
+        "incomplete": 0,
+    }
+    assert mixed_report["projection"]["skipped_deferred"] == 1
+    assert mixed_report["selection"]["retry_later_sessions"] == 1
+    assert mixed_report["selection"]["unresolved_snapshots"] == 1
+    assert mixed_report["scheduler"]["next_cursor"] == FeedCursor.from_scan_position(
+        "neurons", pg_only_sid
+    ).token()
+    assert mixed_report["raw_paths_printed"] is False
+    serialized = json.dumps(mixed_report, sort_keys=True)
+    for sid in (ok_sid, pg_only_sid, retry_sid, after_sid):
+        assert sid not in serialized
+
+    only_retry_selection = FeedSelection(
+        candidates=(),
+        exclusions=(),
+        next_cursor=FeedCursor(),
+        truncated=True,
+        scanned_sessions=1,
+        cursor_advance_count=0,
+        retry_later=(retry_item,),
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: only_retry_selection,
+    )
+    only_retry_report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=_FakePg(),
+        store=_FakeTimelineStore(),
+        client=object(),
+    )
+    assert only_retry_report["status"] == "failed"
+    assert only_retry_report["reason_code"] == "feed_ordinal_retry_later"
+    assert only_retry_report["pi"]["session_counts"]["healthy"] == 0
+    assert only_retry_report["pi"]["session_counts"]["graph_promoted"] == 0
+    assert only_retry_report["pi"]["session_counts"]["retry_later"] == 1
+
+
+def test_completeness_verifier_detects_missing_pg_only_retry_later_and_count_only_trap_without_hash_leaks(
+    tmp_path, capsys
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import completeness, pilot_runner
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
+    from agent_knowledge.llm_brain_core.pi_compact.pilot_fakes import _FakeDriver, _FakePg
+
+    project = pilot_runner._PROJECT
+    pg = _FakePg()
+    driver = _FakeDriver()
+    store = PiNeo4jStore(driver=driver, read_allowlist=(project,))
+    client = pilot_runner._FixtureClient()
+
+    s1 = _hash("complete-s1")
+    s2 = _hash("complete-s2")
+    s_missing = _hash("missing-equal-count")
+    s_pg_only = _hash("pg-only-s4")
+    s_retry = _hash("retry-later-s5")
+
+    source_store = InMemoryCouchDBSourceStore()
+
+    def _populate_complete(sid: str, label: str) -> list[str]:
+        doc_ids: list[str] = []
+        sdoc = build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=sid,
+                provider="codex",
+                project=project,
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+            )
+        )
+        cdoc = build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id=f"c-{label}",
+                session_id_hash=sid,
+                provider="codex",
+                project=project,
+                turn_start_index=1,
+                turn_end_index=2,
+                text=_chunk_body(sid, 1, [("user", "hi"), ("assistant", "ok")]),
+            )
+        )
+        source_store.put(sdoc)
+        source_store.put(cdoc)
+        doc_ids.extend([sdoc["_id"], cdoc["_id"]])
+        from agent_knowledge.couchdb_source.source_revision import (
+            resolve_active_source_revision,
+        )
+
+        src_hash = resolve_active_source_revision(
+            session_id_hash=sid, store=source_store
+        ).source_hash
+        snap = pilot_runner._snapshot(
+            (pilot_runner._record(0), pilot_runner._record(1)),
+            revision=src_hash,
+        )
+        snap["attestation"]["session_id_hash"] = sid
+        res = pilot_runner._run(snap, pg, store, client)
+        assert res["status"] == "ok"
+        driver.sessions[(project, sid)] = {
+            "project": project,
+            "version_key": pg.version,
+            "generation": pg.generation,
+            "session_id_hash": sid,
+            "status": "PROMOTED",
+            "source_hash": src_hash,
+        }
+        return doc_ids
+
+    docs_s1 = _populate_complete(s1, "cmp-1")
+    docs_s2 = _populate_complete(s2, "cmp-2")
+    all_docs = [*docs_s1, *docs_s2]
+
+    ok_report = completeness.verify_pi_completeness(
+        project=project,
+        target_session_hashes=[s1, s2],
+        pg=pg,
+        store=store,
+        source_store=source_store,
+        require_timeline=True,
+        expected_doc_ids=all_docs,
+        observed_doc_ids=all_docs,
+    )
+    assert ok_report["status"] == "complete"
+    assert ok_report["complete"] is True
+    assert ok_report["counts"]["graph_promoted_complete"] == 2
+    assert ok_report["counts"]["pg_only"] == 0
+    assert ok_report["counts"]["unresolved_total"] == 0
+    assert ok_report["document_sets"] == {
+        "expected_count": 4,
+        "observed_count": 4,
+        "matched_count": 4,
+        "missing_count": 0,
+        "extra_count": 0,
+    }
+
+    # Count-only trap: target has 2 sessions ({s1, s_missing}) while PG/Neo4j have 2 sessions ({s1, s2}),
+    # plus equal doc count (4 vs 4) with 1 swapped doc ID.
+    count_trap = completeness.verify_pi_completeness(
+        project=project,
+        target_session_hashes=[s1, s_missing],
+        pg=pg,
+        store=store,
+        require_timeline=True,
+        expected_doc_ids=all_docs,
+        observed_doc_ids=[*docs_s1, docs_s2[0], "doc-unexpected-swap"],
+    )
+    assert count_trap["complete"] is False
+    assert count_trap["status"] == "partial"
+    assert count_trap["counts"]["missing_from_pg"] == 1
+    assert count_trap["counts"]["extra_in_pg"] == 1
+    assert count_trap["counts"]["missing_from_neo4j"] == 1
+    assert count_trap["counts"]["extra_in_neo4j"] == 1
+    assert count_trap["document_sets"] == {
+        "expected_count": 4,
+        "observed_count": 4,
+        "matched_count": 3,
+        "missing_count": 1,
+        "extra_count": 1,
+    }
+    assert "document_ids_missing" in count_trap["reason_codes"]
+    assert "document_ids_extra" in count_trap["reason_codes"]
+
+    # PG-only session (committed in PG, unpromoted/absent in Neo4j) + retry_later.
+    lease_pg_only = pg.acquire_fenced_pi_lease(
+        project,
+        s_pg_only,
+        "worker",
+        300,
+        version_key=pg.version,
+        generation=pg.generation,
+    )
+    win_id = _hash("pg-only-win")
+    op_id = _hash("pg-only-op")
+    from types import SimpleNamespace
+    from agent_knowledge.llm_brain_core.pi_compact.models import SourceCursor
+
+    pg.outputs[(op_id, win_id)] = (
+        SimpleNamespace(operation_id=op_id, window_id=win_id, entities=(), facts=()),
+        "rev-pg-only",
+    )
+    pg.windows[(op_id, win_id)] = SimpleNamespace(
+        window_id=win_id, project=project, session_id_hash=s_pg_only
+    )
+    pg.commit_fenced_pi_window(
+        lease_pg_only,
+        win_id,
+        op_id,
+        SourceCursor(1, 10, _hash("cursor")),
+    )
+
+    partial_report = completeness.verify_pi_completeness(
+        project=project,
+        target_session_hashes=[s1, s2, s_pg_only, s_retry],
+        pg=pg,
+        store=store,
+        require_timeline=True,
+        retry_later_session_hashes=[s_retry],
+    )
+    assert partial_report["complete"] is False
+    assert partial_report["status"] == "partial"
+    assert partial_report["counts"]["graph_promoted_complete"] == 2
+    assert partial_report["counts"]["pg_only"] == 1
+    assert partial_report["counts"]["retry_later"] == 1
+    assert partial_report["counts"]["unresolved_total"] == 2
+    assert "pg_only_sessions_remain" in partial_report["reason_codes"]
+    assert "retry_later_sessions_remain" in partial_report["reason_codes"]
+
+    # Source hash mismatch detection when source_store mutated after timeline promotion.
+    driver.sessions[(project, s1)]["source_hash"] = _hash("stale-source-hash")
+    mismatch_report = completeness.verify_pi_completeness(
+        project=project,
+        target_session_hashes=[s1],
+        pg=pg,
+        store=store,
+        source_store=source_store,
+        require_timeline=True,
+    )
+    assert mismatch_report["complete"] is False
+    assert mismatch_report["counts"]["source_hash_mismatch_sessions"] == 1
+    assert "source_hash_mismatch" in mismatch_report["reason_codes"]
+    driver.sessions[(project, s1)]["source_hash"] = (
+        completeness.resolve_active_source_revision(
+            session_id_hash=s1, store=source_store
+        ).source_hash
+    )
+
+    # Strict leak check: never emit individual session hashes or doc IDs.
+    for report_obj in (ok_report, count_trap, partial_report, mismatch_report):
+        assert report_obj["individual_hashes_printed"] is False
+        assert report_obj["raw_paths_printed"] is False
+        dumped = json.dumps(report_obj, sort_keys=True)
+        for forbidden in (s1, s2, s_missing, s_pg_only, s_retry, *all_docs, "doc-unexpected-swap"):
+            assert forbidden not in dumped
+
+    # CLI check with fake PG/Neo4j via monkeypatch-free file inputs using direct helper call.
+    allow_file = tmp_path / "allow.txt"
+    allow_file.write_text(f"{s1}\n{s2}\n", encoding="utf-8")
+    exp_file = tmp_path / "exp.txt"
+    exp_file.write_text("\n".join(all_docs) + "\n", encoding="utf-8")
+    obs_file = tmp_path / "obs.txt"
+    obs_file.write_text("\n".join(all_docs) + "\n", encoding="utf-8")
+
+    orig_pg_cls = completeness.PgVectorStore
+    orig_adapter_cls = completeness.PiPgAuthorityAdapter
+    orig_neo4j_cls = completeness.PiNeo4jStore
+    try:
+        completeness.PgVectorStore = lambda **_kwargs: pg  # type: ignore[assignment]
+        completeness.PiPgAuthorityAdapter = lambda inner: inner  # type: ignore[assignment]
+        completeness.PiNeo4jStore = lambda **_kwargs: store  # type: ignore[assignment]
+        rc_ok = completeness.main(
+            [
+                "--project",
+                project,
+                "--allowlist-file",
+                str(allow_file),
+                "--expected-doc-ids-file",
+                str(exp_file),
+                "--observed-doc-ids-file",
+                str(obs_file),
+                "--pg-dsn",
+                "postgresql://offline.invalid/db",
+                "--neo4j-uri",
+                "bolt://offline.invalid:7687",
+            ]
+        )
+        assert rc_ok == 0
+        cli_ok = json.loads(capsys.readouterr().out)
+        assert cli_ok["complete"] is True
+        assert cli_ok["status"] == "complete"
+        assert s1 not in json.dumps(cli_ok)
+
+        retry_file = tmp_path / "retry.txt"
+        retry_file.write_text(f"{s_retry}\n", encoding="utf-8")
+        allow_file.write_text(f"{s1}\n{s2}\n{s_retry}\n", encoding="utf-8")
+        rc_partial = completeness.main(
+            [
+                "--project",
+                project,
+                "--allowlist-file",
+                str(allow_file),
+                "--retry-later-file",
+                str(retry_file),
+                "--pg-dsn",
+                "postgresql://offline.invalid/db",
+                "--neo4j-uri",
+                "bolt://offline.invalid:7687",
+            ]
+        )
+        assert rc_partial == 1
+        cli_partial = json.loads(capsys.readouterr().out)
+        assert cli_partial["complete"] is False
+        assert cli_partial["status"] == "partial"
+        assert cli_partial["counts"]["retry_later"] == 1
+    finally:
+        completeness.PgVectorStore = orig_pg_cls  # type: ignore[assignment]
+        completeness.PiPgAuthorityAdapter = orig_adapter_cls  # type: ignore[assignment]
+        completeness.PiNeo4jStore = orig_neo4j_cls  # type: ignore[assignment]
