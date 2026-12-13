@@ -1002,6 +1002,56 @@ class ArchiveStore:
         finally:
             conn.close()
 
+    def refresh_committed_snapshot(
+        self, key: IntentKey, snapshot: SourceSnapshot
+    ) -> RecordResult:
+        """이미 committed 된 intent의 재전송을 최신 snapshot과 대조한다.
+
+        최신 snapshot이 같은 내용이면 ``snapshot_created=False`` 로 둔다.
+        A→B→A처럼 최신이 다른 내용이면 ``_observe_source_cur`` 규칙대로
+        새 revision을 만들고(A가 rev3), intent 행의 revision/
+        snapshot_created도 마지막 결과로 갱신한다. 같은 트랜잭션에서
+        intent 잠금 → fingerprint 잠금 순서로 묶어 ``commit_intent`` 와
+        잠금 순서가 어긋나지 않는다.
+        """
+        if snapshot.content_sha256 != key.content_sha256:
+            raise RawArchiveError("snapshot content_sha256 does not match intent key")
+        where = "machine_id = %s AND provider = %s AND source_id = %s AND content_sha256 = %s"
+        key_params = (key.machine_id, key.provider, key.source_id, key.content_sha256)
+        conn = self._connect()
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        (key.lock_seed(),),
+                    )
+                    cur.execute(
+                        f"SELECT status FROM raw_archive_intent WHERE {where}",
+                        key_params,
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        raise RawArchiveError(f"intent not found: {key.content_sha256}")
+                    if row[0] != "committed":
+                        raise RawArchiveError(
+                            f"intent not committed: status={row[0]} sha256={key.content_sha256}"
+                        )
+                    result = self._observe_source_cur(cur, snapshot)
+                    cur.execute(
+                        "UPDATE raw_archive_intent SET "
+                        "snapshot_created = %s, revision = %s, lease_expires_at = NULL, "
+                        f"updated_at = now() WHERE {where} AND status = 'committed'",
+                        (result.snapshot_created, result.revision, *key_params),
+                    )
+                    if cur.rowcount != 1:
+                        raise RawArchiveError(
+                            f"intent refresh lost race: sha256={key.content_sha256}"
+                        )
+                    return result
+        finally:
+            conn.close()
+
     def mark_intent_failed(self, key: IntentKey, *, now: datetime.datetime) -> bool:
         conn = self._connect()
         try:
@@ -1101,23 +1151,62 @@ class ArchiveStore:
 # --------------------------------------------------------------- intent ingest
 
 
-def _snapshot_for_intent(record: IntentRecord) -> SourceSnapshot:
-    """intent 만으로 복구 snapshot 을 만든다.
+def _intent_snapshot(
+    key: IntentKey,
+    size_bytes: int,
+    at: datetime.datetime,
+    snapshot: SourceSnapshot | None = None,
+) -> SourceSnapshot:
+    """intent 신원과 일치하는 기본 snapshot. 명시 snapshot이 있으면 그대로 쓴다.
 
-    source_path 자리에 source_id(locator hash) 가 들어간다. 실제 경로는
-    ingress 계약에 없으므로, 복구된 snapshot 의 신원은 이 대용 경로로 고정된다.
+    기본값은 ``source_path=key.source_id`` 로 고정한다 — ingest·복구
+    (reconcile)·재전송 새로고침이 같은 fingerprint를 쓰게 하는 유일한
+    규칙이다. 실제 경로는 ingress 계약에 없으므로 이 대용이 신원이다.
     """
+    if snapshot is not None:
+        return snapshot
     return SourceSnapshot(
         identity=SourceIdentity(
-            provider=record.key.provider,
-            machine_id=record.key.machine_id,
-            source_path=record.key.source_id,
+            provider=key.provider,
+            machine_id=key.machine_id,
+            source_path=key.source_id,
         ),
-        content_sha256=record.key.content_sha256,
-        size_bytes=record.size_bytes,
-        observed_at=record.created_at,
+        content_sha256=key.content_sha256,
+        size_bytes=size_bytes,
+        observed_at=at,
         revision=1,
     )
+
+
+def _validate_ingest_snapshot(
+    key: IntentKey, size_bytes: int, snapshot: SourceSnapshot | None
+) -> None:
+    if snapshot is None:
+        return
+    if snapshot.content_sha256 != key.content_sha256 or snapshot.size_bytes != size_bytes:
+        raise RawArchiveError("snapshot does not match intent key/data")
+    if (
+        snapshot.identity.provider != key.provider
+        or snapshot.identity.machine_id != key.machine_id
+    ):
+        raise RawArchiveError("snapshot identity does not match intent key")
+
+
+def _committed_replay(store, key: IntentKey, snapshot: SourceSnapshot) -> IngestResult:
+    """committed intent 재전송: 최신 snapshot과 대조해 A→B→A를 보존한다."""
+    result = store.refresh_committed_snapshot(key, snapshot)
+    return IngestResult(
+        status_code=201 if result.snapshot_created else 200,
+        snapshot_created=result.snapshot_created,
+        object_created=result.object_created,
+        revision=result.revision,
+        intent_status="committed",
+    )
+
+
+def _snapshot_for_intent(record: IntentRecord) -> SourceSnapshot:
+    """intent 만으로 복구 snapshot 을 만든다(`_intent_snapshot` 기본 규칙)."""
+    return _intent_snapshot(record.key, record.size_bytes, record.created_at)
 
 
 def ingest_raw_archive(
@@ -1146,23 +1235,11 @@ def ingest_raw_archive(
         raise RawArchiveError(
             f"content_sha256 mismatch: key={key.content_sha256} actual={sha256_hex(data)}"
         )
-    if snapshot is not None:
-        if snapshot.content_sha256 != key.content_sha256 or snapshot.size_bytes != len(data):
-            raise RawArchiveError("snapshot does not match intent key/data")
-        if (
-            snapshot.identity.provider != key.provider
-            or snapshot.identity.machine_id != key.machine_id
-        ):
-            raise RawArchiveError("snapshot identity does not match intent key")
+    _validate_ingest_snapshot(key, len(data), snapshot)
+    to_record = _intent_snapshot(key, len(data), clock, snapshot)
     claim = store.claim_intent(key, len(data), now=clock, lease_seconds=lease_seconds)
     if claim.outcome == "committed":
-        return IngestResult(
-            status_code=200,
-            snapshot_created=False,
-            object_created=False,
-            revision=claim.record.revision,
-            intent_status="committed",
-        )
+        return _committed_replay(store, key, to_record)
     if claim.outcome == "in_progress":
         raise IntentInProgress(key, claim.retry_after_seconds)
     if claim.record.size_bytes != len(data):
@@ -1175,15 +1252,60 @@ def ingest_raw_archive(
         object_created = objects.put_if_absent(
             key.object_key, data, media_type=DEFAULT_MEDIA_TYPE
         )
-    to_record = snapshot or SourceSnapshot(
-        identity=SourceIdentity(
-            provider=key.provider, machine_id=key.machine_id, source_path=key.source_id
-        ),
-        content_sha256=key.content_sha256,
-        size_bytes=len(data),
-        observed_at=clock,
-        revision=1,
+    result = store.commit_intent(key, to_record)
+    return IngestResult(
+        status_code=201,
+        snapshot_created=result.snapshot_created,
+        object_created=object_created,
+        revision=result.revision,
+        intent_status="committed",
     )
+
+
+def ingest_raw_archive_file(
+    *,
+    key: IntentKey,
+    path: Path,
+    size_bytes: int,
+    objects,
+    store,
+    snapshot: SourceSnapshot | None = None,
+    now: datetime.datetime | None = None,
+    lease_seconds: int = DEFAULT_INTENT_LEASE_SECONDS,
+) -> IngestResult:
+    """``ingest_raw_archive`` 의 파일형 버전. 본문을 메모리에 올리지 않는다.
+
+    호출자는 ``path`` 의 크기·해시를 ``key`` 와 이미 대조한 뒤 넘긴다
+    (HTTP 수신 경로는 임시 파일을 흘려쓰며 검증한다). 순서는 동일하다:
+    claim → (회수+객체 존재 시 PUT 생략) stream PUT → commit. S3 성공 후
+    PG 실패로 pending이 남으면 lease 만료 뒤 재시도가 PG만 기록하고,
+    reconcile도 같은 pending을 복구한다.
+    """
+    clock = now or datetime.datetime.now(datetime.timezone.utc)
+    if clock.tzinfo is None:
+        raise RawArchiveError("now must be timezone-aware")
+    if size_bytes < 0:
+        raise RawArchiveError("size_bytes must be >= 0")
+    _validate_ingest_snapshot(key, size_bytes, snapshot)
+    to_record = _intent_snapshot(key, size_bytes, clock, snapshot)
+    claim = store.claim_intent(key, size_bytes, now=clock, lease_seconds=lease_seconds)
+    if claim.outcome == "committed":
+        return _committed_replay(store, key, to_record)
+    if claim.outcome == "in_progress":
+        raise IntentInProgress(key, claim.retry_after_seconds)
+    if claim.record.size_bytes != size_bytes:
+        raise RawArchiveError("intent size mismatch")
+    object_created = False
+    if claim.reclaimed and objects.exists(key.object_key):
+        pass
+    else:
+        object_created = objects.put_if_absent_stream(
+            key.object_key,
+            lambda: Path(path).open("rb"),
+            size_bytes=size_bytes,
+            payload_sha256=key.content_sha256,
+            media_type=DEFAULT_MEDIA_TYPE,
+        )
     result = store.commit_intent(key, to_record)
     return IngestResult(
         status_code=201,
