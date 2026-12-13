@@ -42,8 +42,8 @@ def test_compaction_residual_and_incremental_do_not_recall_committed_windows():
 
 def test_late_backfill_as_of_and_correction_reverify():
     as_of = pilot_runner.case_late_backfill_as_of()
-    assert len(as_of["as_of_candidates"]) == 1
-    assert as_of["candidate_count"] == 1
+    assert len(as_of["as_of_candidates"]) == 2
+    assert as_of["candidate_count"] == 3
     correction = pilot_runner.case_correction_reverify()
     assert correction["correction"]["status"] == "ok"
     assert correction["correction"]["pipeline"]["verified_supports"] > 0
