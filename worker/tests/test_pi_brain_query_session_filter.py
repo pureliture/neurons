@@ -172,3 +172,98 @@ def test_brain_query_forwards_session_filter_to_session_graph() -> None:
     finally:
         kss.run_brain_query_v2 = original
     assert captured["session_id_hash"] == _SESSION_A
+def _scoped_service() -> KnowledgeSearchService:
+    service = object.__new__(KnowledgeSearchService)
+    service.graph_adapter = _GraphAdapter(())
+    return service
+
+
+def _lane_result() -> dict:
+    card_a = {
+        "memory_id": "mem_a",
+        "summary": "session a card",
+        "typed_payload": {"session_id_hash": _SESSION_A},
+    }
+    card_b = {
+        "memory_id": "mem_b",
+        "summary": "session b card",
+        "typed_payload": {"session_id_hash": _SESSION_B},
+    }
+    card_none = {"memory_id": "mem_none", "summary": "no provenance"}
+    return {
+        "current": [card_a, card_b],
+        "accepted": [card_a, card_none],
+        "archive": [{"memory_id": "mem_mirror", "summary": "mirror"}],
+        "evidence_candidates": [card_b],
+        "promotion_candidates": [card_a],
+        "conflicts": [{"memory_id": "mem_a"}, {"memory_id": "mem_b"}],
+        "results": [
+            {"memory_id": "mem_a", "source_ref": "mem_a"},
+            {"memory_id": "mem_b", "source_ref": "mem_b"},
+            {"memory_id": "mem_none", "source_ref": "mem_none"},
+        ],
+        "audit": {},
+    }
+
+
+def test_session_scope_filters_all_brain_query_lanes() -> None:
+    result = KnowledgeSearchService._with_session_graph(
+        _scoped_service(),
+        _lane_result(),
+        brain_id=f"/project/{_PROJECT}",
+        query="lease",
+        limit=5,
+        session_id_hash=_SESSION_A,
+    )
+    assert [c["memory_id"] for c in result["current"]] == ["mem_a"]
+    assert [c["memory_id"] for c in result["accepted"]] == ["mem_a"]
+    assert result["archive"] == []
+    assert result["evidence_candidates"] == []
+    assert [c["memory_id"] for c in result["promotion_candidates"]] == ["mem_a"]
+    assert [c["memory_id"] for c in result["conflicts"]] == ["mem_a"]
+    assert [r["memory_id"] for r in result["results"]] == ["mem_a"]
+
+
+def test_session_scope_drops_temporal_items_without_provenance() -> None:
+    temporal = {
+        "current": [{"memory_id": "mem_t", "summary": "temporal"}],
+        "accepted": [{"memory_id": "mem_t", "summary": "temporal"}],
+        "archive": [],
+        "evidence_candidates": [],
+        "promotion_candidates": [],
+        "conflicts": [],
+        "results": [
+            {
+                "result_type": "temporal_work_unit",
+                "memory_id": "mem_t",
+                "source_ref": "mem_t",
+            }
+        ],
+        "audit": {},
+    }
+    result = KnowledgeSearchService._with_session_graph(
+        _scoped_service(),
+        temporal,
+        brain_id=f"/project/{_PROJECT}",
+        query="lease",
+        limit=5,
+        session_id_hash=_SESSION_A,
+    )
+    assert result["current"] == []
+    assert result["accepted"] == []
+    assert result["results"] == []
+
+
+def test_no_session_scope_keeps_all_lanes() -> None:
+    result = KnowledgeSearchService._with_session_graph(
+        _scoped_service(),
+        _lane_result(),
+        brain_id=f"/project/{_PROJECT}",
+        query="lease",
+        limit=5,
+        session_id_hash="",
+    )
+    assert len(result["current"]) == 2
+    assert len(result["accepted"]) == 2
+    assert len(result["archive"]) == 1
+    assert len(result["results"]) == 3
