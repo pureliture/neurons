@@ -661,6 +661,15 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "feed_snapshot_turns_empty",
         "feed_snapshot_ordinal_duplicate",
         "feed_snapshot_ordinal_regressed",
+        "pi_rpc_stop_reason_length",
+        "pi_rpc_missing_message_end",
+        "pi_rpc_output_cap_exceeded",
+        "pi_rpc_stream_cap_exceeded",
+        "pi_rpc_stream_idle_timeout",
+        "pi_rpc_total_timeout",
+        "pi_rpc_json_empty",
+        "pi_rpc_json_truncated",
+        "pi_rpc_json_malformed",
     }
 )
 
