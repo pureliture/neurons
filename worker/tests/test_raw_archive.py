@@ -15,7 +15,7 @@ import os
 import socket
 import threading
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 
 import pytest
@@ -34,6 +34,7 @@ from agent_knowledge.raw_archive import (
     RawObject,
     RecordResult,
     S3ObjectStore,
+    source_fingerprint,
     SourceIdentity,
     SourceSnapshot,
     STREAM_CHUNK_BYTES,
@@ -121,6 +122,39 @@ def test_fingerprint_is_stable_and_path_sensitive() -> None:
     assert _identity(path="a.jsonl").fingerprint != _identity(path="b.jsonl").fingerprint
 
 
+class _NoneOffsetTz(tzinfo):
+    """tzinfo는 있으나 utcoffset()이 None인 경계값. naive와 같다."""
+
+    def utcoffset(self, dt):  # noqa: ANN001
+        return None
+
+    def dst(self, dt):  # noqa: ANN001
+        return None
+
+    def tzname(self, dt):  # noqa: ANN001
+        return None
+
+
+def test_snapshot_rejects_tzinfo_with_none_utcoffset() -> None:
+    bad = datetime(2026, 12, 3, 1, 0, tzinfo=_NoneOffsetTz())
+    with pytest.raises(RawArchiveError, match="observed_at"):
+        SourceSnapshot(
+            identity=_identity(), content_sha256="ab" * 32, size_bytes=len(b"x"),
+            observed_at=bad, revision=1,
+        )
+    with pytest.raises(RawArchiveError, match="modified_at"):
+        SourceSnapshot(
+            identity=_identity(), content_sha256="ab" * 32, size_bytes=len(b"x"),
+            observed_at=FIXED_NOW, revision=1, modified_at=bad,
+        )
+
+
+def test_fingerprint_rejects_undecodable_source_path() -> None:
+    undecodable = os.fsdecode(b"bad\xff.jsonl")
+    with pytest.raises(RawArchiveError):
+        source_fingerprint("claude", "m1", undecodable)
+
+
 def test_snapshot_rejects_negative_size_and_naive_time() -> None:
     with pytest.raises(RawArchiveError):
         RawObject("a" * 64, -1)
@@ -141,6 +175,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     canned: dict[str, int] = {}
     queued: dict[str, list[int]] = {}
     get_bodies: list[bytes] = []
+    put_bodies: list[bytes] = []
     drop_put: bool = False
     def _handle(self, method: str) -> None:
         length = int(self.headers.get("Content-Length") or 0)
@@ -166,6 +201,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         response_body = b""
         if method == "GET" and type(self).get_bodies:
             response_body = type(self).get_bodies.pop(0)
+        if method == "PUT" and type(self).put_bodies:
+            response_body = type(self).put_bodies.pop(0)
         self.send_response(status)
         self.send_header("Content-Length", str(len(response_body)))
         self.end_headers()
@@ -192,6 +229,7 @@ def fake_s3():
     _Handler.queued = {}
     _Handler.drop_put = False
     _Handler.get_bodies = []
+    _Handler.put_bodies = []
     server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -408,8 +446,51 @@ def test_s3_put_uses_conditional_header_and_sigv4(fake_s3) -> None:
 def test_s3_ensure_bucket_tolerates_existing(fake_s3) -> None:
     server, handler = fake_s3
     handler.canned = {"HEAD": 404, "PUT": 409}
+    handler.put_bodies = [
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b"<Error><Code>BucketAlreadyOwnedByYou</Code></Error>"
+    ]
     _client(server).ensure_bucket()  # 예외가 나지 않아야 한다
     assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT"]
+
+
+def test_s3_ensure_bucket_rejects_bucket_owned_by_another(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 404, "PUT": 409}
+    handler.put_bodies = [
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b"<Error><Code>BucketAlreadyExists</Code></Error>"
+    ]
+    with pytest.raises(RawArchiveError, match="BucketAlreadyExists"):
+        _client(server).ensure_bucket()
+
+
+def test_s3_ensure_bucket_sends_location_constraint_outside_us_east_1(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 404, "PUT": 200}
+    client = S3ObjectStore(
+        endpoint=f"http://127.0.0.1:{server.server_port}",
+        bucket="raw-archive",
+        access_key="AK",
+        secret_key="SK",
+        region="us-west-2",
+    )
+    client.ensure_bucket()
+    put = handler.recorded[-1]
+    assert put["method"] == "PUT"
+    assert b"<LocationConstraint>us-west-2</LocationConstraint>" in put["body"]
+    assert put["headers"]["x-amz-content-sha256"] == hashlib.sha256(put["body"]).hexdigest()
+    assert put["headers"]["content-length"] == str(len(put["body"]))
+
+
+def test_s3_ensure_bucket_empty_body_in_us_east_1(fake_s3) -> None:
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 404, "PUT": 200}
+    _client(server).ensure_bucket()
+    put = handler.recorded[-1]
+    assert put["method"] == "PUT"
+    assert put["body"] == b""
+    assert put["headers"]["content-length"] == "0"
 
 
 def test_s3_ensure_bucket_skips_put_when_head_200(fake_s3) -> None:
@@ -477,15 +558,70 @@ def test_s3_put_if_absent_put_connection_error_propagates_when_absent(fake_s3) -
     assert [c["method"] for c in handler.recorded] == ["HEAD", "PUT", "HEAD"]
 
 
-def test_s3_head_404_and_403_mean_absent(fake_s3) -> None:
+def test_s3_head_404_absent_and_403_indeterminate(fake_s3) -> None:
     server, handler = fake_s3
     client = _client(server)
     handler.canned = {"HEAD": 404}
     assert client.exists("k") is False
     handler.canned = {"HEAD": 403}
-    assert client.exists("k") is False
+    with pytest.raises(RawArchiveError, match="403"):
+        client.exists("k")
     handler.canned = {"HEAD": 200}
     assert client.exists("k") is True
+
+
+def _truncated_response_server(*, put: bool):
+    class _TruncatedHandler(http.server.BaseHTTPRequestHandler):
+        def _reply_truncated(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b"x")
+            self.close_connection = True
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._reply_truncated()
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_PUT(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            self._reply_truncated()
+
+        def log_message(self, fmt: str, *args) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _TruncatedHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_s3_truncated_response_is_archive_error() -> None:
+    server = _truncated_response_server(put=False)
+    try:
+        with pytest.raises(RawArchiveError):
+            _client(server).get("k")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_s3_stream_put_truncated_response_is_archive_error() -> None:
+    server = _truncated_response_server(put=True)
+    try:
+        data = b"x" * 100
+        with pytest.raises(RawArchiveError):
+            _client(server).put_if_absent_stream(
+                "k", lambda: io.BytesIO(data),
+                size_bytes=len(data), payload_sha256=sha256_hex(data),
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
 
 # ---------------------------------------------------------- S3 스트리밍 PUT
 
@@ -754,6 +890,54 @@ def test_collect_aborts_when_read_grows_past_limit(tmp_path: Path, monkeypatch) 
     assert "file too large" in outcome.errors[0][1]
 
 
+def test_collect_store_failure_is_per_file_error(tmp_path: Path) -> None:
+    class _FlakyStore(_RecordingStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def observe_source(self, snapshot: SourceSnapshot) -> RecordResult:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("metadata store down")
+            return super().observe_source(snapshot)
+
+    first = _write(tmp_path / ".claude/projects/p/s1.jsonl", b"one\n")
+    second = _write(tmp_path / ".claude/projects/p/s2.jsonl", b"two\n")
+    store = _FlakyStore()
+    outcome = collect(
+        files=[("claude", first), ("claude", second)], objects=_RecordingObjects(),
+        store=store, machine_id="m1", home=tmp_path, now=FIXED_NOW,
+    )
+    assert outcome.failed == 1
+    assert "metadata store down" in outcome.errors[0][1]
+    assert outcome.snapshots_created == 1
+    assert len(store.snapshots) == 1
+
+
+def test_collect_undecodable_filename_is_per_file_error(tmp_path: Path) -> None:
+    # APFS는 디코딩 불가 파일명을 만들 수 없어, 열거된 경로 문자열만으로 재현한다.
+    # 지문 거부(수정 후)가 파일 읽기 전에 일어나야 한다.
+    bad = Path(".claude/projects/p") / os.fsdecode(b"bad\xff.jsonl")
+    good = _write(tmp_path / ".claude/projects/p/s1.jsonl", b"good\n")
+    outcome = collect(
+        files=[("claude", bad), ("claude", good)], objects=_RecordingObjects(),
+        store=_RecordingStore(), machine_id="m1", home=tmp_path, now=FIXED_NOW,
+    )
+    assert outcome.failed == 1
+    assert outcome.snapshots_created == 1
+
+
+def test_collect_rejects_now_with_none_utcoffset(tmp_path: Path) -> None:
+    path = _write(tmp_path / ".claude/projects/p/s1.jsonl", b"x\n")
+    with pytest.raises(CollectorError, match="now"):
+        collect(
+            files=[("claude", path)], objects=_RecordingObjects(),
+            store=_RecordingStore(), machine_id="m1", home=tmp_path,
+            now=datetime(2026, 12, 3, 1, 0, tzinfo=_NoneOffsetTz()),
+        )
+
+
 # ---------------------------------------------------------------- PostgreSQL
 
 
@@ -975,6 +1159,44 @@ def test_discover_rejects_unknown_provider(tmp_path: Path) -> None:
 
     with pytest.raises(RawArchiveError):
         list(discover_source_files(home=tmp_path, providers=["not-a-provider"]))
+
+
+def test_discover_hermes_without_manifest_raises(tmp_path: Path) -> None:
+    from agent_knowledge.raw_archive import discover_source_files
+
+    with pytest.raises(RawArchiveError, match="hermes"):
+        list(discover_source_files(home=tmp_path, providers=["hermes"]))
+
+
+def test_discover_passes_hermes_manifest(tmp_path: Path, monkeypatch) -> None:
+    import agent_knowledge.couchdb_source.migration_cli as migration_cli
+    from agent_knowledge.couchdb_source.hermes_admission import HermesAdmissionManifest
+    from agent_knowledge.raw_archive import discover_source_files
+
+    captured: dict = {}
+
+    def _fake_enumerate(provider, root, **kwargs):  # noqa: ANN001
+        captured["provider"] = provider
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(migration_cli, "enumerate_provider_files", _fake_enumerate)
+    manifest = HermesAdmissionManifest(cutoff="2026-11-25T00:00:00Z", entries={})
+    assert list(
+        discover_source_files(
+            home=tmp_path, providers=["hermes"], hermes_manifest=manifest
+        )
+    ) == []
+    assert captured["provider"] == "hermes"
+    assert captured["hermes_manifest"] is manifest
+
+
+def test_cli_hermes_without_admission_manifest_fails(tmp_path: Path, capsys) -> None:
+    from agent_knowledge.raw_archive import main
+
+    rc = main(["--provider", "hermes", "--machine-id", "m1", "--dry-run", "--home", str(tmp_path)])
+    assert rc == 2
+    assert "hermes" in capsys.readouterr().err.lower()
 
 
 # ---------------------------------------------------------------- tombstone

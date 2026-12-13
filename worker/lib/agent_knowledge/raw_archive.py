@@ -79,6 +79,12 @@ class _StreamVerificationError(RawArchiveError):
         self.complete_body_sent = complete_body_sent
 
 
+def _require_timezone_aware(value: datetime.datetime, field_name: str) -> None:
+    """tzinfo가 있어도 utcoffset()이 None이면 naive다(표준 라이브러리 계약)."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise RawArchiveError(f"{field_name} must be timezone-aware")
+
+
 def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -98,7 +104,12 @@ def source_fingerprint(provider: str, machine_id: str, source_path: str) -> str:
         raise RawArchiveError("machine_id is required")
     if not source_path:
         raise RawArchiveError("source_path is required")
-    payload = "\x00".join((provider, machine_id, source_path)).encode("utf-8")
+    try:
+        payload = "\x00".join((provider, machine_id, source_path)).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        # surrogateescape 파일명 등 UTF-8로 표현 못 하는 신원은 PG text에도 못 넣는다.
+        # 조용히 깨뜨리지 않고 보관소 오류로 거부한다(호출자는 파일 단위로 기록).
+        raise RawArchiveError("source identity fields must be UTF-8 encodable") from exc
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -148,10 +159,9 @@ class SourceSnapshot:
         RawObject(self.content_sha256, self.size_bytes)
         if self.revision < 1:
             raise RawArchiveError("revision must be >= 1")
-        if self.observed_at.tzinfo is None:
-            raise RawArchiveError("observed_at must be timezone-aware")
-        if self.modified_at is not None and self.modified_at.tzinfo is None:
-            raise RawArchiveError("modified_at must be timezone-aware")
+        _require_timezone_aware(self.observed_at, "observed_at")
+        if self.modified_at is not None:
+            _require_timezone_aware(self.modified_at, "modified_at")
 
     @property
     def key(self) -> tuple[str, int]:
@@ -391,7 +401,8 @@ class S3ObjectStore:
             )
             resp = conn.getresponse()
             return resp.status, resp.read()
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
+            # IncompleteRead 등 HTTP 프로토콜 오류는 OSError가 아니다.
             raise RawArchiveError(f"{method} {path} failed: {exc}") from exc
         finally:
             conn.close()
@@ -477,7 +488,7 @@ class S3ObjectStore:
             return resp.status, resp.read(), hasher.hexdigest()
         except _StreamVerificationError:
             raise
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise RawArchiveError(f"PUT {path} failed: {exc}") from exc
         finally:
             conn.close()
@@ -556,8 +567,9 @@ class S3ObjectStore:
         status, _ = self._send("HEAD", self._object_path(key), b"")
         if status == 200:
             return True
-        if status in (403, 404):
+        if status == 404:
             return False
+        # 403은 부재를 확정하지 않는다(자격 부족 등). 존재 단정도 부재 단정도 금지.
         raise RawArchiveError(f"HEAD {key} failed: status={status}")
 
     def delete(self, key: str) -> bool:
@@ -621,17 +633,47 @@ class S3ObjectStore:
             return
         if status != 404:
             raise RawArchiveError(f"bucket head failed: status={status}")
-        headers = self._signed("PUT", path, sha256_hex(b""), {})
-        headers["Content-Length"] = "0"
+        body = b""
+        if self.region != "us-east-1":
+            # us-east-1 밖에서는 LocationConstraint 없는 생성 요청을 거부한다.
+            region = (
+                self.region.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            )
+            body = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<CreateBucketConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                f"<LocationConstraint>{region}</LocationConstraint>"
+                "</CreateBucketConfiguration>"
+            ).encode("utf-8")
+        headers = self._signed("PUT", path, sha256_hex(body), {})
+        headers["Content-Length"] = str(len(body))
         host, port, use_tls = self._parts()
         conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
         conn = conn_cls(host, port, timeout=self.timeout_seconds)
         try:
-            conn.request("PUT", path, body=b"", headers=headers)
+            conn.request("PUT", path, body=body, headers=headers)
             resp = conn.getresponse()
-            resp.read()
-            if resp.status not in (200, 204, 409):
-                raise RawArchiveError(f"bucket create failed: status={resp.status}")
+            try:
+                resp_body = resp.read()
+            except (OSError, http.client.HTTPException) as exc:
+                raise RawArchiveError(f"bucket create failed: {exc}") from exc
+            if resp.status in (200, 204):
+                return
+            if resp.status == 409:
+                code = ""
+                try:
+                    for el in ET.fromstring(resp_body):
+                        if el.tag.rsplit("}", 1)[-1] == "Code":
+                            code = el.text or ""
+                            break
+                except ET.ParseError:
+                    pass
+                if code == "BucketAlreadyOwnedByYou":
+                    return
+                raise RawArchiveError(
+                    f"bucket create failed: status=409 code={code or 'unknown'}"
+                )
+            raise RawArchiveError(f"bucket create failed: status={resp.status}")
         finally:
             conn.close()
 
@@ -876,8 +918,7 @@ class ArchiveStore:
         lease_seconds: int = DEFAULT_INTENT_LEASE_SECONDS,
     ) -> IntentClaim:
         """pending 행을 만들거나, 만료 lease 를 회수하거나, 남의 lease 를 알린다."""
-        if now.tzinfo is None:
-            raise RawArchiveError("now must be timezone-aware")
+        _require_timezone_aware(now, "now")
         if lease_seconds <= 0:
             raise RawArchiveError("lease_seconds must be > 0")
         lease_expires = now + datetime.timedelta(seconds=lease_seconds)
@@ -1244,8 +1285,7 @@ def ingest_raw_archive(
       (경로는 source_id 대용, `_snapshot_for_intent` 참고).
     """
     clock = now or datetime.datetime.now(datetime.timezone.utc)
-    if clock.tzinfo is None:
-        raise RawArchiveError("now must be timezone-aware")
+    _require_timezone_aware(clock, "now")
     if sha256_hex(data) != key.content_sha256:
         raise RawArchiveError(
             f"content_sha256 mismatch: key={key.content_sha256} actual={sha256_hex(data)}"
@@ -1297,8 +1337,7 @@ def ingest_raw_archive_file(
     reconcile도 같은 pending을 복구한다.
     """
     clock = now or datetime.datetime.now(datetime.timezone.utc)
-    if clock.tzinfo is None:
-        raise RawArchiveError("now must be timezone-aware")
+    _require_timezone_aware(clock, "now")
     if size_bytes < 0:
         raise RawArchiveError("size_bytes must be >= 0")
     _validate_ingest_snapshot(key, size_bytes, snapshot)
@@ -1375,8 +1414,7 @@ def reconcile(
       GC 후보로 센다(apply 일 때만 삭제).
     """
     clock = now or datetime.datetime.now(datetime.timezone.utc)
-    if clock.tzinfo is None:
-        raise RawArchiveError("now must be timezone-aware")
+    _require_timezone_aware(clock, "now")
     outcome = ReconcileOutcome(apply=apply)
     pending_hashes: set[str] = set()
     for record in store.list_intents(status="pending", limit=limit):
@@ -1449,7 +1487,11 @@ class CollectOutcome:
 
 
 def discover_source_files(
-    *, home: Path, providers: Iterable[str] | None = None, limit: int | None = None
+    *,
+    home: Path,
+    providers: Iterable[str] | None = None,
+    limit: int | None = None,
+    hermes_manifest=None,
 ) -> Iterator[tuple[str, Path]]:
     """제공자별 원문 파일을 돌려준다.
 
@@ -1474,7 +1516,15 @@ def discover_source_files(
             raise RawArchiveError(f"no source root for provider: {provider!r}")
         if not Path(root).is_absolute():
             root = home / root
-        for path in enumerate_provider_files(provider, Path(root)):
+        if provider == "hermes" and hermes_manifest is None:
+            # manifest 없는 hermes는 enumerate가 조용히 0건을 반환한다(fail-closed이나 무음).
+            raise RawArchiveError(
+                "hermes provider requires an admission manifest "
+                "(pass --hermes-admission-manifest)"
+            )
+        for path in enumerate_provider_files(
+            provider, Path(root), hermes_manifest=hermes_manifest
+        ):
             if not path.is_absolute():
                 path = home / path
             yield provider, path
@@ -1555,7 +1605,7 @@ def collect(
     남긴다. 일부만 훑는 호출에서는 넘기지 마라 — 나머지가 잘못 소실로 표시된다.
     """
     clock = now or datetime.datetime.now(datetime.timezone.utc)
-    if clock.tzinfo is None:
+    if clock.tzinfo is None or clock.utcoffset() is None:
         raise CollectorError("now must be timezone-aware")
 
     outcome = CollectOutcome()
@@ -1567,8 +1617,15 @@ def collect(
         except ValueError:
             relative = str(path)
         # 열거에서 보였다는 사실만으로 존재로 친다. 읽기 실패는 일시적일 수 있으므로
-        # 그것 때문에 소실로 몰지 않는다.
-        seen.add(source_fingerprint(provider, machine_id, relative))
+        # 그것 때문에 소실로 몰지 않는다. 지문이 거부되면 파일 단위 오류로 남긴다.
+        try:
+            fingerprint = source_fingerprint(provider, machine_id, relative)
+        except RawArchiveError as exc:
+            outcome.errors.append((relative, str(exc)))
+            if strict:
+                raise
+            continue
+        seen.add(fingerprint)
         try:
             digest, size_bytes, stat = _hash_source_file(path, max_file_bytes)
         except CollectorError as exc:
@@ -1602,7 +1659,9 @@ def collect(
             )
             if store.observe_source(snapshot).snapshot_created:
                 outcome.snapshots_created += 1
-        except RawArchiveError as exc:
+        except Exception as exc:
+            # 메타데이터 저장소(psycopg 등)는 RawArchiveError 밖 예외를 던질 수 있다.
+            # strict=False에서는 파일 단위 오류로 기록하고 다음 파일을 계속한다.
             outcome.errors.append((relative, str(exc)))
             if strict:
                 raise
@@ -1629,6 +1688,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--machine-id", required=True, help="이 기계의 안정된 식별자")
     parser.add_argument("--home", default=str(Path.home()))
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--hermes-admission-manifest",
+        default=env.get("RAW_ARCHIVE_HERMES_ADMISSION_MANIFEST", ""),
+        help="hermes 제공자 수집에 필수인 admission manifest 경로",
+    )
     parser.add_argument("--dry-run", action="store_true", help="파일 목록만 세고 아무것도 쓰지 않는다")
     parser.add_argument("--strict", action="store_true", help="첫 오류에서 멈춘다")
     parser.add_argument(
@@ -1660,8 +1724,33 @@ def main(argv: list[str] | None = None) -> int:
         print("--s3-timeout must be positive", file=sys.stderr)
         return 2
 
+    if "hermes" in args.provider and not args.hermes_admission_manifest:
+        print(
+            "hermes provider requires --hermes-admission-manifest",
+            file=sys.stderr,
+        )
+        return 2
+    hermes_manifest = None
+    if args.hermes_admission_manifest:
+        from .couchdb_source.hermes_admission import load_hermes_admission_manifest
+
+        try:
+            hermes_manifest = load_hermes_admission_manifest(
+                args.hermes_admission_manifest
+            )
+        except ValueError:
+            print("hermes admission manifest invalid", file=sys.stderr)
+            return 2
+
     home = Path(args.home)
-    files = list(discover_source_files(home=home, providers=args.provider, limit=args.limit))
+    files = list(
+        discover_source_files(
+            home=home,
+            providers=args.provider,
+            limit=args.limit,
+            hermes_manifest=hermes_manifest,
+        )
+    )
 
     if args.dry_run:
         print(f"would collect files={len(files)}")
