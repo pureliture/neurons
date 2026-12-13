@@ -140,9 +140,21 @@ REASON_REDACTION_LEAK_BLOCKED = "redaction_leak_blocked"
 REASON_ROLE_LINES_MISSING = "role_lines_missing"
 REASON_ROLE_LINES_MISSING_INDEXED = "role_lines_missing_indexed"
 REASON_DUPLICATE_CONTENT_HASH = "duplicate_content_hash"
+REASON_DUPLICATE_PROVENANCE_MISMATCH = "duplicate_provenance_mismatch"
 REASON_PG_CHUNK_IDENTITY_CONFLICT = "pg_chunk_identity_conflict"
 REASON_OVERSIZED_SPLIT_APPLIED = "oversized_split_applied"
 REASON_OVERSIZED_HANDLER_ROUTED = "oversized_handler_routed"
+REASON_OVERSIZED_HANDLER_FAILED = "oversized_handler_failed"
+REASON_BOUNDED_READER_UNAVAILABLE = "bounded_reader_unavailable"
+REASON_MULTIPLE_CHUNK_REJECTIONS = "multiple_chunk_rejections"
+REASON_MULTIPLE_CHUNK_SKIPS = "multiple_chunk_skips"
+REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING = (
+    "session_memory_chunks_provenance_columns_missing"
+)
+
+
+class _BoundedReaderUnavailableError(RuntimeError):
+    """Raised when source_store lacks a bounded single-document reader."""
 
 
 @dataclass(frozen=True)
@@ -157,6 +169,8 @@ class PrivateSpoolChunkOutcome:
     split_part_count: int = 0
     body_bytes: int = 0
     notes: tuple[str, ...] = ()
+    existing_source_status: str = ""
+    existing_source_locator_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -340,6 +354,32 @@ def _row_matches_identity(
     ) == (session_id_hash, project, provider, content_hash, content_markdown)
 
 
+def _summarize_existing_provenance(rows: Sequence[Any]) -> tuple[str, str, bool]:
+    if not rows:
+        return "", "", False
+    statuses = [str(getattr(row, "source_status", "") or "") for row in rows]
+    locators = [str(getattr(row, "source_locator_hash", "") or "") for row in rows]
+    mismatch = any(
+        status != PRIVATE_SPOOL_SOURCE_STATUS or locator != ""
+        for status, locator in zip(statuses, locators)
+    )
+    unique_statuses = sorted(set(statuses))
+    existing_status = (
+        unique_statuses[0] if len(unique_statuses) == 1 else ",".join(unique_statuses)
+    )
+    non_empty_locators = [locator for locator in locators if locator]
+    existing_locator = non_empty_locators[0] if non_empty_locators else ""
+    return existing_status, existing_locator, mismatch
+
+
+def _with_duplicate_provenance_note(
+    notes: tuple[str, ...], mismatch: bool
+) -> tuple[str, ...]:
+    if not mismatch or REASON_DUPLICATE_PROVENANCE_MISMATCH in notes:
+        return notes
+    return (*notes, REASON_DUPLICATE_PROVENANCE_MISMATCH)
+
+
 def _load_existing_chunks(pg_store: Any, chunk_ids: Sequence[str]) -> dict[str, Any]:
     ids = [str(chunk_id) for chunk_id in chunk_ids if chunk_id]
     if not ids:
@@ -438,16 +478,12 @@ def _fetch_bounded_chunk(
     max_response_bytes: int,
 ) -> dict[str, Any] | None:
     bounded_reader = getattr(source_store, "get_bounded", None)
-    if callable(bounded_reader):
-        raw = bounded_reader(doc_id, max_response_bytes=max_response_bytes)
-        return _project_fields(raw, CHUNK_QUERY_FIELDS) if isinstance(raw, Mapping) else None
-    raw = source_store.get(doc_id)
-    if not isinstance(raw, Mapping):
-        return None
-    encoded = json.dumps(dict(raw), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    if len(encoded) > max_response_bytes:
-        raise SourceStoreResponseTooLarge("bounded chunk read exceeded byte limit")
-    return _project_fields(raw, CHUNK_QUERY_FIELDS)
+    if not callable(bounded_reader):
+        raise _BoundedReaderUnavailableError(
+            "source_store does not implement bounded document reads (get_bounded)"
+        )
+    raw = bounded_reader(doc_id, max_response_bytes=max_response_bytes)
+    return _project_fields(raw, CHUNK_QUERY_FIELDS) if isinstance(raw, Mapping) else None
 
 
 class CouchDBPrivateSpoolIngestor:
@@ -473,7 +509,10 @@ class CouchDBPrivateSpoolIngestor:
         self.source_store = source_store
         self.pg_store = pg_store
         self.use_index = _validate_use_index(use_index)
-        self.max_body_bytes = _validate_positive_int("max_body_bytes", max_body_bytes)
+        self.max_body_bytes = min(
+            _validate_positive_int("max_body_bytes", max_body_bytes),
+            DEFAULT_MAX_BODY_BYTES,
+        )
         self.storage_max_bytes = _validate_positive_int("storage_max_bytes", storage_max_bytes)
         if self.storage_max_bytes > SESSION_CHUNK_STORAGE_MAX_BYTES:
             raise ValueError(
@@ -597,7 +636,7 @@ class CouchDBPrivateSpoolIngestor:
             or session_doc.get("observed_at_end")
             or session_doc.get("ended_at")
         )
-        seen_content_hashes: set[str] = set()
+        seen_content_hashes: dict[str, tuple[str, str]] = {}
         outcomes: list[PrivateSpoolChunkOutcome] = []
         stored_chunk_ids: list[str] = []
         reason_counts: Counter[str] = Counter()
@@ -755,7 +794,41 @@ class CouchDBPrivateSpoolIngestor:
                     doc_id,
                     max_response_bytes=self.max_body_bytes + _DOC_OVERHEAD_BYTES,
                 )
+            except _BoundedReaderUnavailableError:
+                items.append(
+                    _PreclassifiedChunk(
+                        doc_id=doc_id,
+                        source_chunk_id=source_chunk_id,
+                        status="rejected",
+                        reason_code=REASON_BOUNDED_READER_UNAVAILABLE,
+                        project=meta_project,
+                        content_hash=meta_content_hash,
+                        turn_start_index=turn_start,
+                        part_index=part_index,
+                        body_bytes=0,
+                        oversized=False,
+                    )
+                )
+                continue
             except (CouchDBResponseTooLarge, SourceStoreResponseTooLarge):
+                try:
+                    assert_hash_like("content_hash", meta_content_hash)
+                except ValueError:
+                    items.append(
+                        _PreclassifiedChunk(
+                            doc_id=doc_id,
+                            source_chunk_id=source_chunk_id,
+                            status="rejected",
+                            reason_code=REASON_CONTENT_HASH_MISSING,
+                            project=meta_project,
+                            content_hash="",
+                            turn_start_index=turn_start,
+                            part_index=part_index,
+                            body_bytes=0,
+                            oversized=False,
+                        )
+                    )
+                    continue
                 items.append(
                     _PreclassifiedChunk(
                         doc_id=doc_id,
@@ -831,6 +904,7 @@ class CouchDBPrivateSpoolIngestor:
         project: str,
         content_hash: str,
         body_bytes: int,
+        body_hash_verified: bool = True,
         dry_run: bool,
     ) -> PrivateSpoolChunkOutcome:
         if not dry_run and callable(self.oversized_handler):
@@ -846,6 +920,7 @@ class CouchDBPrivateSpoolIngestor:
                             "content_hash": content_hash,
                             "max_body_bytes": self.max_body_bytes,
                             "body_bytes": body_bytes,
+                            "body_hash_verified": bool(body_hash_verified),
                         }
                     )
                 )
@@ -856,7 +931,7 @@ class CouchDBPrivateSpoolIngestor:
                     reason_code=REASON_BODY_OVERSIZED_EXCEEDS_LIMIT,
                     content_hash=content_hash,
                     body_bytes=body_bytes,
-                    notes=("oversized_handler_failed",),
+                    notes=(REASON_OVERSIZED_HANDLER_FAILED,),
                 )
             if routed:
                 return PrivateSpoolChunkOutcome(
@@ -883,7 +958,7 @@ class CouchDBPrivateSpoolIngestor:
         project: str,
         session_observed_raw: Any,
         chunk_index: int,
-        seen_content_hashes: set[str],
+        seen_content_hashes: dict[str, tuple[str, str]],
         dry_run: bool,
     ) -> tuple[PrivateSpoolChunkOutcome, bool]:
         if isinstance(item, _PreclassifiedChunk):
@@ -897,6 +972,7 @@ class CouchDBPrivateSpoolIngestor:
                         project=project,
                         content_hash=item.content_hash,
                         body_bytes=item.body_bytes,
+                        body_hash_verified=False,
                         dry_run=dry_run,
                     ),
                     False,
@@ -961,21 +1037,6 @@ class CouchDBPrivateSpoolIngestor:
 
         stored_content_hash = str(item.get("content_hash") or "")
         body_bytes = len(body.encode("utf-8"))
-        if body_bytes > self.max_body_bytes:
-            return (
-                self._route_oversized_chunk(
-                    doc_id=doc_id,
-                    source_chunk_id=source_chunk_id,
-                    session_id_hash=session_id_hash,
-                    provider=provider,
-                    project=project,
-                    content_hash=stored_content_hash,
-                    body_bytes=body_bytes,
-                    dry_run=dry_run,
-                ),
-                False,
-            )
-
         try:
             assert_hash_like("content_hash", stored_content_hash)
         except ValueError:
@@ -997,6 +1058,22 @@ class CouchDBPrivateSpoolIngestor:
                     reason_code=REASON_CONTENT_HASH_MISMATCH,
                     content_hash=stored_content_hash,
                     body_bytes=body_bytes,
+                ),
+                False,
+            )
+
+        if body_bytes > self.max_body_bytes:
+            return (
+                self._route_oversized_chunk(
+                    doc_id=doc_id,
+                    source_chunk_id=source_chunk_id,
+                    session_id_hash=session_id_hash,
+                    provider=provider,
+                    project=project,
+                    content_hash=stored_content_hash,
+                    body_bytes=body_bytes,
+                    body_hash_verified=True,
+                    dry_run=dry_run,
                 ),
                 False,
             )
@@ -1074,6 +1151,10 @@ class CouchDBPrivateSpoolIngestor:
         canonical_hash = sha256_hash(canonical_body)
         canonical_bytes = len(canonical_body.encode("utf-8"))
         if canonical_hash in seen_content_hashes:
+            existing_status, existing_locator = seen_content_hashes[canonical_hash]
+            mismatch = (
+                existing_status != PRIVATE_SPOOL_SOURCE_STATUS or existing_locator != ""
+            )
             return (
                 PrivateSpoolChunkOutcome(
                     source_chunk_id=source_chunk_id,
@@ -1081,7 +1162,9 @@ class CouchDBPrivateSpoolIngestor:
                     reason_code=REASON_DUPLICATE_CONTENT_HASH,
                     content_hash=canonical_hash,
                     body_bytes=canonical_bytes,
-                    notes=notes,
+                    notes=_with_duplicate_provenance_note(notes, mismatch),
+                    existing_source_status=existing_status,
+                    existing_source_locator_hash=existing_locator,
                 ),
                 False,
             )
@@ -1151,7 +1234,7 @@ class CouchDBPrivateSpoolIngestor:
         embedding_model: str,
         observed_at: Any,
         notes: tuple[str, ...],
-        seen_content_hashes: set[str],
+        seen_content_hashes: dict[str, tuple[str, str]],
         dry_run: bool,
     ) -> tuple[PrivateSpoolChunkOutcome, bool]:
         pieces = split_oversized_utf8(canonical_body, max_bytes=self.storage_max_bytes)
@@ -1184,7 +1267,10 @@ class CouchDBPrivateSpoolIngestor:
                 )
 
         if len(existing_rows) == len(part_ids):
-            seen_content_hashes.add(canonical_hash)
+            existing_status, existing_locator, mismatch = _summarize_existing_provenance(
+                [existing_rows[part_id] for part_id in part_ids]
+            )
+            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
             return (
                 PrivateSpoolChunkOutcome(
                     source_chunk_id=source_chunk_id,
@@ -1194,13 +1280,15 @@ class CouchDBPrivateSpoolIngestor:
                     content_hash=canonical_hash,
                     split_part_count=len(pieces),
                     body_bytes=canonical_bytes,
-                    notes=notes,
+                    notes=_with_duplicate_provenance_note(notes, mismatch),
+                    existing_source_status=existing_status,
+                    existing_source_locator_hash=existing_locator,
                 ),
                 False,
             )
 
         if dry_run:
-            seen_content_hashes.add(canonical_hash)
+            seen_content_hashes[canonical_hash] = (PRIVATE_SPOOL_SOURCE_STATUS, "")
             return (
                 PrivateSpoolChunkOutcome(
                     source_chunk_id=source_chunk_id,
@@ -1255,7 +1343,7 @@ class CouchDBPrivateSpoolIngestor:
                     insert_only=True,
                 )
 
-        seen_content_hashes.add(canonical_hash)
+        seen_content_hashes[canonical_hash] = (PRIVATE_SPOOL_SOURCE_STATUS, "")
         return (
             PrivateSpoolChunkOutcome(
                 source_chunk_id=source_chunk_id,
@@ -1285,7 +1373,7 @@ class CouchDBPrivateSpoolIngestor:
         embedding_model: str,
         observed_at: Any,
         notes: tuple[str, ...],
-        seen_content_hashes: set[str],
+        seen_content_hashes: dict[str, tuple[str, str]],
         dry_run: bool,
     ) -> tuple[PrivateSpoolChunkOutcome, bool]:
         existing = self.pg_store.get_chunk(base_chunk_id)
@@ -1309,7 +1397,10 @@ class CouchDBPrivateSpoolIngestor:
                     ),
                     False,
                 )
-            seen_content_hashes.add(canonical_hash)
+            existing_status, existing_locator, mismatch = _summarize_existing_provenance(
+                [existing]
+            )
+            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
             return (
                 PrivateSpoolChunkOutcome(
                     source_chunk_id=source_chunk_id,
@@ -1318,7 +1409,9 @@ class CouchDBPrivateSpoolIngestor:
                     stored_chunk_ids=(base_chunk_id,),
                     content_hash=canonical_hash,
                     body_bytes=canonical_bytes,
-                    notes=notes,
+                    notes=_with_duplicate_provenance_note(notes, mismatch),
+                    existing_source_status=existing_status,
+                    existing_source_locator_hash=existing_locator,
                 ),
                 False,
             )
@@ -1333,7 +1426,13 @@ class CouchDBPrivateSpoolIngestor:
             )
             for match in scope_matches:
                 if str(getattr(match, "content_markdown", "") or "") == canonical_body:
-                    seen_content_hashes.add(canonical_hash)
+                    existing_status, existing_locator, mismatch = (
+                        _summarize_existing_provenance([match])
+                    )
+                    seen_content_hashes[canonical_hash] = (
+                        existing_status,
+                        existing_locator,
+                    )
                     return (
                         PrivateSpoolChunkOutcome(
                             source_chunk_id=source_chunk_id,
@@ -1342,13 +1441,15 @@ class CouchDBPrivateSpoolIngestor:
                             stored_chunk_ids=(str(match.chunk_id),),
                             content_hash=canonical_hash,
                             body_bytes=canonical_bytes,
-                            notes=notes,
+                            notes=_with_duplicate_provenance_note(notes, mismatch),
+                            existing_source_status=existing_status,
+                            existing_source_locator_hash=existing_locator,
                         ),
                         False,
                     )
 
         if dry_run:
-            seen_content_hashes.add(canonical_hash)
+            seen_content_hashes[canonical_hash] = (PRIVATE_SPOOL_SOURCE_STATUS, "")
             return (
                 PrivateSpoolChunkOutcome(
                     source_chunk_id=source_chunk_id,
@@ -1378,7 +1479,7 @@ class CouchDBPrivateSpoolIngestor:
             outbox_mode=self.outbox_mode,
             insert_only=True,
         )
-        seen_content_hashes.add(canonical_hash)
+        seen_content_hashes[canonical_hash] = (PRIVATE_SPOOL_SOURCE_STATUS, "")
         return (
             PrivateSpoolChunkOutcome(
                 source_chunk_id=source_chunk_id,
@@ -1440,7 +1541,7 @@ class CouchDBPrivateSpoolIngestor:
                 session_reason = (
                     next(iter(unique_reasons))
                     if len(unique_reasons) == 1
-                    else "multiple_chunk_rejections"
+                    else REASON_MULTIPLE_CHUNK_REJECTIONS
                 )
             else:
                 status = "skipped"
@@ -1450,7 +1551,7 @@ class CouchDBPrivateSpoolIngestor:
                 session_reason = (
                     next(iter(unique_reasons))
                     if len(unique_reasons) == 1
-                    else "multiple_chunk_skips"
+                    else REASON_MULTIPLE_CHUNK_SKIPS
                 )
         else:
             ingested_total = chunks_ingested + chunks_oversized_split
@@ -1471,7 +1572,7 @@ class CouchDBPrivateSpoolIngestor:
                 session_reason = (
                     next(iter(unique_reasons))
                     if len(unique_reasons) == 1
-                    else "multiple_chunk_rejections"
+                    else REASON_MULTIPLE_CHUNK_REJECTIONS
                 )
             else:
                 status = "skipped"
@@ -1481,7 +1582,7 @@ class CouchDBPrivateSpoolIngestor:
                 session_reason = (
                     next(iter(unique_reasons))
                     if len(unique_reasons) == 1
-                    else "multiple_chunk_skips"
+                    else REASON_MULTIPLE_CHUNK_SKIPS
                 )
 
         return PrivateSpoolSessionIngestResult(
@@ -1553,6 +1654,13 @@ def _emit_cli_json(payload: Mapping[str, Any]) -> None:
     print(json.dumps(dict(payload), ensure_ascii=False, sort_keys=True))
 
 
+def _check_pg_provenance_schema(pg_store: Any) -> list[str]:
+    checker = getattr(pg_store, "missing_session_chunk_provenance_columns", None)
+    if callable(checker):
+        return list(checker())
+    return []
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -1575,7 +1683,12 @@ def main(
         choices=sorted(VALID_ROLELESS_BODY_POLICIES),
         default=ROLELESS_BODY_POLICY_EXCLUDE,
     )
-    parser.add_argument("--max-body-bytes", type=int, default=DEFAULT_MAX_BODY_BYTES)
+    parser.add_argument(
+        "--max-body-bytes",
+        type=int,
+        default=DEFAULT_MAX_BODY_BYTES,
+        help="Per-document UTF-8 byte ceiling (clamped to DEFAULT_MAX_BODY_BYTES = 5 MiB).",
+    )
     parser.add_argument("--storage-max-bytes", type=int, default=DEFAULT_STORAGE_MAX_BYTES)
     parser.add_argument("--couchdb-index", default=PRIVATE_SPOOL_SESSION_INDEX)
     parser.add_argument(
@@ -1662,10 +1775,7 @@ def main(
             roleless_body_policy=str(args.roleless_body_policy),
             outbox_mode=str(args.outbox_mode),
         )
-        results = [
-            ingestor.ingest_session(sid, dry_run=bool(args.dry_run))
-            for sid in session_hashes
-        ]
+        missing_columns = _check_pg_provenance_schema(resolved_pg)
     except Exception as exc:
         _emit_cli_json(
             {
@@ -1680,6 +1790,42 @@ def main(
         )
         return 1
 
+    if missing_columns:
+        _emit_cli_json(
+            {
+                "schema_version": PRIVATE_SPOOL_INGEST_SCHEMA_VERSION,
+                "status": "schema_migration_required",
+                "reason_code": REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING,
+                "missing_columns": missing_columns,
+                "required_action": "Run neuron-knowledge pg-schema-apply --execute before running couchdb-private-spool-ingest.",
+                "mutation_performed": False,
+                "raw_paths_printed": False,
+                "raw_bodies_printed": False,
+                "raw_session_hashes_printed": False,
+            }
+        )
+        return 2
+
+    results: list[PrivateSpoolSessionIngestResult] = []
+    for sid in session_hashes:
+        try:
+            results.append(ingestor.ingest_session(sid, dry_run=bool(args.dry_run)))
+        except Exception as exc:
+            err_code = type(exc).__name__
+            results.append(
+                PrivateSpoolSessionIngestResult(
+                    session_id_hash=sid,
+                    status="failed",
+                    reason_code=err_code,
+                    roleless_body_policy=ingestor.roleless_body_policy,
+                    max_body_bytes=ingestor.max_body_bytes,
+                    storage_max_bytes=ingestor.storage_max_bytes,
+                    dry_run=bool(args.dry_run),
+                    mutation_performed=False,
+                    reason_counts={err_code: 1},
+                )
+            )
+
     status_counts = Counter(result.status for result in results)
     reason_counts: Counter[str] = Counter()
     for result in results:
@@ -1688,11 +1834,23 @@ def main(
         elif result.reason_code:
             reason_counts[result.reason_code] += 1
 
+    failed_count = status_counts.get("failed", 0)
+    if failed_count:
+        report_status = "failed" if failed_count == len(results) else "partial_or_failed"
+        exit_code = 1
+    elif status_counts.get("rejected"):
+        report_status = "partial_or_rejected"
+        exit_code = 0
+    else:
+        report_status = "ok"
+        exit_code = 0
+
     report = {
         "schema_version": PRIVATE_SPOOL_INGEST_SCHEMA_VERSION,
-        "status": "ok" if not status_counts.get("rejected") else "partial_or_rejected",
+        "status": report_status,
         "dry_run": bool(args.dry_run),
         "mutation_performed": any(result.mutation_performed for result in results),
+        "max_body_bytes": ingestor.max_body_bytes,
         "sessions_requested": len(results),
         "session_status_counts": dict(sorted(status_counts.items())),
         "chunks_examined": sum(result.chunks_examined for result in results),
@@ -1708,7 +1866,7 @@ def main(
         "raw_session_hashes_printed": False,
     }
     _emit_cli_json(report)
-    return 0
+    return exit_code
 
 
 __all__ = [
@@ -1725,22 +1883,28 @@ __all__ = [
     "PrivateSpoolSessionIngestResult",
     "REASON_BODY_EMPTY",
     "REASON_BODY_OVERSIZED_EXCEEDS_LIMIT",
+    "REASON_BOUNDED_READER_UNAVAILABLE",
     "REASON_CHUNK_DOCUMENT_INVALID",
     "REASON_CHUNK_SOURCE_STATUS_EXCLUDED",
     "REASON_CHUNK_VERIFIED_LOCATOR_PRESENT",
     "REASON_CONTENT_HASH_MISMATCH",
     "REASON_CONTENT_HASH_MISSING",
     "REASON_DUPLICATE_CONTENT_HASH",
+    "REASON_DUPLICATE_PROVENANCE_MISMATCH",
     "REASON_INCONSISTENT_HERMES_PROJECT_SCOPE",
     "REASON_INVALID_SESSION_ID_HASH",
     "REASON_INVALID_TEXT_NUL",
+    "REASON_MULTIPLE_CHUNK_REJECTIONS",
+    "REASON_MULTIPLE_CHUNK_SKIPS",
     "REASON_NO_CONVERSATION_CHUNKS",
+    "REASON_OVERSIZED_HANDLER_FAILED",
     "REASON_OVERSIZED_HANDLER_ROUTED",
     "REASON_OVERSIZED_SPLIT_APPLIED",
     "REASON_PG_CHUNK_IDENTITY_CONFLICT",
     "REASON_REDACTION_LEAK_BLOCKED",
     "REASON_ROLE_LINES_MISSING",
     "REASON_ROLE_LINES_MISSING_INDEXED",
+    "REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING",
     "REASON_SESSION_NOT_FOUND",
     "REASON_SESSION_NOT_PRIVATE_SPOOL_ONLY",
     "REASON_SESSION_SCOPE_INVALID",

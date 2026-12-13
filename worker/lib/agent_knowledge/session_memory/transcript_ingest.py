@@ -300,3 +300,27 @@ def _quarantine(spool, claimed: Path, failure: dict) -> None:
         spool.quarantine_with_failure(claimed, failure)
     else:
         spool.quarantine(claimed)
+
+
+# Verified-source ingest symbols plus intentional re-exports of the sibling
+# private-spool CouchDB body ingest path for compatibility discovery.
+__all__ = [
+    "DEFAULT_MAX_BODY_BYTES",
+    "DEFAULT_TRANSCRIPT_TARGET_PROFILE",
+    "PRIVATE_SPOOL_SOURCE_STATUS",
+    "ParsedTranscript",
+    "ROLELESS_BODY_POLICY_EXCLUDE",
+    "ROLELESS_BODY_POLICY_INDEX",
+    "CouchDBPrivateSpoolIngestor",
+    "PrivateSpoolChunkOutcome",
+    "PrivateSpoolSessionIngestResult",
+    "TranscriptChunk",
+    "TranscriptIngestResult",
+    "TranscriptIngestWorker",
+    "build_transcript_chunks",
+    "ingest_private_spool_session_from_couchdb",
+    "knowledge_id_for_chunk",
+    "pack_conversation_chunk_document",
+    "parse_transcript_source",
+    "validate_transcript_ingest_request",
+]

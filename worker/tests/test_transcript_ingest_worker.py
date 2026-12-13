@@ -219,6 +219,25 @@ def test_transcript_ingest_worker_is_server_only_boundary(tmp_path):
     assert not hasattr(top_level, "IngressQueueClient")
     assert hasattr(top_level, "CouchDBPrivateSpoolIngestor")
     assert hasattr(top_level, "ingest_private_spool_session_from_couchdb")
+    expected_reexports = {
+        "DEFAULT_MAX_BODY_BYTES",
+        "PRIVATE_SPOOL_SOURCE_STATUS",
+        "ROLELESS_BODY_POLICY_EXCLUDE",
+        "ROLELESS_BODY_POLICY_INDEX",
+        "CouchDBPrivateSpoolIngestor",
+        "PrivateSpoolChunkOutcome",
+        "PrivateSpoolSessionIngestResult",
+        "ingest_private_spool_session_from_couchdb",
+    }
+    expected_verified = {
+        "DEFAULT_TRANSCRIPT_TARGET_PROFILE",
+        "TranscriptIngestResult",
+        "TranscriptIngestWorker",
+        "build_transcript_chunks",
+        "validate_transcript_ingest_request",
+    }
+    assert expected_reexports <= set(top_level.__all__)
+    assert expected_verified <= set(top_level.__all__)
 
 
 def test_transcript_ingest_worker_verified_path_still_quarantines_missing_runtime_handle(tmp_path):

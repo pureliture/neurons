@@ -87,6 +87,10 @@ _TRANSIENT_LOCAL_OUTBOX_ERRORS = frozenset(
     }
 )
 _LOGGER = logging.getLogger(__name__)
+SESSION_MEMORY_CHUNK_PROVENANCE_COLUMNS: tuple[str, ...] = (
+    "source_status",
+    "source_locator_hash",
+)
 SESSION_MEMORY_CHUNK_CONTENT_HASH_CORRECTED_EVENT = "session_memory_chunk_content_hash_corrected"
 _SESSION_HASH_CORRECTIONS_LOCK = threading.Lock()
 _SESSION_HASH_CORRECTIONS = 0
@@ -440,6 +444,34 @@ class PgVectorStore(PiCheckpointStore):
         with self._scope(write=True) as conn:
             with conn.cursor() as cur:
                 cur.execute(sql or self.schema_sql())
+
+    def missing_session_chunk_provenance_columns(
+        self,
+        *,
+        conn: Any | None = None,
+    ) -> list[str]:
+        """Return required session_memory_chunks provenance columns missing in current_schema()."""
+
+        required = list(SESSION_MEMORY_CHUNK_PROVENANCE_COLUMNS)
+        with self._scope(conn=conn, write=False) as active_conn:
+            with active_conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'session_memory_chunks'
+                      AND column_name = ANY(%s)
+                    """,
+                    (required,),
+                )
+                rows = cur.fetchall() or []
+        present = {
+            str(row.get("column_name") if isinstance(row, Mapping) else row[0])
+            for row in rows
+            if row
+        }
+        return [col for col in required if col not in present]
 
     def set_local_guc(self, name: str, val: str, *, conn: Any | None = None) -> None:
         """Set a transaction-local pgvector GUC using a strict name allowlist."""
@@ -6536,6 +6568,7 @@ def _version_tuple(version: str) -> tuple[int, ...]:
 __all__ = [
     "MemoryCard",
     "MemoryEdge",
+    "SESSION_MEMORY_CHUNK_PROVENANCE_COLUMNS",
     "SessionChunk",
     "SessionChunkMeta",
     "OutboxJob",

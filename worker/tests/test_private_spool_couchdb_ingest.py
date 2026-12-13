@@ -18,32 +18,45 @@ from agent_knowledge.couchdb_source.document_model import (
     session_doc_id,
     sha256_hash,
 )
-from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
+from agent_knowledge.couchdb_source.source_store import (
+    InMemoryCouchDBSourceStore,
+    SourceStoreResponseTooLarge,
+)
 from agent_knowledge.model_connectors import DEFAULT_EMBEDDING_MODEL, LOCAL_EMBEDDING_MODEL
 from agent_knowledge.postgres_store.pgvector_store import PgVectorStore, SessionChunk
 from agent_knowledge.rag_ingress.couchdb_index_adapter import CouchDBIndexAdapter
 from agent_knowledge.rag_ingress.server_runtime import document_from_ingress_payload
-from agent_knowledge.session_chunk_storage import DEFAULT_MAX_BYTES as STORAGE_MAX_BYTES
+from agent_knowledge.session_chunk_storage import (
+    DEFAULT_MAX_BYTES as STORAGE_MAX_BYTES,
+    derived_chunk_id,
+    split_oversized_utf8,
+)
 from agent_knowledge.session_memory.private_spool_couchdb_ingest import (
     CHUNK_QUERY_FIELDS,
     DEFAULT_MAX_BODY_BYTES,
     PRIVATE_SPOOL_SESSION_INDEX,
     PRIVATE_SPOOL_SOURCE_STATUS,
     REASON_BODY_OVERSIZED_EXCEEDS_LIMIT,
+    REASON_BOUNDED_READER_UNAVAILABLE,
     REASON_CHUNK_VERIFIED_LOCATOR_PRESENT,
     REASON_CONTENT_HASH_MISMATCH,
     REASON_CONTENT_HASH_MISSING,
     REASON_DUPLICATE_CONTENT_HASH,
+    REASON_DUPLICATE_PROVENANCE_MISMATCH,
     REASON_INCONSISTENT_HERMES_PROJECT_SCOPE,
     REASON_INVALID_SESSION_ID_HASH,
     REASON_INVALID_TEXT_NUL,
+    REASON_MULTIPLE_CHUNK_REJECTIONS,
+    REASON_MULTIPLE_CHUNK_SKIPS,
     REASON_NO_CONVERSATION_CHUNKS,
+    REASON_OVERSIZED_HANDLER_FAILED,
     REASON_OVERSIZED_HANDLER_ROUTED,
     REASON_OVERSIZED_SPLIT_APPLIED,
     REASON_PG_CHUNK_IDENTITY_CONFLICT,
     REASON_REDACTION_LEAK_BLOCKED,
     REASON_ROLE_LINES_MISSING,
     REASON_ROLE_LINES_MISSING_INDEXED,
+    REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING,
     REASON_SESSION_NOT_FOUND,
     REASON_SESSION_NOT_PRIVATE_SPOOL_ONLY,
     REASON_SESSION_SOURCE_STATUS_EXCLUDED,
@@ -76,7 +89,12 @@ class _FakePgCursor:
     def execute(self, sql: str, params=None) -> None:
         self.next_row = None
         self.all_rows = []
-        if "INSERT INTO session_memory_chunks" in sql:
+        if "FROM information_schema.columns" in sql:
+            requested = list(params[0]) if params else []
+            self.all_rows = [
+                (col,) for col in requested if col in self.conn.schema_columns
+            ]
+        elif "INSERT INTO session_memory_chunks" in sql:
             chunk_id = params[0]
             if chunk_id in self.conn.rows and "ON CONFLICT" not in sql:
                 raise RuntimeError(f"duplicate primary key {chunk_id}")
@@ -130,11 +148,16 @@ class _FakePgCursor:
 
 
 class _FakePgConnection:
-    def __init__(self) -> None:
+    def __init__(self, *, schema_columns: set[str] | None = None) -> None:
         self.rows: dict[str, tuple] = {}
         self.insert_calls: list[str] = []
         self.local_outbox: list[tuple] = []
         self.default_outbox: list[tuple] = []
+        self.schema_columns: set[str] = (
+            {"source_status", "source_locator_hash"}
+            if schema_columns is None
+            else set(schema_columns)
+        )
 
     def cursor(self) -> _FakePgCursor:
         return _FakePgCursor(self)
@@ -1019,3 +1042,552 @@ def test_session_level_exclusions_hermes_scope_dry_run_and_cli_redaction(capsys,
     assert cli_report["raw_session_hashes_printed"] is False
     assert hermes_norm_sid not in cli_stdout
     assert "PROFILE_BODY_CANARY" not in cli_stdout
+
+
+def test_cli_multi_session_exception_preserves_prior_mutations(capsys, monkeypatch):
+    sid_ok = _sid("cli-partial-ok")
+    sid_boom = _sid("cli-partial-boom")
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid_ok))
+    store.put(_make_chunk_doc(sid_ok, chunk_id="chunk_ok", body="user: hi\n\nassistant: ok"))
+
+    fake_conn = _FakePgConnection()
+    pg_store = PgVectorStore(connection=fake_conn)
+
+    original_ingest = CouchDBPrivateSpoolIngestor.ingest_session
+
+    def flaky_ingest(self, session_id_hash: str, *, dry_run: bool = False):
+        if session_id_hash == sid_boom:
+            raise RuntimeError(f"boom secret_session={sid_boom}")
+        return original_ingest(self, session_id_hash, dry_run=dry_run)
+
+    monkeypatch.setattr(CouchDBPrivateSpoolIngestor, "ingest_session", flaky_ingest)
+
+    rc = main(
+        ["--session-id-hash", sid_ok, "--session-id-hash", sid_boom],
+        source_store=store,
+        pg_store=pg_store,
+    )
+    assert rc == 1
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    assert report["status"] == "partial_or_failed"
+    assert report["mutation_performed"] is True
+    assert report["sessions_requested"] == 2
+    assert report["session_status_counts"] == {"failed": 1, "ingested": 1}
+    assert report["chunks_ingested"] == 1
+    assert report["reason_counts"] == {"RuntimeError": 1}
+    assert len(fake_conn.rows) == 1
+    assert sid_ok not in out
+    assert sid_boom not in out
+    assert "boom" not in out
+
+    # All-failed run keeps mutation_performed=False
+    rc_all_fail = main(
+        ["--session-id-hash", sid_boom],
+        source_store=store,
+        pg_store=PgVectorStore(connection=_FakePgConnection()),
+    )
+    assert rc_all_fail == 1
+    fail_report = json.loads(capsys.readouterr().out)
+    assert fail_report["status"] == "failed"
+    assert fail_report["mutation_performed"] is False
+    assert fail_report["reason_counts"] == {"RuntimeError": 1}
+
+
+def test_max_body_bytes_clamped_to_5mib_ceiling(capsys):
+    sid = _sid("max-body-clamp")
+    huge_body = "user: over\n\nassistant: " + ("a" * (DEFAULT_MAX_BODY_BYTES + 256))
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="chunk_clamp", body=huge_body))
+
+    pg_store = PgVectorStore(connection=_FakePgConnection())
+    ingestor = CouchDBPrivateSpoolIngestor(
+        source_store=store,
+        pg_store=pg_store,
+        max_body_bytes=DEFAULT_MAX_BODY_BYTES * 2,
+    )
+    assert ingestor.max_body_bytes == DEFAULT_MAX_BODY_BYTES
+
+    res = ingestor.ingest_session(sid)
+    assert res.max_body_bytes == DEFAULT_MAX_BODY_BYTES
+    assert res.status == "skipped"
+    assert res.reason_code == REASON_BODY_OVERSIZED_EXCEEDS_LIMIT
+    assert res.mutation_performed is False
+
+    rc = main(
+        ["--session-id-hash", sid, "--max-body-bytes", str(DEFAULT_MAX_BODY_BYTES * 2)],
+        source_store=store,
+        pg_store=pg_store,
+    )
+    assert rc == 0
+    cli_report = json.loads(capsys.readouterr().out)
+    assert cli_report["max_body_bytes"] == DEFAULT_MAX_BODY_BYTES
+    assert cli_report["chunks_skipped"] == 1
+    assert cli_report["mutation_performed"] is False
+
+
+def test_oversized_routing_requires_verified_hash_on_main_path_and_format_on_fallback():
+    # 1. Main path: in-memory oversized body MUST verify content_hash BEFORE oversized routing
+    sid_main = _sid("oversized-hash-before-route")
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid_main))
+    big_bad_body = "user: bad\n\nassistant: " + ("x" * 2048)
+    big_missing_body = "user: missing\n\nassistant: " + ("y" * 2048)
+    big_valid_body = "user: valid\n\nassistant: " + ("z" * 2048)
+    store.put(
+        _make_chunk_doc(
+            sid_main,
+            chunk_id="c1_mismatch",
+            body=big_bad_body,
+            override_content_hash=sha256_hash("different"),
+            turn_start_index=1,
+        )
+    )
+    store.put(
+        _make_chunk_doc(
+            sid_main,
+            chunk_id="c2_missing",
+            body=big_missing_body,
+            override_content_hash="not-a-hash",
+            turn_start_index=2,
+        )
+    )
+    store.put(
+        _make_chunk_doc(
+            sid_main,
+            chunk_id="c3_valid",
+            body=big_valid_body,
+            turn_start_index=3,
+        )
+    )
+
+    routed_main: list[dict] = []
+
+    def handler_main(meta: dict) -> bool:
+        routed_main.append(meta)
+        return True
+
+    res_main = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_main,
+        source_store=store,
+        pg_store=PgVectorStore(connection=_FakePgConnection()),
+        max_body_bytes=1024,
+        storage_max_bytes=512,
+        oversized_handler=handler_main,
+    )
+    assert res_main.chunks_rejected == 2
+    assert res_main.chunks_oversized_routed == 1
+    assert res_main.reason_counts == {
+        REASON_CONTENT_HASH_MISMATCH: 1,
+        REASON_CONTENT_HASH_MISSING: 1,
+        REASON_OVERSIZED_HANDLER_ROUTED: 1,
+    }
+    assert len(routed_main) == 1
+    assert routed_main[0]["source_chunk_id"] == "c3_valid"
+    assert routed_main[0]["body_hash_verified"] is True
+
+    # Reject-only multi-reason session reports REASON_MULTIPLE_CHUNK_REJECTIONS
+    sid_multi_rej = _sid("multi-chunk-rejections")
+    store.put(_make_session_doc(sid_multi_rej))
+    store.put(
+        _make_chunk_doc(
+            sid_multi_rej,
+            chunk_id="c_m1",
+            body=big_bad_body,
+            override_content_hash=sha256_hash("other"),
+            turn_start_index=1,
+        )
+    )
+    store.put(
+        _make_chunk_doc(
+            sid_multi_rej,
+            chunk_id="c_m2",
+            body=big_missing_body,
+            override_content_hash="",
+            turn_start_index=2,
+        )
+    )
+    res_multi_rej = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_multi_rej,
+        source_store=store,
+        pg_store=PgVectorStore(connection=_FakePgConnection()),
+        max_body_bytes=1024,
+        storage_max_bytes=512,
+    )
+    assert res_multi_rej.status == "rejected"
+    assert res_multi_rej.reason_code == REASON_MULTIPLE_CHUNK_REJECTIONS
+
+    # 2. Transport fallback (ResponseTooLarge): missing content_hash metadata is rejected,
+    #    valid format routes with body_hash_verified=False, and exception records REASON_OVERSIZED_HANDLER_FAILED.
+    sid_fb = _sid("oversized-fallback-hash-format")
+    transport = _RecordingCouchTransport()
+    transport.put_doc(_make_session_doc(sid_fb))
+    transport.put_doc(
+        _make_chunk_doc(
+            sid_fb,
+            chunk_id="fb_missing_hash",
+            body="user: over1\n\nassistant: " + ("q" * 4096),
+            override_content_hash="",
+            turn_start_index=1,
+        )
+    )
+    transport.put_doc(
+        _make_chunk_doc(
+            sid_fb,
+            chunk_id="fb_valid_hash",
+            body="user: over2\n\nassistant: " + ("w" * 4096),
+            turn_start_index=2,
+        )
+    )
+
+    class _FallbackHttpStore(CouchDBHttpSourceStore):
+        def iter_by_session(self, *args, max_page_bytes=524288, fields=None, **kwargs):
+            if fields and "body" in fields:
+                return super().iter_by_session(
+                    *args,
+                    fields=fields,
+                    max_page_bytes=min(int(max_page_bytes), 2048),
+                    **kwargs,
+                )
+            return super().iter_by_session(
+                *args,
+                fields=fields,
+                max_page_bytes=max_page_bytes,
+                **kwargs,
+            )
+
+        def get_bounded(self, doc_id: str, *, max_response_bytes: int):
+            return super().get_bounded(doc_id, max_response_bytes=min(int(max_response_bytes), 2048))
+
+    fb_store = _FallbackHttpStore(
+        base_url="http://127.0.0.1:1",
+        db="transcript_source",
+        transport=transport,
+    )
+    fb_routed: list[dict] = []
+
+    def fb_handler(meta: dict) -> bool:
+        fb_routed.append(meta)
+        return True
+
+    res_fb = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_fb,
+        source_store=fb_store,
+        pg_store=PgVectorStore(connection=_FakePgConnection()),
+        max_body_bytes=1024,
+        storage_max_bytes=512,
+        oversized_handler=fb_handler,
+    )
+    assert res_fb.chunks_rejected == 1
+    assert res_fb.chunks_oversized_routed == 1
+    assert res_fb.reason_counts == {
+        REASON_CONTENT_HASH_MISSING: 1,
+        REASON_OVERSIZED_HANDLER_ROUTED: 1,
+    }
+    assert len(fb_routed) == 1
+    assert fb_routed[0]["source_chunk_id"] == "fb_valid_hash"
+    assert fb_routed[0]["body_hash_verified"] is False
+
+    # Oversized handler failure records REASON_OVERSIZED_HANDLER_FAILED alongside skip
+    def failing_handler(_meta: dict) -> bool:
+        raise RuntimeError("router down")
+
+    res_fail_handler = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_fb,
+        source_store=fb_store,
+        pg_store=PgVectorStore(connection=_FakePgConnection()),
+        max_body_bytes=1024,
+        storage_max_bytes=512,
+        oversized_handler=failing_handler,
+    )
+    assert res_fail_handler.reason_counts[REASON_BODY_OVERSIZED_EXCEEDS_LIMIT] == 1
+    assert res_fail_handler.reason_counts[REASON_OVERSIZED_HANDLER_FAILED] == 1
+
+
+def test_canonical_body_hash_and_chunk_id_differ_from_raw_couchdb_body_idempotently():
+    sid = _sid("canonical-vs-raw-hash")
+    raw_body = "user: inspect dataset_id field\n\nassistant: mapped cleanly"
+    raw_couchdb_hash = sha256_hash(raw_body)
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(
+        _make_chunk_doc(
+            sid,
+            chunk_id="chunk_canonical_diff",
+            body=raw_body,
+            override_content_hash=raw_couchdb_hash,
+        )
+    )
+
+    fake_conn = _FakePgConnection()
+    pg_store = PgVectorStore(connection=fake_conn)
+    first = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=pg_store,
+    )
+    assert first.status == "ingested"
+    assert first.chunks_ingested == 1
+    stored = pg_store.get_chunk(first.stored_chunk_ids[0])
+    assert stored is not None
+    expected_canonical = "user: inspect dataset_ref field\n\nassistant: mapped cleanly"
+    assert stored.content_markdown == expected_canonical
+    assert stored.content_hash == sha256_hash(expected_canonical)
+    assert stored.content_hash != raw_couchdb_hash
+    assert stored.chunk_id == derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid,
+        content_hash=stored.content_hash,
+    )
+
+    second = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=pg_store,
+    )
+    assert second.status == "skipped_duplicate"
+    assert second.reason_code == REASON_DUPLICATE_CONTENT_HASH
+    assert second.mutation_performed is False
+    assert len(fake_conn.rows) == 1
+
+
+def test_cli_schema_precheck_blocks_missing_provenance_columns(capsys):
+    conn_missing_all = _FakePgConnection(schema_columns=set())
+    pg_missing_all = PgVectorStore(connection=conn_missing_all)
+    assert pg_missing_all.missing_session_chunk_provenance_columns() == [
+        "source_status",
+        "source_locator_hash",
+    ]
+
+    conn_partial = _FakePgConnection(schema_columns={"source_status"})
+    pg_partial = PgVectorStore(connection=conn_partial)
+    assert pg_partial.missing_session_chunk_provenance_columns() == ["source_locator_hash"]
+
+    conn_ready = _FakePgConnection()
+    assert PgVectorStore(connection=conn_ready).missing_session_chunk_provenance_columns() == []
+
+    sid = _sid("schema-precheck-sid")
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="chunk_schema", body="user: hi\n\nassistant: ok"))
+
+    rc = main(
+        ["--session-id-hash", sid],
+        source_store=store,
+        pg_store=pg_partial,
+    )
+    assert rc == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "schema_migration_required"
+    assert report["reason_code"] == REASON_SCHEMA_PROVENANCE_COLUMNS_MISSING
+    assert report["missing_columns"] == ["source_locator_hash"]
+    assert report["mutation_performed"] is False
+    assert len(conn_partial.rows) == 0
+
+
+def test_fallback_without_bounded_reader_fails_closed_without_unbounded_get():
+    sid = _sid("no-bounded-reader")
+    session_doc = _make_session_doc(sid)
+    chunk_doc = _make_chunk_doc(sid, chunk_id="chunk_unbounded", body="user: hi\n\nassistant: ok")
+    meta_doc = {key: value for key, value in chunk_doc.items() if key != "body"}
+
+    class _NoBoundedReaderStore:
+        def __init__(self) -> None:
+            self.get_calls = 0
+
+        def iter_by_session(self, *, doc_type, fields=None, **_kwargs):
+            if doc_type == SourceDocType.TRANSCRIPT_SESSION:
+                return [session_doc]
+            if fields and "body" in fields:
+                raise SourceStoreResponseTooLarge("chunk page exceeded byte budget")
+            return [meta_doc]
+
+        def get(self, _doc_id: str):
+            self.get_calls += 1
+            return chunk_doc
+
+    store = _NoBoundedReaderStore()
+    assert not hasattr(store, "get_bounded")
+    res = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=PgVectorStore(connection=_FakePgConnection()),
+    )
+    assert store.get_calls == 0
+    assert res.status == "rejected"
+    assert res.reason_code == REASON_BOUNDED_READER_UNAVAILABLE
+    assert res.chunks_rejected == 1
+    assert res.mutation_performed is False
+
+    # Also verify combined skip/route multi-reason session uses REASON_MULTIPLE_CHUNK_SKIPS
+    sid_multi_skip = _sid("multi-chunk-skips")
+    mem_store = InMemoryCouchDBSourceStore()
+    mem_store.put(_make_session_doc(sid_multi_skip))
+    mem_store.put(
+        _make_chunk_doc(
+            sid_multi_skip,
+            chunk_id="skip_roleless",
+            body="roleless single part",
+            turn_start_index=1,
+        )
+    )
+    mem_store.put(
+        _make_chunk_doc(
+            sid_multi_skip,
+            chunk_id="skip_retired",
+            body="user: retired\n\nassistant: old",
+            source_status="retired",
+            turn_start_index=2,
+        )
+    )
+    res_multi_skip = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_multi_skip,
+        source_store=mem_store,
+        pg_store=PgVectorStore(connection=_FakePgConnection()),
+    )
+    assert res_multi_skip.status == "skipped"
+    assert res_multi_skip.reason_code == REASON_MULTIPLE_CHUNK_SKIPS
+
+
+def test_duplicate_hit_records_existing_provenance_and_flags_mismatch():
+    body = "user: dedup provenance check\n\nassistant: answer"
+    body_hash = sha256_hash(body)
+    store = InMemoryCouchDBSourceStore()
+    fake_conn = _FakePgConnection()
+    pg_store = PgVectorStore(connection=fake_conn)
+
+    # 1. Existing PG row with legacy empty source_status
+    sid_legacy = _sid("dup-legacy-prov")
+    store.put(_make_session_doc(sid_legacy))
+    store.put(_make_chunk_doc(sid_legacy, chunk_id="c_legacy", body=body))
+    legacy_id = derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid_legacy,
+        content_hash=body_hash,
+    )
+    pg_store.insert_chunk(
+        SessionChunk(
+            chunk_id=legacy_id,
+            session_id_hash=sid_legacy,
+            project="neurons",
+            provider="hermes",
+            content_markdown=body,
+            content_hash=body_hash,
+            embedding_model=LOCAL_EMBEDDING_MODEL,
+            source_status="",
+            source_locator_hash="",
+        )
+    )
+    res_legacy = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_legacy,
+        source_store=store,
+        pg_store=pg_store,
+    )
+    assert res_legacy.status == "skipped_duplicate"
+    assert res_legacy.chunk_outcomes[0].existing_source_status == ""
+    assert res_legacy.chunk_outcomes[0].existing_source_locator_hash == ""
+    assert res_legacy.chunk_outcomes[0].notes == (REASON_DUPLICATE_PROVENANCE_MISMATCH,)
+    assert res_legacy.reason_counts == {
+        REASON_DUPLICATE_CONTENT_HASH: 1,
+        REASON_DUPLICATE_PROVENANCE_MISMATCH: 1,
+    }
+
+    # 2. Existing PG row with verified provenance & locator hash records exact provenance
+    #    and NEVER leaks existing_source_locator_hash into to_public_summary().
+    sid_verified = _sid("dup-verified-prov")
+    verified_locator = sha256_hash("secret-mac-path-canary")
+    store.put(_make_session_doc(sid_verified))
+    store.put(_make_chunk_doc(sid_verified, chunk_id="c_ver1", body=body, turn_start_index=1))
+    store.put(_make_chunk_doc(sid_verified, chunk_id="c_ver2", body=body, turn_start_index=2))
+    verified_id = derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid_verified,
+        content_hash=body_hash,
+    )
+    pg_store.insert_chunk(
+        SessionChunk(
+            chunk_id=verified_id,
+            session_id_hash=sid_verified,
+            project="neurons",
+            provider="hermes",
+            content_markdown=body,
+            content_hash=body_hash,
+            embedding_model=LOCAL_EMBEDDING_MODEL,
+            source_status="verified",
+            source_locator_hash=verified_locator,
+        )
+    )
+    res_verified = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_verified,
+        source_store=store,
+        pg_store=pg_store,
+    )
+    assert res_verified.status == "skipped_duplicate"
+    assert res_verified.chunks_duplicate == 2
+    for outcome in res_verified.chunk_outcomes:
+        assert outcome.existing_source_status == "verified"
+        assert outcome.existing_source_locator_hash == verified_locator
+        assert outcome.notes == (REASON_DUPLICATE_PROVENANCE_MISMATCH,)
+    summary_json = json.dumps(res_verified.to_public_summary(), sort_keys=True)
+    assert verified_locator not in summary_json
+
+    # 3. Matching private-spool provenance has no mismatch note
+    sid_match = _sid("dup-match-prov")
+    store.put(_make_session_doc(sid_match))
+    store.put(_make_chunk_doc(sid_match, chunk_id="c_match", body=body))
+    first_match = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_match,
+        source_store=store,
+        pg_store=pg_store,
+    )
+    assert first_match.status == "ingested"
+    second_match = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_match,
+        source_store=store,
+        pg_store=pg_store,
+    )
+    assert second_match.chunk_outcomes[0].existing_source_status == PRIVATE_SPOOL_SOURCE_STATUS
+    assert second_match.chunk_outcomes[0].existing_source_locator_hash == ""
+    assert second_match.chunk_outcomes[0].notes == ()
+    assert second_match.reason_counts == {REASON_DUPLICATE_CONTENT_HASH: 1}
+
+    # 4. Oversized split duplicate against legacy empty provenance rows
+    sid_split_dup = _sid("dup-split-legacy-prov")
+    big_body = "user: split\n\nassistant: " + ("abcdefghij" * ((STORAGE_MAX_BYTES // 10) + 200))
+    big_hash = sha256_hash(big_body)
+    store.put(_make_session_doc(sid_split_dup))
+    store.put(_make_chunk_doc(sid_split_dup, chunk_id="c_split_dup", body=big_body))
+    base_split_id = derive_private_spool_pg_chunk_id(
+        project="neurons",
+        provider="hermes",
+        session_id_hash=sid_split_dup,
+        content_hash=big_hash,
+    )
+    for idx, piece in enumerate(split_oversized_utf8(big_body, max_bytes=STORAGE_MAX_BYTES)):
+        pg_store.insert_chunk(
+            SessionChunk(
+                chunk_id=derived_chunk_id(base_split_id, idx),
+                session_id_hash=sid_split_dup,
+                project="neurons",
+                provider="hermes",
+                chunk_index=idx,
+                content_markdown=piece,
+                content_hash=sha256_hash(piece),
+                embedding_model=LOCAL_EMBEDDING_MODEL,
+                source_status="",
+                source_locator_hash="",
+            )
+        )
+    res_split_dup = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid_split_dup,
+        source_store=store,
+        pg_store=pg_store,
+    )
+    assert res_split_dup.status == "skipped_duplicate"
+    assert res_split_dup.chunk_outcomes[0].existing_source_status == ""
+    assert res_split_dup.chunk_outcomes[0].notes == (REASON_DUPLICATE_PROVENANCE_MISMATCH,)
