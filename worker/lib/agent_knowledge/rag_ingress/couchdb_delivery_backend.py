@@ -146,7 +146,7 @@ from .server_runtime import (
     public_ingress_leak_violations,
 )
 from ..couchdb_source.historical_import import ImportStatus, import_pi_source_stream_live
-from ..redaction import redact_text_v2
+from ..redaction import redact_public_ingress_text, redact_text_v2
 from .state_db import RAGIngressStateDB
 
 
@@ -339,6 +339,12 @@ def _chunk_document_locator_for_payload_identity(
     chunk_id = str(metadata.get("chunk_id") or "")
     if not session_id_hash or not chunk_id:
         return None
+    # submit stores the chunk under identifiers after apply_server_redaction,
+    # which redacts every metadata string. Deriving the lookup key from the
+    # same redacted identifiers keeps a redaction-changed id from missing the
+    # stored chunk on the unpinned-session early-miss path.
+    session_id_hash = redact_public_ingress_text(session_id_hash)
+    chunk_id = redact_public_ingress_text(chunk_id)
     try:
         return session_id_hash, conversation_chunk_doc_id(session_id_hash, chunk_id)
     except _PAYLOAD_PREPARATION_ERRORS:

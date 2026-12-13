@@ -526,6 +526,27 @@ def test_find_by_natural_key_returns_evidence_after_submit(tmp_path):
     assert evidence.document_ref == session_doc_id(SESSION_ID_HASH)
 
 
+def test_find_by_natural_key_after_submit_with_redaction_changed_chunk_id(tmp_path):
+    """submit이 redaction 후 ID로 저장한 chunk를 natural-key 조회가 찾아야 한다.
+
+    locator가 redaction 전 chunk_id로 doc id를 만들면, redaction이 chunk_id를
+    바꾸는 unpinned payload에서 이미 저장된 delivery를 None으로 오인한다.
+    """
+    state_db = _state_db(tmp_path)
+    payload = _payload(chunk_id="authorization")
+    _seed(state_db, payload)
+    store = InMemoryCouchDBSourceStore()
+    backend = _backend(state_db, store)
+
+    submitted = backend.submit(_job_view(state_db, "idem_key_1"))
+    assert submitted.status == "succeeded"
+
+    evidence = backend.find_by_natural_key("idem_key_1", payload["contentHash"])
+    assert evidence is not None
+    assert evidence.status == "succeeded"
+    assert evidence.run == "couchdb_existing"
+
+
 def test_find_by_natural_key_hash_mismatch_returns_none(tmp_path):
     """payload_hash 불일치 시 find_by_natural_key는 None을 반환한다."""
     state_db = _state_db(tmp_path)
