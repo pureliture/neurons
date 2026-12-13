@@ -36,6 +36,7 @@ from agent_knowledge.llm_brain_core.pi_compact.timeline import (
     SessionTimeline,
     TimelineEvent,
     _source_work_events,
+    _work_text,
     _tool_events,
     stable_event_id,
 )
@@ -136,6 +137,28 @@ class _FakeDriver:
             return [{"event": {**event, "version_key": _VERSION, "generation": _GENERATION}, "session": scope} for event in self.events]
         return []
 
+
+def test_work_text_redacts_quoted_windows_path_with_spaces() -> None:
+    redacted = _work_text(r'type "C:\Users\me\My Documents\secret.txt"')
+
+    assert redacted == "type [redacted_path]"
+    assert "Documents" not in redacted
+    assert "secret.txt" not in redacted
+
+
+def test_work_text_redacts_single_quoted_windows_path_with_spaces() -> None:
+    redacted = _work_text(r"open 'D:\My Docs\a.txt'")
+
+    assert redacted == "open [redacted_path]"
+    assert "Docs" not in redacted
+
+
+def test_work_text_redacts_drive_path_glued_to_a_letter() -> None:
+    redacted = _work_text(r"xC:\Users\me\secret.txt")
+
+    assert redacted == "x[redacted_path]"
+    assert "secret.txt" not in redacted
+    ensure_public_safe({"command_summary": redacted}, "test.work_text")
 
 def test_bundle_work_events_do_not_borrow_bundle_start_as_exact_time() -> None:
     body = (
