@@ -164,11 +164,13 @@ class _FixtureClient:
         target = list(payload.get("target_records") or ())
         if not target:
             raise RuntimeError("fixture prompt has no target")
-        ordinal = int(target[0]["source_ordinal"])
+        ordinals = [int(record["source_ordinal"]) for record in target]
         window_id = str(payload.get("window_id") or "")
-        marker = f"PI_EVIDENCE_{ordinal}"
-        evidence = [{"source_ordinal": ordinal, "exact_quote": marker}]
         digest = hashlib.sha256(window_id.encode("utf-8")).hexdigest()[:12]
+        evidence = [
+            {"source_ordinal": ordinal, "exact_quote": f"PI_EVIDENCE_{ordinal}"}
+            for ordinal in ordinals
+        ]
         return json.dumps(
             {
                 "entities": [
@@ -182,7 +184,8 @@ class _FixtureClient:
                 ],
                 "facts": [
                     {
-                        "fact_id": "pi_fact:" + digest,
+                        "fact_id": "pi_fact:"
+                        + hashlib.sha256(f"{window_id}:{ordinal}".encode("utf-8")).hexdigest()[:12],
                         "slot_key": "pi_slot",
                         "subject_key": "pi_subject:" + digest,
                         "predicate": "records",
@@ -192,8 +195,14 @@ class _FixtureClient:
                         "slot_cardinality": "one",
                         "state_change": "assert",
                         "prior_value_hint": None,
-                        "evidence": evidence,
+                        "evidence": [
+                            {
+                                "source_ordinal": ordinal,
+                                "exact_quote": f"PI_EVIDENCE_{ordinal}",
+                            }
+                        ],
                     }
+                    for ordinal in ordinals
                 ],
             },
             separators=(",", ":"),
@@ -353,8 +362,8 @@ def case_late_backfill_as_of() -> dict[str, Any]:
     ok = (
         result.get("status") == "ok"
         and result["counts"]["windows_sliced"] == 1
-        and len(at_0930) == 1
-        and len(unrestricted) == 1
+        and len(at_0930) == 2
+        and len(unrestricted) == 3
         and all(str(candidate.asserted_at) <= "2026-11-28T09:30:00+00:00" for candidate in at_0930)
     )
     return _report(
@@ -379,7 +388,7 @@ def case_correction_reverify() -> dict[str, Any]:
     ]
     if not old_supports:
         return _report("correction_reverify", status="failed", reason="pilot_support_missing")
-    fact_id = "pi_fact:" + hashlib.sha256(window_id.encode("utf-8")).hexdigest()[:12]
+    fact_id = "pi_fact:" + hashlib.sha256(f"{window_id}:0".encode("utf-8")).hexdigest()[:12]
     corrected = run_graph_fact_correction(
         project=_PROJECT,
         fact_id=fact_id,
