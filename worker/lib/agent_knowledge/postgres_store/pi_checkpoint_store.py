@@ -348,6 +348,53 @@ class PiVersionSnapshot:
     transition_state: str = "stable"
 
 
+class PiTimelineReceiptError(RuntimeError):
+    """Fail-closed timeline receipt lookup error with safe count/kind detail."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        detail_kind: str = "",
+        expected_count: int | None = None,
+        actual_count: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.detail_kind = detail_kind
+        self.expected_count = expected_count
+        self.actual_count = actual_count
+
+
+def _classify_missing_timeline_receipt(diag_row: Any) -> tuple[str, int, int]:
+    """Map aggregate receipt counts to a closed public-safe detail tuple."""
+    if diag_row is None:
+        return "timeline_receipt_missing", 1, 0
+
+    def _count(name: str, index: int) -> int:
+        raw = _row_value(diag_row, name, index)
+        try:
+            return max(0, int(raw or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    scoped_ops = _count("scoped_ops", 0)
+    committed_ops = _count("committed_ops", 1)
+    promoted_ops = _count("promoted_ops", 2)
+    epoch_eligible_promoted_ops = _count("epoch_eligible_promoted_ops", 3)
+    other_version_promoted_ops = _count("other_version_promoted_ops", 4)
+    if epoch_eligible_promoted_ops > 0:
+        return "timeline_receipt_output_join_mismatch", epoch_eligible_promoted_ops, 0
+    if promoted_ops > 0:
+        return "timeline_receipt_epoch_ahead", promoted_ops, 0
+    if committed_ops > 0:
+        return "timeline_receipt_unpromoted_only", committed_ops, 0
+    if scoped_ops > 0:
+        return "timeline_receipt_non_committed_only", scoped_ops, 0
+    if other_version_promoted_ops > 0:
+        return "timeline_receipt_version_scope_mismatch", other_version_promoted_ops, 0
+    return "timeline_receipt_missing", 1, 0
+
+
 class PiCheckpointStore:
     """Pi graph checkpoint CAS operations mixed into ``PgVectorStore``.
 
@@ -1528,7 +1575,31 @@ class PiCheckpointStore:
                             (project, version, session, generation, epoch))
                 row = cur.fetchone()
                 if row is None:
-                    raise RuntimeError("PI timeline has no current promoted receipt")
+                    cur.execute(
+                        """SELECT
+                               count(*) FILTER (WHERE o.version_key=%s AND o.generation=%s) AS scoped_ops,
+                               count(*) FILTER (WHERE o.version_key=%s AND o.generation=%s AND o.state='committed') AS committed_ops,
+                               count(*) FILTER (WHERE o.version_key=%s AND o.generation=%s AND o.state='committed' AND o.promoted_at IS NOT NULL) AS promoted_ops,
+                               count(*) FILTER (WHERE o.version_key=%s AND o.generation=%s AND o.state='committed' AND o.promoted_at IS NOT NULL AND o.lease_epoch<=%s) AS epoch_eligible_promoted_ops,
+                               count(*) FILTER (WHERE o.state='committed' AND o.promoted_at IS NOT NULL AND (o.version_key<>%s OR o.generation<>%s)) AS other_version_promoted_ops
+                             FROM pi_version_window_operations o
+                            WHERE o.project=%s AND o.session_id_hash=%s""",
+                        (
+                            version, generation,
+                            version, generation,
+                            version, generation,
+                            version, generation, epoch,
+                            version, generation,
+                            project, session,
+                        ),
+                    )
+                    detail_kind, expected_count, actual_count = _classify_missing_timeline_receipt(cur.fetchone())
+                    raise PiTimelineReceiptError(
+                        "PI timeline has no current promoted receipt",
+                        detail_kind=detail_kind,
+                        expected_count=expected_count,
+                        actual_count=actual_count,
+                    )
                 return (require_sha256(_row_value(row, "window_id", 0), "window_id"),
                         require_sha256(_row_value(row, "operation_id", 1), "operation_id"))
 

@@ -200,6 +200,7 @@ def _project_timeline(
     ttl_seconds: int,
     extractor_version: str,
     prompt_version: str,
+    has_blocked_operations: bool = False,
     diagnostic_sink: list[dict[str, Any]] | None = None,
 ) -> tuple[str, SessionTimeline | None, str]:
     if not hasattr(store, "stage_session_timeline"):
@@ -224,7 +225,17 @@ def _project_timeline(
                                            version_key=version, generation=generation)
         if lease is None:
             raise RuntimeError("pi timeline lease unavailable")
-        window_id, operation_id = pg.find_fenced_timeline_receipt(lease)
+        try:
+            window_id, operation_id = pg.find_fenced_timeline_receipt(lease)
+        except RuntimeError as exc:
+            if (
+                has_blocked_operations
+                and getattr(exc, "detail_kind", "") == "timeline_receipt_unpromoted_only"
+            ):
+                if pg.read_pi_version_snapshot(candidate.project) != registry:
+                    raise RuntimeError("pi timeline registry changed")
+                return "skipped", None, "pi_timeline_no_promoted_receipt"
+            raise
         timeline = build_session_timeline(candidate, snapshot)
         gaps = _timeline_support_gaps(pg, candidate, timeline, version_key=version, generation=generation)
         if gaps:
@@ -417,10 +428,16 @@ def run_couchdb_pi_backfill(
         )
         if str(report.get("status") or "") in _HEALTHY:
             timeline_diag.clear()
+            pipeline_counts = report.get("counts") or {}
+            has_blocked_operations = bool(
+                report.get("skipped_operations")
+                or int(pipeline_counts.get("windows_blocked", 0) or 0) > 0
+            )
             status, timeline, reason = _project_timeline(
                 candidate=candidate, snapshot=snapshot, store=store, pg=pg,
                 owner=owner, ttl_seconds=ttl_seconds, extractor_version=extractor_version,
-                prompt_version=prompt_version, diagnostic_sink=timeline_diag,
+                prompt_version=prompt_version, has_blocked_operations=has_blocked_operations,
+                diagnostic_sink=timeline_diag,
             )
             report["timeline_status"] = status
             if timeline is not None:
