@@ -714,6 +714,7 @@ def run_pi_window_pipeline(
         # PG finish exactly like an advance window can, and the durable
         # receipt must be promoted without re-extraction either way.
         stage = "resume_stage"
+        filtered_window_handled = False
         prior_entries: tuple[Any, ...] = tuple(pg.load_fenced_unpromoted_pi_operations(lease) or ())
         rejected_replacements: set[tuple[str, str]] = set()
         for entry in prior_entries:
@@ -758,6 +759,8 @@ def run_pi_window_pipeline(
             ), superseded)
             if verify_supports and window_id == window_id_filter:
                 verify_output_supports(_field(entry, "window"), _field(entry, "result"))
+            if window_id_filter and window_id == window_id_filter:
+                filtered_window_handled = True
             counts["windows_resumed"] += 1
 
         committed = {
@@ -796,6 +799,8 @@ def run_pi_window_pipeline(
             )
             if window_id_filter and window.window_id != window_id_filter:
                 continue
+            if window_id_filter:
+                filtered_window_handled = True
             operation_id = stable_operation_id(
                 window.window_id,
                 extractor_version,
@@ -895,6 +900,8 @@ def run_pi_window_pipeline(
             counts["windows_extracted"] += 1
             if verify_supports:
                 verify_output_supports(window, result)
+        if window_id_filter and not filtered_window_handled:
+            raise PiPipelineError("pi filtered window is absent from the re-sliced source")
         report["status"] = "ok"
     except Exception as exc:
         report["status"] = "failed"

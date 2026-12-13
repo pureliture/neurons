@@ -153,3 +153,47 @@ def test_resume_corrections_skips_dispute_completed_during_admission():
 
     assert recovered == 0
     assert calls == [("begin", _CORRECTION)]
+
+def test_pipeline_filtered_window_absent_from_reslice_fails_not_ok(monkeypatch):
+    # A correction target window published under an older budget re-slices to a
+    # different window id; the pipeline must fail instead of reporting ok with
+    # zero windows extracted/reused/resumed.
+    attestation = SimpleNamespace(
+        provider="synthetic", session_id_hash="sha256:" + "a" * 64,
+        source_locator_hash="sha256:" + "a" * 64, source_revision="rev",
+        redaction_version="v1",
+    )
+    monkeypatch.setattr(correction_cli, "load_source_snapshot", lambda payload: (attestation, ()))
+    monkeypatch.setattr(correction_cli, "_canonical_attestation", lambda value: value)
+    monkeypatch.setattr(
+        correction_cli.slicer, "slice_source_stream",
+        lambda **kwargs: SimpleNamespace(
+            windows=(SimpleNamespace(window_id="sha256:" + "f" * 64),), gaps=(),
+        ),
+    )
+    monkeypatch.setattr(correction_cli, "canonical_window", lambda window, **kwargs: window)
+
+    class Pg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(generation=1, write_version_key=_VERSION)
+
+        def acquire_fenced_pi_lease(self, *args, **kwargs):
+            return {"lease_epoch": 1, "committed_cursor": {}}
+
+        def load_fenced_unpromoted_pi_operations(self, lease):
+            return ()
+
+    class Store:
+        def reconcile_session_action(self, *args, **kwargs):
+            return True
+
+    report = correction_cli.run_pi_window_pipeline(
+        pg=Pg(), store=Store(), client=None, snapshot={}, project="project",
+        operation_kind="correction", cursor_policy="hold",
+        window_id_filter=_WINDOW, verify_supports=True,
+    )
+
+    assert report["status"] == "failed"
+    assert report["counts"]["windows_sliced"] == 1
+    assert report["counts"]["windows_extracted"] == 0
+    assert report["counts"]["windows_promoted"] == 0
