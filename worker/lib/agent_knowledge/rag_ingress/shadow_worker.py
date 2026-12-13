@@ -507,45 +507,54 @@ async def run_consume(*, nats_url: str, stream: str, subject: str, durable: str,
     # message (a cold legacy rebuild can take ~50s while most messages take
     # seconds), so the barrier, not the pool, capped throughput.
     inflight: set[asyncio.Task] = set()
-    while max_messages is None or processed + len(inflight) < max_messages:
-        if pressure_open is not None and not pressure_open():
-            log("worker paused: target pressure not OPEN")
-            await asyncio.sleep(idle_timeout)
-            continue
-        wanted = fetch_batch - len(inflight)
-        if max_messages is not None:
-            wanted = min(wanted, max_messages - processed - len(inflight))
-        if wanted > 0 and len(inflight) < concurrency:
-            try:
-                msgs = await sub.fetch(wanted, timeout=idle_timeout)
-            except TimeoutError:
-                # An idle pull fetch is normal; permanent fetch failures are not.
-                msgs = ()
-            except Exception as exc:
-                log(f"worker fetch failed error={type(exc).__name__}")
-                raise RuntimeError(
-                    f"worker fetch failed error={type(exc).__name__}"
-                ) from None
-            for msg in msgs:
-                inflight.add(asyncio.create_task(handle_msg(msg)))
-        if not inflight:
+    try:
+        # The exit condition reads completed work only: reserved in-flight
+        # handlers must finish (and ack/nak) before a bounded run returns.
+        # ``wanted`` below keeps the fetch reservation so the loop never
+        # over-fetches past max_messages while handlers are still running.
+        while max_messages is None or processed < max_messages:
+            if pressure_open is not None and not pressure_open():
+                log("worker paused: target pressure not OPEN")
+                await asyncio.sleep(idle_timeout)
+                continue
+            wanted = fetch_batch - len(inflight)
             if max_messages is not None:
-                break
-            continue  # idle fetch timeout on a long-running live loop: keep polling
-        done, inflight = await asyncio.wait(
-            inflight, return_when=asyncio.FIRST_COMPLETED
-        )
-        for task in done:
-            status = task.result()
-            if status != "nak":
-                processed += 1
-            if max_messages is not None:
-                results.append(status)
-    for task in inflight:
-        task.cancel()
-    if inflight:
-        await asyncio.gather(*inflight, return_exceptions=True)
-    await nc.drain()
+                wanted = min(wanted, max_messages - processed - len(inflight))
+            if wanted > 0 and len(inflight) < concurrency:
+                try:
+                    msgs = await sub.fetch(wanted, timeout=idle_timeout)
+                except TimeoutError:
+                    # An idle pull fetch is normal; permanent fetch failures are not.
+                    msgs = ()
+                except Exception as exc:
+                    log(f"worker fetch failed error={type(exc).__name__}")
+                    raise RuntimeError(
+                        f"worker fetch failed error={type(exc).__name__}"
+                    ) from None
+                for msg in msgs:
+                    inflight.add(asyncio.create_task(handle_msg(msg)))
+            if not inflight:
+                if max_messages is not None:
+                    break
+                continue  # idle fetch timeout on a long-running live loop: keep polling
+            done, inflight = await asyncio.wait(
+                inflight, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                status = task.result()
+                if status != "nak":
+                    processed += 1
+                if max_messages is not None:
+                    results.append(status)
+    finally:
+        # Cancelling asyncio.wait does not cancel its input tasks, so owned
+        # handlers are cancelled and awaited here on every exit path
+        # (normal, error, or caller cancellation); the connection drains too.
+        for task in inflight:
+            task.cancel()
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
+        await nc.drain()
     return {"processed": processed, "statuses": results, "store_counts": store.counts()}
 
 
