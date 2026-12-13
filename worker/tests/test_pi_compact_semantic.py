@@ -503,3 +503,282 @@ def test_pi_rpc_error_reason_codes_are_stage_specific() -> None:
     assert _safe_reason(PiRpcError("pi rpc evidence ordinal is invalid")) == (
         SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value
     )
+
+
+def _settled_error_records(error_message: str, *, stop_reason: str = "error") -> list[dict]:
+    return [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": stop_reason,
+                "errorMessage": error_message,
+                "content": [],
+            },
+        },
+        {"type": "agent_settled", "aborted": False},
+    ]
+
+
+def _reason_for_records(records: list[dict]) -> PiRpcError:
+    with pytest.raises(PiRpcError) as exc:
+        _prompt_with(_FakeProc(records))
+    return exc.value
+
+
+def test_message_end_auth_error_is_classified_without_leaking_raw_text() -> None:
+    secret = "secret-token-xyz"
+    err = _reason_for_records(_settled_error_records(f"HTTP 401 Unauthorized api key {secret}"))
+    assert err.reason_code == SafeReasonCode.PI_RPC_AUTH_ERROR.value
+    assert secret not in str(err)
+    assert "401" not in str(err)
+
+
+def test_message_end_model_not_found_is_classified() -> None:
+    err = _reason_for_records(_settled_error_records("404 Model not found"))
+    assert err.reason_code == SafeReasonCode.PI_RPC_MODEL_NOT_FOUND.value
+
+
+def test_message_end_rate_limit_is_classified() -> None:
+    err = _reason_for_records(_settled_error_records("429 rate limit exceeded"))
+    assert err.reason_code == SafeReasonCode.PI_RPC_RATE_LIMITED.value
+
+
+def test_message_end_network_error_is_provider_error() -> None:
+    err = _reason_for_records(_settled_error_records("502 network upstream unavailable"))
+    assert err.reason_code == SafeReasonCode.PI_RPC_PROVIDER_ERROR.value
+
+
+def test_message_end_length_rejects_partial_text_as_truncated() -> None:
+    records = [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "message",
+                "content": [{"type": "text", "text": "partial output"}],
+            },
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "length",
+                "content": [{"type": "text", "text": "partial output"}],
+            },
+        },
+        {"type": "agent_settled", "aborted": False},
+    ]
+    err = _reason_for_records(records)
+    assert err.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+    assert "partial output" not in str(err)
+
+
+def test_auto_retry_recovery_accepts_later_valid_message_end() -> None:
+    records = [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "429 rate limit",
+                "content": [],
+            },
+        },
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "stop",
+                "content": [{"type": "text", "text": '{"sessions":[]}'}],
+            },
+        },
+        {"type": "agent_settled", "aborted": False},
+    ]
+    text, _ = _prompt_with(_FakeProc(records))
+    assert text == '{"sessions":[]}'
+
+
+def test_auto_retry_final_error_is_classified_after_settle_without_text() -> None:
+    records = [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        },
+        {"type": "auto_retry_end", "success": False, "finalError": "429 too many requests"},
+        {"type": "agent_settled", "aborted": False},
+    ]
+    err = _reason_for_records(records)
+    assert err.reason_code == SafeReasonCode.PI_RPC_RATE_LIMITED.value
+
+
+def test_parse_response_failure_is_declined_immediately() -> None:
+    records = [
+        {"type": "response", "command": "parse", "success": False},
+        *_records(),
+    ]
+    err = _reason_for_records(records)
+    assert err.reason_code == SafeReasonCode.PI_RPC_DECLINED.value
+
+
+def test_prompt_response_auth_error_is_classified_without_raw_leak() -> None:
+    raw = "No API key found for opencode-go"
+    records = [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": False,
+            "error": raw,
+        }
+    ]
+    with pytest.raises(PiRpcError, match="prompt command failed") as exc:
+        _prompt_with(_FakeProc(records))
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_AUTH_ERROR.value
+    assert raw not in str(exc.value)
+
+
+def test_blocking_extension_ui_request_is_declined_immediately() -> None:
+    records = [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        },
+        {"type": "extension_ui_request", "method": "confirm"},
+        *_records(),
+    ]
+    err = _reason_for_records(records)
+    assert err.reason_code == SafeReasonCode.PI_RPC_DECLINED.value
+
+
+class _BrokenStdin(io.StringIO):
+    def write(self, value: str) -> int:
+        raise BrokenPipeError()
+
+    def close(self) -> None:
+        pass
+
+
+class _BrokenPipeProc(_FakeProc):
+    def __init__(self, *, stderr_text: str | None = None) -> None:
+        super().__init__([])
+        self.stdin = _BrokenStdin()
+        if stderr_text is not None:
+            self.stderr = io.StringIO(stderr_text)
+
+
+def test_broken_pipe_uses_bounded_stderr_classification_without_leak() -> None:
+    secret = "secret-token-xyz"
+    with pytest.raises(PiRpcError, match="could not accept prompt") as exc:
+        _prompt_with(_BrokenPipeProc(stderr_text=f"HTTP 401 Unauthorized {secret}"))
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_AUTH_ERROR.value
+    assert secret not in str(exc.value)
+
+
+def test_broken_pipe_without_stderr_is_process_error() -> None:
+    with pytest.raises(PiRpcError, match="could not accept prompt") as exc:
+        _prompt_with(_BrokenPipeProc())
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_PROCESS.value
+
+
+def test_clean_settle_without_assistant_result_is_no_result() -> None:
+    records = [item for item in _records() if item["type"] != "message_end"]
+    with pytest.raises(PiRpcError, match="no final assistant result") as exc:
+        _prompt_with(_FakeProc(records))
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_NO_RESULT.value
+
+
+def test_rpc_command_strips_redundant_provider_model_prefix() -> None:
+    client = PiRpcClient(provider="opencode-go", model="opencode-go/muse-ember-1.1-free")
+    assert client.command[-4:] == [
+        "--provider",
+        "opencode-go",
+        "--model",
+        "muse-ember-1.1-free",
+    ]
+
+
+def test_rpc_command_keeps_independent_model_namespace() -> None:
+    client = PiRpcClient(provider="openrouter", model="moonshotai/kimi-k2.7-code")
+    assert client.command[-4:] == [
+        "--provider",
+        "openrouter",
+        "--model",
+        "moonshotai/kimi-k2.7-code",
+    ]
+
+
+def test_rpc_command_omits_provider_without_model() -> None:
+    client = PiRpcClient(provider="opencode-go", model="")
+    assert "--provider" not in client.command
+    assert "--model" not in client.command
+
+
+def test_structured_message_update_numeric_status_is_auth_error() -> None:
+    records = [
+        {
+            "id": "pi-extract-1",
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        },
+        {
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "error",
+                "error": {"status": 401},
+            },
+        },
+        {"type": "agent_settled", "aborted": False},
+    ]
+    err = _reason_for_records(records)
+    assert err.reason_code == SafeReasonCode.PI_RPC_AUTH_ERROR.value
+
+
+class _EarlyEOFProc(_FakeProc):
+    def __init__(self, *, stderr_text: str | None = None) -> None:
+        super().__init__([])
+        if stderr_text is not None:
+            self.stderr = io.StringIO(stderr_text)
+
+
+def test_early_stdout_eof_uses_stderr_model_classification_without_leak() -> None:
+    raw_stderr = "Model not found: opencode-go/bad"
+    with pytest.raises(PiRpcError, match="stream closed before agent_settled") as exc:
+        _prompt_with(_EarlyEOFProc(stderr_text=raw_stderr))
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_MODEL_NOT_FOUND.value
+    assert raw_stderr not in str(exc.value)
+    assert "opencode-go/bad" not in str(exc.value)
+
+
+def test_early_stdout_eof_without_stderr_is_stream_closed() -> None:
+    with pytest.raises(PiRpcError, match="stream closed before agent_settled") as exc:
+        _prompt_with(_EarlyEOFProc())
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_STREAM_CLOSED.value

@@ -8,10 +8,12 @@ import math
 import os
 import re
 import sys
+import tempfile
 import time
 import signal
 import threading
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -150,6 +152,45 @@ def _positive_timeout_seconds(value: str) -> float:
     return seconds
 
 
+def _read_pi_cursor_file(path: Path) -> str:
+    from .pi_compact.couchdb_feed import FeedCursor
+
+    if not path.exists():
+        return ""
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        raise ValueError("pi cursor file read failed") from None
+    if not token:
+        return ""
+    FeedCursor.from_token(token)
+    return token
+
+
+def _write_pi_cursor_file(path: Path, token: str) -> None:
+    from .pi_compact.couchdb_feed import FeedCursor
+
+    FeedCursor.from_token(token)
+    tmp_name = ""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            tmp_name = handle.name
+            handle.write(token + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except OSError:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise ValueError("pi cursor file write failed") from None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="neuron-knowledge couchdb-graph-project")
     parser.add_argument("--ledger", required=True)
@@ -200,6 +241,8 @@ def main(argv: list[str] | None = None) -> int:
         "exist the selection is marked scan_truncated.",
     )
     parser.add_argument("--pi-cursor", default="")
+    parser.add_argument("--pi-cursor-file", default="")
+    parser.add_argument("--pi-fail-fast", action="store_true")
     parser.add_argument("--pi-excluded-hashes", default="")
     parser.add_argument(
         "--pi-session-hash",
@@ -245,6 +288,10 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.pi_excluded_hashes) if args.pi_excluded_hashes else None
             )
             allowlist = _normalize_sha256_hashes(args.pi_session_hash)
+            cursor_file = Path(args.pi_cursor_file) if args.pi_cursor_file else None
+            effective_cursor = str(args.pi_cursor or "").strip()
+            if not effective_cursor and cursor_file is not None:
+                effective_cursor = _read_pi_cursor_file(cursor_file)
             if args.dry_run_select:
                 pi_report = run_couchdb_pi_backfill(
                     source_store=source_store,
@@ -254,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
                     project=str(args.project or ""),
                     provider=str(args.provider or ""),
                     limit=int(args.pi_limit),
-                    cursor=str(args.pi_cursor or ""),
+                    cursor=effective_cursor,
                     excluded_session_hashes=excluded,
                     allowlist_session_hashes=allowlist,
                     require_tool_evidence=bool(args.require_tool_evidence),
@@ -281,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
                 project=str(args.project or ""),
                 provider=str(args.provider or ""),
                 limit=int(args.pi_limit),
-                cursor=str(args.pi_cursor or ""),
+                cursor=effective_cursor,
                 excluded_session_hashes=excluded,
                 allowlist_session_hashes=allowlist,
                 require_tool_evidence=bool(args.require_tool_evidence),
@@ -292,7 +339,14 @@ def main(argv: list[str] | None = None) -> int:
                 ttl_seconds=int(args.pi_ttl_seconds),
                 extractor_version=str(args.pi_extractor_version),
                 prompt_version=str(args.pi_prompt_version),
+                fail_fast=bool(args.pi_fail_fast),
             )
+            if cursor_file is not None:
+                scheduler = pi_report.get("scheduler") if isinstance(pi_report, Mapping) else {}
+                next_cursor = str((scheduler or {}).get("next_cursor") or "").strip()
+                cursor_advance = int((scheduler or {}).get("cursor_advance") or 0)
+                if next_cursor and cursor_advance > 0:
+                    _write_pi_cursor_file(cursor_file, next_cursor)
         except Exception as exc:
             diag = extract_safe_error_diagnostics(exc)
             error_report = {

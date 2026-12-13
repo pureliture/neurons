@@ -2460,3 +2460,139 @@ def test_build_source_store_rejects_non_positive_timeout(bad_timeout):
             couchdb_password_env="COUCHDB_PASSWORD",
             request_timeout_seconds=bad_timeout,
         )
+
+
+def test_pi_cursor_file_loads_and_atomically_persists_next_cursor(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import FeedCursor
+
+    saved_cursor = FeedCursor.from_scan_position("saved-project", "sha256:" + "1" * 64).token()
+    next_cursor = FeedCursor.from_scan_position("next-project", "sha256:" + "2" * 64).token()
+    cursor_file = tmp_path / "nested" / "pi.cursor"
+    cursor_file.parent.mkdir()
+    cursor_file.write_text(saved_cursor + "\n", encoding="utf-8")
+    captured_kwargs: dict[str, Any] = {}
+
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+
+    def _backfill(**kwargs):
+        captured_kwargs.update(kwargs)
+        return {
+            "status": "ok",
+            "scheduler": {"next_cursor": next_cursor, "cursor_advance": 1},
+        }
+
+    monkeypatch.setattr(couchdb_backfill, "run_couchdb_pi_backfill", _backfill)
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-cursor-file",
+        str(cursor_file),
+        "--pi-fail-fast",
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+    assert captured_kwargs["cursor"] == saved_cursor
+    assert captured_kwargs["fail_fast"] is True
+    assert cursor_file.read_text(encoding="utf-8") == next_cursor + "\n"
+    output = capsys.readouterr()
+    assert str(cursor_file) not in output.out
+    assert str(cursor_file) not in output.err
+
+
+def test_pi_cursor_file_is_not_written_for_dry_run_or_zero_advance(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import FeedCursor
+
+    saved_cursor = FeedCursor.from_scan_position("saved-project", "sha256:" + "3" * 64).token()
+    next_cursor = FeedCursor.from_scan_position("next-project", "sha256:" + "4" * 64).token()
+    cursor_file = tmp_path / "pi.cursor"
+    original = saved_cursor + "\n"
+    cursor_file.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_couchdb_pi_backfill",
+        lambda **_kwargs: {
+            "status": "ok",
+            "scheduler": {"next_cursor": next_cursor, "cursor_advance": 1},
+        },
+    )
+    base_argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-cursor-file",
+        str(cursor_file),
+    ]
+    assert couchdb_projection_cli.main([*base_argv, "--dry-run-select"]) == 0
+    assert cursor_file.read_text(encoding="utf-8") == original
+
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_couchdb_pi_backfill",
+        lambda **_kwargs: {
+            "status": "partial",
+            "scheduler": {"next_cursor": next_cursor, "cursor_advance": 0},
+        },
+    )
+    assert couchdb_projection_cli.main(base_argv) == 1
+    assert cursor_file.read_text(encoding="utf-8") == original
+    output = capsys.readouterr()
+    assert str(cursor_file) not in output.out
+    assert str(cursor_file) not in output.err
+
+
+def test_pi_cursor_file_write_failure_returns_sanitized_json_error(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import FeedCursor
+
+    explicit_cursor = FeedCursor.from_scan_position("saved-project", "sha256:" + "5" * 64).token()
+    next_cursor = FeedCursor.from_scan_position("next-project", "sha256:" + "6" * 64).token()
+    cursor_file = tmp_path / "pi.cursor"
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_couchdb_pi_backfill",
+        lambda **_kwargs: {
+            "status": "ok",
+            "scheduler": {"next_cursor": next_cursor, "cursor_advance": 1},
+        },
+    )
+
+    def _raise_write_failure(*args, **kwargs):
+        raise ValueError("pi cursor file write failed")
+
+    monkeypatch.setattr(couchdb_projection_cli, "_write_pi_cursor_file", _raise_write_failure)
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-cursor",
+        explicit_cursor,
+        "--pi-cursor-file",
+        str(cursor_file),
+    ]
+    assert couchdb_projection_cli.main(argv) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    error_report = json.loads(output.err)
+    assert error_report["status"] == "failed"
+    assert error_report["message"] == "couchdb pi backfill failed"
+    assert error_report["raw_paths_printed"] is False
+    assert str(cursor_file) not in output.err

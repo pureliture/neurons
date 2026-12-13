@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import threading
@@ -102,6 +103,8 @@ PI_GRAPH_SCHEMA: dict[str, Any] = {
 }
 
 _DEFAULT_TIMEOUT_SECONDS = 600
+_MAX_STDERR_CAPTURE_BYTES = 8192
+_BLOCKING_UI_METHODS: frozenset[str] = frozenset({"select", "confirm", "input", "editor"})
 
 # Graph-runtime image contract: nonroot home, isolated temp dir, empty cwd.
 _PI_HOME = "/home/appuser"
@@ -144,7 +147,11 @@ _PI_RPC_REASON_RULES: tuple[tuple[str, str], ...] = (
     ("command failed", SafeReasonCode.PI_RPC_DECLINED.value),
     ("not acknowledged", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
     ("did not settle", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
-    ("no final assistant result", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
+    ("no final assistant result", SafeReasonCode.PI_RPC_NO_RESULT.value),
+    ("truncated", SafeReasonCode.PI_RPC_TRUNCATED.value),
+    ("provider request failed", SafeReasonCode.PI_RPC_PROVIDER_ERROR.value),
+    ("could not accept prompt", SafeReasonCode.PI_RPC_PROCESS.value),
+    ("interactive ui", SafeReasonCode.PI_RPC_DECLINED.value),
     ("aborted", SafeReasonCode.PI_RPC_NOT_SETTLED.value),
     ("could not start", SafeReasonCode.PI_RPC_PROCESS.value),
     ("no stdin/stdout", SafeReasonCode.PI_RPC_PROCESS.value),
@@ -265,6 +272,50 @@ def _message_end_text(record: Mapping[str, Any]) -> str | None:
     return _text_from_content_blocks(content)
 
 
+_PI_RPC_AUTH_ERROR_RE = re.compile(
+    r"no api key|api key|apikey|unauthorized|authentication|invalid_api_key|invalid key|forbidden|credentials|\b(?:401|403)\b"
+)
+_PI_RPC_RATE_LIMITED_RE = re.compile(
+    r"rate limit|rate_limit|too many requests|quota|\b429\b"
+)
+_PI_RPC_MODEL_NOT_FOUND_RE = re.compile(
+    r"model not found|unknown model|no model selected|model_not_found|\b404\b"
+)
+
+
+def _provider_error_text(value: Any, *, depth: int = 0) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if not isinstance(value, Mapping) or depth > 1:
+        return ""
+    parts: list[str] = []
+    for key in ("errorMessage", "message", "error", "reason", "code", "status"):
+        item = value.get(key)
+        if isinstance(item, str) and item.strip():
+            parts.append(item.strip())
+        elif isinstance(item, int) and not isinstance(item, bool):
+            parts.append(str(item))
+        elif isinstance(item, Mapping):
+            nested = _provider_error_text(item, depth=depth + 1)
+            if nested:
+                parts.append(nested)
+    return " ".join(parts)
+
+
+def _classify_provider_error(raw: Any) -> str | None:
+    """Classify provider diagnostics without retaining or emitting raw text."""
+    text = _provider_error_text(raw).lower()
+    if not text:
+        return None
+    if _PI_RPC_AUTH_ERROR_RE.search(text):
+        return SafeReasonCode.PI_RPC_AUTH_ERROR.value
+    if _PI_RPC_RATE_LIMITED_RE.search(text):
+        return SafeReasonCode.PI_RPC_RATE_LIMITED.value
+    if _PI_RPC_MODEL_NOT_FOUND_RE.search(text):
+        return SafeReasonCode.PI_RPC_MODEL_NOT_FOUND.value
+    return SafeReasonCode.PI_RPC_PROVIDER_ERROR.value
+
+
 class PiRpcClient:
     """One correlated Pi JSONL prompt command with a bounded process group."""
 
@@ -298,10 +349,15 @@ class PiRpcClient:
             "--no-context-files",
             "--no-approve",
         ]
-        if self._provider:
-            cmd += ["--provider", self._provider]
-        if self._model:
-            cmd += ["--model", self._model]
+        provider = self._provider.strip()
+        model = self._model.strip()
+        if provider and model:
+            prefix = f"{provider}/"
+            if model.startswith(prefix) and len(model) > len(prefix):
+                model = model[len(prefix) :]
+            cmd += ["--provider", provider]
+        if model:
+            cmd += ["--model", model]
         return cmd
 
     def prompt(self, message: str) -> str:
@@ -314,7 +370,7 @@ class PiRpcClient:
                 self.command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 env=env,
                 cwd=_PI_WORK_CWD,
                 text=True,
@@ -327,6 +383,7 @@ class PiRpcClient:
             self._terminate(proc)
             raise PiRpcError("pi rpc process has no stdin/stdout")
         lines: queue.SimpleQueue[str | None] = queue.SimpleQueue()
+        stderr_chunks: list[str] = []
 
         def _reader() -> None:
             try:
@@ -337,15 +394,49 @@ class PiRpcClient:
 
         reader = threading.Thread(target=_reader, daemon=True)
         reader.start()
+        stderr_reader: threading.Thread | None = None
+        stderr_pipe = getattr(proc, "stderr", None)
+        if stderr_pipe is not None:
+            def _drain_stderr() -> None:
+                captured = 0
+                while True:
+                    try:
+                        chunk = stderr_pipe.read(1024)
+                    except (OSError, ValueError):
+                        break
+                    if not chunk:
+                        break
+                    remaining = _MAX_STDERR_CAPTURE_BYTES - captured
+                    if remaining > 0:
+                        piece = chunk[:remaining]
+                        stderr_chunks.append(piece)
+                        captured += len(piece)
+
+            stderr_reader = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_reader.start()
+
         response_ok = False
         settled = False
+        stream_closed = False
         final_text: str | None = None
+        last_stop_reason: str = ""
+        last_error_reason: str | None = None
         deadline = time.monotonic() + self._timeout_seconds
         try:
-            proc.stdin.write(
-                json.dumps({"id": request_id, "type": "prompt", "message": message}) + "\n"
-            )
-            proc.stdin.flush()
+            try:
+                proc.stdin.write(
+                    json.dumps({"id": request_id, "type": "prompt", "message": message}) + "\n"
+                )
+                proc.stdin.flush()
+            except OSError:
+                self._terminate(proc, graceful=False)
+                if stderr_reader is not None:
+                    stderr_reader.join(timeout=1)
+                stderr_reason = _classify_provider_error("".join(stderr_chunks))
+                raise PiRpcError(
+                    "pi rpc process could not accept prompt",
+                    reason_code=stderr_reason or SafeReasonCode.PI_RPC_PROCESS.value,
+                ) from None
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -355,7 +446,8 @@ class PiRpcClient:
                 except queue.Empty:
                     raise PiRpcError("pi rpc prompt timed out") from None
                 if line is None:
-                    raise PiRpcError("pi rpc stream closed before agent_settled")
+                    stream_closed = True
+                    break
                 try:
                     record = json.loads(line)
                 except (json.JSONDecodeError, TypeError):
@@ -372,22 +464,73 @@ class PiRpcClient:
                             event.get("delta"), str
                         ):
                             raise PiRpcError("pi rpc text delta was not text")
+                        if event.get("type") == "error":
+                            last_error_reason = _classify_provider_error(
+                                event.get("error") or event.get("reason")
+                            ) or SafeReasonCode.PI_RPC_PROVIDER_ERROR.value
                         event_text = _text_from_content_blocks(event.get("content"))
                         if event_text is not None:
                             final_text = event_text
                 elif kind == "response":
+                    if record.get("command") == "parse" and record.get("success") is False:
+                        raise PiRpcError(
+                            "pi rpc prompt command failed",
+                            reason_code=SafeReasonCode.PI_RPC_DECLINED.value,
+                        )
                     if record.get("id") != request_id or record.get("command") != "prompt":
                         continue
                     if record.get("success") is not True:
-                        raise PiRpcError("pi rpc prompt command failed")
+                        classified = _classify_provider_error(record.get("error"))
+                        reason_code = (
+                            classified
+                            if classified
+                            in {
+                                SafeReasonCode.PI_RPC_AUTH_ERROR.value,
+                                SafeReasonCode.PI_RPC_MODEL_NOT_FOUND.value,
+                                SafeReasonCode.PI_RPC_RATE_LIMITED.value,
+                            }
+                            else SafeReasonCode.PI_RPC_DECLINED.value
+                        )
+                        raise PiRpcError(
+                            "pi rpc prompt command failed", reason_code=reason_code
+                        )
                     data = record.get("data")
                     if isinstance(data, Mapping) and data.get("disposition") == "handled":
                         raise PiRpcError("pi rpc prompt was handled without a run")
                     response_ok = True
                 elif kind == "message_end":
-                    text = _message_end_text(record)
-                    if text is not None:
-                        final_text = text
+                    message_record = record.get("message")
+                    if (
+                        isinstance(message_record, Mapping)
+                        and message_record.get("role") == "assistant"
+                    ):
+                        stop_reason = str(message_record.get("stopReason") or "").strip().lower()
+                        if stop_reason in {"error", "aborted", "length"}:
+                            final_text = None
+                            last_stop_reason = stop_reason
+                            if stop_reason == "error":
+                                last_error_reason = _classify_provider_error(
+                                    message_record.get("errorMessage")
+                                ) or SafeReasonCode.PI_RPC_PROVIDER_ERROR.value
+                        else:
+                            text = _message_end_text(record)
+                            if text is not None:
+                                final_text = text
+                                last_stop_reason = stop_reason
+                                last_error_reason = None
+                elif kind == "auto_retry_end":
+                    if record.get("success") is False:
+                        last_error_reason = (
+                            _classify_provider_error(record.get("finalError"))
+                            or last_error_reason
+                            or SafeReasonCode.PI_RPC_PROVIDER_ERROR.value
+                        )
+                elif kind == "extension_ui_request":
+                    if str(record.get("method") or "") in _BLOCKING_UI_METHODS:
+                        raise PiRpcError(
+                            "pi rpc requested interactive ui",
+                            reason_code=SafeReasonCode.PI_RPC_DECLINED.value,
+                        )
                 elif kind == "agent_settled":
                     if record.get("aborted") is not False:
                         raise PiRpcError("pi rpc agent settled aborted")
@@ -400,12 +543,54 @@ class PiRpcClient:
                 pass
             self._terminate(proc, graceful=True)
             reader.join(timeout=1)
+            if stderr_reader is not None:
+                stderr_reader.join(timeout=1)
+        if stream_closed:
+            err_reason = last_error_reason or _classify_provider_error("".join(stderr_chunks))
+            reason_code = (
+                err_reason
+                if err_reason
+                in {
+                    SafeReasonCode.PI_RPC_AUTH_ERROR.value,
+                    SafeReasonCode.PI_RPC_MODEL_NOT_FOUND.value,
+                    SafeReasonCode.PI_RPC_RATE_LIMITED.value,
+                }
+                else SafeReasonCode.PI_RPC_STREAM_CLOSED.value
+            )
+            raise PiRpcError(
+                "pi rpc stream closed before agent_settled", reason_code=reason_code
+            )
         if not response_ok:
             raise PiRpcError("pi rpc prompt command was not acknowledged")
         if not settled:
             raise PiRpcError("pi rpc agent did not settle")
+        if last_stop_reason == "length":
+            raise PiRpcError(
+                "pi rpc assistant response truncated",
+                reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+            )
+        if last_stop_reason == "aborted":
+            raise PiRpcError(
+                "pi rpc assistant response aborted",
+                reason_code=SafeReasonCode.PI_RPC_NOT_SETTLED.value,
+            )
+        if last_stop_reason == "error" or (
+            final_text is None and last_error_reason is not None
+        ):
+            raise PiRpcError(
+                "pi rpc provider request failed",
+                reason_code=last_error_reason or SafeReasonCode.PI_RPC_PROVIDER_ERROR.value,
+            )
         if final_text is None:
-            raise PiRpcError("pi rpc produced no final assistant result")
+            stderr_reason = _classify_provider_error("".join(stderr_chunks))
+            if stderr_reason is not None:
+                raise PiRpcError(
+                    "pi rpc provider request failed", reason_code=stderr_reason
+                )
+            raise PiRpcError(
+                "pi rpc produced no final assistant result",
+                reason_code=SafeReasonCode.PI_RPC_NO_RESULT.value,
+            )
         return final_text
 
     @staticmethod
