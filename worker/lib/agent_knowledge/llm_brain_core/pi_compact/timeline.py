@@ -30,6 +30,7 @@ _WORK_BLOCK_RE = re.compile(
     r"^### (?P<index>\d+) (?P<category>[^/\n]+)/(?P<outcome>[^\n]+)\n"
     r"- tool:[ \t]*(?P<tool>.*?)\n"
     r"- command:[ \t]*(?P<command>.*?)\n"
+    r"(?:- observed_at:[ \t]*(?P<observed_at>[^\n]*)\n)?"
     r"- result:[ \t]*(?P<result>.*?)(?=\n### |\Z)",
     re.MULTILINE | re.DOTALL,
 )
@@ -208,8 +209,10 @@ def _tool_events(
         if not isinstance(body, str) or not body:
             gaps.append("tool_evidence_body_missing")
             continue
-        observed_at = str(bundle.get("observed_at_start") or "") or None
-        quality = "exact_turn_ts" if observed_at else "missing"
+        # The bundle's observed_at_start is only the earliest record time in
+        # the bundle; stamping it on every work event as an exact time would
+        # misdate later executions.  Only a per-record observed_at line in
+        # the block itself proves an exact time; anything else stays missing.
         matches = list(_WORK_BLOCK_RE.finditer(body))
         if not matches:
             gaps.append("tool_evidence_structure_missing")
@@ -220,6 +223,8 @@ def _tool_events(
             outcome = _bounded(match.group("outcome"), limit=64)
             tool_name = _bounded(match.group("tool"), limit=128)
             command = _bounded(match.group("command"), limit=512)
+            observed_at = (match.group("observed_at") or "").strip() or None
+            quality = "exact_turn_ts" if observed_at else "missing"
             result = _bounded(match.group("result"), limit=_MAX_SUMMARY_CHARS)
             content_hash = "sha256:" + hashlib.sha256(
                 "\x1f".join(

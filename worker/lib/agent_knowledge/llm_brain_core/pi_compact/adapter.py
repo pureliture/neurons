@@ -487,7 +487,7 @@ class PiNeo4jGraphMemoryAdapter:
                         session_id_hash=session_id_hash,
                     ))
                 if not requested or _EVENT_ENTITY_TYPE in requested:
-                    events = self._store.query_event_candidates(project, query, **scope)
+                    events = self._store.query_event_candidates(project, query, as_of=as_of, **scope)
                     self._validate_candidates(
                         project, version, generation, events, "event_id", session_id_hash,
                     )

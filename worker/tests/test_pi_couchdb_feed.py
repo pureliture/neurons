@@ -365,7 +365,9 @@ def test_tool_evidence_becomes_work_event_without_prompt_text() -> None:
     assert timeline.gaps == ()
 
 
-def _store_with_raw_body(body: str, *, label: str = "raw") -> InMemoryCouchDBSourceStore:
+def _store_with_raw_body(
+    body: str, *, label: str = "raw", turn_end_index: int = 1
+) -> InMemoryCouchDBSourceStore:
     store = InMemoryCouchDBSourceStore()
     session_hash = _hash(f"codex:{label}")
     store.put(
@@ -387,7 +389,7 @@ def _store_with_raw_body(body: str, *, label: str = "raw") -> InMemoryCouchDBSou
                 provider="codex",
                 project="neurons",
                 turn_start_index=1,
-                turn_end_index=1,
+                turn_end_index=turn_end_index,
                 text=body,
             )
         )
@@ -405,7 +407,7 @@ def test_system_observed_block_is_skipped_before_roles() -> None:
         "assistant: hi"
     )
     selection = iter_eligible_session_candidates(
-        _store_with_raw_body(body, label="system"),
+        _store_with_raw_body(body, label="system", turn_end_index=3),
         limit=1,
         require_tool_evidence=False,
     )
@@ -415,6 +417,8 @@ def test_system_observed_block_is_skipped_before_roles() -> None:
         "user",
         "assistant",
     ]
+    # The skipped system_observed block consumed source ordinal 1.
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [2, 3]
 
 
 def test_system_observed_only_is_excluded_not_promoted_to_a_role() -> None:
@@ -432,6 +436,113 @@ def test_system_observed_only_is_excluded_not_promoted_to_a_role() -> None:
     assert [item.reason_code for item in selection.exclusions] == [
         EXCLUSION_NO_DIALOGUE_TURNS
     ]
+
+
+def test_appended_turn_keeps_earlier_prefix_digest() -> None:
+    first_hash = _hash("codex:append-first")
+    first_store = _store_with_raw_body(
+        _chunk_body(first_hash, 1, [("user", "hello")]), label="append-first"
+    )
+    second_hash = _hash("codex:append-second")
+    second_store = _store_with_raw_body(
+        _chunk_body(second_hash, 1, [("user", "hello"), ("assistant", "hi")]),
+        label="append-second",
+        turn_end_index=2,
+    )
+
+    first = build_source_snapshot(
+        iter_eligible_session_candidates(
+            first_store, limit=1, require_tool_evidence=False
+        ).candidates[0]
+    )
+    second = build_source_snapshot(
+        iter_eligible_session_candidates(
+            second_store, limit=1, require_tool_evidence=False
+        ).candidates[0]
+    )
+
+    assert first["records"][0]["raw_record_sha256"] == second["records"][0]["raw_record_sha256"]
+    assert first["records"][0]["prefix_digest_after"] == second["records"][0]["prefix_digest_after"]
+
+
+def test_quoted_role_marker_inside_single_turn_fails_closed() -> None:
+    session_hash = _hash("codex:quoted-role")
+    body = _chunk_body(
+        session_hash, 1, [("user", "see this example:\n\nassistant: quoted text")]
+    )
+    selection = iter_eligible_session_candidates(
+        _store_with_raw_body(body, label="quoted-role"),
+        limit=1,
+        require_tool_evidence=False,
+    )
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_ROLE_STRUCTURE_MISSING
+    ]
+
+
+def test_candidate_project_prefers_active_revision_over_stale_canonical() -> None:
+    from agent_knowledge.couchdb_source.source_revision import (
+        activate_source_revision,
+        build_revision_scoped_source_documents,
+    )
+
+    session_hash = _hash("codex:active-proj")
+    store = _store_with_raw_body(
+        _chunk_body(session_hash, 1, [("user", "hello")]), label="active-proj"
+    )
+    moved_session = build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=session_hash,
+            provider="codex",
+            project="moved-project",
+            started_at="2026-01-01T00:00:00Z",
+            source_locator_hash=_hash("/private/active-proj.jsonl"),
+        )
+    )
+    chunk_doc = next(
+        doc
+        for doc in store._docs.values()
+        if doc.get("doc_type") == SourceDocType.CONVERSATION_CHUNK
+    )
+    moved_chunk = dict(chunk_doc)
+    moved_chunk["project"] = "moved-project"
+    scoped = build_revision_scoped_source_documents(
+        documents=(moved_session, moved_chunk),
+        source_snapshot_hash=sha256_hash(f"moved:{session_hash}"),
+        scope_kind="current",
+    )
+    for document in scoped:
+        store.put_if_absent(document)
+    activate_source_revision(
+        store=store,
+        session_id_hash=session_hash,
+        source_document_ids=tuple(document["_id"] for document in scoped),
+    )
+
+    full = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+    assert [candidate.project for candidate in full.candidates] == ["moved-project"]
+
+    in_scope = iter_eligible_session_candidates(
+        store,
+        project="moved-project",
+        allowlist_session_hashes=[session_hash],
+        limit=1,
+        require_tool_evidence=False,
+    )
+    assert [candidate.project for candidate in in_scope.candidates] == ["moved-project"]
+
+    stale_scope = iter_eligible_session_candidates(
+        store,
+        project="neurons",
+        allowlist_session_hashes=[session_hash],
+        limit=1,
+        require_tool_evidence=False,
+    )
+    assert stale_scope.candidates == ()
 
 
 def test_non_role_prefix_is_rejected() -> None:
@@ -527,7 +638,10 @@ def _store_with_live_shape() -> tuple[InMemoryCouchDBSourceStore, str]:
         ),
         f"session_id_hash: {session_hash}\nturn_start_index: 5\n\nuser: u5\n\nuser: u6",
     ]
-    for index, body in enumerate(bodies, start=1):
+    chunk_ranges = [(1, 1), (1, 1), (1, 1), (2, 4), (5, 6)]
+    for index, (body, (range_start, range_end)) in enumerate(
+        zip(bodies, chunk_ranges), start=1
+    ):
         store.put(
             build_conversation_chunk_document(
                 chunk=TranscriptChunk(
@@ -535,8 +649,8 @@ def _store_with_live_shape() -> tuple[InMemoryCouchDBSourceStore, str]:
                     session_id_hash=session_hash,
                     provider="codex",
                     project="neurons",
-                    turn_start_index=1,
-                    turn_end_index=6,
+                    turn_start_index=range_start,
+                    turn_end_index=range_end,
                     redacted_text=body,
                     content_hash=_hash(f"chunk:{index}"),
                 )
@@ -1500,6 +1614,7 @@ def test_role_structure_missing_is_repairable_and_rescanned_in_place() -> None:
     repaired_body = _chunk_body(session_hash, 1, [("user", "hello"), ("assistant", "hi")])
     chunk_doc["body"] = repaired_body
     chunk_doc["content_hash"] = sha256_hash(repaired_body)
+    chunk_doc["turn_end_index"] = 2
 
     second = iter_eligible_session_candidates(
         store,
