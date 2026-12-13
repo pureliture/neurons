@@ -119,6 +119,7 @@ PI_COMPACT_SUBPACKAGE_MODULES = frozenset({
     "correction_cli",
     "couchdb_backfill",
     "couchdb_feed",
+    "dead_letter",
     "extractor",
     "models",
     "neo4j_store",

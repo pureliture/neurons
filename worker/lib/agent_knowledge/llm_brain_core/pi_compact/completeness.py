@@ -316,9 +316,9 @@ def verify_pi_completeness(
     if len(source_hash_mismatch_sessions) > 0:
         reasons.append("source_hash_mismatch")
     if doc_check_enabled and missing_doc_count > 0:
-        reasons.append("document_ids_missing")
+        reasons.append("doc_ids_missing")
     if doc_check_enabled and extra_doc_count > 0:
-        reasons.append("document_ids_extra")
+        reasons.append("doc_ids_extra")
 
     complete = (
         len(target_set) > 0

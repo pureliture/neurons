@@ -3529,8 +3529,8 @@ def test_completeness_verifier_detects_missing_pg_only_retry_later_and_count_onl
         "missing_count": 1,
         "extra_count": 1,
     }
-    assert "document_ids_missing" in count_trap["reason_codes"]
-    assert "document_ids_extra" in count_trap["reason_codes"]
+    assert "doc_ids_missing" in count_trap["reason_codes"]
+    assert "doc_ids_extra" in count_trap["reason_codes"]
 
     # PG-only session (committed in PG, unpromoted/absent in Neo4j) + retry_later.
     lease_pg_only = pg.acquire_fenced_pi_lease(
