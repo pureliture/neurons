@@ -853,6 +853,8 @@ def load_session_id_hashes(
         if item not in seen:
             seen.add(item)
             deduped.append(item)
+    if (path or inline_hashes) and not deduped:
+        raise ValueError("session_list_empty")
     return tuple(deduped)
 
 
@@ -3827,6 +3829,12 @@ def _run_manifest_migration_body(
                     stopped_reason = "ledger_out_locked" if "ledger_out_locked" in str(exc) else "ledger_append_failed"
                     break
             session_results.append(row)
+            if (
+                effective_max_conflicts is not None
+                and conflicts >= max(1, effective_max_conflicts)
+            ):
+                stopped_reason = "conflict_threshold_reached"
+                break
             if stop_on_error or (
                 effective_max_errors is not None and errors >= max(1, effective_max_errors)
             ):
@@ -4511,7 +4519,7 @@ def _run_manifest_migration_body(
         "schema_version": "transcript_migration_manifest_run.v1",
         "status": "ok" if errors == 0 and not stopped_reason else "error",
         "dry_run": dry_run,
-        "mutation_performed": bool(docs_written_total) and not dry_run,
+        "mutation_performed": (bool(docs_written_total) or uncertain_writes > 0) and not dry_run,
         "batch_id": batch_id,
         "manifest_sha256": manifest.manifest_sha256,
         "selected": selection_meta["selected"],
