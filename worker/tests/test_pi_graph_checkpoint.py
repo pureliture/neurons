@@ -566,3 +566,223 @@ def test_schema_contains_only_additive_pi_checkpoint_tables():
     ):
         assert f"CREATE TABLE IF NOT EXISTS {table}" in schema
     assert "exact_quote" not in schema
+
+
+def _fenced_timeline_lease(version: str, *, generation: int = 7, epoch: int = 3) -> dict[str, Any]:
+    return {
+        "project": PROJECT,
+        "version_key": version,
+        "session_id_hash": SESSION,
+        "owner": "owner",
+        "generation": generation,
+        "lease_epoch": epoch,
+        "committed_cursor": {
+            "source_ordinal": 4,
+            "redacted_utf8_offset": 80,
+            "prefix_digest": PREFIX_B,
+        },
+    }
+
+
+def _fenced_lock_responses(version: str, *, generation: int = 7) -> list[tuple[list[Any], int | None]]:
+    registry = {"write_version_key": version, "generation": generation, "transition_state": "stable"}
+    lease_row = {
+        "committed_cursor": {
+            "source_ordinal": 4,
+            "redacted_utf8_offset": 80,
+            "prefix_digest": PREFIX_B,
+        }
+    }
+    return [([registry], None), ([lease_row], None)]
+
+
+def test_find_fenced_timeline_receipt_returns_promoted_receipt() -> None:
+    version = stable_pi_version_key("extractor", "prompt")
+    window_id = "sha256:" + "1" * 64
+    operation_id = "sha256:" + "2" * 64
+    connection = _TraceConnection(
+        [
+            *_fenced_lock_responses(version),
+            ([{"window_id": window_id, "operation_id": operation_id}], None),
+        ]
+    )
+
+    found = _store(connection).find_fenced_timeline_receipt(_fenced_timeline_lease(version))
+
+    assert found == (window_id, operation_id)
+    assert len(connection.calls) == 3
+    sql, params = connection.calls[2]
+    assert "FROM pi_version_window_operations o" in sql
+    assert "JOIN pi_version_extraction_outputs x" in sql
+    assert "o.state='committed'" in sql
+    assert "o.promoted_at IS NOT NULL" in sql
+    assert "o.lease_epoch<=%s" in sql
+    assert params == (PROJECT, version, SESSION, 7, 3)
+
+
+@pytest.mark.parametrize(
+    ("diag_rows", "expected_kind", "expected_count", "actual_count"),
+    [
+        (
+            [
+                {
+                    "scoped_ops": 2,
+                    "committed_ops": 2,
+                    "promoted_ops": 0,
+                    "epoch_eligible_promoted_ops": 0,
+                    "other_version_promoted_ops": 0,
+                }
+            ],
+            "timeline_receipt_unpromoted_only",
+            2,
+            0,
+        ),
+        (
+            [
+                {
+                    "scoped_ops": 1,
+                    "committed_ops": 1,
+                    "promoted_ops": 1,
+                    "epoch_eligible_promoted_ops": 1,
+                    "other_version_promoted_ops": 0,
+                }
+            ],
+            "timeline_receipt_output_join_mismatch",
+            1,
+            0,
+        ),
+        (
+            [
+                {
+                    "scoped_ops": 3,
+                    "committed_ops": 3,
+                    "promoted_ops": 2,
+                    "epoch_eligible_promoted_ops": 0,
+                    "other_version_promoted_ops": 0,
+                }
+            ],
+            "timeline_receipt_epoch_ahead",
+            2,
+            0,
+        ),
+        (
+            [
+                {
+                    "scoped_ops": 2,
+                    "committed_ops": 0,
+                    "promoted_ops": 0,
+                    "epoch_eligible_promoted_ops": 0,
+                    "other_version_promoted_ops": 1,
+                }
+            ],
+            "timeline_receipt_non_committed_only",
+            2,
+            0,
+        ),
+        (
+            [
+                {
+                    "scoped_ops": 0,
+                    "committed_ops": 0,
+                    "promoted_ops": 0,
+                    "epoch_eligible_promoted_ops": 0,
+                    "other_version_promoted_ops": 4,
+                }
+            ],
+            "timeline_receipt_version_scope_mismatch",
+            4,
+            0,
+        ),
+        (
+            [
+                {
+                    "scoped_ops": 0,
+                    "committed_ops": 0,
+                    "promoted_ops": 0,
+                    "epoch_eligible_promoted_ops": 0,
+                    "other_version_promoted_ops": 0,
+                }
+            ],
+            "timeline_receipt_missing",
+            1,
+            0,
+        ),
+        (
+            [],
+            "timeline_receipt_missing",
+            1,
+            0,
+        ),
+    ],
+)
+def test_find_fenced_timeline_receipt_classifies_missing_conditions_safely(
+    diag_rows: list[dict[str, int]],
+    expected_kind: str,
+    expected_count: int,
+    actual_count: int,
+) -> None:
+    from agent_knowledge.postgres_store.pi_checkpoint_store import PiTimelineReceiptError
+    from agent_knowledge.public_safe_util import build_safe_gap_diagnostic, extract_safe_top_frame
+
+    version = stable_pi_version_key("extractor", "prompt")
+    connection = _TraceConnection(
+        [
+            *_fenced_lock_responses(version),
+            ([], None),
+            (diag_rows, None),
+        ]
+    )
+
+    with pytest.raises(PiTimelineReceiptError, match="no current promoted receipt") as excinfo:
+        _store(connection).find_fenced_timeline_receipt(_fenced_timeline_lease(version))
+
+    exc = excinfo.value
+    assert isinstance(exc, RuntimeError)
+    assert exc.detail_kind == expected_kind
+    assert exc.expected_count == expected_count
+    assert exc.actual_count == actual_count
+    assert extract_safe_top_frame(exc) == "pi_checkpoint_store.py:find_fenced_timeline_receipt"
+
+    assert len(connection.calls) == 4
+    diag_sql, diag_params = connection.calls[3]
+    assert "FROM pi_version_window_operations o" in diag_sql
+    assert "WHERE o.project=%s AND o.session_id_hash=%s" in diag_sql
+    assert diag_params == (
+        version, 7,
+        version, 7,
+        version, 7,
+        version, 7, 3,
+        version, 7,
+        PROJECT, SESSION,
+    )
+
+    diag = build_safe_gap_diagnostic(
+        exc, reason_code="pi_timeline_projection_failed", stage="timeline"
+    )
+    assert diag == {
+        "reason_code": "pi_timeline_projection_failed",
+        "error_class": "PiTimelineReceiptError",
+        "top_frame": "pi_checkpoint_store.py:find_fenced_timeline_receipt",
+        "detail_kind": expected_kind,
+        "expected_count": expected_count,
+        "actual_count": actual_count,
+        "stage": "timeline",
+    }
+    rendered = repr(diag)
+    assert PROJECT not in rendered
+    assert SESSION not in rendered
+    assert version not in rendered
+
+
+def test_find_fenced_timeline_receipt_lease_lock_failure_reports_lock_frame() -> None:
+    from agent_knowledge.public_safe_util import extract_safe_top_frame
+
+    version = stable_pi_version_key("extractor", "prompt")
+    registry = {"write_version_key": version, "generation": 7, "transition_state": "stable"}
+    connection = _TraceConnection([([registry], None), ([], None)])
+
+    with pytest.raises(RuntimeError, match="lease or cursor is stale") as excinfo:
+        _store(connection).find_fenced_timeline_receipt(_fenced_timeline_lease(version))
+
+    assert len(connection.calls) == 2
+    assert extract_safe_top_frame(excinfo.value) == "pi_checkpoint_store.py:_lock_fenced_pi_lease"

@@ -40,6 +40,7 @@ from ..model_connectors import (
 
 from .pi_checkpoint_store import (
     PiCheckpointStore,
+    PiTimelineReceiptError,
     _PI_REASON_CODE_RE,
     _json_text,
     _json_value,
@@ -6574,6 +6575,7 @@ __all__ = [
     "OutboxJob",
     "LocalOutboxJob",
     "PgVectorStore",
+    "PiTimelineReceiptError",
     "WindowLease",
     "pi_support_id",
     "compute_cosine_similarity",

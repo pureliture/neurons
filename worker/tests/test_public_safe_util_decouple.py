@@ -200,3 +200,48 @@ def test_safe_gap_diagnostic_rejects_non_integer_counts_without_leaking_values()
     assert "expected_count" not in diagnostic
     assert "actual_count" not in diagnostic
     assert leaked not in repr(diagnostic)
+
+
+def test_safe_gap_diagnostic_allows_timeline_receipt_error_and_detail_kinds():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.postgres_store.pi_checkpoint_store import PiTimelineReceiptError
+
+    allowed_kinds = (
+        "timeline_receipt_missing",
+        "timeline_receipt_unpromoted_only",
+        "timeline_receipt_non_committed_only",
+        "timeline_receipt_epoch_ahead",
+        "timeline_receipt_output_join_mismatch",
+        "timeline_receipt_version_scope_mismatch",
+    )
+    for kind in allowed_kinds:
+        exc = PiTimelineReceiptError(
+            "secret-raw-session-value-must-not-leak",
+            detail_kind=kind,
+            expected_count=2,
+            actual_count=0,
+        )
+        diagnostic = ps.build_safe_gap_diagnostic(
+            exc, reason_code="pi_timeline_projection_failed", stage="timeline"
+        )
+        assert diagnostic["reason_code"] == "pi_timeline_projection_failed"
+        assert diagnostic["error_class"] == "PiTimelineReceiptError"
+        assert diagnostic["detail_kind"] == kind
+        assert diagnostic["expected_count"] == 2
+        assert diagnostic["actual_count"] == 0
+        assert diagnostic["stage"] == "timeline"
+        assert "secret-raw-session-value-must-not-leak" not in repr(diagnostic)
+
+    rejected = PiTimelineReceiptError(
+        "secret",
+        detail_kind="sha256:" + "9" * 64,
+        expected_count=1,
+        actual_count=0,
+    )
+    diagnostic = ps.build_safe_gap_diagnostic(
+        rejected, reason_code="pi_timeline_projection_failed", stage="timeline"
+    )
+    assert diagnostic["error_class"] == "PiTimelineReceiptError"
+    assert "detail_kind" not in diagnostic
+    assert "expected_count" not in diagnostic
+    assert "actual_count" not in diagnostic

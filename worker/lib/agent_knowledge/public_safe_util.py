@@ -568,6 +568,7 @@ class SafeErrorClass(StrEnum):
     PI_RPC_ERROR = "PiRpcError"
     PI_STALE_EPOCH_ERROR = "PiStaleEpochError"
     PI_STORE_ERROR = "PiStoreError"
+    PI_TIMELINE_RECEIPT_ERROR = "PiTimelineReceiptError"
     POLICY_VIOLATION = "PolicyViolation"
     POSTGRES_EXACT_MUTATION_MARKER_ERROR = "PostgresExactMutationMarkerError"
     PRODUCT_MARKER_ACTIVATION_CLI_ERROR = "ProductMarkerActivationCliError"
@@ -619,6 +620,12 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "target_scope_mismatch",
         "support_target_mismatch",
         "pg_receipt_support_set_mismatch",
+        "timeline_receipt_missing",
+        "timeline_receipt_unpromoted_only",
+        "timeline_receipt_non_committed_only",
+        "timeline_receipt_epoch_ahead",
+        "timeline_receipt_output_join_mismatch",
+        "timeline_receipt_version_scope_mismatch",
     }
 )
 
