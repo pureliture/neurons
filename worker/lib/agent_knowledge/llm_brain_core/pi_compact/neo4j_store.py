@@ -68,6 +68,19 @@ def _require_exact_non_empty(value: str, field: str) -> str:
 class PiStoreError(RuntimeError):
     """Base class for fail-closed Pi graph errors (no raw content in messages)."""
 
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        detail_kind: str = "",
+        expected_count: int | None = None,
+        actual_count: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.detail_kind = detail_kind
+        self.expected_count = expected_count
+        self.actual_count = actual_count
+
 
 class PiPublicSafeError(PiStoreError):
     """Model output failed the public-safe gate before any write."""
@@ -260,10 +273,30 @@ def _version_scope(version_key: str, generation: int) -> dict[str, Any]:
     return {"version_key": version_key, "generation": generation}
 
 
-def _require_scope(node: Any, payload: Mapping[str, Any], *, session: bool = False) -> None:
+def _require_scope(
+    node: Any,
+    payload: Mapping[str, Any],
+    *,
+    session: bool = False,
+    missing_kind: str = "",
+    mismatch_kind: str = "",
+) -> None:
     names = ("project", "version_key", "session_id_hash") if session else ("project", "version_key")
-    if node is None or any(_field(node, name) != payload[name] for name in names):
-        raise PiStoreError("pi graph provenance unavailable")
+    if node is None:
+        raise PiStoreError(
+            "pi graph provenance unavailable",
+            detail_kind=missing_kind,
+            expected_count=1,
+            actual_count=0,
+        )
+    if any(_field(node, name) != payload[name] for name in names):
+        matched = sum(1 for name in names if _field(node, name) == payload[name])
+        raise PiStoreError(
+            "pi graph provenance unavailable",
+            detail_kind=mismatch_kind,
+            expected_count=len(names),
+            actual_count=matched,
+        )
 
 
 _OP_STATE = """
@@ -1513,13 +1546,20 @@ class PiNeo4jStore:
             if owners and _field(owners[0], "owning_operation") != payload["operation_id"]:
                 old_operation = _field(owners[0], "owning_operation")
                 old_ids = [row["support_id"] for row in tx.run(_FACT_EXISTING_SUPPORT_IDS, {**payload, "fact_id": fact_id})]
-                old_supports = PiNeo4jStore._validated_supports(tx, payload, old_ids)
+                # PiFact identity is project/version/fact scoped across sessions;
+                # validate the existing owner's supports in that owner scope while
+                # same_session below still blocks cross-session correction transfer.
+                owner_scope = {key: value for key, value in payload.items() if key != "session_id_hash"}
+                old_supports = PiNeo4jStore._validated_supports(tx, owner_scope, old_ids)
+                same_session = all(
+                    _field(s, "session_id_hash") == payload["session_id_hash"] for s in old_supports
+                )
                 owning_supports = [s for s in old_supports if _field(s, "operation_id") == old_operation]
                 historic_supports = [s for s in old_supports if _field(s, "operation_id") != old_operation]
                 owning_ids = [canonical_support_id(_field(s, "support_id")) for s in owning_supports]
                 verifier = getattr(pg, "verify_fenced_fact_replacement", None)
                 correction_identity = (payload["operation_kind"] == "correction" and bool(payload["correction_id"])
-                                       and bool(owning_ids) and len(old_ids) == len(set(old_ids)))
+                                       and same_session and bool(owning_ids) and len(old_ids) == len(set(old_ids)))
                 historic_clean = all(
                     _field(s, "active") is False
                     and (_field(s, "disputed") is True or _field(s, "superseded") is True)
@@ -1935,35 +1975,90 @@ class PiNeo4jStore:
             return []
         rows = list(tx.run(_READ_SUPPORTS, {**payload, "support_ids": ids}))
         if len(rows) != len(ids):
-            raise PiStoreError("pi support identity unavailable")
+            raise PiStoreError(
+                "pi support identity unavailable",
+                detail_kind="support_rows_count_mismatch",
+                expected_count=len(ids),
+                actual_count=len(rows),
+            )
         supports = []
         triples = []
         for row in rows:
             support, operation = _field(row, "support"), _field(row, "operation")
-            _require_scope(support, payload)
-            _require_scope(operation, payload)
+            _require_scope(
+                support, payload,
+                missing_kind="support_node_missing",
+                mismatch_kind="support_scope_mismatch",
+            )
+            _require_scope(
+                operation, payload,
+                missing_kind="operation_node_missing",
+                mismatch_kind="operation_scope_mismatch",
+            )
             if _field(operation, "generation") != payload["generation"]:
-                raise PiStoreError("pi support operation generation mismatch")
-            if (payload.get("session_id_hash") and _field(support, "session_id_hash") != payload["session_id_hash"]
-                    or _field(support, "session_id_hash") != _field(operation, "session_id_hash")
-                    or _field(support, "window_id") != _field(operation, "window_id")
-                    or _field(support, "operation_id") != _field(operation, "operation_id")):
-                raise PiStoreError("pi support operation mismatch")
+                raise PiStoreError(
+                    "pi support operation generation mismatch",
+                    detail_kind="operation_generation_mismatch",
+                    expected_count=1,
+                    actual_count=0,
+                )
+            if (payload.get("session_id_hash")
+                    and _field(support, "session_id_hash") != payload["session_id_hash"]):
+                raise PiStoreError(
+                    "pi support operation mismatch",
+                    detail_kind="support_session_mismatch",
+                    expected_count=1,
+                    actual_count=0,
+                )
+            operation_fields = ("session_id_hash", "window_id", "operation_id")
+            if any(
+                _field(support, name) != _field(operation, name)
+                for name in operation_fields
+            ):
+                matched = sum(
+                    1 for name in operation_fields
+                    if _field(support, name) == _field(operation, name)
+                )
+                raise PiStoreError(
+                    "pi support operation mismatch",
+                    detail_kind="support_operation_mismatch",
+                    expected_count=3,
+                    actual_count=matched,
+                )
             sid = canonical_support_id(_field(support, "support_id"))
             if sid != row["support_id"]:
-                raise PiStoreError("pi support identity mismatch")
+                raise PiStoreError(
+                    "pi support identity mismatch",
+                    detail_kind="support_id_mismatch",
+                    expected_count=1,
+                    actual_count=0,
+                )
             targets = _field(row, "targets", ()) or ()
             if len(targets) != 1:
-                raise PiStoreError("pi support target identity unavailable")
+                raise PiStoreError(
+                    "pi support target identity unavailable",
+                    detail_kind="support_target_count_mismatch",
+                    expected_count=1,
+                    actual_count=len(targets),
+                )
             for target in targets:
-                _require_scope(target, payload)
+                _require_scope(
+                    target, payload,
+                    missing_kind="target_node_missing",
+                    mismatch_kind="target_scope_mismatch",
+                )
                 target_key = _field(support, "entity_key")
                 if target_key:
                     matches = _field(target, "canonical_key") == target_key and not _field(support, "fact_id")
                 else:
                     matches = _field(target, "fact_id") == _field(support, "fact_id")
                 if not matches:
-                    raise PiStoreError("pi support target mismatch")
+                    raise PiStoreError(
+                        "pi support target mismatch",
+                        detail_kind="support_target_mismatch",
+                        expected_count=1,
+                        actual_count=0,
+                    )
             supports.append(support)
             triples.append((_field(support, "window_id"), _field(support, "operation_id"), sid))
         if pg is not None:
@@ -1974,8 +2069,15 @@ class PiNeo4jStore:
                 correction_id=payload.get("correction_id") if allow_disputed else None,
                 allow_unpromoted=allow_unpromoted,
             )
-            if {canonical_support_id(sid) for sid in verified} != set(ids):
-                raise PiStoreError("pi committed support receipt mismatch")
+            verified_ids = {canonical_support_id(sid) for sid in verified}
+            expected_ids = set(ids)
+            if verified_ids != expected_ids:
+                raise PiStoreError(
+                    "pi committed support receipt mismatch",
+                    detail_kind="pg_receipt_support_set_mismatch",
+                    expected_count=0,
+                    actual_count=len(verified_ids ^ expected_ids),
+                )
         return supports
 
     @staticmethod
@@ -2041,9 +2143,13 @@ class PiNeo4jStore:
             old_ids = [row["support_id"] for row in tx.run(
                 _FACT_EXISTING_SUPPORT_IDS, {**payload, "fact_id": fact_id})]
             try:
-                old_supports = PiNeo4jStore._validated_supports(tx, payload, old_ids)
+                owner_scope = {key: value for key, value in payload.items() if key != "session_id_hash"}
+                old_supports = PiNeo4jStore._validated_supports(tx, owner_scope, old_ids)
             except PiStoreError:
                 return False
+            same_session = all(
+                _field(item, "session_id_hash") == payload["session_id_hash"] for item in old_supports
+            )
             owning = [item for item in old_supports if _field(item, "operation_id") == old_operation]
             historic = [item for item in old_supports if _field(item, "operation_id") != old_operation]
             historic_clean = all(
@@ -2056,7 +2162,7 @@ class PiNeo4jStore:
                 and _field(item, "deactivated_by") == correction
                 for item in owning
             )
-            replacement_possible = historic_clean and all_owning_deactivated
+            replacement_possible = same_session and historic_clean and all_owning_deactivated
             live = [
                 item for item in old_supports
                 if _field(item, "active") is True and _field(item, "disputed") is False
@@ -2071,7 +2177,8 @@ class PiNeo4jStore:
                 str(_field(item, "window_id") or "") in coverage for item in live
             )
             carryover_possible = (
-                _correction_carryover_permitted(owning, correction)
+                same_session
+                and _correction_carryover_permitted(owning, correction)
                 and states_clean and bool(live) and live_covered
             )
             if not replacement_possible and not carryover_possible:
