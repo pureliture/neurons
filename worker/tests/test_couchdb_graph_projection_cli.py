@@ -2863,3 +2863,84 @@ def test_pi_couchdb_cli_emits_safe_feed_error_diagnostics(tmp_path, monkeypatch,
     assert cursor_report["top_frame"] == "couchdb_feed.py:_parse_token"
     assert cursor_report["raw_paths_printed"] is False
     assert secret_cursor not in cursor_out.err
+
+
+@pytest.mark.parametrize(
+    "flag,expected",
+    (("--pi-alldocs-enum", True), ("--no-pi-alldocs-enum", False)),
+)
+def test_pi_alldocs_enum_cli_flag_passthrough(tmp_path, monkeypatch, capsys, flag, expected):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+    captured: dict[str, Any] = {}
+
+    def _backfill(**kwargs):
+        captured.update(kwargs)
+        return {"status": "no_work"}
+
+    monkeypatch.setattr(couchdb_backfill, "run_couchdb_pi_backfill", _backfill)
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        flag,
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+    assert captured["pi_alldocs_enum"] is expected
+    capsys.readouterr()
+
+
+def test_pi_cursor_file_roundtrips_alldocs_doc_id_cursor_token(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        PI_ALLDOCS_SESSION_ID_PREFIX,
+        FeedCursor,
+    )
+
+    saved_cursor = FeedCursor.from_doc_id(
+        f"{PI_ALLDOCS_SESSION_ID_PREFIX}aaaa0000"
+    ).token()
+    next_cursor = FeedCursor.from_doc_id(
+        f"{PI_ALLDOCS_SESSION_ID_PREFIX}bbbb0000"
+    ).token()
+    cursor_file = tmp_path / "nested" / "pi.cursor"
+    cursor_file.parent.mkdir()
+    cursor_file.write_text(saved_cursor + "\n", encoding="utf-8")
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+
+    def _backfill(**kwargs):
+        captured.update(kwargs)
+        return {
+            "status": "ok",
+            "scheduler": {"next_cursor": next_cursor, "cursor_advance": 1},
+        }
+
+    monkeypatch.setattr(couchdb_backfill, "run_couchdb_pi_backfill", _backfill)
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-alldocs-enum",
+        "--pi-cursor-file",
+        str(cursor_file),
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+    assert captured["pi_alldocs_enum"] is True
+    assert captured["cursor"] == saved_cursor
+    assert cursor_file.read_text(encoding="utf-8") == next_cursor + "\n"
+    assert FeedCursor.from_token(cursor_file.read_text(encoding="utf-8").strip()).doc_id.endswith("bbbb0000")
+    output = capsys.readouterr()
+    assert str(cursor_file) not in output.out
+    assert str(cursor_file) not in output.err
