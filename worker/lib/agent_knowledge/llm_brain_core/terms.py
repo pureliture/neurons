@@ -14,6 +14,7 @@ from typing import Any
 
 _TERM_SPLIT_RE = re.compile(r"[^a-zA-Z0-9_가-힣]+")
 _IDENTIFIER_TOKEN_RE = re.compile(r"[^a-z0-9_가-힣]+")
+_IDENTIFIER_EDGE_RE = re.compile(r"^[^a-z0-9_가-힣]+|[^a-z0-9_가-힣]+$")
 _IDENTIFIER_NORMALIZE_RE = re.compile(r"[\s\-_]+")
 _SHORT_ASCII_IDENTIFIER_RE = re.compile(r"^[a-z0-9]{1,2}$")
 
@@ -95,14 +96,20 @@ def identifier_probe_tokens(value: Any, *, max_tokens: int = DEFAULT_MAX_PROBE_T
     """식별자 후보 검색용 토큰. 2글자(예: ``M1``, ``AI``)를 보존하고 중복을 제거한다."""
     tokens: list[str] = []
     for segment in str(value or "").casefold().split():
-        joined = _IDENTIFIER_NORMALIZE_RE.sub("", segment)
+        # Surrounding punctuation ("GoCD?", "`GoCD`", "M1?") is not part of the
+        # identifier; branch on the cleaned token so length/short-id checks
+        # see the real token.
+        cleaned = _IDENTIFIER_EDGE_RE.sub("", segment)
+        if not cleaned:
+            continue
+        joined = _IDENTIFIER_NORMALIZE_RE.sub("", cleaned)
         if len(joined) >= 3:
             # "go-cd" must match the joined spelling, not two boundary-checked
             # fragments that no single word can satisfy.
             tokens.append(joined)
         else:
             tokens.extend(
-                token for token in _IDENTIFIER_TOKEN_RE.split(segment) if len(token) >= 2
+                token for token in _IDENTIFIER_TOKEN_RE.split(cleaned) if len(token) >= 2
             )
     return list(dict.fromkeys(tokens))[: max(1, int(max_tokens))]
 

@@ -682,3 +682,53 @@ def test_aggregate_merge_over_foreign_doc_type_stays_non_terminal_store_error() 
     with pytest.raises(SourceStoreError) as raised:
         merge_transcript_session_documents(existing=corrupted_existing, incoming=incoming)
     assert not isinstance(raised.value, SourceContractViolation)
+
+
+def test_list_all_docs_range_filters_bounds_order_and_never_returns_bodies() -> None:
+    store = InMemoryCouchDBSourceStore()
+    for doc_id in ("b-doc", "a-doc", "c-doc", "d-doc"):
+        store._docs[doc_id] = {
+            "_id": doc_id,
+            "_rev": f"1-{doc_id}",
+            "doc_type": "transcript_session",
+            "body": "SECRET_BODY_NEVER_RETURNED",
+        }
+
+    rows = store.list_all_docs_range(startkey="b-doc", endkey="d-doc", limit=3)
+
+    assert rows == [
+        {"id": "b-doc", "key": "b-doc", "rev": "1-b-doc", "deleted": False},
+        {"id": "c-doc", "key": "c-doc", "rev": "1-c-doc", "deleted": False},
+        {"id": "d-doc", "key": "d-doc", "rev": "1-d-doc", "deleted": False},
+    ]
+    assert all("body" not in row and "doc" not in row for row in rows)
+    assert [row["id"] for row in store.list_all_docs_range()] == [
+        "a-doc",
+        "b-doc",
+        "c-doc",
+        "d-doc",
+    ]
+
+
+def test_list_all_docs_range_exclusive_end_and_limit() -> None:
+    store = InMemoryCouchDBSourceStore()
+    for doc_id in ("a", "b", "c"):
+        store._docs[doc_id] = {"_id": doc_id, "_rev": "1-x"}
+
+    assert [row["id"] for row in store.list_all_docs_range(endkey="c", inclusive_end=False)] == ["a", "b"]
+    assert [row["id"] for row in store.list_all_docs_range(startkey="a", limit=2)] == ["a", "b"]
+    assert store._docs["a"]["_id"] == "a"
+
+
+@pytest.mark.parametrize("bad_limit", (True, 0, -1, 1.5, "2"))
+def test_list_all_docs_range_rejects_invalid_limit(bad_limit) -> None:
+    store = InMemoryCouchDBSourceStore()
+    with pytest.raises(ValueError, match="positive integer"):
+        store.list_all_docs_range(limit=bad_limit)
+
+
+@pytest.mark.parametrize("startkey,endkey", ((1, ""), ("", None), (False, "x")))
+def test_list_all_docs_range_rejects_non_string_keys(startkey, endkey) -> None:
+    store = InMemoryCouchDBSourceStore()
+    with pytest.raises(ValueError, match="must be strings"):
+        store.list_all_docs_range(startkey=startkey, endkey=endkey)
