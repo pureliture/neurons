@@ -727,6 +727,7 @@ def test_migration_adds_envelope_fingerprint_columns_to_legacy_db(tmp_path):
         );
         """
     )
+    payload = _payload(key="legacy-key")
     connection.execute(
         """
         INSERT INTO commands (
@@ -738,7 +739,7 @@ def test_migration_adds_envelope_fingerprint_columns_to_legacy_db(tmp_path):
             "cmd_legacy",
             "transcript_ingest",
             "legacy-key",
-            "sha256:legacy",
+            payload["contentHash"],
             "completed",
             NOW.isoformat(),
             NOW.isoformat(),
@@ -755,5 +756,4 @@ def test_migration_adds_envelope_fingerprint_columns_to_legacy_db(tmp_path):
             assert "envelope_fingerprint" in columns
 
     assert db.get_row("commands", "idempotency_key", "legacy-key")["envelope_fingerprint"] == ""
-    payload = _payload(key="legacy-key")
     assert db.record_inbox_shadow(payload, now=NOW).outcome == "conflict"
