@@ -419,17 +419,38 @@ def slice_source_stream(
         else:
             return _failed(cursor, GapReason.CURSOR_MISMATCH)
 
+    # The first segment's anchor must not depend on the slice's starting
+    # cursor: an advance run starts at the committed cursor while a
+    # hold-cursor correction re-slices from genesis, and a cursor-derived
+    # anchor would give the same segment different window_ids. Use the
+    # deterministic segment boundary instead: the last compaction end
+    # before the first included record, or genesis when there is none.
+    # Both forms match the anchors a genesis (hold) slice already produces.
+    initial_anchor = f"residual:{attestation.scanned_ordinal_start}:0"
+    for prior in records[:start_index]:
+        if prior.kind == "compaction_complete":
+            initial_anchor = (
+                f"residual:{prior.source_ordinal}:"
+                f"{offsets[prior.source_ordinal][1]}"
+            )
+
     pending_summary: str | None = None
     segments: list[tuple[str, str | None, SourceCursor, list[SourceRecord]]] = []
     segment_records: list[SourceRecord] = []
     segment_start = cursor
+    is_initial_segment = True
     for index in range(start_index, len(records)):
         record = records[index]
         if record.kind == "compaction_complete":
             if segment_records:
-                anchor = f"residual:{segment_start.source_ordinal}:{segment_start.redacted_utf8_offset}"
+                anchor = (
+                    initial_anchor
+                    if is_initial_segment
+                    else f"residual:{segment_start.source_ordinal}:{segment_start.redacted_utf8_offset}"
+                )
                 segments.append((anchor, pending_summary, segment_start, segment_records))
                 segment_records = []
+            is_initial_segment = False
             segment_start = SourceCursor(
                 record.source_ordinal, offsets[record.source_ordinal][1], chain[index]
             )
@@ -438,8 +459,12 @@ def slice_source_stream(
             segment_records.append(record)
     if segment_records:
         anchor = (
-            f"residual:{segment_start.source_ordinal}:"
-            f"{segment_start.redacted_utf8_offset}"
+            initial_anchor
+            if is_initial_segment
+            else (
+                f"residual:{segment_start.source_ordinal}:"
+                f"{segment_start.redacted_utf8_offset}"
+            )
         )
         segments.append((anchor, pending_summary, segment_start, segment_records))
 
@@ -473,7 +498,12 @@ def slice_source_stream(
             summaries = [unit.summary for unit in group_units if unit.summary]
             summary = "\n".join(dict.fromkeys(summaries)) if summaries else None
         spans = tuple(
-            SourceSpan(piece.record.source_ordinal, piece.start, piece.end)
+            SourceSpan(
+                piece.record.source_ordinal,
+                piece.start,
+                piece.end,
+                record_start_offset=offsets[piece.record.source_ordinal][0],
+            )
             for piece in pieces
         )
         content = bytearray()

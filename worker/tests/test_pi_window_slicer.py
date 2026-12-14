@@ -162,6 +162,55 @@ def _content(window: Any) -> bytes:
     return b"".join(chunks)
 
 
+def test_residual_window_id_stable_across_cursor_policies() -> None:
+    # A window first sliced by an advance run (committed cursor mid-stream)
+    # must keep the same window_id when a hold-cursor correction re-slices
+    # the whole snapshot from genesis.
+    records, attestation = _stream([(0, "aaaa"), (1, "bbbb"), (2, "cccc")])
+    full = _slice(records, attestation, budget=5)
+    assert len(full.windows) == 3
+    resumed = _slice(
+        records, attestation, cursor=full.windows[0].end_cursor, budget=5
+    )
+    assert [w.window_id for w in resumed.windows] == [
+        w.window_id for w in full.windows[1:]
+    ]
+    assert [w.target_spans for w in resumed.windows] == [
+        w.target_spans for w in full.windows[1:]
+    ]
+
+
+def test_residual_window_id_stable_after_compaction_cursor() -> None:
+    records, attestation = _stream(
+        [
+            (0, "aaaa"),
+            (1, "summary text", "compaction_complete", "ctx"),
+            (2, "bbbb"),
+            (3, "cccc"),
+        ]
+    )
+    full = _slice(records, attestation, budget=5)
+    post = [w for w in full.windows if w.target_spans[0].source_ordinal == 2]
+    assert post
+    resumed = _slice(
+        records, attestation, cursor=post[0].end_cursor, budget=5
+    )
+    tail = [
+        w for w in full.windows if w.target_spans[0].source_ordinal == 3
+    ]
+    assert [w.window_id for w in resumed.windows] == [w.window_id for w in tail]
+
+
+def test_slicer_spans_carry_authoritative_record_start_offset() -> None:
+    records, attestation = _stream([(0, "aaaaa"), (1, "bbbbb")])
+    result = _slice(records, attestation, budget=5)
+    assert result.windows
+    for window in result.windows:
+        for span in window.target_spans:
+            expected = 0 if span.source_ordinal == 0 else 6
+            assert span.record_start_offset == expected
+
+
 def test_replay_is_deterministic_and_uses_canonical_window_id() -> None:
     records, attestation = _stream([(0, "A"), (1, "B")])
     _index_offsets(records)
@@ -174,7 +223,10 @@ def test_replay_is_deterministic_and_uses_canonical_window_id() -> None:
     assert window.window_id == replay.windows[0].window_id
     assert window.target_spans == replay.windows[0].target_spans
     assert window.slice_content_hash == replay.windows[0].slice_content_hash
-    assert window.target_spans == (SourceSpan(0, 0, 1), SourceSpan(1, 2, 3))
+    assert window.target_spans == (
+        SourceSpan(0, 0, 1, record_start_offset=0),
+        SourceSpan(1, 2, 3, record_start_offset=2),
+    )
     assert window.window_id == stable_window_id(
         "project",
         _SESSION_HASH,
