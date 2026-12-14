@@ -162,6 +162,13 @@ EXCLUSION_NOT_ALLOWLISTED = "not_allowlisted"
 EXCLUSION_STATUS = "source_status_excluded"
 EXCLUSION_LIMIT = "selection_limit_reached"
 
+PLAN_SKIP_HASH_INVALID = "plan_hash_invalid"
+PLAN_SKIP_SESSION_DOC_MISSING = "session_doc_missing"
+PLAN_SKIP_SESSION_DOC_INVALID = "session_doc_invalid"
+PLAN_SKIP_DUPLICATE_IDENTITY = "duplicate_resolved_session_identity"
+PLAN_SKIP_SCOPE_MISMATCH = "scope_filter_excluded"
+PI_PLAN_RESOLVED_TARGETS_SCHEMA_VERSION = "pi_plan_resolved_targets.v1"
+
 _EXCLUSION_REPORT_LIMIT = 1000
 _EXCLUDED_SOURCE_STATUSES = frozenset(
     {"abandoned", "failed", "quarantined", "rejected", "retired", "revoked"}
@@ -988,6 +995,70 @@ class FeedRetryLater:
 
 
 @dataclass(frozen=True)
+class ResolvedPlanTarget:
+    """One plan row mapped from exact CouchDB ``_id`` lookup to session identity."""
+
+    plan_hash: str
+    session_doc_id: str
+    session_id_hash: str
+    project: str
+    provider: str
+    identity_remapped: bool
+    has_conversation_chunks: bool
+
+    def job_args(self) -> tuple[str, ...]:
+        if self.identity_remapped:
+            return (
+                "--pi-session-hash",
+                self.session_id_hash,
+                "--pi-session-doc-id",
+                self.session_doc_id,
+            )
+        return ("--pi-session-hash", self.session_id_hash)
+
+
+@dataclass(frozen=True)
+class PlanTargetSkip:
+    """Count-only public skip entry for a pre-filtered or unresolvable plan row."""
+
+    reason_code: str
+    identity_remapped: bool = False
+
+
+@dataclass(frozen=True)
+class PlanTargetResolution:
+    """Result of resolving plan hashes to CouchDB session identities and chunks."""
+
+    targets: tuple[ResolvedPlanTarget, ...]
+    skips: tuple[PlanTargetSkip, ...]
+    skip_reason_counts: tuple[tuple[str, int], ...]
+    input_count: int
+    remapped_count: int
+    deduped_count: int
+    missing_chunks_count: int
+
+    @property
+    def resolved_session_hashes(self) -> tuple[str, ...]:
+        return tuple(target.session_id_hash for target in self.targets)
+
+    @property
+    def session_doc_id_by_hash(self) -> dict[str, str]:
+        return {target.session_id_hash: target.session_doc_id for target in self.targets}
+
+    def public_summary(self) -> dict[str, Any]:
+        """Return count-only public summary with zero raw hashes or doc IDs."""
+        return {
+            "input_targets": self.input_count,
+            "resolved_targets": len(self.targets),
+            "skipped_targets": len(self.skips),
+            "remapped_identities": self.remapped_count,
+            "deduped_identities": self.deduped_count,
+            "filtered_no_chunks": self.missing_chunks_count,
+            "skip_reasons": dict(self.skip_reason_counts),
+        }
+
+
+@dataclass(frozen=True)
 class FeedSelection:
     candidates: tuple[CouchSessionCandidate, ...]
     exclusions: tuple[FeedExclusion, ...]
@@ -1003,6 +1074,7 @@ class FeedSelection:
     scan_barrier_reason_code: str = ""
     retry_later: tuple[FeedRetryLater, ...] = ()
     ordinal_retry_recoveries: int = 0
+    plan_resolution: PlanTargetResolution | None = None
 
 
 def _v2_front_matter(body: str) -> dict[str, str]:
@@ -1931,6 +2003,8 @@ def _resolve_and_parse_session(
                 session_id_hash=session_hash,
                 doc_type=SourceDocType.TRANSCRIPT_SESSION,
             )
+            if not session_docs and isinstance(session_document, Mapping):
+                session_docs = [dict(session_document)]
             active_meta = session_docs[0] if session_docs else {}
             active_project = str(active_meta.get("project") or "")
             if scope_project and (active_project or session_project) != scope_project:
@@ -2223,6 +2297,421 @@ def _fetch_alldocs_session_document(
         )
     return document
 
+
+def _parse_plan_target_hash(value: Any) -> tuple[str, str] | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if _is_hash(text):
+        return text, _session_doc_id(text)
+    if text.startswith(PI_ALLDOCS_SESSION_ID_PREFIX):
+        suffix = text[len(PI_ALLDOCS_SESSION_ID_PREFIX) :]
+        if re.fullmatch(r"[0-9a-f]{64}", suffix) is not None:
+            return f"sha256:{suffix}", text
+    return None
+
+
+def _fetch_exact_session_document(
+    store: Any, doc_id: str
+) -> tuple[Mapping[str, Any] | None, str]:
+    get_bounded = getattr(store, "get_bounded", None)
+    try:
+        if callable(get_bounded):
+            document = get_bounded(
+                doc_id,
+                max_response_bytes=PI_ALLDOCS_SESSION_DOC_MAX_BYTES,
+            )
+        else:
+            document = store.get(doc_id)
+    except CouchFeedError:
+        raise
+    except Exception as exc:
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind=_classify_store_exception(exc),
+            expected_count=1,
+            actual_count=0,
+        ) from exc
+    if document is None:
+        return None, PLAN_SKIP_SESSION_DOC_MISSING
+    if not isinstance(document, Mapping):
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind="feed_alldocs_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
+    if document.get("_deleted") is True:
+        return None, PLAN_SKIP_SESSION_DOC_MISSING
+    if str(document.get("_id") or "") != doc_id:
+        raise CouchFeedError(
+            PI_ALLDOCS_DOC_MISMATCH,
+            detail_kind="feed_alldocs_doc_id_mismatch",
+            expected_count=1,
+            actual_count=0,
+        )
+    if str(document.get("doc_type") or "") != SourceDocType.TRANSCRIPT_SESSION:
+        return None, PLAN_SKIP_SESSION_DOC_INVALID
+    if _is_revision_copy(document) or document.get("current_source_scope"):
+        return None, PLAN_SKIP_SESSION_DOC_INVALID
+    return document, ""
+
+
+def _store_get_wrapped(store: Any, doc_id: str) -> Any:
+    try:
+        return store.get(doc_id)
+    except CouchFeedError:
+        raise
+    except Exception as exc:
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind=_classify_store_exception(exc),
+            expected_count=1,
+            actual_count=0,
+        ) from exc
+
+
+def _session_has_conversation_chunks(
+    store: Any,
+    *,
+    session_id_hash: str,
+    scope_project: str = "",
+    doc_project: str = "",
+    use_alldocs: bool | None = None,
+    alldocs_page_size: int = PI_ALLDOCS_PAGE_SIZE,
+) -> tuple[bool, str, str]:
+    pointer = _store_get_wrapped(
+        store, active_source_revision_pointer_doc_id(session_id_hash)
+    )
+    if pointer is not None:
+        if (
+            not isinstance(pointer, Mapping)
+            or str(pointer.get("doc_type") or "") != SourceDocType.ACTIVE_SOURCE_REVISION
+            or str(pointer.get("session_id_hash") or "") != session_id_hash
+        ):
+            return False, EXCLUSION_SOURCE_UNRESOLVED, doc_project
+        manifest_id = str(pointer.get("manifest_id") or "")
+        if not manifest_id:
+            return False, EXCLUSION_SOURCE_UNRESOLVED, doc_project
+        manifest = _store_get_wrapped(store, manifest_id)
+        if (
+            not isinstance(manifest, Mapping)
+            or str(manifest.get("doc_type") or "") != SourceDocType.SOURCE_REVISION_MANIFEST
+            or str(manifest.get("session_id_hash") or "") != session_id_hash
+            or not isinstance(manifest.get("members"), list)
+        ):
+            return False, EXCLUSION_SOURCE_UNRESOLVED, doc_project
+        effective_project = doc_project
+        members = manifest["members"]
+        if scope_project:
+            session_members = [
+                member
+                for member in members
+                if isinstance(member, Mapping)
+                and str(member.get("source_doc_type") or member.get("doc_type") or "")
+                == SourceDocType.TRANSCRIPT_SESSION
+            ]
+            if session_members:
+                active_session_doc_id = str(
+                    session_members[0].get("source_document_id") or ""
+                )
+                if active_session_doc_id:
+                    active_session_doc = _store_get_wrapped(store, active_session_doc_id)
+                    if isinstance(active_session_doc, Mapping) and active_session_doc.get(
+                        "project"
+                    ):
+                        effective_project = str(active_session_doc.get("project") or "")
+        if scope_project and effective_project != scope_project:
+            return False, PLAN_SKIP_SCOPE_MISMATCH, effective_project
+        chunk_members = [
+            member
+            for member in members
+            if isinstance(member, Mapping)
+            and str(member.get("source_doc_type") or member.get("doc_type") or "")
+            == SourceDocType.CONVERSATION_CHUNK
+        ]
+        if not chunk_members:
+            return False, EXCLUSION_NO_CHUNKS, effective_project
+        first_chunk_id = str(chunk_members[0].get("source_document_id") or "")
+        if not first_chunk_id:
+            return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project
+        chunk_doc = _store_get_wrapped(store, first_chunk_id)
+        if not isinstance(chunk_doc, Mapping) or chunk_doc.get("_deleted") is True:
+            return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project
+        return True, "", effective_project
+
+    if scope_project and doc_project != scope_project:
+        return False, PLAN_SKIP_SCOPE_MISMATCH, doc_project
+
+    effective_alldocs = (
+        callable(getattr(store, "list_all_docs_range", None))
+        if use_alldocs is None
+        else bool(use_alldocs)
+    )
+    if effective_alldocs:
+        if not callable(getattr(store, "list_all_docs_range", None)):
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind="feed_alldocs_method_missing",
+                expected_count=1,
+                actual_count=0,
+            )
+        startkey, endkey = _session_member_alldocs_range(
+            SourceDocType.CONVERSATION_CHUNK, session_id_hash
+        )
+        for doc_id in iter_alldocs_range_ids(
+            store,
+            doc_type=SourceDocType.CONVERSATION_CHUNK,
+            startkey=startkey,
+            endkey=endkey,
+            page_size=min(16, alldocs_page_size),
+        ):
+            docs = _fetch_alldocs_member_documents(
+                store,
+                [doc_id],
+                expected_doc_type=SourceDocType.CONVERSATION_CHUNK,
+                expected_session_hash=session_id_hash,
+            )
+            if docs:
+                return True, "", doc_project
+        return False, EXCLUSION_NO_CHUNKS, doc_project
+
+    find_page = getattr(store, "find_session_page", None)
+    if callable(find_page):
+        bookmark = ""
+        seen_bookmarks: set[str] = set()
+        while True:
+            try:
+                page_docs, next_bookmark = find_page(
+                    session_id_hash=session_id_hash,
+                    doc_type=SourceDocType.CONVERSATION_CHUNK,
+                    bookmark=bookmark,
+                    page_size=16,
+                )
+            except CouchFeedError:
+                raise
+            except Exception as exc:
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind=_classify_store_exception(exc),
+                    expected_count=1,
+                    actual_count=0,
+                ) from exc
+            for doc in page_docs or ():
+                if (
+                    isinstance(doc, Mapping)
+                    and not doc.get("_deleted")
+                    and not _is_revision_copy(doc)
+                    and not _is_immutable_source_copy(doc)
+                ):
+                    return True, "", doc_project
+            if not next_bookmark:
+                break
+            if next_bookmark == bookmark or next_bookmark in seen_bookmarks:
+                raise CouchFeedError(
+                    EXCLUSION_SOURCE_UNRESOLVED, detail_kind="feed_store_error"
+                )
+            seen_bookmarks.add(bookmark)
+            bookmark = next_bookmark
+        return False, EXCLUSION_NO_CHUNKS, doc_project
+
+    find_by_session = getattr(store, "find_by_session", None)
+    if callable(find_by_session):
+        try:
+            found_docs = find_by_session(
+                session_id_hash=session_id_hash,
+                doc_type=SourceDocType.CONVERSATION_CHUNK,
+            )
+        except CouchFeedError:
+            raise
+        except Exception as exc:
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind=_classify_store_exception(exc),
+                expected_count=1,
+                actual_count=0,
+            ) from exc
+        for doc in found_docs or ():
+            if (
+                isinstance(doc, Mapping)
+                and not doc.get("_deleted")
+                and not _is_revision_copy(doc)
+                and not _is_immutable_source_copy(doc)
+            ):
+                return True, "", doc_project
+        return False, EXCLUSION_NO_CHUNKS, doc_project
+
+    raise CouchFeedError(
+        PI_ALLDOCS_UNAVAILABLE,
+        detail_kind="feed_alldocs_method_missing",
+        expected_count=1,
+        actual_count=0,
+    )
+
+
+def resolve_pi_plan_targets(
+    store: Any,
+    plan_hashes: Iterable[str],
+    *,
+    project: str = "",
+    provider: str = "",
+    excluded_session_hashes: Iterable[str] = (),
+    check_chunks: bool = True,
+    use_alldocs: bool | None = None,
+    alldocs_page_size: int = PI_ALLDOCS_PAGE_SIZE,
+) -> PlanTargetResolution:
+    """Resolve plan hashes via exact ``_id`` lookup and pre-filter chunkless sessions."""
+
+    effective_alldocs = (
+        callable(getattr(store, "list_all_docs_range", None))
+        if use_alldocs is None
+        else bool(use_alldocs)
+    )
+    if effective_alldocs and (
+        isinstance(alldocs_page_size, bool)
+        or not isinstance(alldocs_page_size, int)
+        or alldocs_page_size < 1
+        or alldocs_page_size > PI_ALLDOCS_MAX_PAGE_SIZE
+    ):
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind="feed_selector_invalid",
+            expected_count=1,
+            actual_count=0,
+        )
+    scope_project = str(project or "")
+    scope_provider = str(provider or "")
+    excluded = frozenset(
+        _normalized_session_key(str(value))
+        for value in excluded_session_hashes
+        if _is_hash(str(value))
+    )
+    targets: list[ResolvedPlanTarget] = []
+    skips: list[PlanTargetSkip] = []
+    skip_counts: dict[str, int] = {}
+    seen_resolved_hashes: set[str] = set()
+    input_count = 0
+    remapped_count = 0
+    deduped_count = 0
+    missing_chunks_count = 0
+
+    def record_skip(reason_code: str, *, remapped: bool = False) -> None:
+        skips.append(PlanTargetSkip(reason_code=reason_code, identity_remapped=remapped))
+        skip_counts[reason_code] = skip_counts.get(reason_code, 0) + 1
+
+    for raw in plan_hashes:
+        input_count += 1
+        parsed = _parse_plan_target_hash(raw)
+        if parsed is None:
+            record_skip(PLAN_SKIP_HASH_INVALID)
+            continue
+        plan_hash, exact_doc_id = parsed
+        document, fetch_skip = _fetch_exact_session_document(store, exact_doc_id)
+        if fetch_skip or document is None:
+            record_skip(fetch_skip or PLAN_SKIP_SESSION_DOC_MISSING)
+            continue
+        resolved_hash = str(document.get("session_id_hash") or "")
+        if not _is_hash(resolved_hash):
+            record_skip(EXCLUSION_HASH_INVALID)
+            continue
+        remapped = resolved_hash != plan_hash
+        if resolved_hash in excluded or plan_hash in excluded:
+            record_skip(EXCLUSION_EXPLICIT, remapped=remapped)
+            continue
+        if str(document.get("source_status") or "") in _EXCLUDED_SOURCE_STATUSES:
+            record_skip(EXCLUSION_STATUS, remapped=remapped)
+            continue
+        doc_project = str(document.get("project") or "")
+        doc_provider = str(document.get("provider") or "")
+        if not doc_project:
+            record_skip(EXCLUSION_PROJECT_MISSING, remapped=remapped)
+            continue
+        if not doc_provider:
+            record_skip(EXCLUSION_PROVIDER_MISSING, remapped=remapped)
+            continue
+        if scope_provider and doc_provider != scope_provider:
+            record_skip(PLAN_SKIP_SCOPE_MISMATCH, remapped=remapped)
+            continue
+        if resolved_hash in seen_resolved_hashes:
+            deduped_count += 1
+            record_skip(PLAN_SKIP_DUPLICATE_IDENTITY, remapped=remapped)
+            continue
+        seen_resolved_hashes.add(resolved_hash)
+        if check_chunks:
+            has_chunks, chunk_skip, effective_project = _session_has_conversation_chunks(
+                store,
+                session_id_hash=resolved_hash,
+                scope_project=scope_project,
+                doc_project=doc_project,
+                use_alldocs=use_alldocs,
+                alldocs_page_size=alldocs_page_size,
+            )
+            if not has_chunks:
+                if chunk_skip == EXCLUSION_NO_CHUNKS:
+                    missing_chunks_count += 1
+                record_skip(chunk_skip or EXCLUSION_NO_CHUNKS, remapped=remapped)
+                continue
+        else:
+            if scope_project and doc_project != scope_project:
+                record_skip(PLAN_SKIP_SCOPE_MISMATCH, remapped=remapped)
+                continue
+            effective_project = doc_project
+            has_chunks = False
+        if remapped:
+            remapped_count += 1
+        targets.append(
+            ResolvedPlanTarget(
+                plan_hash=plan_hash,
+                session_doc_id=exact_doc_id,
+                session_id_hash=resolved_hash,
+                project=effective_project,
+                provider=doc_provider,
+                identity_remapped=remapped,
+                has_conversation_chunks=has_chunks,
+            )
+        )
+    return PlanTargetResolution(
+        targets=tuple(targets),
+        skips=tuple(skips),
+        skip_reason_counts=tuple(sorted(skip_counts.items())),
+        input_count=input_count,
+        remapped_count=remapped_count,
+        deduped_count=deduped_count,
+        missing_chunks_count=missing_chunks_count,
+    )
+
+
+def _normalize_session_doc_id_map(
+    session_doc_id_by_hash: Mapping[str, str] | None,
+) -> dict[str, str]:
+    if session_doc_id_by_hash is None:
+        return {}
+    if not isinstance(session_doc_id_by_hash, Mapping):
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind="feed_selector_invalid",
+            expected_count=1,
+            actual_count=0,
+        )
+    normalized: dict[str, str] = {}
+    for session_hash, doc_id in session_doc_id_by_hash.items():
+        if (
+            not _is_hash(session_hash)
+            or not isinstance(doc_id, str)
+            or not _is_valid_alldocs_doc_id(doc_id)
+            or not doc_id.startswith(PI_ALLDOCS_SESSION_ID_PREFIX)
+            or doc_id.startswith(_ALLDOCS_REVISION_COPY_PREFIXES)
+        ):
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind="feed_selector_invalid",
+                expected_count=1,
+                actual_count=0,
+            )
+        normalized[session_hash] = doc_id
+    return normalized
+
+
 def iter_eligible_session_candidates(
     store: Any,
     *,
@@ -2232,6 +2721,8 @@ def iter_eligible_session_candidates(
     cursor: str | FeedCursor = "",
     excluded_session_hashes: Iterable[str] = (),
     allowlist_session_hashes: Iterable[str] = (),
+    plan_session_hashes: Iterable[str] = (),
+    session_doc_id_by_hash: Mapping[str, str] | None = None,
     require_tool_evidence: bool = False,
     scan_limit: int = 0,
     pi_scan_index: bool | None = None,
@@ -2283,6 +2774,23 @@ def iter_eligible_session_candidates(
         )
     else:
         position, cursor_migration_reason = FeedCursor._parse_token(cursor)
+    raw_allowlist = tuple(allowlist_session_hashes)
+    raw_plan_hashes = tuple(plan_session_hashes)
+    if raw_allowlist and raw_plan_hashes:
+        raise CouchFeedError(
+            PI_ALLDOCS_CONFIG_CONFLICT,
+            detail_kind="feed_selector_invalid",
+            expected_count=1,
+            actual_count=2,
+        )
+    doc_id_overrides = _normalize_session_doc_id_map(session_doc_id_by_hash)
+    if raw_plan_hashes and doc_id_overrides:
+        raise CouchFeedError(
+            PI_ALLDOCS_CONFIG_CONFLICT,
+            detail_kind="feed_selector_invalid",
+            expected_count=1,
+            actual_count=2,
+        )
     excluded = frozenset(
         _normalized_session_key(str(value))
         for value in excluded_session_hashes
@@ -2290,7 +2798,7 @@ def iter_eligible_session_candidates(
     )
     allowlist = frozenset(
         _normalized_session_key(str(value))
-        for value in allowlist_session_hashes
+        for value in raw_allowlist
         if _is_hash(str(value))
     )
     candidates: list[CouchSessionCandidate] = []
@@ -2317,10 +2825,6 @@ def iter_eligible_session_candidates(
             expected_count=1,
             actual_count=2,
         )
-    # ``pi_scan_index`` keeps the allowlist exact lookup path, whereas
-    # ``pi_alldocs_enum`` handles both full-scan and allowlist scopes through
-    # narrowed ``_all_docs`` ``_id``-range keyset enumeration.
-    use_index_path = index_enabled and not allowlist
     use_alldocs_path = alldocs_enabled
     if use_alldocs_path:
         if position.project or position.session_id_hash:
@@ -2347,6 +2851,44 @@ def iter_eligible_session_candidates(
                 actual_count=1,
             )
         last = FeedCursor.from_wire_keys(position.project, position.session_id_hash)
+
+    plan_resolution: PlanTargetResolution | None = None
+    if raw_plan_hashes:
+        plan_resolution = resolve_pi_plan_targets(
+            store,
+            raw_plan_hashes,
+            project=scope_project,
+            provider=scope_provider,
+            excluded_session_hashes=excluded_session_hashes,
+            check_chunks=True,
+            use_alldocs=(
+                True
+                if alldocs_enabled
+                else (False if pi_alldocs_enum is False else None)
+            ),
+            alldocs_page_size=alldocs_page_size,
+        )
+        if not plan_resolution.targets:
+            return FeedSelection(
+                candidates=(),
+                exclusions=(),
+                next_cursor=last,
+                truncated=False,
+                scanned_sessions=0,
+                scan_truncated=False,
+                excluded_sessions_total=0,
+                exclusion_reason_counts=(),
+                cursor_advance_count=0,
+                cursor_migration_reason=cursor_migration_reason,
+                plan_resolution=plan_resolution,
+            )
+        allowlist = frozenset(plan_resolution.resolved_session_hashes)
+        doc_id_overrides = dict(plan_resolution.session_doc_id_by_hash)
+
+    # ``pi_scan_index`` keeps the allowlist exact lookup path, whereas
+    # ``pi_alldocs_enum`` handles both full-scan and allowlist scopes through
+    # narrowed ``_all_docs`` ``_id``-range keyset enumeration.
+    use_index_path = index_enabled and not allowlist
     pi_scan_selectors = (
         _pi_scan_index_selectors(
             cursor_project=position.project,
@@ -2363,6 +2905,15 @@ def iter_eligible_session_candidates(
 
             def _documents():
                 for wanted_hash in sorted(allowlist):
+                    if wanted_hash in doc_id_overrides:
+                        exact_doc = _fetch_alldocs_session_document(
+                            store,
+                            doc_id_overrides[wanted_hash],
+                            expected_session_hash=wanted_hash,
+                        )
+                        if exact_doc is not None:
+                            yield exact_doc
+                        continue
                     try:
                         if callable(find_page):
                             found = _collect_session_docs_paged(
@@ -2620,7 +3171,10 @@ def iter_eligible_session_candidates(
     def alldocs_fetched_documents() -> Iterable[Mapping[str, Any]]:
         if allowlist:
             for wanted_doc_id, wanted_hash in sorted(
-                (_session_doc_id(session_hash), session_hash)
+                (
+                    doc_id_overrides.get(session_hash, _session_doc_id(session_hash)),
+                    session_hash,
+                )
                 for session_hash in allowlist
             ):
                 if position.doc_id and wanted_doc_id <= position.doc_id:
@@ -3054,6 +3608,7 @@ def iter_eligible_session_candidates(
             scan_barrier_reason_code=scan_barrier_reason_code,
             retry_later=tuple(retry_later_items),
             ordinal_retry_recoveries=ordinal_retry_recoveries,
+            plan_resolution=plan_resolution,
         )
 
     terminal_watermark_key = terminal_scan_max_key
@@ -3136,6 +3691,7 @@ def iter_eligible_session_candidates(
         scan_barrier_reason_code=scan_barrier_reason_code,
         retry_later=tuple(retry_later_items),
         ordinal_retry_recoveries=ordinal_retry_recoveries,
+        plan_resolution=plan_resolution,
     )
 
 def build_source_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]:
@@ -3286,6 +3842,12 @@ __all__ = [
     "PI_SCAN_INDEX_NAME",
     "PI_CURSOR_LEGACY_SCAN_RESTART",
     "PI_CURSOR_LEGACY_SCAN_RESTART_MESSAGE",
+    "PI_PLAN_RESOLVED_TARGETS_SCHEMA_VERSION",
+    "PLAN_SKIP_DUPLICATE_IDENTITY",
+    "PLAN_SKIP_HASH_INVALID",
+    "PLAN_SKIP_SCOPE_MISMATCH",
+    "PLAN_SKIP_SESSION_DOC_INVALID",
+    "PLAN_SKIP_SESSION_DOC_MISSING",
     "REASON_ORDINAL_RETRY_LATER",
     "CouchFeedError",
     "EXCLUSION_CLASSIFICATIONS",
@@ -3295,11 +3857,15 @@ __all__ = [
     "FeedRetryLater",
     "FeedSelection",
     "ParsedTurn",
+    "PlanTargetResolution",
+    "PlanTargetSkip",
+    "ResolvedPlanTarget",
     "build_source_snapshot",
     "is_ordinal_anomaly_error",
     "iter_alldocs_range_ids",
     "iter_eligible_session_candidates",
     "load_candidate_snapshot",
     "normalize_ordinal_retry_limit",
+    "resolve_pi_plan_targets",
     "validate_turn_ordinals",
 ]
