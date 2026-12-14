@@ -2227,3 +2227,32 @@ def test_embedding_chunks_pending_records_pending_projection_state(tmp_path) -> 
     assert receipt["failure_reason"] == "embedding_chunks_pending"
     assert receipt.get("projected_source_hash") in ("", None)
     assert receipt.get("session_memory_knowledge_id") in ("", None)
+
+
+def test_projector_failure_result_carries_error_class(tmp_path) -> None:
+    store = InMemoryCouchDBSourceStore()
+    sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="projector-boom")
+    approval_path = tmp_path / "approval.json"
+    argv = ["--approval", str(approval_path)]
+    approval_path.write_text(json.dumps({
+        "schema_version": "agent_knowledge_live_approval.v1",
+        "operation": "couchdb_session_memory_build",
+        "operator_approval": {"approved": True},
+        "redaction_required": True,
+        "rollback_or_abort_criteria": ["abort on error"],
+        "timeout_seconds": 60,
+        "command": {"argv": argv},
+    }), encoding="utf-8")
+
+    class BoomProjector:
+        def project(self, **_kwargs):
+            raise RuntimeError("synthetic projector boom")
+
+    rc, report = _run(argv, store, projector=BoomProjector())
+
+    assert rc == 1
+    assert report["selected"] == 1
+    assert report["failed"] == 1
+    assert report["sessions"] == [
+        {"session_id_hash": sid, "status": "failed", "error_class": "runtimeerror"}
+    ]

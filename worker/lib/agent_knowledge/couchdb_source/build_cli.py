@@ -2420,7 +2420,7 @@ def main(argv: list[str] | None = None) -> int:
                     outcome = "failed"
                     failure_reason = reason
                 session_reports.append(
-                    {"session_id_hash": session_id_hash, "status": outcome, "error_class": ""}
+                    {"session_id_hash": session_id_hash, "status": outcome, "error_class": failure_reason}
                 )
             except Exception as exc:
                 failed += 1
