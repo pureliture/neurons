@@ -216,3 +216,40 @@ def test_factory_returns_shadow_search_adapter_when_opt_in_prerequisites_present
     adapter = build_shadow_search_adapter_from_env(legacy, store, environ)
     assert isinstance(adapter, ShadowSearchAdapter)
     assert adapter.policy_version == POLICY
+
+
+def test_trial_shadow_search_applies_query_tokens_and_entity_types_before_limit(monkeypatch):
+    from agent_knowledge.llm_brain_core import trial_shadow_adapter as tsa
+
+    captured: dict = {}
+
+    class _Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def run(self, cypher, **params):
+            captured["cypher"] = cypher
+            captured["params"] = params
+            return []
+
+    class _Driver:
+        def session(self):
+            return _Session()
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(tsa.GraphDatabase, "driver", lambda *a, **k: _Driver())
+    adapter = tsa.TrialShadowGraphAdapter("bolt://synthetic.invalid:7687", "neo4j", "pw",
+                                          eligible_shadow_groups=(GROUP,))
+    adapter.search_context(brain_id=f"/project/{PROJECT}", query="Alpha Beta",
+                           entity_types=("Person",), limit=5)
+    params = captured["params"]
+    assert params["tokens"] == ["alpha", "beta"]
+    assert params["entity_types"] == ["Person"]
+    cypher = captured["cypher"]
+    assert "score" in cypher
+    assert cypher.index("ORDER BY score DESC") < cypher.index("LIMIT $limit")

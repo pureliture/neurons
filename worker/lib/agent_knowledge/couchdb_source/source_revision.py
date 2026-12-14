@@ -2198,8 +2198,8 @@ def _is_bodyless_tool_evidence_bundle(
     """True only when a tool_evidence_bundle is proven to carry no body.
 
     Streamed descriptors set ``__source_document_hash`` for every full document
-    and set ``__body_hash`` whenever a ``body`` key is present, so absence of
-    ``__body_hash`` proves no body exists. Non-streamed callers must pass
+    and set ``__body_hash`` for a present non-empty/non-null ``body``, so
+    absence of ``__body_hash`` proves no body exists. Non-streamed callers must pass
     ``full_document=True`` from a full-document read; projected metadata rows
     remain fail-closed.
     """
@@ -2597,7 +2597,12 @@ def _doc_type_index(store: CouchDBSourceStore) -> list[str] | str:
     if status != 200:
         return ""
     for index in payload.get("indexes") or []:
-        if index.get("name") == "by_type" and index.get("def", {}).get("fields") == [{"doc_type": "asc"}]:
+        if not isinstance(index, dict) or index.get("partial_filter_selector"):
+            continue
+        definition = index.get("def")
+        if not isinstance(definition, dict) or definition.get("partial_filter_selector"):
+            continue
+        if index.get("name") == "by_type" and definition.get("fields") == [{"doc_type": "asc"}]:
             ddoc = str(index.get("ddoc") or "").removeprefix("design/")
             if ddoc:
                 return [ddoc, "by_type"]
