@@ -491,6 +491,18 @@ def _select_sessions_needing_projection(
             if blocked_source_hashes.get(session_id_hash) == current_source_hash:
                 continue
             selected.append(session)
+        elif (
+            backend == "postgres_pgvector"
+            and blocked_source_hashes.get(session_id_hash) != current_source_hash
+            and _pg_ready_row_missing(
+                state_by_id.get(session_id_hash, {}),
+                session_id_hash=session_id_hash,
+                project=project,
+                provider=provider,
+                ready_content_lookup=ready_content_lookup,
+            )
+        ):
+            selected.append(session)
 
     # A corrective current-source import can legitimately have no canonical
     # legacy session row. Only then use the current session that a valid active
@@ -572,6 +584,18 @@ def _select_sessions_needing_projection(
                 continue
             if blocked_source_hashes.get(session_id_hash) == resolved.source_hash:
                 continue
+            selected.append(session)
+        elif (
+            backend == "postgres_pgvector"
+            and blocked_source_hashes.get(session_id_hash) != resolved.source_hash
+            and _pg_ready_row_missing(
+                state_by_id.get(session_id_hash, {}),
+                session_id_hash=session_id_hash,
+                project=project,
+                provider=provider,
+                ready_content_lookup=ready_content_lookup,
+            )
+        ):
             selected.append(session)
     if unresolved_skipped:
         print(
@@ -1149,6 +1173,46 @@ def _recorded_source_hash(store, session_id_hash: str) -> str:
     state = store.get(projection_state_doc_id(session_id_hash)) or {}
     return str(state.get("source_hash") or "")
 
+def _pg_ready_row_missing(
+    merged_state: dict,
+    *,
+    session_id_hash: str,
+    project: str,
+    provider: str,
+    ready_content_lookup=None,
+) -> bool:
+    """True when the PG ready row for a current receipt cannot be confirmed.
+
+    The probe key is the receipt's PG content hash (active, else
+    representation), never the source-revision hash. A stale receipt chunk id
+    retries by session identity with the same content hash/scope, so a ready
+    row for different content still misses. Without a lookup the caller keeps
+    its hash-only decision, so this returns False.
+    """
+    if ready_content_lookup is None:
+        return False
+    try:
+        probe_scope = {
+            "session_id_hash": session_id_hash,
+            "project": project or str(merged_state.get("project") or ""),
+            "provider": provider or str(merged_state.get("provider") or ""),
+            "content_hash": str(
+                merged_state.get("active_content_hash")
+                or merged_state.get("representation_content_hash")
+                or ""
+            ),
+        }
+        receipt_chunk_id = _receipt_chunk_id(merged_state)
+        pg_missing = not bool(
+            ready_content_lookup(**probe_scope, chunk_id=receipt_chunk_id)
+        )
+        if pg_missing and receipt_chunk_id:
+            pg_missing = not bool(ready_content_lookup(**probe_scope, chunk_id=""))
+    except Exception:
+        return True
+    return pg_missing
+
+
 def _evaluate_session_change(
     store,
     session_id_hash: str,
@@ -1293,27 +1357,13 @@ def _evaluate_session_change(
     # already projected.
     # Ignore a stale CouchDB receipt chunk id here: the PG row may still exist
     # under the session identity even when the stored chunk id no longer resolves.
-    pg_missing = True
-    if ready_content_lookup is not None:
-        try:
-            probe_scope = {
-                "session_id_hash": session_id_hash,
-                "project": project or str(merged.get("project") or ""),
-                "provider": provider or str(merged.get("provider") or ""),
-                "content_hash": str(merged.get("active_content_hash") or merged.get("projected_source_hash") or ""),
-            }
-            receipt_chunk_id = _receipt_chunk_id(merged)
-            pg_missing = not bool(
-                ready_content_lookup(**probe_scope, chunk_id=receipt_chunk_id)
-            )
-            if pg_missing and receipt_chunk_id:
-                # Stale receipt chunk id (see above): retry by session
-                # identity with the same content hash/scope. A ready row for
-                # different content still misses, so this cannot mask a gap.
-                pg_missing = not bool(ready_content_lookup(**probe_scope, chunk_id=""))
-        except Exception:
-            pg_missing = True
-    if ready_content_lookup is not None and pg_missing:
+    if _pg_ready_row_missing(
+        merged,
+        session_id_hash=session_id_hash,
+        project=project,
+        provider=provider,
+        ready_content_lookup=ready_content_lookup,
+    ):
         return True, canonical if canonical is not None else (
             resolved.sessions[0] if getattr(resolved, "sessions", None) else {"session_id_hash": session_id_hash}
         )

@@ -71,6 +71,85 @@ def _ready_true(**_kwargs):
     return True
 
 
+def _projected_state(sid, *, source_hash, representation_content_hash):
+    state = dm.build_projection_state_document(
+        session_id_hash=sid, provider=PROVIDER, project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        projected_source_hash=source_hash,
+        active_content_hash=representation_content_hash,
+    )
+    # Legacy receipt shape under test: no active_content_hash anywhere, the
+    # receipt carries only representation_content_hash.
+    state["active_content_hash"] = ""
+    state["backend_receipts"] = {
+        "postgres_pgvector": {
+            "projection_status": dm.ProjectionStatus.PROJECTED,
+            "projected_source_hash": source_hash,
+            "representation_content_hash": representation_content_hash,
+            "session_memory_knowledge_id": "pg-ref",
+        }
+    }
+    return state
+
+
+def test_evaluate_probe_uses_representation_content_hash_not_source_hash():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, source_hash = _seed(store, "probe-representation-hash")
+    store.put(_projected_state(
+        sid, source_hash=source_hash, representation_content_hash=chunk_hash,
+    ))
+    seen = []
+
+    def lookup(**kwargs):
+        seen.append(kwargs)
+        return kwargs.get("content_hash") == chunk_hash
+
+    needs, _session = build_cli._evaluate_session_change(
+        store, sid, project=PROJECT, provider=PROVIDER,
+        ready_content_lookup=lookup,
+    )
+    assert needs is False
+    assert seen
+    assert seen[0]["content_hash"] == chunk_hash
+
+
+def test_full_walk_reselects_when_pg_ready_row_missing():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, source_hash = _seed(store, "full-walk-missing-ready")
+    store.put(_projected_state(
+        sid, source_hash=source_hash, representation_content_hash=chunk_hash,
+    ))
+    selected = build_cli._select_sessions_needing_projection(
+        store, limit=0, project=PROJECT, provider=PROVIDER,
+        backend="postgres_pgvector",
+        ready_content_lookup=lambda **_kwargs: False,
+    )
+    assert [row["session_id_hash"] for row in selected] == [sid]
+
+
+def test_full_walk_missing_ready_row_still_respects_blocked_source_hash():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, source_hash = _seed(store, "full-walk-blocked-ready")
+    state = _projected_state(
+        sid, source_hash=source_hash, representation_content_hash=chunk_hash,
+    )
+    state["projection_attempt"] = {
+        "postgres_pgvector": {
+            "status": dm.ProjectionStatus.FAILED,
+            "reason": "secret_egress_policy",
+            "source_hash": source_hash,
+            "policy_version": PG_INPUT_POLICY_VERSION,
+        }
+    }
+    store.put(state)
+    selected = build_cli._select_sessions_needing_projection(
+        store, limit=0, project=PROJECT, provider=PROVIDER,
+        backend="postgres_pgvector",
+        ready_content_lookup=lambda **_kwargs: False,
+    )
+    assert selected == []
+
+
 def test_legacy_receipt_from_older_source_hash_is_reselected():
     store = InMemoryCouchDBSourceStore()
     sid, chunk_hash, _src = _seed(store, "legacy-stale-content")
