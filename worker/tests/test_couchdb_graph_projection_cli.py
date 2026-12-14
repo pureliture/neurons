@@ -797,6 +797,166 @@ def test_prestart_failure_writes_sanitized_progress_failed_event(tmp_path, monke
     assert "raw deadline detail" not in json.dumps(events)
 
 
+def test_deadline_inside_session_loop_propagates_and_failed_carries_run_id(tmp_path, monkeypatch):
+    store = InMemoryCouchDBSourceStore()
+    _seed_session(store, raw_id="deadline-first")
+    _seed_session(store, raw_id="deadline-second")
+    progress = tmp_path / "progress.jsonl"
+    calls = {"project": 0}
+
+    def _raise_deadline(*args, **kwargs):
+        calls["project"] += 1
+        raise couchdb_projection_cli.GraphProjectionDeadlineExceeded()
+
+    monkeypatch.setattr(
+        couchdb_projection_cli, "_project_one_with_diagnostics", _raise_deadline
+    )
+    with pytest.raises(couchdb_projection_cli.GraphProjectionDeadlineExceeded):
+        _project(
+            tmp_path=tmp_path,
+            store=store,
+            graph_adapter=_EntityFlagFakeGraph(),
+            limit=2,
+            progress_jsonl=progress,
+        )
+
+    assert calls["project"] == 1
+    events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+    failed_events = [event for event in events if event["event"] == "failed"]
+    assert len(failed_events) == 1
+    assert failed_events[0]["after_start"] is True
+    assert failed_events[0]["run_id"] == events[0]["run_id"]
+
+
+def test_deadline_flag_at_loop_entry_blocks_any_session_work(tmp_path, monkeypatch):
+    import signal as _signal
+
+    store = InMemoryCouchDBSourceStore()
+    _seed_session(store, raw_id="deadline-entry")
+    progress = tmp_path / "progress.jsonl"
+    calls = {"upsert": 0}
+
+    class _CountingGraph(_EntityFlagFakeGraph):
+        def upsert_episode(self, episode):  # type: ignore[no-untyped-def]
+            calls["upsert"] += 1
+            return super().upsert_episode(episode)
+
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_start_projection_deadline",
+        lambda _seconds: [_signal.SIG_DFL, (0.0, 0.0), True],
+    )
+    with pytest.raises(couchdb_projection_cli.GraphProjectionDeadlineExceeded):
+        _project(
+            tmp_path=tmp_path,
+            store=store,
+            graph_adapter=_CountingGraph(),
+            limit=1,
+            progress_jsonl=progress,
+        )
+    assert calls["upsert"] == 0
+
+
+def test_failed_progress_write_oserror_does_not_replace_original_exception(tmp_path, monkeypatch):
+    store = InMemoryCouchDBSourceStore()
+    progress = tmp_path / "progress.jsonl"
+
+    def _raise_original(*args, **kwargs):
+        raise ValueError("synthetic selection failure")
+
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("progress destination unwritable")
+
+    monkeypatch.setattr(couchdb_projection_cli, "_select_sessions_bounded", _raise_original)
+    monkeypatch.setattr(couchdb_projection_cli, "_write_jsonl", _raise_oserror)
+    with pytest.raises(ValueError, match="synthetic selection failure"):
+        _project(
+            tmp_path=tmp_path,
+            store=store,
+            graph_adapter=_EntityFlagFakeGraph(),
+            limit=1,
+            progress_jsonl=progress,
+        )
+
+
+def test_status_attributes_prestart_failed_to_latest_attempt(tmp_path):
+    from agent_knowledge.llm_brain_core.graph_projection_status_cli import (
+        _summarize_progress,
+    )
+
+    progress = tmp_path / "progress.jsonl"
+    progress.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "start", "run_id": "run:old", "selected": 1}),
+                json.dumps(
+                    {
+                        "event": "complete",
+                        "run_id": "run:old",
+                        "status": "ok",
+                        "selected": 1,
+                        "projected": 5,
+                        "skipped_resumed": 3,
+                        "failed": 0,
+                        "completed_at": "2026-07-16T00:00:42Z",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "failed",
+                        "status": "failed",
+                        "reason_code": "graph_projection_deadline_exceeded",
+                        "after_start": False,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    summary = _summarize_progress([progress])
+
+    assert summary["latest_run_completed"] is False
+    assert summary["latest_run_status"] == "failed"
+    assert summary["event_counts"]["failed"] == 1
+    assert summary["projected"] == 0
+    assert summary["skipped_resumed"] == 0
+    assert summary["latest_run_completed_at"] == ""
+
+
+def test_status_attributes_poststart_failed_with_run_id(tmp_path):
+    from agent_knowledge.llm_brain_core.graph_projection_status_cli import (
+        _summarize_progress,
+    )
+
+    progress = tmp_path / "progress.jsonl"
+    progress.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "start", "run_id": "run:cur", "selected": 2}),
+                json.dumps(
+                    {
+                        "event": "failed",
+                        "status": "failed",
+                        "run_id": "run:cur",
+                        "reason_code": "graph_projection_deadline_exceeded",
+                        "after_start": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    summary = _summarize_progress([progress])
+
+    assert summary["latest_run_completed"] is False
+    assert summary["latest_run_status"] == "failed"
+    assert summary["event_counts"]["failed"] == 1
+
+
 def test_projection_report_run_ref_binds_status_without_exposing_raw_run_id(tmp_path):
     store = InMemoryCouchDBSourceStore()
     _seed_session(store, raw_id="run-ref-binding")
