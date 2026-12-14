@@ -342,6 +342,7 @@ class SafeReasonCode(StrEnum):
     ROLE_STRUCTURE_MISSING = "role_structure_missing"
     NO_DIALOGUE_TURNS = "no_dialogue_turns"
     CONVERSATION_CHUNKS_MISSING = "conversation_chunks_missing"
+    CONVERSATION_CHUNKS_UNPARSEABLE = "conversation_chunks_unparseable"
     FEED_ORDINAL_RETRY_LATER = "feed_ordinal_retry_later"
     PLAN_HASH_INVALID = "plan_hash_invalid"
     SESSION_DOC_MISSING = "session_doc_missing"

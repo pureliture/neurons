@@ -260,6 +260,7 @@ def test_safe_diagnostics_preserve_couch_feed_reasons_and_allowlisted_details():
         ("role_structure_missing", "feed_snapshot_ordinal_regressed"),
         ("no_dialogue_turns", "feed_snapshot_turns_empty"),
         ("conversation_chunks_missing", "feed_snapshot_turns_empty"),
+        ("conversation_chunks_unparseable", "feed_snapshot_turns_empty"),
         ("feed_ordinal_retry_later", "feed_snapshot_ordinal_duplicate"),
     )
     assert (
