@@ -100,7 +100,7 @@ def _checkpoint(tmp_path: Path, *, pending: list[str], attempts=None) -> Path:
     return path
 
 
-def _cycle(store, *, limit: int = 10, ready_content_lookup=None) -> list[dict]:
+def _cycle(store, *, limit: int = 10, ready_content_lookup=None, persist: bool = True) -> list[dict]:
     return build_cli._select_sessions_for_cycle(
         store,
         limit=limit,
@@ -109,6 +109,7 @@ def _cycle(store, *, limit: int = 10, ready_content_lookup=None) -> list[dict]:
         backend="postgres_pgvector",
         mode="incremental",
         ready_content_lookup=ready_content_lookup,
+        persist=persist,
     )
 
 
@@ -170,6 +171,133 @@ def test_attempt_cap_is_persisted_and_exhausted_sessions_are_not_reselected(tmp_
 
     second = _cycle(store)
     assert second == []
+
+
+def test_ready_check_probes_current_content_not_stored_hash() -> None:
+    # PK-559 (#420/#421/#423): a PG ready row for the previously projected
+    # content must not mark a changed source as already projected.
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed(store, "drifted-content", status=dm.ProjectionStatus.PROJECTED)
+    state = store.get(dm.projection_state_doc_id(sid))
+
+    stored_only = build_cli._ready_content_matches(
+        store,
+        lambda **kw: kw["content_hash"] == "sha256:" + "a" * 64,
+        state,
+        session_id_hash=sid,
+        project=PROJECT,
+        provider=PROVIDER,
+    )
+    assert stored_only is False
+
+    from agent_knowledge.couchdb_source.session_memory_materializer import (
+        materialize_session_memory,
+    )
+
+    current_hash = materialize_session_memory(session_id_hash=sid, store=store).content_hash
+    current_only = build_cli._ready_content_matches(
+        store,
+        lambda **kw: kw["content_hash"] == current_hash,
+        state,
+        session_id_hash=sid,
+        project=PROJECT,
+        provider=PROVIDER,
+    )
+    assert current_only is True
+
+
+def test_repair_re_reads_canonical_state_for_partial_full_walk_state() -> None:
+    # PK-559 (#420 U3): partial find_by_type state must not be written back.
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed(store, "partial", status=dm.ProjectionStatus.PROJECTED)
+    expected = _source_hash(store, sid)
+    canonical = store.get(dm.projection_state_doc_id(sid))
+    partial = {
+        "_id": canonical["_id"],
+        "session_id_hash": sid,
+        "projection_status": canonical["projection_status"],
+        "backend_receipts": canonical["backend_receipts"],
+    }
+
+    assert build_cli._repair_projected_source_hash(store, partial, sid, expected) is True
+    repaired = store.get(dm.projection_state_doc_id(sid))
+    assert repaired["doc_type"] == canonical["doc_type"]
+    assert repaired["projected_source_hash"] == expected
+
+
+def test_recorded_source_hash_resolves_current_revision() -> None:
+    # PK-559 (#420 VU): exhausted release must compare against the real
+    # current source hash, not the stale projection_state.source_hash.
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed(store, "recorded", status=dm.ProjectionStatus.PROJECTED)
+    state = store.get(dm.projection_state_doc_id(sid))
+    state["source_hash"] = "sha256:" + "c" * 64
+    store.put(state)
+
+    assert build_cli._recorded_source_hash(store, sid) == _source_hash(store, sid)
+
+
+def test_dry_run_cycle_reports_repair_without_writing(tmp_path: Path, monkeypatch) -> None:
+    # PK-559 (#420 Vd): persist=False must not let selection write CouchDB.
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed(store, "dryrun", status=dm.ProjectionStatus.PROJECTED)
+    path = _checkpoint(tmp_path, pending=[])
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(path))
+
+    selected = _cycle(store, ready_content_lookup=lambda **_: True, persist=False)
+
+    assert sid not in [row["session_id_hash"] for row in selected]
+    state = store.get(dm.projection_state_doc_id(sid))
+    assert state["projected_source_hash"] == "sha256:" + "b" * 64
+
+
+def test_pg_missing_probe_uses_actual_scope_and_receipt_chunk() -> None:
+    # PK-559 (#444 qw7O): empty CLI scope must not probe PG identity with "".
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed(store, "scoped", status=dm.ProjectionStatus.PROJECTED)
+    current = _source_hash(store, sid)
+    state = store.get(dm.projection_state_doc_id(sid))
+    state["projected_source_hash"] = current
+    state["backend_receipts"]["postgres_pgvector"]["projected_source_hash"] = current
+    state["backend_receipts"]["postgres_pgvector"]["session_memory_knowledge_id"] = "chunk_receipt_1"
+    store.put(state)
+    seen: dict = {}
+
+    def probe(**kwargs):
+        seen.update(kwargs)
+        return True
+
+    needs, _ = build_cli._evaluate_session_change(
+        store, sid, project="", provider="", ready_content_lookup=probe
+    )
+    assert needs is False
+    assert seen["project"] == PROJECT
+    assert seen["provider"] == PROVIDER
+    assert seen["chunk_id"] == "chunk_receipt_1"
+
+
+def test_local_ready_lookup_uses_local_embedding_row() -> None:
+    # PK-559 (#444 qw7R): local rows are ready in the local table while the
+    # parent chunk stays pending/NULL, so identity checks must not require a
+    # ready parent row.
+    from agent_knowledge.model_connectors import LOCAL_EMBEDDING_PROFILE_ID
+
+    class _LocalStore:
+        def get_local_embedding_row(self, **_kwargs):
+            return {
+                "state": "ready",
+                "vector": [0.1] * 4,
+                "source_content_hash": "sha256:" + "d" * 64,
+            }
+
+        def find_ready_chunk_by_identity(self, **_kwargs):
+            return None
+
+    lookup = build_cli._build_ready_content_lookup(_LocalStore(), LOCAL_EMBEDDING_PROFILE_ID)
+    base = {"session_id_hash": "sha256:" + "e" * 64, "project": PROJECT, "provider": PROVIDER}
+    assert lookup(**base, content_hash="sha256:" + "d" * 64, chunk_id="chunk_local_1") is True
+    assert lookup(**base, content_hash="sha256:" + "f" * 64, chunk_id="chunk_local_1") is False
+    assert lookup(**base, content_hash="sha256:" + "d" * 64, chunk_id="") is False
 
 
 def test_new_session_selected_after_completed_pending_drains(tmp_path: Path, monkeypatch) -> None:
