@@ -702,25 +702,25 @@ def test_bulk_extractor_retries_empty_content_only_with_approved_free_model():
 
     extractor = OpenAICompatibleBulkSemanticExtractor(
         base_url="https://opencode.ai/zen/go/v1",
-        model="hy4-flash-free",
+        model="hy4-flash",
         post_fn=fake_post,
-        fallback_models=("hy4-flash", "deepseek-v4.1-flash"),
+        fallback_models=("hy4-flash-free", "deepseek-v4.1-flash"),
     )
     result = extractor.extract([])
 
     assert result.sessions == ()
-    assert calls == ["hy4-flash-free", "hy4-flash"]
+    assert calls == ["hy4-flash", "hy4-flash-free"]
 
 
 def test_bulk_extractor_from_env_ignores_paid_fallback_models():
     extractor = OpenAICompatibleBulkSemanticExtractor.from_env(
         {
             "LLM_BRAIN_LLM_BASE_URL": "https://opencode.ai/zen/go/v1",
-            "LLM_BRAIN_LLM_MODEL": "hy4-flash-free",
-            "LLM_BRAIN_LLM_FALLBACK_MODELS": "deepseek-v4.1-flash,hy4-flash",
+            "LLM_BRAIN_LLM_MODEL": "hy4-flash",
+            "LLM_BRAIN_LLM_FALLBACK_MODELS": "deepseek-v4.1-flash,hy4-flash,hy4-flash-free",
         }
     )
-    assert extractor._fallback_models == ("hy4-flash",)
+    assert extractor._fallback_models == ("hy4-flash-free",)
 
 
 def test_main_without_writer_fails_structured_before_external_state(monkeypatch, tmp_path, capsys):
