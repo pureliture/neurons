@@ -914,6 +914,7 @@ def run_couchdb_projection(
     # lock 획득 직후부터 전체를 try/finally로 감싸 Ledger/store/adapter/selection
     # 구성 중 예외가 나도 lock file handle release를 보장한다.
     progress_started = False
+    run_id = ""
     try:
         ledger = Ledger(ledger_path)
         artifact_store = LedgerSessionMemoryArtifactStore(ledger)
@@ -1005,6 +1006,8 @@ def run_couchdb_projection(
         progress_started = True
 
         for index, session in enumerate(sessions, start=1):
+            if deadline_state is not None and deadline_state[2]:
+                raise GraphProjectionDeadlineExceeded()
             processed = index
             deferred_reason = str(session.get(SELECTION_DEFERRED_FIELD) or "")
             if deferred_reason:
@@ -1091,6 +1094,8 @@ def run_couchdb_projection(
                         stage="project",
                         diagnostics=error_meta,
                     )
+            except GraphProjectionDeadlineExceeded:
+                raise
             except InconsistentHermesProjectScope:
                 # Deterministic source-scope conflict: retrying cannot succeed,
                 # so count it separately instead of failing/dead-lettering, and
@@ -1275,16 +1280,19 @@ def run_couchdb_projection(
         }
     except Exception as exc:
         diag = extract_safe_error_diagnostics(exc)
-        _write_jsonl(
-            progress_jsonl,
-            {
-                "event": "failed",
-                "status": "failed",
-                "reason_code": str(diag["reason_code"]),
-                "after_start": progress_started,
-                "raw_paths_printed": False,
-            },
-        )
+        failed_payload: dict[str, Any] = {
+            "event": "failed",
+            "status": "failed",
+            "reason_code": str(diag["reason_code"]),
+            "after_start": progress_started,
+            "raw_paths_printed": False,
+        }
+        if progress_started and run_id:
+            failed_payload["run_id"] = run_id
+        try:
+            _write_jsonl(progress_jsonl, failed_payload)
+        except OSError:
+            pass
         raise
     finally:
         _stop_projection_deadline(deadline_state)
