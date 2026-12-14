@@ -42,42 +42,44 @@ never advances past that position, and ``FeedSelection.scan_barrier`` carries
 the barrier explicitly to the aggregate report.  Scan-window and candidate
 limits are invocation artifacts, not source-content barriers.
 
-+-------------------------------+--------------+---------------------------------------------+
-| reason                        | class        | scan-key correction principle               |
-+===============================+==============+=============================================+
-| session_hash_invalid          | repairable   | correction changes the session scan key     |
-+-------------------------------+--------------+---------------------------------------------+
-| project_missing               | repairable   | correction changes the project scan key     |
-+-------------------------------+--------------+---------------------------------------------+
-| provider_missing              | repairable   | correction preserves the scan key           |
-+-------------------------------+--------------+---------------------------------------------+
-| source_unresolved             | transient    | replication/activation may converge         |
-+-------------------------------+--------------+---------------------------------------------+
-| source_revision_missing       | transient    | revision material may arrive later          |
-+-------------------------------+--------------+---------------------------------------------+
-| source_locator_missing        | repairable   | correction preserves the scan key           |
-+-------------------------------+--------------+---------------------------------------------+
-| conversation_chunks_missing   | transient    | membership replication may converge         |
-+-------------------------------+--------------+---------------------------------------------+
-| no_dialogue_turns             | repairable   | content correction preserves the scan key   |
-+-------------------------------+--------------+---------------------------------------------+
-| no_user_turn                  | transient    | source coverage may converge                |
-+-------------------------------+--------------+---------------------------------------------+
-| role_structure_missing        | repairable   | content correction preserves the scan key   |
-+-------------------------------+--------------+---------------------------------------------+
-| tool_evidence_body_missing    | repairable   | evidence correction preserves the scan key  |
-+-------------------------------+--------------+---------------------------------------------+
-| tool_evidence_missing         | transient    | evidence replication may converge           |
-+-------------------------------+--------------+---------------------------------------------+
-| explicitly_excluded           | terminal     | operator exclusion is scope truth           |
-+-------------------------------+--------------+---------------------------------------------+
-| not_allowlisted               | terminal     | positive allowlist is scope truth           |
-+-------------------------------+--------------+---------------------------------------------+
-| source_status_excluded        | terminal     | lifecycle state is terminal scope truth     |
-+-------------------------------+--------------+---------------------------------------------+
-| selection_limit_reached       | transient    | invocation artifact; not emitted as a       |
-|                               |              | source exclusion                            |
-+-------------------------------+--------------+---------------------------------------------+
++---------------------------------+--------------+---------------------------------------------+
+| reason                          | class        | scan-key correction principle               |
++=================================+==============+=============================================+
+| session_hash_invalid            | repairable   | correction changes the session scan key     |
++---------------------------------+--------------+---------------------------------------------+
+| project_missing                 | repairable   | correction changes the project scan key     |
++---------------------------------+--------------+---------------------------------------------+
+| provider_missing                | repairable   | correction preserves the scan key           |
++---------------------------------+--------------+---------------------------------------------+
+| source_unresolved               | transient    | replication/activation may converge         |
++---------------------------------+--------------+---------------------------------------------+
+| source_revision_missing         | transient    | revision material may arrive later          |
++---------------------------------+--------------+---------------------------------------------+
+| source_locator_missing          | repairable   | correction preserves the scan key           |
++---------------------------------+--------------+---------------------------------------------+
+| conversation_chunks_missing     | transient    | membership replication may converge         |
++---------------------------------+--------------+---------------------------------------------+
+| conversation_chunks_unparseable | repairable   | corrective revision restores parseability   |
++---------------------------------+--------------+---------------------------------------------+
+| no_dialogue_turns               | repairable   | content correction preserves the scan key   |
++---------------------------------+--------------+---------------------------------------------+
+| no_user_turn                    | transient    | source coverage may converge                |
++---------------------------------+--------------+---------------------------------------------+
+| role_structure_missing          | repairable   | content correction preserves the scan key   |
++---------------------------------+--------------+---------------------------------------------+
+| tool_evidence_body_missing      | repairable   | evidence correction preserves the scan key  |
++---------------------------------+--------------+---------------------------------------------+
+| tool_evidence_missing           | transient    | evidence replication may converge           |
++---------------------------------+--------------+---------------------------------------------+
+| explicitly_excluded             | terminal     | operator exclusion is scope truth           |
++---------------------------------+--------------+---------------------------------------------+
+| not_allowlisted                 | terminal     | positive allowlist is scope truth           |
++---------------------------------+--------------+---------------------------------------------+
+| source_status_excluded          | terminal     | lifecycle state is terminal scope truth     |
++---------------------------------+--------------+---------------------------------------------+
+| selection_limit_reached         | transient    | invocation artifact; not emitted as a       |
+|                                 |              | source exclusion                            |
++---------------------------------+--------------+---------------------------------------------+
 
 Scan-budget transport cost: ``scan_limit`` bounds the retained scan window,
 not CouchDB transport or discovery work.  Each selector invocation still
@@ -152,6 +154,7 @@ EXCLUSION_SOURCE_UNRESOLVED = "source_unresolved"
 EXCLUSION_SOURCE_REVISION_MISSING = "source_revision_missing"
 EXCLUSION_SOURCE_LOCATOR_MISSING = "source_locator_missing"
 EXCLUSION_NO_CHUNKS = "conversation_chunks_missing"
+EXCLUSION_CHUNKS_UNPARSEABLE = "conversation_chunks_unparseable"
 EXCLUSION_NO_DIALOGUE_TURNS = "no_dialogue_turns"
 EXCLUSION_NO_USER_TURN = "no_user_turn"
 EXCLUSION_ROLE_STRUCTURE_MISSING = "role_structure_missing"
@@ -203,6 +206,10 @@ EXCLUSION_CLASSIFICATIONS = {
     EXCLUSION_NO_CHUNKS: (
         "transient",
         "Missing conversation members may be a replication or transport gap.",
+    ),
+    EXCLUSION_CHUNKS_UNPARSEABLE: (
+        "repairable",
+        "Conversation chunks exist but could not be parsed into dialogue turns; a corrective revision can restore parseable chunk content at the same scan key.",
     ),
     EXCLUSION_NO_DIALOGUE_TURNS: (
         "repairable",
@@ -1077,77 +1084,42 @@ class FeedSelection:
     plan_resolution: PlanTargetResolution | None = None
 
 
+def _split_front_matter(body: str) -> tuple[dict[str, str], str] | None:
+    """Split a leading YAML-style front-matter block without nested-key shadowing."""
+
+    if body.startswith("---\r\n"):
+        offset = len("---\r\n")
+    elif body.startswith("---\n"):
+        offset = len("---\n")
+    else:
+        return None
+    front_lines: list[str] = []
+    consumed = offset
+    for line in body[offset:].splitlines(keepends=True):
+        if line.rstrip("\r\n") == "---":
+            values: dict[str, str] = {}
+            for front_line in front_lines:
+                stripped_line = front_line.rstrip("\r\n")
+                if (
+                    not stripped_line
+                    or stripped_line.startswith((" ", "\t", "#", "-"))
+                ):
+                    continue
+                key, sep, value = stripped_line.partition(":")
+                if not sep:
+                    continue
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                values[key.strip()] = value
+            return values, body[consumed + len(line) :]
+        front_lines.append(line)
+        consumed += len(line)
+    return None
+
+
 def _v2_front_matter(body: str) -> dict[str, str]:
-    if not body.startswith("---\n"):
-        return {}
-    end = body.find("\n---\n", 4)
-    if end < 0:
-        return {}
-    values: dict[str, str] = {}
-    for line in body[4:end].splitlines():
-        key, sep, value = line.partition(": ")
-        if sep:
-            values[key.strip()] = value.strip()
-    return values
-
-
-def _parse_v2_chunk(
-    document: Mapping[str, Any], body: str, front: Mapping[str, str]
-) -> tuple[ParsedTurn, ...]:
-    """Parse a v2 document whose ``## Transcript`` carries raw Codex JSONL."""
-
-    if front.get("schema_version") != "agent_knowledge_document.v2":
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
-    if front.get("result_type") != "conversation_chunk":
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
-    marker = "## Transcript"
-    index = body.find(marker)
-    if index < 0:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
-    try:
-        start_ordinal = int(front.get("turn_start_index") or "0")
-    except ValueError as exc:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING) from exc
-    turns: list[ParsedTurn] = []
-    for line in body[index + len(marker) :].splitlines():
-        text = line.strip()
-        if not text.startswith("{"):
-            continue
-        try:
-            record = json.loads(text)
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(record, dict) or record.get("type") != "response_item":
-            continue
-        payload = record.get("payload")
-        if not isinstance(payload, dict) or payload.get("type") != "message":
-            continue
-        role = str(payload.get("role") or "")
-        if role not in ("user", "assistant"):
-            continue
-        content = payload.get("content")
-        parts: list[str] = []
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
-        message = "".join(parts)
-        if not message:
-            continue
-        observed_at = str(record.get("timestamp") or "")
-        quality = "exact_turn_ts" if observed_at else "missing"
-        turns.append(
-            _turn(
-                document,
-                ordinal=start_ordinal + len(turns),
-                role=role,
-                text=message,
-                part_index=1,
-                part_count=1,
-                observed_at=observed_at if quality == "exact_turn_ts" else None,
-            )
-        )
-    return tuple(turns)
+    return split[0] if (split := _split_front_matter(body)) is not None else {}
 
 
 def _is_v2_body(body: str) -> bool:
@@ -1225,17 +1197,41 @@ def _parse_v2_work(
     return tuple(works)
 
 
-def _parse_chunk(
-    document: Mapping[str, Any],
-) -> tuple[ParsedTurn, ...]:
-    """Parse one canonical conversation chunk; raise on any ambiguity."""
+_CHUNK_METADATA_KEYS = frozenset(
+    {
+        "session_id_hash",
+        "turn_start_index",
+        "turn_end_index",
+        "turn_part_index",
+        "turn_part_count",
+        "part_index",
+        "part_count",
+        "char_start",
+        "char_end",
+    }
+)
+_FRONT_MATTER_TRANSCRIPT_RE = re.compile(r"(?m)^## Transcript[ \t]*\r?$")
+_FRONT_MATTER_TURNS_RE = re.compile(r"(?m)^## Turns[ \t]*\r?$")
+_FRONT_MATTER_TOOL_EVENTS_RE = re.compile(r"(?m)^## Tool Events[ \t]*\r?$")
+_FRONT_MATTER_CHUNK_TEXT_RE = re.compile(r"(?m)^### Chunk Text[ \t]*\r?$")
+_FRONT_MATTER_TURN_HEADING_RE = re.compile(
+    r"(?im)^### Turn (?P<index>\d+) (?P<role>\w+)[ \t]*\r?$"
+)
+_FRONT_MATTER_ROLE_RE = re.compile(
+    r"(?im)^(?P<role>user|assistant|system_observed|system|tool|developer):(?:[ \t]+(?P<text>.*)|[ \t]*)$"
+)
+_LEGACY_CHUNK_START_RE = re.compile(
+    r"session_id_hash: (?P<hash>sha256:[0-9a-f]{64})(?:\r?\n){1,2}"
+    r"turn_start_index: (?P<index>\d+)(?:\r?\n|$)"
+)
 
-    body = document.get("body")
-    if not isinstance(body, str) or not body:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
-    front = _v2_front_matter(body)
-    if front.get("schema_version") == "agent_knowledge_document.v2":
-        return _parse_v2_chunk(document, body, front)
+
+def _parse_legacy_chunk_body(
+    document: Mapping[str, Any],
+    body: str,
+    *,
+    check_declared_turn_range: bool = True,
+) -> tuple[ParsedTurn, ...]:
     expected = str(document.get("session_id_hash") or "")
     session_match = _SESSION_LINE_RE.search(body)
     if session_match is None or session_match.group("hash") != expected:
@@ -1336,24 +1332,371 @@ def _parse_chunk(
         # declares its source turn range, the parsed dialogue count plus the
         # skipped system turns must reproduce that range exactly; any
         # mismatch is ambiguous and fails closed instead of inventing turns.
-        raw_start = document.get("turn_start_index")
-        raw_end = document.get("turn_end_index")
-        if (
-            raw_start is not None
-            and raw_end is not None
-            and str(raw_start) != ""
-            and str(raw_end) != ""
-        ):
-            try:
-                expected_turns = int(raw_end) - int(raw_start) + 1
-            except (TypeError, ValueError) as exc:
-                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING) from exc
-            if expected_turns < 1 or len(parsed) + skipped_system_turns != expected_turns:
-                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        if check_declared_turn_range:
+            raw_start = document.get("turn_start_index")
+            raw_end = document.get("turn_end_index")
+            if (
+                raw_start is not None
+                and raw_end is not None
+                and str(raw_start) != ""
+                and str(raw_end) != ""
+            ):
+                try:
+                    expected_turns = int(raw_end) - int(raw_start) + 1
+                except (TypeError, ValueError) as exc:
+                    raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING) from exc
+                if expected_turns < 1 or len(parsed) + skipped_system_turns != expected_turns:
+                    raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
         return tuple(parsed)
 
     raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
 
+
+def _strip_tool_events_section(text: str) -> str:
+    match = _FRONT_MATTER_TOOL_EVENTS_RE.search(text)
+    if match is None:
+        return text
+    end = match.start()
+    if end and text[end - 1] == "\n":
+        end -= 1
+        if end and text[end - 1] == "\r":
+            end -= 1
+    return text[:end]
+
+
+def _front_matter_int(value: Any, *, default: int = 0) -> int:
+    if value is None or str(value) == "":
+        return default
+    try:
+        return int(str(value))
+    except (TypeError, ValueError) as exc:
+        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE) from exc
+
+
+def _parse_front_matter_jsonl_turns(
+    document: Mapping[str, Any],
+    remainder: str,
+    *,
+    start_ordinal: int,
+) -> tuple[tuple[ParsedTurn, ...], bool]:
+    marker = _FRONT_MATTER_TRANSCRIPT_RE.search(remainder)
+    if marker is None:
+        return (), False
+    transcript = _strip_tool_events_section(remainder[marker.end() :])
+    turns: list[ParsedTurn] = []
+    has_jsonl_records = False
+    for line in transcript.splitlines():
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            record = json.loads(text)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        payload = record.get("payload")
+        payload_type = payload.get("type") if isinstance(payload, dict) else None
+        if record.get("type") == "response_item" or payload_type in (
+            "message",
+            "custom_tool_call",
+            "function_call",
+            "custom_tool_call_output",
+            "function_call_output",
+        ):
+            has_jsonl_records = True
+        if record.get("type") != "response_item" or payload_type != "message":
+            continue
+        role = str(payload.get("role") or "")
+        if role not in ("user", "assistant"):
+            continue
+        content = payload.get("content")
+        parts: list[str] = []
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+        message = "".join(parts)
+        if not message:
+            continue
+        observed_at = str(record.get("timestamp") or "")
+        quality = "exact_turn_ts" if observed_at else "missing"
+        turns.append(
+            _turn(
+                document,
+                ordinal=start_ordinal + len(turns),
+                role=role,
+                text=message,
+                part_index=1,
+                part_count=1,
+                observed_at=observed_at if quality == "exact_turn_ts" else None,
+            )
+        )
+    return tuple(turns), has_jsonl_records
+
+
+def _unquote_metadata_value(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _metadata_key_and_value(line: str) -> tuple[str, str]:
+    stripped = line.strip()
+    if stripped.startswith("- "):
+        stripped = stripped[2:].strip()
+    key, sep, value = stripped.partition(":")
+    if not sep or key not in _CHUNK_METADATA_KEYS:
+        return "", ""
+    return key, _unquote_metadata_value(value)
+
+
+def _parse_front_matter_role_lines(
+    document: Mapping[str, Any],
+    section: str,
+    *,
+    start_ordinal: int,
+    part_index: int,
+    part_count: int,
+) -> tuple[ParsedTurn, ...]:
+    lines = section.splitlines()
+    matches: list[tuple[int, re.Match[str]]] = []
+    for index, line in enumerate(lines):
+        match = _FRONT_MATTER_ROLE_RE.match(line)
+        if match is not None:
+            matches.append((index, match))
+
+    if not matches:
+        if part_count > 1 and part_index > 1 and section.strip():
+            return (
+                _turn(
+                    document,
+                    ordinal=start_ordinal,
+                    role="",
+                    text=section.strip(),
+                    part_index=part_index,
+                    part_count=part_count,
+                ),
+            )
+        return ()
+
+    expected = str(document.get("session_id_hash") or "")
+    for line in lines[: matches[0][0]]:
+        stripped = line.strip()
+        if (
+            not stripped
+            or stripped.startswith("#")
+            or stripped.startswith("- ")
+            or stripped == "-"
+        ):
+            key, value = _metadata_key_and_value(line)
+            if (
+                key == "session_id_hash"
+                and expected
+                and value
+                and value != expected
+            ):
+                raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+            continue
+        key, value = _metadata_key_and_value(line)
+        if key:
+            if key == "session_id_hash" and expected and value and value != expected:
+                raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+            continue
+        return ()
+
+    turns: list[ParsedTurn] = []
+    effective_part_index = part_index if part_count > 1 else 1
+    effective_part_count = part_count if part_count > 1 else 1
+    for offset, (line_index, match) in enumerate(matches):
+        role = match.group("role").lower()
+        next_line_index = (
+            matches[offset + 1][0] if offset + 1 < len(matches) else len(lines)
+        )
+        block_lines: list[str] = []
+        inline_text = match.group("text")
+        if inline_text is not None:
+            block_lines.append(inline_text)
+        block_lines.extend(lines[line_index + 1 : next_line_index])
+        text = "\n".join(block_lines).strip()
+        if role not in ("user", "assistant") or not text:
+            continue
+        turns.append(
+            _turn(
+                document,
+                ordinal=start_ordinal + len(turns),
+                role=role,
+                text=text,
+                part_index=effective_part_index,
+                part_count=effective_part_count,
+            )
+        )
+    return tuple(turns)
+
+
+def _legacy_chunk_start_match(text: str) -> re.Match[str] | None:
+    return _LEGACY_CHUNK_START_RE.match(text)
+
+
+def _check_legacy_session_hash(
+    document: Mapping[str, Any], match: re.Match[str]
+) -> None:
+    expected = str(document.get("session_id_hash") or "")
+    if expected and match.group("hash") != expected:
+        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+
+
+def _parse_front_matter_turn_headings(
+    document: Mapping[str, Any], remainder: str
+) -> tuple[ParsedTurn, ...]:
+    matches = list(_FRONT_MATTER_TURN_HEADING_RE.finditer(remainder))
+    turns: list[ParsedTurn] = []
+    for offset, match in enumerate(matches):
+        end = matches[offset + 1].start() if offset + 1 < len(matches) else len(remainder)
+        role = match.group("role").lower()
+        text = remainder[match.end() : end].strip()
+        if role not in ("user", "assistant") or not text:
+            continue
+        turns.append(
+            _turn(
+                document,
+                ordinal=int(match.group("index")),
+                role=role,
+                text=text,
+                part_index=1,
+                part_count=1,
+            )
+        )
+    return tuple(turns)
+
+
+def _parse_front_matter_chunk(
+    document: Mapping[str, Any],
+    body: str,
+    front: Mapping[str, str],
+    remainder: str,
+) -> tuple[ParsedTurn, ...]:
+    del body  # Validation and parsing are anchored to the front-matter remainder.
+    result_type = str(front.get("result_type") or "")
+    if result_type and result_type != "conversation_chunk":
+        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+    expected = str(document.get("session_id_hash") or "")
+    front_session_hash = str(front.get("session_id_hash") or "")
+    if front_session_hash and expected and front_session_hash != expected:
+        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+
+    start_raw = front.get("turn_start_index")
+    if start_raw is None or str(start_raw) == "":
+        start_raw = document.get("turn_start_index")
+    start_ordinal = _front_matter_int(start_raw, default=0)
+    part_index = _front_matter_int(
+        front.get("part_index")
+        or front.get("turn_part_index")
+        or document.get("part_index")
+        or 1,
+        default=1,
+    )
+    part_count = _front_matter_int(
+        front.get("part_count")
+        or front.get("turn_part_count")
+        or document.get("part_count")
+        or 1,
+        default=1,
+    )
+    if part_index < 1 or part_count < part_index:
+        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+
+    clean_remainder = _strip_tool_events_section(remainder)
+    jsonl_turns, has_jsonl_records = _parse_front_matter_jsonl_turns(
+        document,
+        clean_remainder,
+        start_ordinal=start_ordinal,
+    )
+    if jsonl_turns:
+        return jsonl_turns
+    if has_jsonl_records:
+        return ()
+
+    chunk_text_match = _FRONT_MATTER_CHUNK_TEXT_RE.search(clean_remainder)
+    if chunk_text_match is not None:
+        inner = clean_remainder[chunk_text_match.end() :].strip("\r\n")
+        legacy_match = _legacy_chunk_start_match(inner)
+        if legacy_match is not None:
+            _check_legacy_session_hash(document, legacy_match)
+            try:
+                legacy_turns = _parse_legacy_chunk_body(
+                    document,
+                    inner,
+                    check_declared_turn_range=False,
+                )
+            except CouchFeedError:
+                legacy_turns = ()
+            if legacy_turns:
+                return legacy_turns
+        chunk_text_turns = _parse_front_matter_role_lines(
+            document,
+            inner,
+            start_ordinal=start_ordinal,
+            part_index=part_index,
+            part_count=part_count,
+        )
+        if chunk_text_turns:
+            return chunk_text_turns
+
+    heading_turns = _parse_front_matter_turn_headings(document, clean_remainder)
+    if heading_turns:
+        return heading_turns
+
+    transcript_match = _FRONT_MATTER_TRANSCRIPT_RE.search(clean_remainder)
+    turns_match = _FRONT_MATTER_TURNS_RE.search(clean_remainder)
+    if transcript_match is not None:
+        section = clean_remainder[transcript_match.end() :]
+    elif turns_match is not None:
+        section = clean_remainder[turns_match.end() :]
+    else:
+        section = clean_remainder
+    section = section.strip("\r\n")
+
+    legacy_match = _legacy_chunk_start_match(section)
+    if legacy_match is not None:
+        _check_legacy_session_hash(document, legacy_match)
+        try:
+            legacy_turns = _parse_legacy_chunk_body(
+                document,
+                section,
+                check_declared_turn_range=False,
+            )
+        except CouchFeedError:
+            legacy_turns = ()
+        if legacy_turns:
+            return legacy_turns
+
+    role_turns = _parse_front_matter_role_lines(
+        document,
+        section,
+        start_ordinal=start_ordinal,
+        part_index=part_index,
+        part_count=part_count,
+    )
+    if role_turns:
+        return role_turns
+    raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+
+
+def _parse_chunk(
+    document: Mapping[str, Any],
+) -> tuple[ParsedTurn, ...]:
+    """Parse one canonical conversation chunk; raise on any ambiguity."""
+
+    body = document.get("body")
+    if not isinstance(body, str) or not body:
+        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    split = _split_front_matter(body)
+    if split is None:
+        return _parse_legacy_chunk_body(document, body, check_declared_turn_range=True)
+    front, remainder = split
+    return _parse_front_matter_chunk(document, body, front, remainder)
 
 def _turn(
     document: Mapping[str, Any],
@@ -1511,6 +1854,7 @@ def _parse_session_chunks(
     chunks: Sequence[Mapping[str, Any]],
     *,
     check_duplicates: bool = True,
+    allow_empty_turns: bool = False,
 ) -> tuple[tuple[ParsedTurn, ...], tuple[int, ...], tuple[ParsedWork, ...], bool]:
     """Parse sorted session chunks and validate final snapshot ordinal monotonicity.
 
@@ -1531,28 +1875,36 @@ def _parse_session_chunks(
             str(chunk.get("_id") or ""),
         ),
     )
+    if not ordered_chunks:
+        return (), (), (), False
     for chunk in ordered_chunks:
         chunk_body = chunk.get("body")
         if isinstance(chunk_body, str) and _is_v2_body(chunk_body):
-            v2_mode = True
-            for turn in _parse_chunk(chunk):
-                parsed.append(
-                    replace(
-                        turn,
-                        ordinal=next_v2_ordinal,
-                        part_index=1,
-                        part_count=1,
+            chunk_turns = _parse_chunk(chunk)
+            if any(turn.part_count > 1 for turn in chunk_turns):
+                parsed.extend(chunk_turns)
+            else:
+                v2_mode = True
+                for turn in chunk_turns:
+                    parsed.append(
+                        replace(
+                            turn,
+                            ordinal=next_v2_ordinal,
+                            part_index=1,
+                            part_count=1,
+                        )
                     )
-                )
-                next_v2_ordinal += 1
+                    next_v2_ordinal += 1
             source_work.extend(
                 _parse_v2_work(chunk, chunk_body, _v2_front_matter(chunk_body))
             )
         else:
             parsed.extend(_parse_chunk(chunk))
     if not parsed:
-        return (), (), tuple(source_work), False
-    if v2_mode:
+        if allow_empty_turns:
+            return (), (), tuple(source_work), False
+        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+    if v2_mode and not any(turn.part_count > 1 for turn in parsed):
         turns: tuple[ParsedTurn, ...] = tuple(parsed)
         incomplete_ordinals: tuple[int, ...] = ()
     else:
@@ -1667,14 +2019,14 @@ def _resolve_session_chunks_paged(
                 candidate_chunks = confirmed_chunks + page_chunks
                 if duplicate_doc_index is not None:
                     # Try turn-level validation first so counts stay turn-aligned when available.
-                    _parse_session_chunks(candidate_chunks, check_duplicates=True)
+                    _parse_session_chunks(candidate_chunks, check_duplicates=True, allow_empty_turns=True)
                     raise CouchFeedError(
                         EXCLUSION_ROLE_STRUCTURE_MISSING,
                         detail_kind="feed_snapshot_ordinal_duplicate",
                         expected_count=len(candidate_chunks),
                         actual_count=duplicate_doc_index,
                     )
-                _parse_session_chunks(candidate_chunks, check_duplicates=True)
+                _parse_session_chunks(candidate_chunks, check_duplicates=True, allow_empty_turns=True)
             except CouchFeedError as exc:
                 if is_ordinal_anomaly_error(exc):
                     if retries_used < max_ordinal_retries:
@@ -2371,6 +2723,20 @@ def _store_get_wrapped(store: Any, doc_id: str) -> Any:
         ) from exc
 
 
+def _conversation_chunk_parseability(
+    chunk_doc: Mapping[str, Any],
+) -> tuple[bool, str] | None:
+    """Return parseability for one chunk; ``None`` means valid zero-dialogue records."""
+
+    try:
+        parsed_turns = _parse_chunk(chunk_doc)
+    except CouchFeedError as exc:
+        return False, exc.reason_code or EXCLUSION_CHUNKS_UNPARSEABLE
+    if parsed_turns:
+        return True, ""
+    return None
+
+
 def _session_has_conversation_chunks(
     store: Any,
     *,
@@ -2432,13 +2798,19 @@ def _session_has_conversation_chunks(
         ]
         if not chunk_members:
             return False, EXCLUSION_NO_CHUNKS, effective_project
-        first_chunk_id = str(chunk_members[0].get("source_document_id") or "")
-        if not first_chunk_id:
-            return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project
-        chunk_doc = _store_get_wrapped(store, first_chunk_id)
-        if not isinstance(chunk_doc, Mapping) or chunk_doc.get("_deleted") is True:
-            return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project
-        return True, "", effective_project
+        for member in chunk_members:
+            chunk_doc_id = str(member.get("source_document_id") or "")
+            if not chunk_doc_id:
+                return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project
+            chunk_doc = _store_get_wrapped(store, chunk_doc_id)
+            if not isinstance(chunk_doc, Mapping) or chunk_doc.get("_deleted") is True:
+                return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project
+            parseability = _conversation_chunk_parseability(chunk_doc)
+            if parseability is None:
+                continue
+            parseable, reason = parseability
+            return parseable, reason, effective_project
+        return False, EXCLUSION_CHUNKS_UNPARSEABLE, effective_project
 
     if scope_project and doc_project != scope_project:
         return False, PLAN_SKIP_SCOPE_MISMATCH, doc_project
@@ -2459,6 +2831,7 @@ def _session_has_conversation_chunks(
         startkey, endkey = _session_member_alldocs_range(
             SourceDocType.CONVERSATION_CHUNK, session_id_hash
         )
+        found_any_chunk = False
         for doc_id in iter_alldocs_range_ids(
             store,
             doc_type=SourceDocType.CONVERSATION_CHUNK,
@@ -2472,14 +2845,24 @@ def _session_has_conversation_chunks(
                 expected_doc_type=SourceDocType.CONVERSATION_CHUNK,
                 expected_session_hash=session_id_hash,
             )
-            if docs:
-                return True, "", doc_project
-        return False, EXCLUSION_NO_CHUNKS, doc_project
+            for chunk_doc in docs:
+                found_any_chunk = True
+                parseability = _conversation_chunk_parseability(chunk_doc)
+                if parseability is None:
+                    continue
+                parseable, reason = parseability
+                return parseable, reason, doc_project
+        return (
+            False,
+            EXCLUSION_CHUNKS_UNPARSEABLE if found_any_chunk else EXCLUSION_NO_CHUNKS,
+            doc_project,
+        )
 
     find_page = getattr(store, "find_session_page", None)
     if callable(find_page):
         bookmark = ""
         seen_bookmarks: set[str] = set()
+        found_any_chunk = False
         while True:
             try:
                 page_docs, next_bookmark = find_page(
@@ -2504,7 +2887,12 @@ def _session_has_conversation_chunks(
                     and not _is_revision_copy(doc)
                     and not _is_immutable_source_copy(doc)
                 ):
-                    return True, "", doc_project
+                    found_any_chunk = True
+                    parseability = _conversation_chunk_parseability(doc)
+                    if parseability is None:
+                        continue
+                    parseable, reason = parseability
+                    return parseable, reason, doc_project
             if not next_bookmark:
                 break
             if next_bookmark == bookmark or next_bookmark in seen_bookmarks:
@@ -2513,7 +2901,11 @@ def _session_has_conversation_chunks(
                 )
             seen_bookmarks.add(bookmark)
             bookmark = next_bookmark
-        return False, EXCLUSION_NO_CHUNKS, doc_project
+        return (
+            False,
+            EXCLUSION_CHUNKS_UNPARSEABLE if found_any_chunk else EXCLUSION_NO_CHUNKS,
+            doc_project,
+        )
 
     find_by_session = getattr(store, "find_by_session", None)
     if callable(find_by_session):
@@ -2531,6 +2923,7 @@ def _session_has_conversation_chunks(
                 expected_count=1,
                 actual_count=0,
             ) from exc
+        found_any_chunk = False
         for doc in found_docs or ():
             if (
                 isinstance(doc, Mapping)
@@ -2538,8 +2931,17 @@ def _session_has_conversation_chunks(
                 and not _is_revision_copy(doc)
                 and not _is_immutable_source_copy(doc)
             ):
-                return True, "", doc_project
-        return False, EXCLUSION_NO_CHUNKS, doc_project
+                found_any_chunk = True
+                parseability = _conversation_chunk_parseability(doc)
+                if parseability is None:
+                    continue
+                parseable, reason = parseability
+                return parseable, reason, doc_project
+        return (
+            False,
+            EXCLUSION_CHUNKS_UNPARSEABLE if found_any_chunk else EXCLUSION_NO_CHUNKS,
+            doc_project,
+        )
 
     raise CouchFeedError(
         PI_ALLDOCS_UNAVAILABLE,
@@ -3850,6 +4252,7 @@ __all__ = [
     "PLAN_SKIP_SESSION_DOC_MISSING",
     "REASON_ORDINAL_RETRY_LATER",
     "CouchFeedError",
+    "EXCLUSION_CHUNKS_UNPARSEABLE",
     "EXCLUSION_CLASSIFICATIONS",
     "CouchSessionCandidate",
     "FeedCursor",
