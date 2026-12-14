@@ -253,6 +253,7 @@ def _select_sessions_needing_projection(
     ready_content_lookup=None,
     shard_index: int = 0,
     shard_count: int = 1,
+    excluded_session_ids: frozenset[str] = frozenset(),
 ) -> list[dict]:
     """Return sessions whose projected revision is not the current source revision.
 
@@ -332,7 +333,15 @@ def _select_sessions_needing_projection(
         and str(state.get("projection_status") or "") == ProjectionStatus.PROJECTED
     }
     legacy_ready = (
-        _legacy_ready_projection_sessions(store, states)
+        _legacy_ready_projection_sessions(
+            store,
+            states,
+            embedding_profile=embedding_profile,
+            representation=representation,
+            ready_content_lookup=ready_content_lookup,
+            project=project,
+            provider=provider,
+        )
         if backend == "postgres_pgvector"
         else set()
     )
@@ -384,6 +393,8 @@ def _select_sessions_needing_projection(
             break
         session_id_hash = str(session.get("session_id_hash") or "")
         if not session_id_hash:
+            continue
+        if session_id_hash in excluded_session_ids:
             continue
         if not _session_in_shard(session_id_hash, shard_index, shard_count):
             continue
@@ -486,6 +497,8 @@ def _select_sessions_needing_projection(
     for session_id_hash in current_only_session_ids:
         if limit > 0 and len(selected) >= limit:
             break
+        if session_id_hash in excluded_session_ids:
+            continue
         if session_id_hash in canonical_session_ids:
             continue
         source_snapshot = store.find_by_session(session_id_hash=session_id_hash)
@@ -650,25 +663,91 @@ def _write_selection_checkpoint(
         json.dump(payload, handle, sort_keys=True)
 
 
+def _legacy_content_linked(
+    state: dict,
+    receipt: dict,
+    ready_content_lookup,
+    *,
+    current_source_hash: str,
+    session_id_hash: str,
+    project: str,
+    provider: str,
+) -> bool:
+    """Link a legacy receipt to the current revision.
+
+    The projection-time source hash recorded on the state/receipt must equal
+    the current source hash, and a PG ready row must exist for the receipt's
+    content. Coverage/chunk presence alone only proves input collection for
+    the new revision, not that the new revision was projected; without this
+    linkage the session stays a (re)projection candidate.
+    """
+    recorded = str(
+        receipt.get("projected_source_hash")
+        or receipt.get("source_hash")
+        or state.get("source_hash")
+        or ""
+    )
+    if not recorded or recorded != current_source_hash:
+        return False
+    if ready_content_lookup is None:
+        return False
+    content_hash = str(
+        receipt.get("active_content_hash")
+        or state.get("active_content_hash")
+        or receipt.get("representation_content_hash")
+        or ""
+    )
+    if not content_hash:
+        return False
+    chunk_id = str(
+        receipt.get("session_memory_knowledge_id")
+        or state.get("session_memory_knowledge_id")
+        or ""
+    )
+    try:
+        return bool(
+            ready_content_lookup(
+                session_id_hash=session_id_hash,
+                project=project,
+                provider=provider,
+                content_hash=content_hash,
+                chunk_id=chunk_id,
+            )
+        )
+    except Exception:
+        return False
+
+
 def _has_legacy_ready_projection_evidence(
     state: dict,
     documents: list[dict],
     session_id_hash: str,
     current_source_hash: str,
+    *,
+    embedding_profile: str = "",
+    representation: str = "session_v1",
+    ready_content_lookup=None,
+    project: str = "",
+    provider: str = "",
 ) -> bool:
     """Legacy projected receipts may omit content hashes.
 
-    Accept a completed session when its state is projected, a PG receipt exists,
-    the current source revision has a coverage manifest, and at least one ready
-    conversation chunk carries content from that exact source revision.
+    Accept a completed session only when its state is projected, a PG receipt
+    exists for the requested embedding lane/representation, the current source
+    revision has a coverage manifest, and the receipt's content is linked to
+    that revision through a PG ready row (see ``_legacy_content_linked``).
     """
     from .document_model import coverage_manifest_doc_id
     from .document_model import ProjectionStatus
 
     if str(state.get("projection_status") or "") != ProjectionStatus.PROJECTED:
         return False
-    receipts = state.get("backend_receipts")
-    if not isinstance(receipts, dict) or not isinstance(receipts.get("postgres_pgvector"), dict):
+    receipt = _pg_receipt(state, embedding_profile=embedding_profile)
+    if not receipt:
+        return False
+    if not _pg_receipt_representation_matches(
+        state, embedding_profile=embedding_profile, representation=representation
+    ):
         return False
     if str(state.get("projected_source_hash") or ""):
         return False
@@ -686,24 +765,50 @@ def _has_legacy_ready_projection_evidence(
         return False
     if int(coverage.get("conversation_chunk_count") or 0) < 1:
         return False
-    return any(
+    if not any(
         str(document.get("doc_type") or "") == "conversation_chunk"
         and str(document.get("content_hash") or "")
         for document in documents
+    ):
+        return False
+    return _legacy_content_linked(
+        state,
+        receipt,
+        ready_content_lookup,
+        current_source_hash=current_source_hash,
+        session_id_hash=session_id_hash,
+        project=project,
+        provider=provider,
     )
 
 
-def _legacy_ready_projection_sessions(store, states: list[dict]) -> set[tuple[str, str]]:
+def _legacy_ready_projection_sessions(
+    store,
+    states: list[dict],
+    *,
+    embedding_profile: str = "",
+    representation: str = "session_v1",
+    ready_content_lookup=None,
+    project: str = "",
+    provider: str = "",
+) -> set[tuple[str, str]]:
     """Bulk variant of :func:`_has_legacy_ready_projection_evidence`."""
     from .document_model import SourceDocType
     from .document_model import ProjectionStatus
 
-    projected = {
-        str(state.get("session_id_hash") or "")
+    state_by_id = {
+        str(state.get("session_id_hash") or ""): state
         for state in states
+        if str(state.get("session_id_hash") or "")
+    }
+    projected = {
+        session_id_hash
+        for session_id_hash, state in state_by_id.items()
         if str(state.get("projection_status") or "") == ProjectionStatus.PROJECTED
-        and isinstance(state.get("backend_receipts"), dict)
-        and isinstance(state["backend_receipts"].get("postgres_pgvector"), dict)
+        and _pg_receipt(state, embedding_profile=embedding_profile)
+        and _pg_receipt_representation_matches(
+            state, embedding_profile=embedding_profile, representation=representation
+        )
         and not str(state.get("projected_source_hash") or "")
     }
     result: set[tuple[str, str]] = set()
@@ -716,10 +821,22 @@ def _legacy_ready_projection_sessions(store, states: list[dict]) -> set[tuple[st
     ):
         session_id_hash = str(document.get("session_id_hash") or "")
         source_hash = str(document.get("source_hash") or "")
-        if (
+        if not (
             session_id_hash in projected
             and source_hash
             and int(document.get("conversation_chunk_count") or 0) > 0
+        ):
+            continue
+        state = state_by_id[session_id_hash]
+        receipt = _pg_receipt(state, embedding_profile=embedding_profile)
+        if _legacy_content_linked(
+            state,
+            receipt,
+            ready_content_lookup,
+            current_source_hash=source_hash,
+            session_id_hash=session_id_hash,
+            project=project,
+            provider=provider,
         ):
             result.add((session_id_hash, source_hash))
     return result
@@ -940,6 +1057,8 @@ def _evaluate_session_change(
             return False, None
         current_source_hash = resolved.source_hash
 
+    if blocked_source_hash and blocked_source_hash == current_source_hash:
+        return False, None
     if (
         not projected_source_hash
         or not current_source_hash
@@ -968,7 +1087,15 @@ def _evaluate_session_change(
         ):
             return False, None
         if _has_legacy_ready_projection_evidence(
-            merged, documents, session_id_hash, current_source_hash
+            merged,
+            documents,
+            session_id_hash,
+            current_source_hash,
+            embedding_profile=embedding_profile,
+            representation=representation,
+            ready_content_lookup=ready_content_lookup,
+            project=project,
+            provider=provider,
         ):
             return False, None
         return True, canonical if canonical is not None else resolved.sessions[0]
@@ -1467,12 +1594,8 @@ def _select_sessions_for_cycle(
             ready_content_lookup=ready_content_lookup,
             shard_index=shard_index,
             shard_count=shard_count,
+            excluded_session_ids=frozenset(exhausted),
         )
-        fresh = [
-            session
-            for session in fresh
-            if _session_identity(session) not in exhausted
-        ]
         sessions = _dedupe_sessions(processed_pending + fresh)
         capped = fresh_limit is not None and fresh_limit > 0 and len(fresh) >= fresh_limit
         next_full_walk_pending = capped
