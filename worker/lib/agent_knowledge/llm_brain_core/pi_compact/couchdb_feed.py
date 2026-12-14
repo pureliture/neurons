@@ -118,6 +118,7 @@ from ...couchdb_source.document_model import (
     active_source_revision_pointer_doc_id,
     cursor_key_digest as _cursor_key_digest,
     pi_scan_position_keys,
+    session_doc_id as _session_doc_id,
     sha256_hash,
 )
 from ...public_safe_util import extract_safe_top_frame
@@ -522,17 +523,27 @@ PI_ALLDOCS_ENUM_ENABLED_ENV = "PI_ALLDOCS_ENUM_ENABLED"
 PI_ALLDOCS_PAGE_SIZE = 256
 PI_ALLDOCS_MAX_PAGE_SIZE = 10000
 PI_ALLDOCS_SESSION_DOC_MAX_BYTES = 64 * 1024
+PI_ALLDOCS_MEMBER_FETCH_BATCH_SIZE = 64
 PI_ALLDOCS_SESSION_ID_PREFIX = f"{SourceDocType.TRANSCRIPT_SESSION}:"
 PI_ALLDOCS_SESSION_ID_ENDKEY = f"{PI_ALLDOCS_SESSION_ID_PREFIX}\ufff0"
 PI_ALLDOCS_UNAVAILABLE = "pi_alldocs_unavailable"
 PI_ALLDOCS_ORDER_VIOLATION = "pi_alldocs_order_violation"
 PI_ALLDOCS_DOC_MISMATCH = "pi_alldocs_doc_mismatch"
 PI_ALLDOCS_CONFIG_CONFLICT = "pi_alldocs_config_conflict"
+_PI_ALLDOCS_FATAL_REASONS = frozenset(
+    {
+        PI_ALLDOCS_UNAVAILABLE,
+        PI_ALLDOCS_ORDER_VIOLATION,
+        PI_ALLDOCS_DOC_MISMATCH,
+        PI_ALLDOCS_CONFIG_CONFLICT,
+    }
+)
 _ALLDOCS_CURSOR_TOKEN_VERSION = "pi-couchdb-feed-cursor.alldocs.v1"
 _ALLDOCS_DOC_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]{0,255}\Z")
 _ALLDOCS_REVISION_COPY_PREFIXES = (
     f"{PI_ALLDOCS_SESSION_ID_PREFIX}snapshot:",
     f"{PI_ALLDOCS_SESSION_ID_PREFIX}current:",
+    f"{PI_ALLDOCS_SESSION_ID_PREFIX}revision:",
 )
 
 
@@ -1400,7 +1411,14 @@ def _has_usable_tool_evidence(bundles: Iterable[Mapping[str, Any]]) -> bool:
 
 
 def validate_turn_ordinals(turns: Sequence[ParsedTurn]) -> None:
-    """Fail closed when reconstructed turns contain duplicate or regressed ordinals."""
+    """Fail closed when reconstructed turns contain duplicate or regressed ordinals.
+
+    This is a post-enumeration snapshot data-integrity invariant (not a
+    pagination check): ``pi_source_snapshot.v1`` and downstream
+    :mod:`agent_knowledge.llm_brain_core.pi_compact.slicer` rely on strictly
+    increasing ``source_ordinal`` values for ``offsets[source_ordinal]``,
+    ``scanned_ordinal_start..end``, ``event_id_hash``, and prefix digests.
+    """
 
     for index, turn in enumerate(turns):
         if index and turn.ordinal <= turns[index - 1].ordinal:
@@ -1422,7 +1440,12 @@ def _parse_session_chunks(
     *,
     check_duplicates: bool = True,
 ) -> tuple[tuple[ParsedTurn, ...], tuple[int, ...], tuple[ParsedWork, ...], bool]:
-    """Parse sorted session chunks and validate ordinal monotonicity."""
+    """Parse sorted session chunks and validate final snapshot ordinal monotonicity.
+
+    In ``_all_docs`` mode this runs once after keyset ``_id``-range enumeration
+    has gathered all chunks of the session, enforcing snapshot data integrity
+    without driving pagination or bookmark retries.
+    """
 
     parsed: list[ParsedTurn] = []
     source_work: list[ParsedWork] = []
@@ -1607,6 +1630,162 @@ def _resolve_session_chunks_paged(
     return confirmed_chunks, retries_used, bool(confirmed_bookmark)
 
 
+def _session_member_alldocs_range(
+    doc_type: str, session_id_hash: str
+) -> tuple[str, str]:
+    """Return the exact ``_all_docs`` ``(startkey, endkey)`` for one session's docs.
+
+    Canonical IDs from :mod:`agent_knowledge.couchdb_source.document_model` are:
+    * ``transcript_session:{hash_hex}`` -> exact single-key range
+    * ``conversation_chunk:{hash_hex}:{chunk_id}`` -> prefix range
+    * ``tool_evidence_bundle:{hash_hex}:p{part_index:03d}`` -> prefix range
+    Revision copies (``{doc_type}:snapshot:...``, ``current:...``, ``revision:...``)
+    fall outside ``{doc_type}:{hash_hex}:`` because ``hash_hex`` is 64 hex chars.
+    """
+
+    if not _is_hash(session_id_hash):
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind="feed_selector_invalid",
+            expected_count=1,
+            actual_count=0,
+        )
+    hash_hex = session_id_hash.split(":", 1)[1]
+    if doc_type == SourceDocType.TRANSCRIPT_SESSION:
+        exact_id = _session_doc_id(session_id_hash)
+        return exact_id, exact_id
+    if doc_type in (
+        SourceDocType.CONVERSATION_CHUNK,
+        SourceDocType.TOOL_EVIDENCE_BUNDLE,
+    ):
+        prefix = f"{doc_type}:{hash_hex}:"
+        return prefix, f"{prefix}\ufff0"
+    raise CouchFeedError(
+        PI_ALLDOCS_UNAVAILABLE,
+        detail_kind="feed_selector_invalid",
+        expected_count=1,
+        actual_count=0,
+    )
+
+
+def _fetch_alldocs_member_documents(
+    store: Any,
+    doc_ids: Sequence[str],
+    *,
+    expected_doc_type: str,
+    expected_session_hash: str,
+) -> list[dict[str, Any]]:
+    """Fetch enumerated session member docs by exact ID without Mango ``_find``."""
+
+    if not doc_ids:
+        return []
+    get_many = getattr(store, "get_many", None)
+    fetched_by_id: dict[str, Any] = {}
+    if callable(get_many):
+        for start in range(0, len(doc_ids), PI_ALLDOCS_MEMBER_FETCH_BATCH_SIZE):
+            batch = list(doc_ids[start : start + PI_ALLDOCS_MEMBER_FETCH_BATCH_SIZE])
+            try:
+                batch_result = get_many(batch)
+            except CouchFeedError:
+                raise
+            except Exception as exc:
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind=_classify_store_exception(exc),
+                    expected_count=len(doc_ids),
+                    actual_count=len(fetched_by_id),
+                ) from exc
+            if not isinstance(batch_result, Mapping):
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind="feed_alldocs_doc_shape",
+                    expected_count=len(batch),
+                    actual_count=0,
+                )
+            for doc_id in batch:
+                fetched_by_id[doc_id] = batch_result.get(doc_id)
+    else:
+        for doc_id in doc_ids:
+            try:
+                fetched_by_id[doc_id] = store.get(doc_id)
+            except CouchFeedError:
+                raise
+            except Exception as exc:
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind=_classify_store_exception(exc),
+                    expected_count=len(doc_ids),
+                    actual_count=len(fetched_by_id),
+                ) from exc
+
+    documents: list[dict[str, Any]] = []
+    for doc_id in doc_ids:
+        document = fetched_by_id.get(doc_id)
+        if document is None:
+            continue
+        if not isinstance(document, Mapping):
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind="feed_alldocs_doc_shape",
+                expected_count=len(doc_ids),
+                actual_count=len(documents),
+            )
+        if document.get("_deleted") is True:
+            continue
+        if str(document.get("_id") or "") != doc_id:
+            raise CouchFeedError(
+                PI_ALLDOCS_DOC_MISMATCH,
+                detail_kind="feed_alldocs_doc_id_mismatch",
+                expected_count=1,
+                actual_count=0,
+            )
+        if str(document.get("doc_type") or "") != expected_doc_type:
+            continue
+        if _is_revision_copy(document) or _is_immutable_source_copy(document):
+            continue
+        if str(document.get("session_id_hash") or "") != expected_session_hash:
+            raise CouchFeedError(
+                PI_ALLDOCS_DOC_MISMATCH,
+                detail_kind="feed_alldocs_doc_id_mismatch",
+                expected_count=1,
+                actual_count=0,
+            )
+        documents.append(dict(document))
+    return documents
+
+
+def _collect_session_docs_alldocs(
+    store: Any,
+    *,
+    session_id_hash: str,
+    doc_type: str,
+    page_size: int = PI_ALLDOCS_PAGE_SIZE,
+) -> list[dict[str, Any]]:
+    """Enumerate all non-copy session member docs via ``_all_docs`` ``_id``-range keyset.
+
+    Unlike :func:`_resolve_session_chunks_paged`, this performs zero Mango
+    ``_find`` queries, zero bookmark checks, zero per-page ordinal checks, and
+    no silent fallback.
+    """
+
+    startkey, endkey = _session_member_alldocs_range(doc_type, session_id_hash)
+    doc_ids = list(
+        iter_alldocs_range_ids(
+            store,
+            doc_type=doc_type,
+            startkey=startkey,
+            endkey=endkey,
+            page_size=page_size,
+        )
+    )
+    return _fetch_alldocs_member_documents(
+        store,
+        doc_ids,
+        expected_doc_type=doc_type,
+        expected_session_hash=session_id_hash,
+    )
+
+
 def _resolve_and_parse_session(
     store: Any,
     *,
@@ -1614,11 +1793,134 @@ def _resolve_and_parse_session(
     scope_project: str,
     session_project: str,
     max_ordinal_retries: int,
+    use_alldocs: bool = False,
+    alldocs_page_size: int = PI_ALLDOCS_PAGE_SIZE,
+    session_document: Mapping[str, Any] | None = None,
 ) -> tuple[Any, bool, tuple[ParsedTurn, ...], tuple[int, ...], tuple[ParsedWork, ...], bool, int]:
-    """Resolve one session and parse chunks with bounded ordinal-anomaly retries.
+    """Resolve one session and parse chunks.
+
+    In ``use_alldocs=True`` mode, unpinned sessions enumerate chunks and tool
+    evidence bundles strictly via ``_all_docs`` ``_id``-range keyset pagination
+    without ``_find`` bookmarks, per-page ordinal checks, or ordinal retry
+    loops; pinned sessions resolve exact manifest/member IDs once.  In legacy
+    non-``_all_docs`` mode, ``find_session_page`` continues to use bounded
+    ordinal-anomaly retries.
 
     Returns ``(resolved, in_scope, turns, incomplete_ordinals, source_work, has_parsed, retries_used)``.
     """
+
+    if use_alldocs:
+        try:
+            pointer = store.get(active_source_revision_pointer_doc_id(session_hash))
+        except CouchFeedError:
+            raise
+        except Exception as exc:
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind=_classify_store_exception(exc),
+                expected_count=1,
+                actual_count=0,
+            ) from exc
+        if pointer is None:
+            if isinstance(session_document, Mapping):
+                session_docs = [dict(session_document)]
+            else:
+                fetched_session = _fetch_alldocs_session_document(
+                    store,
+                    _session_doc_id(session_hash),
+                    expected_session_hash=session_hash,
+                )
+                session_docs = (
+                    [dict(fetched_session)] if fetched_session is not None else []
+                )
+            active_meta = session_docs[0] if session_docs else {}
+            active_project = str(active_meta.get("project") or "")
+            if scope_project and (active_project or session_project) != scope_project:
+                return None, False, (), (), (), False, 0
+            alldocs_chunks = _collect_session_docs_alldocs(
+                store,
+                session_id_hash=session_hash,
+                doc_type=SourceDocType.CONVERSATION_CHUNK,
+                page_size=alldocs_page_size,
+            )
+            alldocs_bundles = _collect_session_docs_alldocs(
+                store,
+                session_id_hash=session_hash,
+                doc_type=SourceDocType.TOOL_EVIDENCE_BUNDLE,
+                page_size=alldocs_page_size,
+            )
+            try:
+                pointer_after = store.get(
+                    active_source_revision_pointer_doc_id(session_hash)
+                )
+            except CouchFeedError:
+                raise
+            except Exception as exc:
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind=_classify_store_exception(exc),
+                    expected_count=1,
+                    actual_count=0,
+                ) from exc
+            if pointer_after is None:
+                resolved = resolve_active_source_revision_from_snapshot(
+                    session_id_hash=session_hash,
+                    documents=[*session_docs, *alldocs_chunks, *alldocs_bundles],
+                )
+                turns, incomplete_ordinals, source_work, has_parsed = (
+                    _parse_session_chunks(
+                        getattr(resolved, "conversation_chunks", ()),
+                        check_duplicates=True,
+                    )
+                )
+                return (
+                    resolved,
+                    True,
+                    turns,
+                    incomplete_ordinals,
+                    source_work,
+                    has_parsed,
+                    0,
+                )
+
+        try:
+            resolved = resolve_active_source_revision(
+                session_id_hash=session_hash,
+                store=store,
+            )
+        except (
+            CouchFeedError,
+            SourceRevisionResolutionError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ):
+            raise
+        except Exception as exc:
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind=_classify_store_exception(exc),
+                expected_count=1,
+                actual_count=0,
+            ) from exc
+        if getattr(resolved, "is_legacy_unpinned", False):
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind="feed_alldocs_doc_shape",
+                expected_count=1,
+                actual_count=0,
+            )
+        active_session_meta = (
+            resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
+        )
+        active_project = str(active_session_meta.get("project") or "")
+        if scope_project and (active_project or session_project) != scope_project:
+            return resolved, False, (), (), (), False, 0
+        turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
+            getattr(resolved, "conversation_chunks", ()),
+            check_duplicates=True,
+        )
+        return resolved, True, turns, incomplete_ordinals, source_work, has_parsed, 0
 
     find_page = getattr(store, "find_session_page", None)
     if callable(find_page):
@@ -1722,7 +2024,9 @@ def iter_alldocs_range_ids(
         (f"{id_prefix}\ufff0" if id_prefix else "") if endkey is None else str(endkey)
     )
     revision_copy_prefixes = (
-        (f"{id_prefix}snapshot:", f"{id_prefix}current:") if id_prefix else ()
+        (f"{id_prefix}snapshot:", f"{id_prefix}current:", f"{id_prefix}revision:")
+        if id_prefix
+        else ()
     )
     page_after_id = str(start_after_id or "")
     last_yielded_id = page_after_id
@@ -1849,6 +2153,8 @@ def iter_alldocs_range_ids(
         last_raw_id = str(raw_rows[-1]["id"])
         if len(raw_rows) < request_limit:
             break
+        if effective_endkey and last_raw_id >= effective_endkey:
+            break
         if page_after_id and last_raw_id <= page_after_id:
             raise CouchFeedError(
                 PI_ALLDOCS_ORDER_VIOLATION,
@@ -1860,7 +2166,10 @@ def iter_alldocs_range_ids(
 
 
 def _fetch_alldocs_session_document(
-    store: Any, doc_id: str
+    store: Any,
+    doc_id: str,
+    *,
+    expected_session_hash: str = "",
 ) -> Mapping[str, Any] | None:
     get_bounded = getattr(store, "get_bounded", None)
     try:
@@ -1902,6 +2211,16 @@ def _fetch_alldocs_session_document(
         return None
     if _is_revision_copy(document) or document.get("current_source_scope"):
         return None
+    if (
+        expected_session_hash
+        and str(document.get("session_id_hash") or "") != expected_session_hash
+    ):
+        raise CouchFeedError(
+            PI_ALLDOCS_DOC_MISMATCH,
+            detail_kind="feed_alldocs_doc_id_mismatch",
+            expected_count=1,
+            actual_count=0,
+        )
     return document
 
 def iter_eligible_session_candidates(
@@ -1936,6 +2255,11 @@ def iter_eligible_session_candidates(
     ``_explain`` preflight raises ``pi_scan_index_unavailable`` fail-closed;
     there is no silent fallback to the full scan.  ``scanned_sessions`` then
     counts budgeted documents actually consumed.
+    With ``pi_alldocs_enum`` enabled (or ``PI_ALLDOCS_ENUM_ENABLED`` set), both
+    full-scan and allowlist scopes enumerate session documents and per-session
+    chunk/tool-evidence members via CouchDB ``_all_docs`` ``_id``-range keyset
+    pagination without Mango ``_find`` bookmarks or ordinal-based pagination,
+    persisting ``doc_id`` resume tokens and failing closed on enumeration errors.
 
     The resume cursor advances only through the examined prefix of candidates
     and terminal exclusions.  A transient or repairable exclusion is a
@@ -1986,17 +2310,18 @@ def iter_eligible_session_candidates(
     alldocs_enabled = (
         _pi_alldocs_enum_enabled() if pi_alldocs_enum is None else bool(pi_alldocs_enum)
     )
-    if alldocs_enabled and index_enabled and not allowlist:
+    if alldocs_enabled and index_enabled:
         raise CouchFeedError(
             PI_ALLDOCS_CONFIG_CONFLICT,
             detail_kind="feed_selector_invalid",
             expected_count=1,
             actual_count=2,
         )
-    # The allowlist path is already an exact lookup; streamed enumeration only
-    # replaces the unbounded non-allowlist enumeration.
+    # ``pi_scan_index`` keeps the allowlist exact lookup path, whereas
+    # ``pi_alldocs_enum`` handles both full-scan and allowlist scopes through
+    # narrowed ``_all_docs`` ``_id``-range keyset enumeration.
     use_index_path = index_enabled and not allowlist
-    use_alldocs_path = alldocs_enabled and not allowlist
+    use_alldocs_path = alldocs_enabled
     if use_alldocs_path:
         if position.project or position.session_id_hash:
             raise CouchFeedError(
@@ -2293,6 +2618,28 @@ def iter_eligible_session_candidates(
         return ("budgeted", key, session_provider, doc_id, metadata_reason)
 
     def alldocs_fetched_documents() -> Iterable[Mapping[str, Any]]:
+        if allowlist:
+            for wanted_doc_id, wanted_hash in sorted(
+                (_session_doc_id(session_hash), session_hash)
+                for session_hash in allowlist
+            ):
+                if position.doc_id and wanted_doc_id <= position.doc_id:
+                    continue
+                for doc_id in iter_alldocs_range_ids(
+                    store,
+                    doc_type=SourceDocType.TRANSCRIPT_SESSION,
+                    startkey=wanted_doc_id,
+                    endkey=wanted_doc_id,
+                    page_size=alldocs_page_size,
+                ):
+                    document = _fetch_alldocs_session_document(
+                        store,
+                        doc_id,
+                        expected_session_hash=wanted_hash,
+                    )
+                    if document is not None:
+                        yield document
+            return
         for doc_id in iter_alldocs_range_ids(
             store,
             doc_type=SourceDocType.TRANSCRIPT_SESSION,
@@ -2491,8 +2838,13 @@ def iter_eligible_session_candidates(
                     scope_project=scope_project,
                     session_project=session_project,
                     max_ordinal_retries=retry_limit,
+                    use_alldocs=use_alldocs_path,
+                    alldocs_page_size=alldocs_page_size,
+                    session_document=document,
                 )
             except CouchFeedError as exc:
+                if exc.reason_code in _PI_ALLDOCS_FATAL_REASONS:
+                    raise
                 if is_ordinal_anomaly_error(exc):
                     retry_later_items.append(
                         FeedRetryLater(

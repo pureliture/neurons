@@ -590,6 +590,7 @@ def reprocess_dead_letter(
     require_tool_evidence: bool = False,
     now: str | None = None,
     max_items: int | None = None,
+    pi_alldocs_enum: bool | None = None,
 ) -> DeadLetterReprocessResult:
     """Reprocess only sessions held in ``ledger`` (eligible entries).
 
@@ -624,6 +625,7 @@ def reprocess_dead_letter(
         allowlist_session_hashes=hashes,
         require_tool_evidence=require_tool_evidence,
         ordinal_retry_limit=retry_limit,
+        pi_alldocs_enum=pi_alldocs_enum,
     )
     candidate_hashes = {candidate.session_id_hash for candidate in selection.candidates}
     retry_by_hash = {
