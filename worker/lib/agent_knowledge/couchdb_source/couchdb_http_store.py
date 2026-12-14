@@ -29,6 +29,7 @@ import shutil
 import tempfile
 import time
 import threading
+import uuid
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -101,6 +102,7 @@ def basic_auth_header(*, user: str, password: str) -> str:
 
 
 DEFAULT_COUCHDB_DB = "transcript_source"
+DB_IDENTITY_SENTINEL_DOC_ID = "_local/neurons-db-instance-v1"
 DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS = 30.0
 DEFAULT_READONLY_REQUEST_MAX_RETRIES = 1
 COUCHDB_REV_RE = re.compile(r"^\d+-[0-9A-Za-z]+$", re.ASCII)
@@ -413,6 +415,38 @@ class CouchDBHttpSourceStore:
         status, _ = self._request("PUT", f"/{self.db}")
         if status not in (201, 202, 412):  # 412 = already exists
             raise CouchDBError(f"could not ensure database {self.db!r}: HTTP {status}", status_code=status)
+        self._ensure_db_identity_sentinel()
+
+    def _db_identity_sentinel_path(self) -> str:
+        return f"/{self.db}/{DB_IDENTITY_SENTINEL_DOC_ID}"
+
+    def _ensure_db_identity_sentinel(self) -> None:
+        path = self._db_identity_sentinel_path()
+        status, payload = self._request("GET", path)
+        if status == 200 and str(payload.get("sentinel_uuid") or ""):
+            return
+        if status != 404:
+            raise CouchDBError(
+                f"database identity sentinel read failed: HTTP {status}",
+                status_code=status,
+            )
+        status, _ = self._request(
+            "PUT",
+            path,
+            json_body={
+                "_id": DB_IDENTITY_SENTINEL_DOC_ID,
+                "sentinel_uuid": uuid.uuid4().hex,
+            },
+        )
+        if status == 409:  # created concurrently; the existing sentinel wins
+            status, payload = self._request("GET", path)
+            if status == 200 and str(payload.get("sentinel_uuid") or ""):
+                return
+        if status not in (201, 202):
+            raise CouchDBError(
+                f"database identity sentinel write failed: HTTP {status}",
+                status_code=status,
+            )
 
     # --- CouchDBSourceStore protocol -----------------------------------------
 
@@ -469,9 +503,33 @@ class CouchDBHttpSourceStore:
                 "database identity read failed",
                 status_code=status if status != 200 else None,
             )
+        db_name = str(payload.get("db_name") or self.db)
+        server_status, server_payload = self._request("GET", "/")
+        server_uuid = (
+            str(server_payload.get("uuid") or "")
+            if server_status == 200 and isinstance(server_payload, dict)
+            else ""
+        )
+        sentinel_status, sentinel_payload = self._request(
+            "GET", self._db_identity_sentinel_path()
+        )
+        sentinel_uuid = (
+            str(sentinel_payload.get("sentinel_uuid") or "")
+            if sentinel_status == 200 and isinstance(sentinel_payload, dict)
+            else ""
+        )
+        # instance_start_time is always "0" in CouchDB 3.x GET /{db} and cannot
+        # distinguish a replacement database; bind identity to the per-database
+        # sentinel (created once at DB init) plus the server uuid instead.
+        db_instance_id = (
+            sha256_hash(f"{server_uuid}:{sentinel_uuid}:{db_name}")
+            if server_uuid and sentinel_uuid
+            else ""
+        )
         return {
-            "db_name": str(payload.get("db_name") or self.db),
+            "db_name": db_name,
             "instance_start_time": str(payload.get("instance_start_time") or ""),
+            "db_instance_id": db_instance_id,
             "update_seq": str(payload.get("update_seq") or ""),
             "doc_count": int(payload.get("doc_count") or 0),
             "url_fingerprint": sha256_hash(self.base_url),

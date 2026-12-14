@@ -69,6 +69,8 @@ class FakeCouch:
 
     def __init__(self) -> None:
         self.dbs: dict[str, dict[str, dict]] = {}
+        self.server_uuid = "fake-server-uuid-0001"
+        self.instance_start_time = "0"
         self.find_bodies: list[dict] = []
         self.put_conflict_once = False
         self.put_conflict_always = False
@@ -81,6 +83,22 @@ class FakeCouch:
         query = urlparse(url).query
         parts = [p for p in path.split("/") if p]
         db = parts[0] if parts else ""
+
+        if method == "GET" and len(parts) == 0:
+            return self._json(200, {"uuid": self.server_uuid, "version": "3.4.0-fake"})
+
+        if method == "GET" and len(parts) == 1:
+            if db not in self.dbs:
+                return self._json(404, {"error": "not_found"})
+            return self._json(
+                200,
+                {
+                    "db_name": db,
+                    "instance_start_time": self.instance_start_time,
+                    "update_seq": "1-fake",
+                    "doc_count": len(self.dbs[db]),
+                },
+            )
 
         if method == "PUT" and len(parts) == 1:
             if db in self.dbs:
@@ -113,6 +131,23 @@ class FakeCouch:
                         }
                     )
             return self._json(200, {"rows": rows})
+
+        if len(parts) == 3 and parts[1] == "_local":
+            doc_id = f"_local/{parts[2]}"
+            if method == "GET":
+                doc = store.get(doc_id)
+                return self._json(200, doc) if doc else self._json(404, {"error": "not_found"})
+            if method == "PUT":
+                incoming = json.loads(body.decode())
+                current = store.get(doc_id)
+                if current is not None and incoming.get("_rev") != current.get("_rev"):
+                    return self._json(409, {"error": "conflict"})
+                rev = "1-" + hashlib.sha256(body).hexdigest()[:8]
+                incoming["_rev"] = rev
+                incoming["_id"] = doc_id
+                store[doc_id] = incoming
+                return self._json(201, {"ok": True, "id": doc_id, "rev": rev})
+            return self._json(400, {"error": "bad_request"})
 
         if len(parts) == 2:
             doc_id = parts[1]
@@ -222,6 +257,41 @@ def test_ensure_database():
     store.ensure_database()
     assert "transcript_source" in fake.dbs
     store.ensure_database()  # idempotent (412 tolerated)
+
+
+def test_ensure_database_creates_identity_sentinel_once():
+    fake = FakeCouch()
+    store = _store(fake)
+    store.ensure_database()
+    sentinel = fake.dbs["transcript_source"]["_local/neurons-db-instance-v1"]
+    first_uuid = sentinel["sentinel_uuid"]
+    assert first_uuid
+    store.ensure_database()
+    assert fake.dbs["transcript_source"]["_local/neurons-db-instance-v1"]["sentinel_uuid"] == first_uuid
+
+
+def test_get_db_identity_binds_sentinel_and_server_uuid():
+    fake = FakeCouch()
+    store = _store(fake)
+    store.ensure_database()
+    first = store.get_db_identity()
+    assert first["instance_start_time"] == "0"
+    assert first["db_instance_id"]
+    # Replacement DB at same URL/name/server: same instance_start_time "0", new sentinel.
+    fake.dbs["transcript_source"] = {}
+    store.ensure_database()
+    second = store.get_db_identity()
+    assert second["instance_start_time"] == "0"
+    assert second["db_instance_id"] != first["db_instance_id"]
+
+
+def test_get_db_identity_without_sentinel_is_unbound():
+    fake = FakeCouch()
+    fake.dbs["transcript_source"] = {}
+    store = _store(fake)
+    ident = store.get_db_identity()
+    assert ident["instance_start_time"] == "0"
+    assert ident["db_instance_id"] == ""
 
 
 def test_put_then_get_roundtrip():
