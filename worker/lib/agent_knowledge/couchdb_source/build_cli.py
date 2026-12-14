@@ -955,7 +955,7 @@ def _build_ready_content_lookup(lookup_store, embedding_profile: str):
 
     lookup_profile = str(embedding_profile or DEFAULT_EMBEDDING_PROFILE_ID)
 
-    def ready_content_lookup(
+    def _probe_ready_content(
         *,
         session_id_hash: str,
         project: str,
@@ -1008,6 +1008,34 @@ def _build_ready_content_lookup(lookup_store, embedding_profile: str):
             )
         except Exception:
             return False
+
+    # One selection cycle can probe the same (session, hash, chunk) twice:
+    # pending resolution verifies it for repair, then the full walk probes
+    # the ready row again. Cache within this closure (one build run) so PG
+    # lookups stay bounded by the selection limit; PG rows are only created
+    # after selection, so a repeated probe cannot observe a newer row here.
+    probe_cache: dict[tuple[str, str, str, str, str], bool] = {}
+
+    def ready_content_lookup(
+        *,
+        session_id_hash: str,
+        project: str,
+        provider: str,
+        content_hash: str,
+        chunk_id: str = "",
+    ) -> bool:
+        key = (session_id_hash, project, provider, content_hash, chunk_id)
+        if key not in probe_cache:
+            probe_cache[key] = bool(
+                _probe_ready_content(
+                    session_id_hash=session_id_hash,
+                    project=project,
+                    provider=provider,
+                    content_hash=content_hash,
+                    chunk_id=chunk_id,
+                )
+            )
+        return probe_cache[key]
 
     return ready_content_lookup
 
