@@ -2648,6 +2648,37 @@ def iter_legacy_source_hashes(
     session_id_hashes: set[str] | None = None,
     max_sessions: int = 0,
 ) -> dict[str, str]:
+    """Fence-guarded legacy hash scan.
+
+    The scan reads fence (update sequence) before and after collection. A
+    move means a concurrent write may have produced a torn mix of chunk and
+    bundle versions, so the collection is retried; if it keeps moving, an
+    empty result is returned and callers fall back to the per-session
+    resolver instead of trusting a mixed snapshot. An unreadable fence
+    keeps the previous unfenced behavior.
+    """
+    for _attempt in range(SOURCE_CURRENTNESS_MAX_RETRIES + 1):
+        fence = SourceResolutionMemo._source_change_fence(store)
+        hashes = _iter_legacy_source_hashes_once(
+            store,
+            page_size=page_size,
+            selector=selector,
+            session_id_hashes=session_id_hashes,
+            max_sessions=max_sessions,
+        )
+        if not fence or SourceResolutionMemo._source_change_fence(store) == fence:
+            return hashes
+    return {}
+
+
+def _iter_legacy_source_hashes_once(
+    store: CouchDBSourceStore,
+    *,
+    page_size: int = LEGACY_SOURCE_SCAN_PAGE_SIZE,
+    selector: dict | None = None,
+    session_id_hashes: set[str] | None = None,
+    max_sessions: int = 0,
+) -> dict[str, str]:
     """Compute legacy currentness hashes with bounded, indexed reads.
 
     One indexed transcript_session pass discovers the session universe; the
