@@ -504,3 +504,44 @@ def test_pg_extraction_save_error_and_plan_skip_reasons_are_public_safe():
     rejected_diag = ps.build_safe_gap_diagnostic(rejected, stage="pg_save")
     assert rejected_diag["error_class"] == "PiExtractionSaveError"
     assert "detail_kind" not in rejected_diag
+
+
+def test_safe_gap_diagnostic_allows_version_snapshot_error_and_detail_kinds():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.postgres_store.pi_checkpoint_store import PiVersionSnapshotError
+
+    assert ps.SafeErrorClass.PI_VERSION_SNAPSHOT_ERROR.value == "PiVersionSnapshotError"
+    detail_kinds = (
+        "pi_version_snapshot_row_missing",
+        "pi_version_snapshot_state_draining",
+        "pi_version_snapshot_state_invalid",
+        "pi_version_snapshot_row_invalid",
+        "pi_version_snapshot_version_key_invalid",
+        "pi_version_snapshot_generation_invalid",
+        "pi_version_snapshot_epoch_invalid",
+    )
+    for kind in detail_kinds:
+        exc = PiVersionSnapshotError(
+            "raw project and sha256:" + "a" * 64,
+            detail_kind=kind,
+            expected_count=5,
+            actual_count=1,
+        )
+        diagnostic = ps.build_safe_gap_diagnostic(exc, stage="reconcile")
+        assert diagnostic["error_class"] == "PiVersionSnapshotError"
+        assert diagnostic["reason_code"] == "PiVersionSnapshotError"
+        assert diagnostic["detail_kind"] == kind
+        assert diagnostic["expected_count"] == 5
+        assert diagnostic["actual_count"] == 1
+        assert diagnostic["stage"] == "reconcile"
+        assert "raw project" not in repr(diagnostic)
+        assert "sha256:" not in repr(diagnostic)
+
+    rejected = PiVersionSnapshotError(
+        "raw detail", detail_kind="sha256:" + "f" * 64, expected_count=5, actual_count=0
+    )
+    rejected_diag = ps.build_safe_gap_diagnostic(rejected, stage="reconcile")
+    assert rejected_diag["error_class"] == "PiVersionSnapshotError"
+    assert "detail_kind" not in rejected_diag
+    assert "expected_count" not in rejected_diag
+    assert "actual_count" not in rejected_diag

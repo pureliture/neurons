@@ -382,6 +382,32 @@ class PiExtractionSaveError(RuntimeError):
         self.actual_count = actual_count
 
 
+_PI_VERSION_SNAPSHOT_COLUMNS = (
+    "active_version_key",
+    "write_version_key",
+    "generation",
+    "transition_state",
+    "registry_epoch",
+)
+
+
+class PiVersionSnapshotError(RuntimeError):
+    """Fail-closed project version snapshot read error with safe count/kind detail."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        detail_kind: str = "",
+        expected_count: int | None = None,
+        actual_count: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.detail_kind = detail_kind
+        self.expected_count = expected_count
+        self.actual_count = actual_count
+
+
 def _classify_missing_timeline_receipt(diag_row: Any) -> tuple[str, int, int]:
     """Map aggregate receipt counts to a closed public-safe detail tuple."""
     if diag_row is None:
@@ -545,17 +571,78 @@ class PiCheckpointStore:
                     (project,),
                 )
                 row = cur.fetchone()
-        state = _row_value(row, "transition_state", 3) if row is not None else None
-        if row is None or state != "stable" and not (allow_draining and state == "draining"):
-            raise RuntimeError("PI project version registry unavailable")
-        active = require_sha256(_row_value(row, "active_version_key", 0), "active_version_key")
-        write = require_sha256(_row_value(row, "write_version_key", 1), "write_version_key")
+        if row is None:
+            raise PiVersionSnapshotError(
+                "PI project version registry unavailable",
+                detail_kind="pi_version_snapshot_row_missing",
+                expected_count=1,
+                actual_count=0,
+            )
+        if isinstance(row, Mapping):
+            present = sum(1 for column in _PI_VERSION_SNAPSHOT_COLUMNS if column in row)
+            if present != len(_PI_VERSION_SNAPSHOT_COLUMNS):
+                raise PiVersionSnapshotError(
+                    "PI project version registry row is invalid",
+                    detail_kind="pi_version_snapshot_row_invalid",
+                    expected_count=len(_PI_VERSION_SNAPSHOT_COLUMNS),
+                    actual_count=present,
+                )
+        elif isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
+            if len(row) < len(_PI_VERSION_SNAPSHOT_COLUMNS):
+                raise PiVersionSnapshotError(
+                    "PI project version registry row is invalid",
+                    detail_kind="pi_version_snapshot_row_invalid",
+                    expected_count=len(_PI_VERSION_SNAPSHOT_COLUMNS),
+                    actual_count=len(row),
+                )
+        else:
+            raise PiVersionSnapshotError(
+                "PI project version registry row is invalid",
+                detail_kind="pi_version_snapshot_row_invalid",
+                expected_count=len(_PI_VERSION_SNAPSHOT_COLUMNS),
+                actual_count=0,
+            )
+        state = _row_value(row, "transition_state", 3)
+        if state == "draining" and not allow_draining:
+            raise PiVersionSnapshotError(
+                "PI project version registry unavailable",
+                detail_kind="pi_version_snapshot_state_draining",
+                expected_count=1,
+                actual_count=1,
+            )
+        if state != "stable" and not (allow_draining and state == "draining"):
+            raise PiVersionSnapshotError(
+                "PI project version registry unavailable",
+                detail_kind="pi_version_snapshot_state_invalid",
+                expected_count=1,
+                actual_count=1,
+            )
+        try:
+            active = require_sha256(_row_value(row, "active_version_key", 0), "active_version_key")
+            write = require_sha256(_row_value(row, "write_version_key", 1), "write_version_key")
+        except ValueError as exc:
+            raise PiVersionSnapshotError(
+                "PI project version key is invalid",
+                detail_kind="pi_version_snapshot_version_key_invalid",
+                expected_count=1,
+                actual_count=1,
+            ) from exc
         generation = _row_value(row, "generation", 2)
         if type(generation) is not int or generation < 1:
-            raise RuntimeError("PI project version generation is invalid")
+            raise PiVersionSnapshotError(
+                "PI project version generation is invalid",
+                detail_kind="pi_version_snapshot_generation_invalid",
+                expected_count=1,
+                actual_count=1,
+            )
         epoch = _row_value(row, "registry_epoch", 4)
         if type(epoch) is not int or epoch < 1:
-            raise RuntimeError("PI project version registry epoch is invalid")
+            raise PiVersionSnapshotError(
+                "PI project version registry epoch is invalid",
+                detail_kind="pi_version_snapshot_epoch_invalid",
+                expected_count=1,
+                actual_count=1,
+            )
         return PiVersionSnapshot(project, active, write, generation, epoch, str(state))
 
     def read_pi_version_snapshot(self, project: str) -> PiVersionSnapshot:

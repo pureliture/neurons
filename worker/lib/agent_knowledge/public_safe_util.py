@@ -588,6 +588,7 @@ class SafeErrorClass(StrEnum):
     PI_STALE_EPOCH_ERROR = "PiStaleEpochError"
     PI_STORE_ERROR = "PiStoreError"
     PI_TIMELINE_RECEIPT_ERROR = "PiTimelineReceiptError"
+    PI_VERSION_SNAPSHOT_ERROR = "PiVersionSnapshotError"
     POLICY_VIOLATION = "PolicyViolation"
     POSTGRES_EXACT_MUTATION_MARKER_ERROR = "PostgresExactMutationMarkerError"
     PRODUCT_MARKER_ACTIVATION_CLI_ERROR = "ProductMarkerActivationCliError"
@@ -645,6 +646,13 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "timeline_receipt_epoch_ahead",
         "timeline_receipt_output_join_mismatch",
         "timeline_receipt_version_scope_mismatch",
+        "pi_version_snapshot_row_missing",
+        "pi_version_snapshot_state_draining",
+        "pi_version_snapshot_state_invalid",
+        "pi_version_snapshot_row_invalid",
+        "pi_version_snapshot_version_key_invalid",
+        "pi_version_snapshot_generation_invalid",
+        "pi_version_snapshot_epoch_invalid",
         "pg_save_output_version_mismatch",
         "pg_save_registry_unavailable",
         "pg_save_lease_missing_or_expired",
