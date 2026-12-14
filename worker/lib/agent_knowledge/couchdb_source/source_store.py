@@ -1260,6 +1260,9 @@ class InMemoryCouchDBSourceStore:
         return {
             "db_name": self._db_name,
             "instance_start_time": self._instance_start_time,
+            "db_instance_id": sha256_hash(
+                f"in-memory-db-instance:{self._db_name}:{self._instance_start_time}:{self._base_url or 'in-memory'}"
+            ),
             "update_seq": str(self._change_seq),
             "doc_count": len(self._docs),
             "url_fingerprint": sha256_hash(self._base_url or "in-memory"),

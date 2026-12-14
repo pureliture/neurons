@@ -2180,7 +2180,7 @@ def _db_fingerprint_from_store(store) -> dict[str, str]:
     return {
         "db_name": str(ident.get("db_name") or ""),
         "url_fingerprint": str(ident.get("url_fingerprint") or ""),
-        "instance_start_time": str(ident.get("instance_start_time") or ""),
+        "db_instance_id": str(ident.get("db_instance_id") or ""),
     }
 
 
@@ -2190,7 +2190,7 @@ def _normalized_db_fingerprint(raw: object) -> dict[str, str]:
     return {
         "db_name": str(raw.get("db_name") or ""),
         "url_fingerprint": str(raw.get("url_fingerprint") or ""),
-        "instance_start_time": str(raw.get("instance_start_time") or ""),
+        "db_instance_id": str(raw.get("db_instance_id") or ""),
     }
 
 

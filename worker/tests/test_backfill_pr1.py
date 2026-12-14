@@ -350,7 +350,7 @@ def _write_v2_approval(
         "target": {
             "couchdb_url_fingerprint": dm.sha256_hash(url.rstrip("/")),
             "couchdb_db": db_name,
-            "couchdb_instance_start_time": instance_start_time,
+            "couchdb_db_instance_id": instance_start_time,
             "target_manifest_sha256": manifest_sha256,
             "batch_id": batch_id,
         },
@@ -422,6 +422,7 @@ def test_inmemory_store_identity_status_tombstone_and_delete_cas():
     ident = store.get_db_identity()
     assert ident["db_name"] == "synth_db"
     assert ident["instance_start_time"] == "start-99"
+    assert ident["db_instance_id"]
     assert ident["url_fingerprint"] == dm.sha256_hash("http://127.0.0.1:15984")
 
     sid, session_doc, chunk_doc, _ = _make_session_docs("codex", "synth-store-1")
@@ -561,7 +562,7 @@ def test_v2_approval_validator_and_v1_invariance(tmp_path):
         command_argv=argv,
         couchdb_url_fingerprint=dm.sha256_hash("http://127.0.0.1:15984"),
         couchdb_db="transcript_source",
-        couchdb_instance_start_time="in-memory-0",
+        couchdb_db_instance_id="in-memory-0",
         target_manifest_sha256=manifest_sha,
         batch_id="b001",
         requested_sessions=2,
@@ -570,15 +571,15 @@ def test_v2_approval_validator_and_v1_invariance(tmp_path):
     )
     assert validated["schema_version"] == TRANSCRIPT_MIGRATION_APPROVAL_SCHEMA_VERSION
 
-    # Wrong instance_start_time rejected
-    with pytest.raises(ApprovalError, match="instance_start_time"):
+    # Wrong db_instance_id rejected
+    with pytest.raises(ApprovalError, match="db_instance_id"):
         validate_transcript_migration_approval(
             approval_path,
             operation=cli.MIGRATION_CLI_OPERATION,
             command_argv=argv,
             couchdb_url_fingerprint=dm.sha256_hash("http://127.0.0.1:15984"),
             couchdb_db="transcript_source",
-            couchdb_instance_start_time="different-instance",
+            couchdb_db_instance_id="different-instance",
             target_manifest_sha256=manifest_sha,
             batch_id="b001",
         )
@@ -591,7 +592,7 @@ def test_v2_approval_validator_and_v1_invariance(tmp_path):
             command_argv=argv,
             couchdb_url_fingerprint=dm.sha256_hash("http://127.0.0.1:15984"),
             couchdb_db="transcript_source",
-            couchdb_instance_start_time="in-memory-0",
+            couchdb_db_instance_id="in-memory-0",
             target_manifest_sha256=dm.sha256_hash("other"),
             batch_id="b001",
         )
@@ -621,7 +622,7 @@ def test_v2_approval_validator_and_v1_invariance(tmp_path):
                 command_argv=argv,
                 couchdb_url_fingerprint=dm.sha256_hash("http://127.0.0.1:15984"),
                 couchdb_db="transcript_source",
-                couchdb_instance_start_time="in-memory-0",
+                couchdb_db_instance_id="in-memory-0",
                 target_manifest_sha256=manifest_sha,
                 batch_id="b001",
             )
@@ -634,7 +635,7 @@ def test_v2_approval_validator_and_v1_invariance(tmp_path):
             command_argv=argv,
             couchdb_url_fingerprint=dm.sha256_hash("http://127.0.0.1:15984"),
             couchdb_db="transcript_source",
-            couchdb_instance_start_time="in-memory-0",
+            couchdb_db_instance_id="in-memory-0",
             target_manifest_sha256=manifest_sha,
             batch_id="b001",
             requested_sessions=99,
@@ -1256,7 +1257,7 @@ def test_cli_live_v2_approval_binding_with_mocked_store(tmp_path, monkeypatch):
     _write_v2_approval(
         approval_ok,
         argv=ok_argv,
-        instance_start_time="start-match-77",
+        instance_start_time=str(store.get_db_identity()["db_instance_id"]),
         manifest_sha256=manifest.manifest_sha256,
         batch_id="live-b1",
     )
@@ -1338,7 +1339,7 @@ def test_cli_live_manifest_uses_approved_rate_cap_when_cli_omits_flag(tmp_path, 
     _write_v2_approval(
         approval_path,
         argv=argv,
-        instance_start_time="start-rate-1",
+        instance_start_time=str(store.get_db_identity()["db_instance_id"]),
         manifest_sha256=manifest.manifest_sha256,
         batch_id="rate-b1",
         max_writes_per_sec=4.5,
@@ -1575,7 +1576,7 @@ def test_rollback_fence_downstream_races_and_strict_created_only(tmp_path, monke
             command_argv=["--rollback-ledger", "x"],
             couchdb_url_fingerprint=dm.sha256_hash("http://127.0.0.1:15984"),
             couchdb_db="transcript_source",
-            couchdb_instance_start_time="in-memory-0",
+            couchdb_db_instance_id="in-memory-0",
             target_manifest_sha256=dm.sha256_hash("ledger"),
             batch_id="rb1",
         )
@@ -1862,7 +1863,7 @@ def test_write_outcome_uncertain_ledger_durability_and_resume_identity(tmp_path,
         bc.select_manifest_entries(
             manifest,
             resume_ledger_path=mixed_ledger,
-            expected_db_fingerprint={"db_name": "other_db", "url_fingerprint": "x", "instance_start_time": "inst-1"},
+            expected_db_fingerprint={"db_name": "other_db", "url_fingerprint": "x", "db_instance_id": "inst-1"},
         )
     other_m_path, _, _ = _build_codex_manifest(tmp_path / "other_m", ("u1",))
     with pytest.raises(ValueError, match="resume_ledger_manifest_mismatch"):
@@ -2655,7 +2656,7 @@ def test_round3_omp_rate_cap_resolve_uncertain_root_aliases_and_plan_oserror(
                 command_argv=["--target-manifest", "x"],
                 couchdb_url_fingerprint=dm.sha256_hash("http://127.0.0.1:15984"),
                 couchdb_db="transcript_source",
-                couchdb_instance_start_time="in-memory-0",
+                couchdb_db_instance_id="in-memory-0",
                 target_manifest_sha256=manifest.manifest_sha256,
                 batch_id="b1",
                 requested_writes_per_sec=bad_rate,
@@ -3107,7 +3108,7 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
     _write_v2_approval(
         wrong_batch_app,
         argv=wrong_batch_argv,
-        instance_start_time="inst-r4",
+        instance_start_time=str(store.get_db_identity()["db_instance_id"]),
         manifest_sha256=manifest.manifest_sha256,
         batch_id="batch-beta",
         max_sessions=3,
@@ -3152,7 +3153,7 @@ def test_round4_terra_resume_single_snapshot_max_sessions_and_batch_binding(
     _write_v2_approval(
         app_ok,
         argv=ok_argv,
-        instance_start_time="inst-r4",
+        instance_start_time=str(store.get_db_identity()["db_instance_id"]),
         manifest_sha256=manifest.manifest_sha256,
         batch_id="batch-alpha",
         max_sessions=1,
@@ -6157,7 +6158,7 @@ def test_round18_cli_resume_uses_locked_handle_snapshot_across_temp_swap_and_res
     _write_v2_approval(
         app_path,
         argv=argv,
-        instance_start_time="inst-r18cli",
+        instance_start_time=str(store.get_db_identity()["db_instance_id"]),
         manifest_sha256=manifest.manifest_sha256,
         batch_id="r18cli-b1",
         max_sessions=1,
@@ -6255,7 +6256,7 @@ def test_round18_cli_resume_uses_locked_handle_snapshot_across_temp_swap_and_res
     _write_v2_approval(
         un_app,
         argv=un_argv,
-        instance_start_time="inst-r18u",
+        instance_start_time=str(un_store.get_db_identity()["db_instance_id"]),
         manifest_sha256=un_manifest.manifest_sha256,
         batch_id="r18u-b1",
         max_sessions=1,
@@ -6488,7 +6489,7 @@ def test_round19_design_a_live_resume_only_uses_same_ledger_and_preserves_comple
         _write_v2_approval(
             app_path,
             argv=cli_argv,
-            instance_start_time="inst-r19o",
+            instance_start_time=str(store.get_db_identity()["db_instance_id"]),
             manifest_sha256=manifest.manifest_sha256,
             batch_id="r19o-b1",
             max_sessions=1,
