@@ -1712,6 +1712,170 @@ def test_find_by_session_single_flight_shares_one_scan():
     assert len({id(result) for result in results}) == len(results)
 
 
+def _utf8_len(doc: dict) -> int:
+    return len(
+        json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    )
+
+
+def test_find_by_session_scan_cache_bytes_count_utf8_bytes() -> None:
+    doc = _session_doc()
+    doc["body"] = "한글" * 50
+    transport = _SessionScanTransport([doc])
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984", db="transcript_source", transport=transport
+    )
+
+    assert store.find_by_session(session_id_hash=_sid()) == [doc]
+    assert len(store._session_scan_cache) == 1
+    expected = _utf8_len(doc)
+    assert store._session_scan_cache_bytes == expected
+    (entry,) = store._session_scan_cache.values()
+    assert entry[2] == expected
+
+
+def test_scan_session_overwrite_subtracts_previous_cache_bytes() -> None:
+    doc = _session_doc()
+    transport = _SessionScanTransport([doc])
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984", db="transcript_source", transport=transport
+    )
+    cache_key = (_sid(), "", ())
+    kwargs = {
+        "cache_key": cache_key,
+        "selector": {"session_id_hash": _sid()},
+        "fields": None,
+        "fence": "1",
+    }
+
+    store._scan_session(**kwargs)
+    first_bytes = store._session_scan_cache_bytes
+    assert first_bytes > 0
+    # A second completed scan for the same key overwrites the cached snapshot;
+    # the byte counter must track the single retained entry, not accumulate.
+    store._scan_session(**kwargs)
+
+    assert len(store._session_scan_cache) == 1
+    assert store._session_scan_cache_bytes == first_bytes
+    assert store._session_scan_cache_bytes == store._session_scan_cache[cache_key][2]
+
+
+def test_find_by_session_single_flight_shares_result_when_not_cacheable(monkeypatch) -> None:
+    class _BlockingTransport(_SessionScanTransport):
+        def __init__(self, docs):
+            super().__init__(docs)
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.finds = 0
+
+        def __call__(self, method, url, headers, body):
+            if method == "POST" and urlparse(url).path.endswith("/_find"):
+                self.finds += 1
+                self.entered.set()
+                assert self.release.wait(10)
+            return super().__call__(method, url, headers, body)
+
+    doc = _session_doc()
+    transport = _BlockingTransport([doc])
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984", db="transcript_source", transport=transport
+    )
+    # The snapshot exceeds the cache budget, so the leader result is returned
+    # but never cached; waiters must still share that one scan.
+    monkeypatch.setattr(couchdb_http_store, "SESSION_SCAN_CACHE_MAX_BYTES", 1)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [
+            pool.submit(store.find_by_session, session_id_hash=_sid()) for _ in range(3)
+        ]
+        assert transport.entered.wait(10)
+        # Let the other callers register as waiters on the leader scan.
+        for _ in range(100):
+            if store._session_scan_inflight:
+                break
+            threading.Event().wait(0.01)
+        threading.Event().wait(0.25)
+        transport.release.set()
+        results = [future.result(timeout=10) for future in futures]
+
+    assert transport.finds == 1
+    assert all(result == [doc] for result in results)
+    assert len({id(result) for result in results}) == len(results)
+    assert store._session_scan_cache == {}
+
+
+def _fenced_store() -> tuple[FakeCouch, CouchDBHttpSourceStore]:
+    class FencedCouch(FakeCouch):
+        def __call__(self, method, url, headers, body):
+            if method == "GET" and urlparse(url).path == "/transcript_source":
+                return self._json(200, {"update_seq": "1-0001"})
+            return super().__call__(method, url, headers, body)
+
+    fake = FencedCouch()
+    store = _store(fake)
+    store.ensure_database()
+    return fake, store
+
+
+def test_iter_by_session_query_cache_bytes_count_utf8_bytes() -> None:
+    fake, store = _fenced_store()
+    fake.dbs["transcript_source"]["conversation_chunk:utf8"] = {
+        "_id": "conversation_chunk:utf8",
+        "doc_type": dm.SourceDocType.CONVERSATION_CHUNK,
+        "session_id_hash": "s-utf8",
+        "note": "한글" * 20,
+    }
+
+    rows = list(
+        store.iter_by_session(
+            session_id_hash="s-utf8",
+            doc_type=dm.SourceDocType.CONVERSATION_CHUNK,
+            fields=["_id", "note"],
+            page_size=2,
+        )
+    )
+
+    assert rows == [{"_id": "conversation_chunk:utf8", "note": "한글" * 20}]
+    expected = _utf8_len(rows[0])
+    assert store._session_query_cache_bytes == expected
+    assert store._session_query_cache_bytes == sum(
+        entry[2] for entry in store._session_query_cache.values()
+    )
+
+
+def test_iter_by_session_query_cache_overwrite_subtracts_previous_bytes() -> None:
+    fake, store = _fenced_store()
+    fake.dbs["transcript_source"]["conversation_chunk:ow"] = {
+        "_id": "conversation_chunk:ow",
+        "doc_type": dm.SourceDocType.CONVERSATION_CHUNK,
+        "session_id_hash": "s-ow",
+    }
+    kwargs = {
+        "session_id_hash": "s-ow",
+        "doc_type": dm.SourceDocType.CONVERSATION_CHUNK,
+        "fields": ["_id"],
+        "page_size": 2,
+    }
+
+    assert [row["_id"] for row in store.iter_by_session(**kwargs)] == [
+        "conversation_chunk:ow"
+    ]
+    first_bytes = store._session_query_cache_bytes
+    assert first_bytes > 0
+
+    # Simulate a concurrent reader that missed the cache before the first
+    # insert: its scan overwrites the same page key.
+    store._cached_session_query_page = lambda *args: None  # type: ignore[method-assign]
+    assert [row["_id"] for row in store.iter_by_session(**kwargs)] == [
+        "conversation_chunk:ow"
+    ]
+
+    assert store._session_query_cache_bytes == first_bytes
+    assert store._session_query_cache_bytes == sum(
+        entry[2] for entry in store._session_query_cache.values()
+    )
+
+
 def test_find_by_session_retries_once_on_url_error_with_same_bookmark_and_body():
     doc1 = _session_doc()
     doc2 = _chunk_doc("chunk-one")

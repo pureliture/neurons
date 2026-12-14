@@ -174,6 +174,22 @@ def _urllib_transport(
         raise CouchDBError(f"connection failed: {exc}") from exc
 
 
+class _SessionScanInflight:
+    """Leader scan state shared with coalesced waiters for one cache key.
+
+    The leader publishes its result (or exception) here before setting
+    ``event`` so waiters can share the scan even when the snapshot was not
+    cacheable (oversized or fence moved during the scan).
+    """
+
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: list[dict] | None = None
+        self.error: BaseException | None = None
+
+
 class CouchDBHttpSourceStore:
     """CouchDB-backed :class:`CouchDBSourceStore`.
 
@@ -219,7 +235,7 @@ class CouchDBHttpSourceStore:
         self._session_scan_cache_bytes = 0
         self._session_scan_cache_lock = threading.Lock()
         self._session_scan_inflight: dict[
-            tuple[str, str, tuple[str, ...]], threading.Event
+            tuple[str, str, tuple[str, ...]], _SessionScanInflight
         ] = {}
         self._session_scan_inflight_lock = threading.Lock()
         self._session_query_cache: OrderedDict[
@@ -1397,7 +1413,7 @@ class CouchDBHttpSourceStore:
             # Count serialized bytes before retaining the page. Page responses
             # are individually bounded, but a session can span many pages.
             total_bytes += sum(
-                len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
+                len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
                 for doc in page
             )
             if total_bytes > SESSION_SCAN_MAX_TOTAL_BYTES:
@@ -1426,6 +1442,9 @@ class CouchDBHttpSourceStore:
         # snapshots are returned but never retained.
         if fence and self._session_scan_fence() == fence and total_bytes <= SESSION_SCAN_CACHE_MAX_BYTES:
             with self._session_scan_cache_lock:
+                previous = self._session_scan_cache.pop(cache_key, None)
+                if previous is not None:
+                    self._session_scan_cache_bytes -= previous[2]
                 self._session_scan_cache[cache_key] = (
                     fence,
                     tuple(copy.deepcopy(doc) for doc in docs),
@@ -1433,7 +1452,7 @@ class CouchDBHttpSourceStore:
                 )
                 self._session_scan_cache.move_to_end(cache_key)
                 self._session_scan_cache_bytes += total_bytes
-                while (
+                while self._session_scan_cache and (
                     len(self._session_scan_cache) > SESSION_SCAN_CACHE_MAX_ENTRIES
                     or self._session_scan_cache_bytes > SESSION_SCAN_CACHE_MAX_BYTES
                 ):
@@ -1466,28 +1485,44 @@ class CouchDBHttpSourceStore:
                 return docs
             # Concurrent messages for the same session share one bounded scan.
             with self._session_scan_inflight_lock:
-                waiter = self._session_scan_inflight.get(cache_key)
-                if waiter is None:
-                    waiter = threading.Event()
-                    self._session_scan_inflight[cache_key] = waiter
+                inflight = self._session_scan_inflight.get(cache_key)
+                if inflight is None:
+                    inflight = _SessionScanInflight()
+                    self._session_scan_inflight[cache_key] = inflight
                     leader = True
                 else:
                     leader = False
             if not leader:
-                waiter.wait()
+                inflight.event.wait()
+                if inflight.error is not None:
+                    raise inflight.error
+                if inflight.result is not None:
+                    docs = copy.deepcopy(inflight.result)
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(len(docs), 0)
+                        except Exception:
+                            pass
+                    return docs
                 continue
             try:
-                return self._scan_session(
+                result = self._scan_session(
                     cache_key=cache_key,
                     selector=selector,
                     fields=fields,
                     fence=self._session_scan_fence(),
                     progress_callback=progress_callback,
                 )
+            except BaseException as exc:
+                inflight.error = exc
+                raise
+            else:
+                inflight.result = result
+                return result
             finally:
                 with self._session_scan_inflight_lock:
                     self._session_scan_inflight.pop(cache_key, None)
-                waiter.set()
+                inflight.event.set()
 
     def iter_by_session(
         self,
@@ -1604,11 +1639,14 @@ class CouchDBHttpSourceStore:
                     raise CouchDBError("_find by session bookmark did not advance")
                 if cacheable and fence:
                     page_bytes = sum(
-                        len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
+                        len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
                         for doc in docs
                     )
                     if page_bytes <= SESSION_QUERY_CACHE_PAGE_MAX_BYTES:
                         with self._session_query_cache_lock:
+                            previous = self._session_query_cache.pop(page_key, None)
+                            if previous is not None:
+                                self._session_query_cache_bytes -= previous[2]
                             self._session_query_cache[page_key] = (
                                 fence,
                                 (
@@ -1619,7 +1657,7 @@ class CouchDBHttpSourceStore:
                             )
                             self._session_query_cache.move_to_end(page_key)
                             self._session_query_cache_bytes += page_bytes
-                            while (
+                            while self._session_query_cache and (
                                 len(self._session_query_cache) > SESSION_QUERY_CACHE_MAX_ENTRIES
                                 or self._session_query_cache_bytes > SESSION_QUERY_CACHE_MAX_BYTES
                             ):
