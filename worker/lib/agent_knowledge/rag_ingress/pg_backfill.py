@@ -942,13 +942,15 @@ class PgSessionMemoryProjector:
                     cumulative += cost
                     job_budget += 1
                 claim_batch_size = _local_claim_batch_size()
-                remaining_jobs = job_budget
+                # ``remaining`` counts jobs (bounded repeated claims); the
+                # chunk budget itself is charged per actual chunk below.
+                remaining = job_budget
                 cost_index = 0
-                while remaining_jobs > 0:
+                while remaining > 0:
                     worker = LocalEmbeddingOutboxWorker(
                         store=self._store,
                         embedding_fn=self._embed.embed,
-                        batch_size=min(claim_batch_size, remaining_jobs),
+                        batch_size=min(claim_batch_size, remaining),
                         lease_seconds=60,
                         embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
                     )
@@ -964,7 +966,7 @@ class PgSessionMemoryProjector:
                             cost_index += attempted
                     if attempted < 1:
                         break
-                    remaining_jobs -= min(attempted, remaining_jobs)
+                    remaining -= min(attempted, remaining)
                     if worker.last_batch_failed and not self._allow_deferred:
                         raise RuntimeError("local embedding model call failed during projection")
                     if attempted < worker.batch_size:
