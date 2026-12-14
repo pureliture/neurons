@@ -87,6 +87,18 @@ def currentness_compact_bytes() -> int:
     override = os.environ.get("NEURON_SOURCE_CURRENTNESS_MAX_COMPACT_BYTES")
     return max(1, int(override or SOURCE_CURRENTNESS_MAX_COMPACT_BYTES))
 
+
+# Global cap for one bulk legacy scan: per-session budgets bound a single
+# session, but components_by_session would otherwise retain every session's
+# components until all three phases finish. Sessions past the cap are omitted
+# so callers fall back to the per-session resolver.
+LEGACY_SCAN_MAX_TOTAL_COMPACT_BYTES = 64 * 1024 * 1024
+
+
+def legacy_scan_max_total_compact_bytes() -> int:
+    override = os.environ.get("NEURON_LEGACY_SCAN_MAX_TOTAL_COMPACT_BYTES")
+    return max(1, int(override or LEGACY_SCAN_MAX_TOTAL_COMPACT_BYTES))
+
 SOURCE_CURRENTNESS_MAX_ROWS = 8_192
 
 SOURCE_CURRENTNESS_MAX_MANIFEST_BYTES = 10 * 1024 * 1024
@@ -1779,6 +1791,7 @@ def resolve_active_source_revision(
             prefetched.update(
                 fetch_many(member_ids[start : start + MEMBER_PREFETCH_DOC_IDS])
             )
+            _check_budget(len(members), len(prefetched))
         get_document: Callable[[str], dict | None] = prefetched.get
     else:
         get_document = store.get
@@ -1797,6 +1810,7 @@ def resolve_active_source_revision(
         )
         # Verified member fetch/hash-check completed: real work, no ids/content.
         _emit_progress(progress_callback, index, len(members))
+    _check_budget(len(members), len(members))
     if _resolved_source_hash(documents) != parsed_pointer["source_hash"]:
         raise SourceRevisionResolutionError("active source revision hash changed")
     resolved = _resolved(
@@ -2645,6 +2659,8 @@ def iter_legacy_source_hashes(
     components_by_session: dict[str, list[dict[str, str]]] = {}
     budgets: dict[str, dict[str, int]] = {}
     invalid: set[str] = set()
+    total_compact_bytes = 0
+    max_total_compact_bytes = legacy_scan_max_total_compact_bytes()
     bodyless_bundle_candidates: dict[str, str] = {}
     base_selector = dict(selector or {})
     if session_id_hashes is not None:
@@ -2659,8 +2675,13 @@ def iter_legacy_source_hashes(
         scan_kwargs.update(use_index=use_index, allow_fallback=False)
 
     def _collect(document: dict, doc_type: str) -> None:
+        nonlocal total_compact_bytes
         session_id_hash = str(document.get("session_id_hash") or "")
         if not session_id_hash or session_id_hash in invalid:
+            return
+        if total_compact_bytes >= max_total_compact_bytes:
+            invalid.add(session_id_hash)
+            components_by_session.pop(session_id_hash, None)
             return
         if _is_immutable_source_copy(document):
             return
@@ -2681,10 +2702,16 @@ def iter_legacy_source_hashes(
             bodyless_bundle_candidates[doc_id] = session_id_hash
             return
         budget = budgets.setdefault(session_id_hash, {"rows": 0, "compact_bytes": 0})
+        compact_before = budget["compact_bytes"]
         try:
             _consume_currentness_row(budget)
             component = _currentness_component(document, budget=budget)
         except SourceRevisionResolutionError:
+            invalid.add(session_id_hash)
+            components_by_session.pop(session_id_hash, None)
+            return
+        total_compact_bytes += budget["compact_bytes"] - compact_before
+        if total_compact_bytes > max_total_compact_bytes:
             invalid.add(session_id_hash)
             components_by_session.pop(session_id_hash, None)
             return
@@ -2813,12 +2840,18 @@ def iter_legacy_source_hashes(
                     components_by_session.pop(expected_sid, None)
                     continue
                 budget = budgets.setdefault(expected_sid, {"rows": 0, "compact_bytes": 0})
+                compact_before = budget["compact_bytes"]
                 try:
                     _consume_currentness_row(budget)
                     component = _currentness_component(
                         document, budget=budget, full_document=True
                     )
                 except SourceRevisionResolutionError:
+                    invalid.add(expected_sid)
+                    components_by_session.pop(expected_sid, None)
+                    continue
+                total_compact_bytes += budget["compact_bytes"] - compact_before
+                if total_compact_bytes > max_total_compact_bytes:
                     invalid.add(expected_sid)
                     components_by_session.pop(expected_sid, None)
                     continue
@@ -2851,69 +2884,95 @@ def iter_active_source_hashes(
     are validated here (including manifest hash), so a missing or tampered
     control record cannot mark a session current. Sessions without a verified
     active revision are absent and fall back to the full resolver.
+
+    ``invalid`` collects every session the bulk scan could not verify:
+    unparseable pointers, pointers whose designated manifest is missing or
+    fails validation, and orphan manifests with no pointer. Callers must
+    route those sessions to the full resolver instead of the legacy fast
+    path. A ``couchdb_response_too_large`` transport error aborts the scan
+    the same way instead of failing the whole selection.
     """
+
+    def _is_response_too_large(exc: Exception) -> bool:
+        return getattr(exc, "code", "") == "couchdb_response_too_large"
+
     invalid: set[str] = set()
     pointers: dict[str, dict] = {}
-    for pointer in store.iter_by_type(
-        dm.SourceDocType.ACTIVE_SOURCE_REVISION,
-        fields=[
-            "_id",
-            "doc_type",
-            "session_id_hash",
-            "active_revision",
-            "manifest_id",
-            "manifest_hash",
-            "source_hash",
-        ],
-        page_size=page_size,
-    ):
-        session_id_hash = str(pointer.get("session_id_hash") or "")
-        if not session_id_hash:
-            continue
-        try:
-            pointers[session_id_hash] = _parse_pointer(
-                pointer, session_id_hash=session_id_hash
-            )
-        except SourceRevisionResolutionError:
-            invalid.add(session_id_hash)
-            continue
-    if not pointers:
+    try:
+        for pointer in store.iter_by_type(
+            dm.SourceDocType.ACTIVE_SOURCE_REVISION,
+            fields=[
+                "_id",
+                "doc_type",
+                "session_id_hash",
+                "active_revision",
+                "manifest_id",
+                "manifest_hash",
+                "source_hash",
+            ],
+            page_size=page_size,
+        ):
+            session_id_hash = str(pointer.get("session_id_hash") or "")
+            if not session_id_hash:
+                continue
+            try:
+                pointers[session_id_hash] = _parse_pointer(
+                    pointer, session_id_hash=session_id_hash
+                )
+            except SourceRevisionResolutionError:
+                invalid.add(session_id_hash)
+                continue
+    except Exception as exc:
+        if not _is_response_too_large(exc):
+            raise
+        invalid.update(pointers)
         return {}, invalid
 
     hashes: dict[str, str] = {}
-    for manifest in store.iter_by_type(
-        dm.SourceDocType.SOURCE_REVISION_MANIFEST,
-        fields=[
-            "_id",
-            "doc_type",
-            "session_id_hash",
-            "source_revision",
-            "source_hash",
-            "manifest_hash",
-            "members",
-            "provenance",
-        ],
-        page_size=page_size,
-    ):
-        session_id_hash = str(manifest.get("session_id_hash") or "")
-        parsed = pointers.get(session_id_hash)
-        if parsed is None:
-            continue
-        if str(manifest.get("_id") or "") != parsed["manifest_id"]:
-            invalid.add(session_id_hash)
-            continue
-        try:
-            _parse_manifest(
-                manifest,
-                session_id_hash=session_id_hash,
-                active_revision=parsed["active_revision"],
-                expected_manifest_hash=parsed["manifest_hash"],
-                expected_source_hash=parsed["source_hash"],
-            )
-        except SourceRevisionResolutionError:
-            invalid.add(session_id_hash)
-            continue
-        hashes[session_id_hash] = str(parsed["source_hash"])
+    orphan_sessions: set[str] = set()
+    try:
+        for manifest in store.iter_by_type(
+            dm.SourceDocType.SOURCE_REVISION_MANIFEST,
+            fields=[
+                "_id",
+                "doc_type",
+                "session_id_hash",
+                "source_revision",
+                "source_hash",
+                "manifest_hash",
+                "members",
+                "provenance",
+            ],
+            page_size=page_size,
+        ):
+            session_id_hash = str(manifest.get("session_id_hash") or "")
+            if not session_id_hash:
+                continue
+            parsed = pointers.get(session_id_hash)
+            if parsed is None:
+                orphan_sessions.add(session_id_hash)
+                continue
+            if str(manifest.get("_id") or "") != parsed["manifest_id"]:
+                # Past immutable revision manifest: the pointer designates
+                # the current one, so this alone does not invalidate.
+                continue
+            try:
+                _parse_manifest(
+                    manifest,
+                    session_id_hash=session_id_hash,
+                    active_revision=parsed["active_revision"],
+                    expected_manifest_hash=parsed["manifest_hash"],
+                    expected_source_hash=parsed["source_hash"],
+                )
+            except SourceRevisionResolutionError:
+                invalid.add(session_id_hash)
+                continue
+            hashes[session_id_hash] = str(parsed["source_hash"])
+    except Exception as exc:
+        if not _is_response_too_large(exc):
+            raise
+    invalid.update(sid for sid in pointers if sid not in hashes)
+    invalid.update(orphan_sessions - set(hashes))
     return hashes, invalid
 
 
