@@ -640,7 +640,7 @@ def run_migration(
 
     for provider in providers:
         root = roots.get(provider)
-        prov = {"root": str(root or ""), "found": 0, "imported": 0, "ambiguous": 0, "mismatch": 0, "errors": 0}
+        prov = {"root_hash": build_source_locator_hash(str(root or "")), "found": 0, "imported": 0, "ambiguous": 0, "mismatch": 0, "errors": 0}
         if provider == "hermes":
             # Hermes is manifest-gated: no out-of-list session is enumerated,
             # and the sqlite database is only opened read-only.
@@ -1307,7 +1307,8 @@ def main(argv: list[str] | None = None) -> int:
     if "hermes" in requested_providers and not args.hermes_admission_manifest:
         print(json.dumps({"status": "error", "error_class": "hermes_admission_manifest_required", "dry_run": bool(args.dry_run), "mutation_performed": False, "network_used": False}, sort_keys=True))
         return 2
-    if "hermes" in requested_providers and not args.dry_run and not args.strict_put_if_absent:
+    effective_providers = args.provider or list(MIGRATION_PROVIDERS)
+    if "hermes" in effective_providers and args.hermes_admission_manifest and not args.dry_run and not args.strict_put_if_absent:
         print(json.dumps({"status": "error", "error_class": "hermes_requires_strict_put_if_absent", "dry_run": False, "mutation_performed": False, "network_used": False}, sort_keys=True))
         return 2
 
