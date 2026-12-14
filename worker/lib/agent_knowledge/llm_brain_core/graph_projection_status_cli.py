@@ -729,18 +729,43 @@ def _summarize_progress(
         latest_start = payloads[start_index] if start_index >= 0 else {}
         latest_run_id = str(latest_start.get("run_id") or "")
         if latest_run_id:
-            run_payloads = [
-                payload
-                for payload in payloads[start_index:]
-                if str(payload.get("run_id") or "") == latest_run_id
-            ]
+            run_payload_indexes = {
+                index
+                for index, payload in enumerate(payloads)
+                if index >= start_index
+                and str(payload.get("run_id") or "") == latest_run_id
+            }
         else:
-            run_payloads = []
+            run_payload_indexes = set()
+        overall_latest_start_index = start_indexes[-1] if start_indexes else -1
+        attributed_failed_indexes: list[int] = []
+        latest_failed_is_prestart = False
+        for index, payload in enumerate(payloads):
+            if str(payload.get("event") or "") != "failed":
+                continue
+            failed_run_id = str(payload.get("run_id") or "")
+            if latest_run_id and failed_run_id == latest_run_id and index >= start_index:
+                attributed_failed_indexes.append(index)
+                latest_failed_is_prestart = False
+            elif (
+                start_index == overall_latest_start_index
+                and index > start_index
+                and payload.get("after_start") is False
+                and failed_run_id != latest_run_id
+            ):
+                attributed_failed_indexes.append(index)
+                latest_failed_is_prestart = True
+            elif start_index < 0 and overall_latest_start_index < 0:
+                attributed_failed_indexes.append(index)
+                latest_failed_is_prestart = True
+        has_failed_attempt = bool(attributed_failed_indexes)
+        counted_indexes = sorted(run_payload_indexes | set(attributed_failed_indexes))
         event_counts: Counter[str] = Counter(
-            str(payload.get("event") or "")
-            for payload in run_payloads
-            if str(payload.get("event") or "")
+            str(payloads[index].get("event") or "")
+            for index in counted_indexes
+            if str(payloads[index].get("event") or "")
         )
+        run_payloads = [payloads[index] for index in sorted(run_payload_indexes)]
         progress_payloads = [
             payload
             for payload in run_payloads
@@ -769,18 +794,30 @@ def _summarize_progress(
         scope_consistent = bool(terminal and latest_run_id) and all(
             terminal.get(field) == latest_start.get(field) for field in scope_fields
         )
+        prestart_failed = has_failed_attempt and latest_failed_is_prestart
         return {
             "event_counts": dict(sorted(event_counts.items())),
-            "last_index": int(last_progress.get("index") or 0) if last_progress else 0,
-            "selected": int(final.get("selected") or 0),
-            "projected": int(final.get("projected") or 0),
-            "skipped_resumed": int(final.get("skipped_resumed") or 0),
-            "failed": int(final.get("failed") or 0),
-            "avg_checkpoint_elapsed_ms": int(sum(elapsed_values) / len(elapsed_values))
-            if elapsed_values
-            else 0,
-            "latest_run_completed": bool(terminal and latest_run_id),
-            "latest_run_status": str(terminal.get("status") or ""),
+            "last_index": 0
+            if prestart_failed
+            else (int(last_progress.get("index") or 0) if last_progress else 0),
+            "selected": 0 if prestart_failed else int(final.get("selected") or 0),
+            "projected": 0 if prestart_failed else int(final.get("projected") or 0),
+            "skipped_resumed": 0
+            if prestart_failed
+            else int(final.get("skipped_resumed") or 0),
+            "failed": len(attributed_failed_indexes)
+            if prestart_failed
+            else int(final.get("failed") or 0),
+            "avg_checkpoint_elapsed_ms": 0
+            if prestart_failed
+            else (
+                int(sum(elapsed_values) / len(elapsed_values)) if elapsed_values else 0
+            ),
+            "latest_run_completed": bool(terminal and latest_run_id)
+            and not has_failed_attempt,
+            "latest_run_status": "failed"
+            if has_failed_attempt
+            else str(terminal.get("status") or ""),
             "latest_run_ref": _project_ref(latest_run_id) if latest_run_id else "",
             "latest_run_project_set": latest_start.get("project_set") is True,
             "latest_run_project_ref": str(latest_start.get("project_ref") or ""),
@@ -788,9 +825,11 @@ def _summarize_progress(
             "latest_run_target_extraction_level": str(
                 latest_start.get("target_extraction_level") or ""
             ),
-            "latest_run_scope_consistent": scope_consistent,
+            "latest_run_scope_consistent": scope_consistent and not has_failed_attempt,
             "latest_run_started_at": str(latest_start.get("started_at") or ""),
-            "latest_run_completed_at": str(terminal.get("completed_at") or ""),
+            "latest_run_completed_at": ""
+            if has_failed_attempt
+            else str(terminal.get("completed_at") or ""),
             "_latest_run_id": latest_run_id,
         }
 
