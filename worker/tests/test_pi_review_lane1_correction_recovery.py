@@ -256,3 +256,98 @@ def test_pipeline_filtered_window_absent_from_reslice_fails_not_ok(monkeypatch):
     assert report["counts"]["windows_sliced"] == 1
     assert report["counts"]["windows_extracted"] == 0
     assert report["counts"]["windows_promoted"] == 0
+
+
+def test_pipeline_invalidates_rejected_empty_durable_and_reextracts(monkeypatch):
+    # A durable empty extraction for a window whose spans contain candidate
+    # tokens is rejected by _needs_fact_retry. The pipeline must invalidate
+    # the stale row and re-extract instead of failing permanently on the
+    # same saved output.
+    from dataclasses import dataclass, field as dc_field
+
+    @dataclass
+    class _FakeWindow:
+        window_id: str = _WINDOW
+        observed_source_revision: str = "rev-0"
+        target_records: tuple = dc_field(default_factory=lambda: (
+            SimpleNamespace(source_ordinal=4, redacted_text="has PI_EVIDENCE_4 token"),
+        ))
+        target_spans: tuple = ()
+
+    window = _FakeWindow()
+    attestation = SimpleNamespace(
+        provider="synthetic", session_id_hash="sha256:" + "a" * 64,
+        source_locator_hash="sha256:" + "a" * 64, source_revision="rev",
+        redaction_version="v1",
+    )
+    calls = {"extract": 0, "invalidate": 0, "save": 0}
+    monkeypatch.setattr(correction_cli, "load_source_snapshot", lambda payload: (attestation, ()))
+    monkeypatch.setattr(correction_cli, "_canonical_attestation", lambda value: value)
+    monkeypatch.setattr(
+        correction_cli.slicer, "slice_source_stream",
+        lambda **kwargs: SimpleNamespace(windows=(window,), gaps=()),
+    )
+    monkeypatch.setattr(correction_cli, "canonical_window", lambda w, **kwargs: w)
+
+    def fake_extract(w, **kwargs):
+        calls["extract"] += 1
+        return SimpleNamespace(facts=(object(),))
+
+    monkeypatch.setattr(correction_cli, "extract_window", fake_extract)
+
+    class Pg:
+        def read_pi_version_snapshot(self, project):
+            return SimpleNamespace(generation=1, write_version_key=_VERSION)
+
+        def acquire_fenced_pi_lease(self, *args, **kwargs):
+            return {"lease_epoch": 1, "committed_cursor": {}}
+
+        def load_fenced_unpromoted_pi_operations(self, lease):
+            return ()
+
+        def load_fenced_committed_pi_receipt(self, lease, window_id, operation_id):
+            return None
+
+        def load_fenced_pi_extraction(self, lease, w, operation_id, cursor):
+            return (SimpleNamespace(facts=()), "rev-1")
+
+        def invalidate_fenced_pi_extraction(self, lease, window_id, operation_id):
+            calls["invalidate"] += 1
+            return True
+
+        def renew_fenced_pi_lease(self, lease, ttl):
+            return None
+
+        def save_fenced_pi_extraction(self, lease, w, result, cursor):
+            calls["save"] += 1
+
+        def commit_fenced_pi_window(self, *args, **kwargs):
+            return None
+
+        def begin_fenced_pi_graph_action(self, *args, **kwargs):
+            return SimpleNamespace()
+
+        def finish_fenced_pi_graph_action(self, *args, **kwargs):
+            return None
+
+    class Store:
+        def reconcile_session_action(self, *args, **kwargs):
+            return True
+
+        def validate_output(self, *args, **kwargs):
+            return None
+
+        def stage_operation(self, *args, **kwargs):
+            return True
+
+        def promote_operation(self, *args, **kwargs):
+            return None
+
+    report = correction_cli.run_pi_window_pipeline(
+        pg=Pg(), store=Store(), client=None, snapshot={}, project="project",
+        operation_kind="correction", cursor_policy="hold",
+        verify_supports=False,
+    )
+
+    assert report["status"] == "ok", report
+    assert calls == {"extract": 1, "invalidate": 1, "save": 1}

@@ -1703,6 +1703,7 @@ def _base_intervals(
     spans: Mapping[int, Sequence[tuple[int, int]]],
     *,
     exact_first_base: int | None = None,
+    exact_bases: Mapping[int, int] | None = None,
 ) -> dict[int, tuple[int, int]] | None:
     """Candidate base interval per target record, or None when inconsistent.
 
@@ -1732,6 +1733,7 @@ def _base_intervals(
             return None
         intervals[ordinal] = (record_lower, low)
         lengths[ordinal] = length
+    original_intervals = dict(intervals)
     if exact_first_base is not None and ordered_records:
         first_ordinal = int(ordered_records[0].source_ordinal)
         lo, hi = intervals[first_ordinal]
@@ -1758,6 +1760,19 @@ def _base_intervals(
                 if prev_lo <= prev_base <= prev_hi:
                     intervals[prev_ordinal] = (prev_base, prev_base)
                     changed = True
+    # Authoritative slicer bases (SourceSpan.record_start_offset) override
+    # inference: a split record's later pieces carry their true base even
+    # when span containment alone leaves the base indeterminate. A base
+    # outside the span-derived interval is inconsistent, so fail closed.
+    if exact_bases:
+        for ordinal, base in exact_bases.items():
+            bounds = original_intervals.get(int(ordinal))
+            if bounds is None:
+                return None
+            lo, hi = bounds
+            if int(base) < lo or int(base) > hi:
+                return None
+            intervals[int(ordinal)] = (int(base), int(base))
     return intervals
 
 
@@ -2285,16 +2300,24 @@ def extract_window(
     if len(records) != len(window.target_records):
         raise PiRpcError("extraction window has duplicate source ordinals")
     spans: dict[int, list[tuple[int, int]]] = {}
+    exact_bases: dict[int, int] = {}
     for span in window.target_spans:
         lo, hi = int(span.redacted_utf8_start), int(span.redacted_utf8_end)
         if lo < 0 or hi <= lo:
             raise PiRpcError("extraction window has an invalid span")
         spans.setdefault(int(span.source_ordinal), []).append((lo, hi))
+        record_base = getattr(span, "record_start_offset", None)
+        if record_base is not None:
+            ordinal = int(span.source_ordinal)
+            if ordinal in exact_bases and exact_bases[ordinal] != int(record_base):
+                raise PiRpcError("extraction window has indeterminate record bases")
+            exact_bases[ordinal] = int(record_base)
 
     base_intervals = _base_intervals(
         window.target_records,
         spans,
         exact_first_base=_exact_first_base(window, spans),
+        exact_bases=exact_bases or None,
     )
     if base_intervals is None:
         raise PiRpcError("extraction window has indeterminate record bases")

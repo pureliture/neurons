@@ -524,6 +524,9 @@ def canonical_window(
             int(_field(item, "source_ordinal")),
             int(_field(item, "redacted_utf8_start")),
             int(_field(item, "redacted_utf8_end")),
+            record_start_offset=(
+                int(rso) if (rso := _field(item, "record_start_offset")) is not None else None
+            ),
         )
         for item in (_field(window, "target_spans", ()) or ())
     )
@@ -909,6 +912,21 @@ def run_pi_window_pipeline(
             if not extracted_now:
                 result, observed_revision = saved
                 window = replace(window, observed_source_revision=observed_revision)
+                if _needs_fact_retry(window, result):
+                    # A stale durable empty extraction (saved before the
+                    # candidate-token check existed) would otherwise fail
+                    # permanently: save_fenced_pi_extraction is
+                    # ON CONFLICT DO NOTHING, so the row must be invalidated
+                    # under the fence before re-extraction can persist.
+                    # Invalidation is refused once an operation/graph
+                    # receipt exists; then the fail-closed check below
+                    # still raises instead of reporting success.
+                    invalidate = getattr(pg, "invalidate_fenced_pi_extraction", None)
+                    if invalidate is not None and invalidate(
+                        lease, window.window_id, operation_id
+                    ):
+                        extracted_now = True
+                        result = None
             if extracted_now:
                 if cursor_policy == "advance":
                     pg.renew_fenced_pi_lease(lease, ttl_seconds)

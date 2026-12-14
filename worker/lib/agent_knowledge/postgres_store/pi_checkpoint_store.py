@@ -646,6 +646,33 @@ class PiCheckpointStore:
                         raise RuntimeError("PI fenced durable output cannot be rebound")
                 return rebuilt, stored_metadata["observed_source_revision"]
 
+    def invalidate_fenced_pi_extraction(
+        self, lease: Mapping[str, Any], window_id: str, operation_id: str,
+    ) -> bool:
+        """Delete one uncommitted fenced output so the caller can re-extract.
+
+        Refused (False) when a window operation or graph action receipt
+        already references the row: committed work is never rewritten here.
+        The caller only invokes this for a saved output its own validation
+        rejected (e.g. an empty extraction over candidate tokens).
+        """
+        window_id = require_sha256(window_id, "window_id")
+        operation_id = require_sha256(operation_id, "operation_id")
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                project, version, session, generation, epoch = self._lock_fenced_pi_lease(cur, lease)
+                cur.execute("""DELETE FROM pi_version_extraction_outputs x
+                                WHERE x.project=%s AND x.version_key=%s AND x.session_id_hash=%s
+                                  AND x.generation=%s AND x.lease_epoch<=%s AND x.window_id=%s AND x.operation_id=%s
+                                  AND NOT EXISTS (SELECT 1 FROM pi_version_window_operations o
+                                                   WHERE o.project=x.project AND o.version_key=x.version_key
+                                                     AND o.window_id=x.window_id AND o.operation_id=x.operation_id)
+                                  AND NOT EXISTS (SELECT 1 FROM pi_version_graph_actions a
+                                                   WHERE a.project=x.project AND a.version_key=x.version_key
+                                                     AND a.window_id=x.window_id AND a.operation_id=x.operation_id)""",
+                            (project, version, session, generation, epoch, window_id, operation_id))
+                return cur.rowcount == 1
+
     def load_fenced_unpromoted_pi_operations(self, lease: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
         """Load verified same-generation receipts under the current lease fence."""
         with self._scope(write=True) as db:
