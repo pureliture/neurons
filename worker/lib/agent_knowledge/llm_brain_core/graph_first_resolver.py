@@ -1211,6 +1211,7 @@ class GraphFirstResolver:
             memory_id=request.memory_id,
             limit=1,
             cursor=request.cursor,
+            fields=request.fields,
         )
         fingerprint = _fingerprint(page_request, [card])
         cursor = self._decode_cursor(request.cursor, fingerprint)
@@ -1269,17 +1270,22 @@ class GraphFirstResolver:
             )
             return payload
 
-        low = start_index + 1
-        high = len(boundaries) - 1
         best_payload: dict[str, Any] | None = None
-        while low <= high:
-            middle = (low + high) // 2
-            candidate = page_payload(middle)
-            if tool_result_bytes(candidate) <= _MAX_BYTES:
-                best_payload = candidate
-                low = middle + 1
-            else:
-                high = middle - 1
+        if request.fields is not None and "summary" not in request.fields:
+            # Summary is projected out, so byte-splitting the body cannot
+            # change the wire payload; emit the single full fragment.
+            best_payload = page_payload(len(boundaries) - 1)
+        else:
+            low = start_index + 1
+            high = len(boundaries) - 1
+            while low <= high:
+                middle = (low + high) // 2
+                candidate = page_payload(middle)
+                if tool_result_bytes(candidate) <= _MAX_BYTES:
+                    best_payload = candidate
+                    low = middle + 1
+                else:
+                    high = middle - 1
         if best_payload is None:
             return self._error_payload(request, error_code="response_budget_exceeded")
         ensure_public_safe(best_payload, "GraphFirstResolver memory fetch response")
@@ -1448,6 +1454,7 @@ class GraphFirstResolver:
         tasks: list[dict[str, Any]] = []
         statuses: list[dict[str, Any]] = []
         items: list[dict[str, Any]] = []
+        metadata_items: list[dict[str, Any]] = []
         evidence_hashes: list[str] = []
         lag_ms = metadata.get("projection_lag_ms") if metadata else None
         proj_lag_sec = int(lag_ms / 1000) if lag_ms is not None else None
@@ -1492,8 +1499,20 @@ class GraphFirstResolver:
                 item["temporal"] = (
                     _minimal_temporal_block(full_temporal) if minimal else full_temporal
                 )
+            if not context_mode:
+                # Snapshot source/temporal before heavy-field removal and
+                # fields projection so metadata counts stay truthful even
+                # when the caller excludes source/temporal from items.
+                metadata_items.append(
+                    {
+                        "source": item.get("source"),
+                        "temporal": item.get("temporal")
+                        if isinstance(item.get("temporal"), Mapping)
+                        else {},
+                    }
+                )
             # Minimal mode: drop diagnostic/heavy fields to keep the payload small.
-            if minimal and not context_mode:
+            if minimal and not context_mode and request.fields is None:
                 heavy_fields = ["typed_payload", "created_at", "authority_source"]
                 if request.memory_id is None:
                     heavy_fields.append("content_hash")
@@ -1570,20 +1589,20 @@ class GraphFirstResolver:
         # Only added outside the tight context lane to preserve the wire budget.
         _temporal_coverage = None
         if request.mode != "context":
-            _observed = sum(1 for it in items if (it.get("temporal") or {}).get("observed_at"))
-            _unknown = sum(1 for it in items if (it.get("temporal") or {}).get("age", {}).get("confidence") == "unknown")
-            _anomalous = sum(1 for it in items if (it.get("temporal") or {}).get("age", {}).get("confidence") == "anomalous")
+            _observed = sum(1 for it in metadata_items if (it.get("temporal") or {}).get("observed_at"))
+            _unknown = sum(1 for it in metadata_items if (it.get("temporal") or {}).get("age", {}).get("confidence") == "unknown")
+            _anomalous = sum(1 for it in metadata_items if (it.get("temporal") or {}).get("age", {}).get("confidence") == "anomalous")
             _temporal_coverage = {
-                "items": len(items),
+                "items": len(metadata_items),
                 "with_observed_at": _observed,
                 "unknown_age": _unknown,
                 "anomalous_time": _anomalous,
             }
         sources = {
-            SOURCE_GRAPH_CARD: sum(1 for item in items if item.get("source") == SOURCE_GRAPH_CARD),
-            SOURCE_SESSION_MEMORY: sum(1 for item in items if item.get("source") == SOURCE_SESSION_MEMORY),
+            SOURCE_GRAPH_CARD: sum(1 for item in metadata_items if item.get("source") == SOURCE_GRAPH_CARD),
+            SOURCE_SESSION_MEMORY: sum(1 for item in metadata_items if item.get("source") == SOURCE_SESSION_MEMORY),
         }
-        derived_count = sum(1 for item in items if item.get("source") == SOURCE_SESSION_GRAPH)
+        derived_count = sum(1 for item in metadata_items if item.get("source") == SOURCE_SESSION_GRAPH)
         if derived_count:
             sources[SOURCE_SESSION_GRAPH] = derived_count
         payload: dict[str, Any] = {
