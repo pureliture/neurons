@@ -336,6 +336,8 @@ def run_couchdb_pi_backfill(
     cursor: str = "",
     excluded_session_hashes: Sequence[str] = (),
     allowlist_session_hashes: Sequence[str] = (),
+    plan_session_hashes: Sequence[str] = (),
+    session_doc_id_by_hash: Mapping[str, str] | None = None,
     require_tool_evidence: bool = False,
     scan_limit: int = 0,
     run_id: str = "",
@@ -405,6 +407,7 @@ def run_couchdb_pi_backfill(
         dead_letter is not None
         and (dead_letter_reprocess or dead_letter_auto)
         and not allowlist_session_hashes
+        and not plan_session_hashes
         and not dry_run_select
         and dead_letter.eligible_entries()
     ):
@@ -428,6 +431,8 @@ def run_couchdb_pi_backfill(
             cursor=cursor,
             excluded_session_hashes=excluded_session_hashes,
             allowlist_session_hashes=allowlist_session_hashes,
+            plan_session_hashes=plan_session_hashes,
+            session_doc_id_by_hash=session_doc_id_by_hash,
             require_tool_evidence=require_tool_evidence,
             scan_limit=scan_limit,
             ordinal_retry_limit=ordinal_retry_limit,
@@ -517,6 +522,9 @@ def run_couchdb_pi_backfill(
             report["reason_code"] = REASON_ORDINAL_RETRY_LATER
         if cursor_migration:
             report["cursor_migration"] = cursor_migration
+        plan_resolution = getattr(selection, "plan_resolution", None)
+        if plan_resolution is not None:
+            report["plan_resolution"] = plan_resolution.public_summary()
         if dead_letter is not None:
             # Dry-run is read-only: the in-memory record above feeds counts
             # only; the ledger file is never written in this mode, and no
@@ -830,6 +838,9 @@ def run_couchdb_pi_backfill(
         "chunk_document": "conversation_chunk",
         "tool_evidence_document": "tool_evidence_bundle",
     }
+    plan_resolution = getattr(selection, "plan_resolution", None)
+    if plan_resolution is not None:
+        result["plan_resolution"] = plan_resolution.public_summary()
     return result
 
 

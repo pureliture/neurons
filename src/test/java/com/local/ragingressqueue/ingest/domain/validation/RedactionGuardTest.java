@@ -112,6 +112,28 @@ class RedactionGuardTest {
             .anyMatch(violation -> violation.contains("password"));
     }
 
+    @Test
+    void rejectsQuotedCredentialAssignments() {
+        assertThat(guard.inspect(redactedBody() + "\n\"token\": \"ghp_ABCdef0123456789xyzQQ012345\""))
+            .anyMatch(violation -> violation.contains("token"));
+        assertThat(guard.inspect(redactedBody() + "\npassword=\"Zx9Qw8Er7Ty6Ui5Op4As3Df2\""))
+            .anyMatch(violation -> violation.contains("password"));
+        assertThat(guard.inspect(redactedBody() + "\npassword='Zx9Qw8Er7Ty6Ui5Op4As3Df2'"))
+            .anyMatch(violation -> violation.contains("password"));
+        // The generated placeholder must not be rejected.
+        assertThat(guard.inspect(redactedBody() + "\npassword=\"<redacted:secret>\""))
+            .isEmpty();
+    }
+
+    @Test
+    void rejectsSpaceSeparatedCredentialButAcceptsProse() {
+        assertThat(guard.inspect(redactedBody() + "\npassword Zx9Qw8Er7Ty6Ui5Op4As3Df2"))
+            .anyMatch(violation -> violation.contains("password"));
+        assertThat(guard.inspect(redactedBody()
+            + "\nthe secret classification policy and password rotation guidance"))
+            .isEmpty();
+    }
+
     private String redactedBody() {
         return """
             ---
