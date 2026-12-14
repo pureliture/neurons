@@ -1,0 +1,179 @@
+"""PK-552 G4: legacy completion linkage, blocked terminal, exhausted cap."""
+
+from __future__ import annotations
+
+from agent_knowledge.couchdb_source import build_cli
+from agent_knowledge.couchdb_source import document_model as dm
+from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
+from agent_knowledge.llm_brain_core.runtime import (
+    session_source_revision_from_couchdb_source,
+)
+from agent_knowledge.model_connectors import LOCAL_EMBEDDING_PROFILE_ID
+from agent_knowledge.rag_ingress.pg_embedding_chunks import PG_INPUT_POLICY_VERSION
+from agent_knowledge.session_memory.transcript_model import TranscriptChunk, TranscriptSession
+
+PROJECT = "neurons"
+PROVIDER = "claude"
+
+
+def _seed(store, raw_id):
+    sid = dm.build_session_id_hash(PROVIDER, raw_id)
+    session = TranscriptSession(
+        session_id_hash=sid, provider=PROVIDER, project=PROJECT,
+        started_at="2026-06-17T00:00:00Z",
+    )
+    store.put(dm.build_transcript_session_document(session=session))
+    chunk = TranscriptChunk.from_text(
+        chunk_id="chunk_00", session_id_hash=sid, provider=PROVIDER, project=PROJECT,
+        turn_start_index=0, turn_end_index=0, text=f"body for {raw_id}",
+    )
+    chunk_doc = dm.build_conversation_chunk_document(chunk=chunk)
+    store.put(chunk_doc)
+    store.put(dm.build_coverage_manifest_document(
+        session_id_hash=sid, provider=PROVIDER, project=PROJECT,
+        conversation_chunk_count=1, tool_evidence_bundle_count=0,
+        conversation_content_hashes=[chunk_doc["content_hash"]],
+        tool_evidence_coverage_hashes=[],
+        conversation_revision_tokens=[
+            dm.build_source_revision_token(chunk_doc, material_hash_field="content_hash")
+        ],
+        observed_at_start=session.started_at, observed_at_end=session.started_at,
+        project_authority={"project": PROJECT, "ambiguous": False,
+                           "eligible_for_retirement": True},
+    ))
+    source_hash = session_source_revision_from_couchdb_source(
+        session_id_hash=sid, source_store=store
+    )
+    return sid, str(chunk_doc["content_hash"]), source_hash
+
+
+def _legacy_state(sid, *, active_content_hash, receipt_version=None, source_hash=""):
+    state = dm.build_projection_state_document(
+        session_id_hash=sid, provider=PROVIDER, project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        projected_source_hash="",
+        active_content_hash=active_content_hash,
+    )
+    if source_hash:
+        state["source_hash"] = source_hash
+    receipt = {
+        "projection_status": dm.ProjectionStatus.PROJECTED,
+        "active_content_hash": active_content_hash,
+        "session_memory_knowledge_id": "pg-ref",
+    }
+    if receipt_version is not None:
+        receipt["receipt_version"] = receipt_version
+    state["backend_receipts"] = {"postgres_pgvector": receipt}
+    return state
+
+
+def _ready_true(**_kwargs):
+    return True
+
+
+def test_legacy_receipt_from_older_source_hash_is_reselected():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, _src = _seed(store, "legacy-stale-content")
+    store.put(_legacy_state(
+        sid, active_content_hash=chunk_hash, source_hash="sha256:" + "c" * 64
+    ))
+    needs, _session = build_cli._evaluate_session_change(
+        store, sid, project=PROJECT, provider=PROVIDER,
+        ready_content_lookup=_ready_true,
+    )
+    assert needs is True
+
+
+def test_legacy_receipt_without_ready_lookup_is_reselected():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, src = _seed(store, "legacy-no-lookup")
+    store.put(_legacy_state(sid, active_content_hash=chunk_hash, source_hash=src))
+    needs, _session = build_cli._evaluate_session_change(
+        store, sid, project=PROJECT, provider=PROVIDER,
+    )
+    assert needs is True
+
+
+def test_legacy_linked_receipt_is_complete():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, src = _seed(store, "legacy-linked")
+    store.put(_legacy_state(sid, active_content_hash=chunk_hash, source_hash=src))
+    needs, _session = build_cli._evaluate_session_change(
+        store, sid, project=PROJECT, provider=PROVIDER,
+        ready_content_lookup=_ready_true,
+    )
+    assert needs is False
+
+
+def test_legacy_exception_respects_requested_representation():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, src = _seed(store, "legacy-segment-receipt")
+    store.put(_legacy_state(
+        sid, active_content_hash=chunk_hash, receipt_version=4, source_hash=src
+    ))
+    needs, _session = build_cli._evaluate_session_change(
+        store, sid, project=PROJECT, provider=PROVIDER, representation="session_v1",
+        ready_content_lookup=_ready_true,
+    )
+    assert needs is True
+
+
+def test_legacy_exception_respects_requested_embedding_profile():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, src = _seed(store, "legacy-local-profile")
+    store.put(_legacy_state(sid, active_content_hash=chunk_hash, source_hash=src))
+    needs, _session = build_cli._evaluate_session_change(
+        store, sid, project=PROJECT, provider=PROVIDER,
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+        ready_content_lookup=_ready_true,
+    )
+    assert needs is True
+
+
+def test_blocked_current_source_hash_is_not_reselected_incrementally():
+    store = InMemoryCouchDBSourceStore()
+    sid, _chunk_hash, source_hash = _seed(store, "blocked-current")
+    state = dm.build_projection_state_document(
+        session_id_hash=sid, provider=PROVIDER, project=PROJECT,
+        projection_status=dm.ProjectionStatus.PENDING,
+    )
+    state["projection_attempt"] = {
+        "postgres_pgvector": {
+            "status": dm.ProjectionStatus.FAILED,
+            "reason": "secret_egress_policy",
+            "source_hash": source_hash,
+            "policy_version": PG_INPUT_POLICY_VERSION,
+        }
+    }
+    store.put(state)
+    needs, _session = build_cli._evaluate_session_change(
+        store, sid, project=PROJECT, provider=PROVIDER,
+    )
+    assert needs is False
+
+
+def test_exhausted_session_does_not_consume_full_walk_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(tmp_path / "cp.json"))
+    store = InMemoryCouchDBSourceStore()
+    # InMemory iteration is sorted by _id; the exhausted session must sort
+    # first so it would consume the walk limit before filtering (thread D).
+    seeded = [_seed(store, "exhausted-a"), _seed(store, "unfinished-b")]
+    seeded.sort(key=lambda item: item[0])
+    (sid_a, _ah, source_a), (sid_b, _bh, _sb) = seeded
+    state_a = dm.build_projection_state_document(
+        session_id_hash=sid_a, provider=PROVIDER, project=PROJECT,
+        projection_status=dm.ProjectionStatus.PENDING,
+    )
+    state_a["source_hash"] = source_a
+    store.put(state_a)
+    build_cli._write_selection_checkpoint(
+        str(tmp_path / "cp.json"), "",
+        pending_session_ids=[], full_walk_in_progress=False,
+        embedding_profile="", representation="session_v1",
+        exhausted_session_ids={sid_a: source_a},
+    )
+    selected = build_cli._select_sessions_for_cycle(
+        store, limit=1, project=PROJECT, provider=PROVIDER,
+        backend="postgres_pgvector", mode="full",
+    )
+    assert [row["session_id_hash"] for row in selected] == [sid_b]

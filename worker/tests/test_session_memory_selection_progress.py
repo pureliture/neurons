@@ -95,15 +95,26 @@ def _cycle(store, *, limit: int = 10) -> list[dict]:
         provider=PROVIDER,
         backend="postgres_pgvector",
         mode="incremental",
+        ready_content_lookup=lambda **_kwargs: True,
     )
 
 
 def test_legacy_projected_session_with_ready_chunks_leaves_pending() -> None:
     store = InMemoryCouchDBSourceStore()
     sid = _seed(store, "completed", dm.ProjectionStatus.PROJECTED)
+    # Legacy completion now requires linkage: recorded source hash equals the
+    # current revision and a PG ready row exists for the receipt content.
+    source_hash = session_source_revision_from_couchdb_source(
+        session_id_hash=sid, source_store=store
+    )
+    state = store.get(dm.projection_state_doc_id(sid))
+    assert state is not None
+    state["source_hash"] = source_hash
+    store.put(state)
 
     pending = build_cli._resolve_pending_sessions(
-        store, [sid], project=PROJECT, provider=PROVIDER
+        store, [sid], project=PROJECT, provider=PROVIDER,
+        ready_content_lookup=lambda **_kwargs: True,
     )
 
     assert pending == []
@@ -136,6 +147,12 @@ def test_pending_attempt_cap_is_recorded_and_evicts(tmp_path: Path, monkeypatch)
 def test_new_session_selected_after_completed_pending_drains(tmp_path: Path, monkeypatch) -> None:
     store = InMemoryCouchDBSourceStore()
     completed = _seed(store, "completed", dm.ProjectionStatus.PROJECTED)
+    completed_state = store.get(dm.projection_state_doc_id(completed))
+    assert completed_state is not None
+    completed_state["source_hash"] = session_source_revision_from_couchdb_source(
+        session_id_hash=completed, source_store=store
+    )
+    store.put(completed_state)
     fresh = _seed(store, "fresh", "")
     path = _checkpoint(tmp_path, pending=[completed])
     monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(path))
