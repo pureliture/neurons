@@ -36,6 +36,16 @@ def test_identifier_helpers_normalize_hyphens_and_keep_short_tokens() -> None:
     assert is_short_ascii_identifier("m10") is False
 
 
+def test_identifier_probe_tokens_strip_surrounding_punctuation() -> None:
+    assert identifier_probe_tokens("GoCD?") == ["gocd"]
+    assert identifier_probe_tokens("`GoCD`") == ["gocd"]
+    assert identifier_probe_tokens("M1?") == ["m1"]
+    assert identifier_probe_tokens("(AI)") == ["ai"]
+    assert identifier_probe_tokens("go-cd?") == ["gocd"]
+    assert identifier_probe_tokens("...") == []
+    assert identifier_probe_tokens("GoCD? M1?") == ["gocd", "m1"]
+
+
 def test_rank_fuse_two_lane_wrapper_matches_generalized_lanes() -> None:
     primary = [_card_dict("a"), _card_dict("b")]
     secondary = [_card_dict("b"), _card_dict("c")]
