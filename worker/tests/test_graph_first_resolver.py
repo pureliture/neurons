@@ -1142,7 +1142,7 @@ def test_session_chunk_unknown_currentness_is_not_promoted_to_current():
         )
     )
     assert cards
-    assert cards[0]["currentness"] == "unverified"
+    assert cards[0]["currentness"] == "unknown"
 
 
 def test_session_chunk_fallback_titles_differ_across_sessions():
