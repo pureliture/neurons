@@ -249,6 +249,89 @@ def test_pre_m2_rebuild_keeps_indexes_on_new_table(tmp_path: Path):
     assert copied is not None and copied["extraction_level"] == "episodic"
 
 
+def _episode_with_hash(
+    natural_suffix: str, *, project: str, source_hash: str
+) -> OntologyEpisode:
+    return OntologyEpisode.from_payload(
+        event_id=f"evt:{natural_suffix}",
+        entity_type="Session",
+        natural_id=f"session:{natural_suffix}",
+        payload={
+            "task_state": f"State {natural_suffix}",
+            "project": project,
+            "brain_id": f"/project/{project}",
+            "source_hash": source_hash,
+        },
+    )
+
+
+def test_snapshot_projected_source_state_scopes_by_project_and_level(tmp_path: Path):
+    store = LedgerGraphProjectionStateStore(_ledger(tmp_path))
+    hash_a = _h("hash-a")
+    hash_b = _h("hash-b")
+    hash_c = _h("hash-c")
+    hash_d = _h("hash-d")
+    ep_a = _episode_with_hash("a", project="neurons", source_hash=hash_a)
+    ep_b = _episode_with_hash("b", project="neurons", source_hash=hash_b)
+    ep_c = _episode_with_hash("c", project="other", source_hash=hash_c)
+    store.mark_projected(ep_a, "inserted", extraction_level="entity")
+    store.mark_projected(ep_b, "inserted", extraction_level="episodic")
+    store.mark_projected(ep_c, "inserted", extraction_level="entity")
+    store.mark_source_invalid(
+        project="neurons",
+        natural_id="session:invalid",
+        source_hash=hash_d,
+    )
+
+    exact, invalid = store.snapshot_projected_source_state(
+        project="neurons", extraction_level="entity"
+    )
+    assert exact == {
+        ("neurons", "session:a", hash_a, "entity"),
+        ("neurons", "session:invalid", hash_d, "entity"),
+    }
+    assert invalid == {("neurons", "session:invalid", hash_d)}
+
+    exact_episodic, invalid_episodic = store.snapshot_projected_source_state(
+        project="neurons", extraction_level="episodic"
+    )
+    assert exact_episodic == {
+        ("neurons", "session:b", hash_b, "episodic"),
+        ("neurons", "session:invalid", hash_d, "entity"),
+    }
+    assert invalid_episodic == {("neurons", "session:invalid", hash_d)}
+
+    exact_all, _invalid_all = store.snapshot_projected_source_state()
+    assert len(exact_all) == 4
+
+
+def test_projection_cli_snapshot_helper_scopes_and_tolerates_legacy_fakes(tmp_path: Path):
+    from agent_knowledge.llm_brain_core.couchdb_projection_cli import (
+        _snapshot_projected_source_state,
+    )
+
+    store = LedgerGraphProjectionStateStore(_ledger(tmp_path))
+    ep = _episode_with_hash("scoped", project="neurons", source_hash=_h("hash-z"))
+    other = _episode_with_hash("unscoped", project="other", source_hash=_h("hash-y"))
+    store.mark_projected(ep, "inserted", extraction_level="entity")
+    store.mark_projected(other, "inserted", extraction_level="entity")
+
+    exact, _invalid = _snapshot_projected_source_state(
+        store, project="neurons", extraction_level="entity"
+    )
+    assert exact == {("neurons", "session:scoped", _h("hash-z"), "entity")}
+
+    class _LegacyFakeStore:
+        def snapshot_projected_source_state(self):
+            return ({("p", "n", "h", "entity")}, set())
+
+    legacy_exact, legacy_invalid = _snapshot_projected_source_state(
+        _LegacyFakeStore(), project="neurons", extraction_level="entity"
+    )
+    assert legacy_exact == {("p", "n", "h", "entity")}
+    assert legacy_invalid == set()
+
+
 def test_schema_migration_recorded(tmp_path: Path):
     ledger = _ledger(tmp_path)
     with ledger._connect() as connection:
