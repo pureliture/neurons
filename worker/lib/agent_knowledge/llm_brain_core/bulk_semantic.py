@@ -236,7 +236,7 @@ class BulkSemanticWriteReport:
 
 # Only explicitly approved free models may be used as automatic fallbacks.
 # Paid models require a separate operator decision and are never auto-selected.
-_FREE_FALLBACK_MODELS = frozenset({"hy4-flash"})
+_FREE_FALLBACK_MODELS = frozenset({"hy4-flash-free"})
 
 
 class OpenAICompatibleBulkSemanticExtractor:
@@ -290,7 +290,11 @@ class OpenAICompatibleBulkSemanticExtractor:
 
     @property
     def price_status(self) -> str:
-        return "free_confirmed" if self.provider == "opencode-go" else "unknown"
+        return (
+            "free_confirmed"
+            if self.provider == "opencode-go" and self._model in _FREE_FALLBACK_MODELS
+            else "unknown"
+        )
 
 
     @classmethod
@@ -316,7 +320,7 @@ class OpenAICompatibleBulkSemanticExtractor:
             ),
             fallback_models=tuple(
                 item.strip()
-                for item in env.get("LLM_BRAIN_LLM_FALLBACK_MODELS", "hy4-flash").split(",")
+                for item in env.get("LLM_BRAIN_LLM_FALLBACK_MODELS", "hy4-flash-free").split(",")
                 if item.strip()
             ),
             max_streamed_request_bytes=_positive_int_env(
