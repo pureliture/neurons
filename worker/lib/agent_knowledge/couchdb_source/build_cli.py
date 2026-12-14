@@ -254,6 +254,7 @@ def _select_sessions_needing_projection(
     shard_index: int = 0,
     shard_count: int = 1,
     excluded_session_ids: frozenset[str] = frozenset(),
+    allow_repair: bool = True,
 ) -> list[dict]:
     """Return sessions whose projected revision is not the current source revision.
 
@@ -283,6 +284,8 @@ def _select_sessions_needing_projection(
         fields=[
             "_id",
             "session_id_hash",
+            "project",
+            "provider",
             "projection_status",
             "source_hash",
             "failure_reason",
@@ -476,11 +479,12 @@ def _select_sessions_needing_projection(
                     ready_content_lookup,
                     state,
                     session_id_hash=session_id_hash,
-                    project=project,
-                    provider=provider,
+                    project=project or str(session.get("project") or state.get("project") or ""),
+                    provider=provider or str(session.get("provider") or state.get("provider") or ""),
                 )
                 and _repair_projected_source_hash(
-                    store, state, session_id_hash, current_source_hash
+                    store, state, session_id_hash, current_source_hash,
+                    allow_repair=allow_repair,
                 )
             ):
                 continue
@@ -557,11 +561,12 @@ def _select_sessions_needing_projection(
                     ready_content_lookup,
                     state,
                     session_id_hash=session_id_hash,
-                    project=project,
-                    provider=provider,
+                    project=project or str(session.get("project") or state.get("project") or ""),
+                    provider=provider or str(session.get("provider") or state.get("provider") or ""),
                 )
                 and _repair_projected_source_hash(
-                    store, state, session_id_hash, resolved.source_hash
+                    store, state, session_id_hash, resolved.source_hash,
+                    allow_repair=allow_repair,
                 )
             ):
                 continue
@@ -708,8 +713,8 @@ def _legacy_content_linked(
         return bool(
             ready_content_lookup(
                 session_id_hash=session_id_hash,
-                project=project,
-                provider=provider,
+                project=project or str(receipt.get("project") or state.get("project") or ""),
+                provider=provider or str(receipt.get("provider") or state.get("provider") or ""),
                 content_hash=content_hash,
                 chunk_id=chunk_id,
             )
@@ -888,6 +893,98 @@ def _ready_chunk_or_split_family_matches(
     return "sha256:" + digest.hexdigest() == content_hash
 
 
+def _lane_receipts(state: dict) -> list[dict]:
+    """All backend receipt dicts carried by a (possibly merged) state."""
+    receipts = state.get("backend_receipts")
+    found: list[dict] = []
+    if isinstance(receipts, dict):
+        pg = receipts.get("postgres_pgvector")
+        if isinstance(pg, dict):
+            found.append(pg)
+        local = receipts.get("postgres_pgvector_local")
+        if isinstance(local, dict):
+            found.extend(value for value in local.values() if isinstance(value, dict))
+    return found
+
+
+def _receipt_chunk_id(state: dict) -> str:
+    for receipt in _lane_receipts(state):
+        chunk_id = str(receipt.get("session_memory_knowledge_id") or "")
+        if chunk_id:
+            return chunk_id
+    return str(state.get("session_memory_knowledge_id") or "")
+
+
+def _build_ready_content_lookup(lookup_store, embedding_profile: str):
+    """PG readiness probe for ``ready_content_lookup`` callers.
+
+    Local-embedding rows keep a pending/NULL parent chunk in
+    ``session_memory_chunks`` and store the ready vector in the dedicated
+    local table, so readiness there is proven via ``get_local_embedding_row``
+    (state ready, vector present, source hash equal to the probed hash).
+    Remote rows use the identity/split-family ready check.
+    """
+    from ..model_connectors import DEFAULT_EMBEDDING_PROFILE_ID, LOCAL_EMBEDDING_PROFILE_ID
+
+    lookup_profile = str(embedding_profile or DEFAULT_EMBEDDING_PROFILE_ID)
+
+    def ready_content_lookup(
+        *,
+        session_id_hash: str,
+        project: str,
+        provider: str,
+        content_hash: str,
+        chunk_id: str = "",
+    ) -> bool:
+        if not content_hash:
+            return False
+        try:
+            if lookup_profile == LOCAL_EMBEDDING_PROFILE_ID:
+                if not chunk_id:
+                    return False
+                get_local = getattr(lookup_store, "get_local_embedding_row", None)
+                if not callable(get_local):
+                    return False
+                local_row = get_local(
+                    target_type="session_chunk",
+                    target_id=chunk_id,
+                    embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+                )
+                if not isinstance(local_row, dict):
+                    return False
+                if str(local_row.get("state") or local_row.get("embedding_state") or "") != "ready":
+                    return False
+                if not (local_row.get("vector") or local_row.get("embedding")):
+                    return False
+                return (
+                    str(local_row.get("source_content_hash") or local_row.get("content_hash") or "")
+                    == content_hash
+                )
+            if chunk_id:
+                return _ready_chunk_or_split_family_matches(
+                    lookup_store,
+                    chunk_id=chunk_id,
+                    content_hash=content_hash,
+                    session_id_hash=session_id_hash,
+                    project=project,
+                    provider=provider,
+                )
+            return (
+                lookup_store.find_ready_chunk_by_identity(
+                    session_id_hash=session_id_hash,
+                    project=project,
+                    provider=provider,
+                    content_hash=content_hash,
+                    embedding_model=lookup_profile,
+                )
+                is not None
+            )
+        except Exception:
+            return False
+
+    return ready_content_lookup
+
+
 def _ready_content_matches(
     store,
     ready_content_lookup,
@@ -897,7 +994,6 @@ def _ready_content_matches(
     project: str,
     provider: str,
 ) -> bool:
-    del store
     if ready_content_lookup is None:
         print(
             "[selection] ready_check lookup=0 hash_source=skipped hash_present=0 "
@@ -905,32 +1001,73 @@ def _ready_content_matches(
             file=sys.stderr,
         )
         return False
-    receipts = state.get("backend_receipts")
-    pg = receipts.get("postgres_pgvector") if isinstance(receipts, dict) else None
-    pg = pg if isinstance(pg, dict) else {}
-    chunk_id = str(pg.get("session_memory_knowledge_id") or "")
-    content_hash = str(state.get("active_content_hash") or "")
-    hash_source = "active"
-    if not content_hash:
-        content_hash = str(pg.get("representation_content_hash") or "")
-        hash_source = "receipt"
+    # Stored hashes describe the previously projected revision: a ready row
+    # for them proves nothing about the current source. Materialize the
+    # current revision and probe readiness with its content hash instead;
+    # any failure to materialize fails closed (re-projection is selected).
+    try:
+        from .session_memory_materializer import materialize_session_memory
+
+        current = materialize_session_memory(session_id_hash=session_id_hash, store=store)
+        current_hash = str(current.content_hash or "")
+        fully_materialized = bool(current.fully_materialized)
+    except Exception:
+        current_hash = ""
+        fully_materialized = False
+    receipts = _lane_receipts(state)
+    chunk_id = _receipt_chunk_id(state)
+    segment_ids: list[str] = []
+    segment_hashes: list[str] = []
+    representation_hash = str(state.get("representation_content_hash") or "")
+    for receipt in receipts:
+        if not representation_hash:
+            representation_hash = str(receipt.get("representation_content_hash") or "")
+        ids = receipt.get("segment_ids")
+        if isinstance(ids, list) and ids and not segment_ids:
+            segment_ids = [str(value) for value in ids]
+            segment_hashes = [
+                str(value) for value in (receipt.get("segment_content_hashes") or [])
+            ]
+    if not segment_ids and isinstance(state.get("segment_ids"), list):
+        segment_ids = [str(value) for value in state["segment_ids"]]
+        segment_hashes = [str(value) for value in (state.get("segment_content_hashes") or [])]
     match = False
-    if content_hash:
+    hash_source = "current"
+    if fully_materialized and current_hash:
         try:
-            match = bool(
-                ready_content_lookup(
-                    session_id_hash=session_id_hash,
-                    project=project,
-                    provider=provider,
-                    content_hash=content_hash,
-                    chunk_id=chunk_id,
+            if segment_ids and len(segment_ids) == len(segment_hashes):
+                hash_source = "current_segment"
+                # Segment ids/hashes come from the stored receipt, so they
+                # only describe the current source when its representation
+                # hash still equals the current materialized hash.
+                if representation_hash and representation_hash == current_hash:
+                    match = all(
+                        bool(
+                            ready_content_lookup(
+                                session_id_hash=session_id_hash,
+                                project=project,
+                                provider=provider,
+                                content_hash=segment_hash,
+                                chunk_id=segment_id,
+                            )
+                        )
+                        for segment_id, segment_hash in zip(segment_ids, segment_hashes)
+                    )
+            else:
+                match = bool(
+                    ready_content_lookup(
+                        session_id_hash=session_id_hash,
+                        project=project,
+                        provider=provider,
+                        content_hash=current_hash,
+                        chunk_id=chunk_id,
+                    )
                 )
-            )
         except Exception:
             match = False
     print(
         f"[selection] ready_check lookup=1 hash_source={hash_source} "
-        f"hash_present={int(bool(content_hash))} "
+        f"hash_present={int(bool(current_hash))} "
         f"chunk_id_present={int(bool(chunk_id))} match={int(match)}",
         file=sys.stderr,
     )
@@ -942,24 +1079,73 @@ def _repair_projected_source_hash(
     state: dict,
     session_id_hash: str,
     current_source_hash: str,
+    *,
+    allow_repair: bool = True,
 ) -> bool:
-    """Repair a stale source-hash pointer after verifying identical content."""
-    repaired = copy.deepcopy(state)
+    """Repair a stale source-hash pointer after verifying identical content.
+
+    ``state`` may be a partial full-walk document (projected fields plus a
+    merged receipt) that ``validate_for_write`` rejects, so the canonical
+    projection-state document is always re-read and only the repair fields
+    are updated on it. With ``allow_repair=False`` (dry-run) the repair is
+    validated and reported but never written.
+    """
+    from .document_model import projection_state_doc_id
+
+    del state
+    state_id = projection_state_doc_id(session_id_hash)
+    try:
+        canonical = store.get(state_id)
+    except Exception:
+        return False
+    if not isinstance(canonical, dict) or str(canonical.get("_id") or "") != state_id:
+        return False
+    if not allow_repair:
+        return True
+    repaired = copy.deepcopy(canonical)
     repaired["projected_source_hash"] = current_source_hash
     repaired["source_hash_repaired_at"] = datetime.now(timezone.utc).isoformat()
     receipts = repaired.get("backend_receipts")
-    if isinstance(receipts, dict) and isinstance(receipts.get("postgres_pgvector"), dict):
-        receipts["postgres_pgvector"]["projected_source_hash"] = current_source_hash
+    if isinstance(receipts, dict):
+        pg = receipts.get("postgres_pgvector")
+        if isinstance(pg, dict):
+            pg["projected_source_hash"] = current_source_hash
+        local = receipts.get("postgres_pgvector_local")
+        if isinstance(local, dict):
+            for receipt in local.values():
+                if isinstance(receipt, dict):
+                    receipt["projected_source_hash"] = current_source_hash
     try:
-        result = store.put(repaired)
+        put_if_revision = getattr(store, "put_if_revision", None)
+        expected_rev = str(canonical.get("_rev") or "")
+        if callable(put_if_revision) and expected_rev:
+            result = put_if_revision(repaired, expected_rev=expected_rev)
+        else:
+            result = store.put(repaired)
         return str(getattr(result, "outcome", "")) != "conflict"
     except Exception:
         return False
 
 
 def _recorded_source_hash(store, session_id_hash: str) -> str:
-    from .document_model import projection_state_doc_id
+    """Current active source hash for exhausted recording/release checks.
 
+    ``projection_state.source_hash`` is only refreshed when a session reaches
+    the materializer, which exhausted sessions never do, so it cannot detect
+    a new source revision. Resolve the real current hash and fall back to
+    the recorded value only when resolution fails.
+    """
+    from .document_model import projection_state_doc_id
+    from .source_revision import resolve_source_hash_for_currentness
+
+    try:
+        resolved = resolve_source_hash_for_currentness(
+            session_id_hash=session_id_hash, store=store
+        )
+        if resolved:
+            return str(resolved)
+    except Exception:
+        pass
     state = store.get(projection_state_doc_id(session_id_hash)) or {}
     return str(state.get("source_hash") or "")
 
@@ -973,6 +1159,7 @@ def _evaluate_session_change(
     representation: str = "session_v1",
     dead_letter_lookup=None,
     ready_content_lookup=None,
+    allow_repair: bool = True,
 ) -> tuple[bool, dict | None]:
     """Single-session mirror of ``_select_sessions_needing_projection`` (pg backend).
 
@@ -1078,11 +1265,12 @@ def _evaluate_session_change(
                 ready_content_lookup,
                 merged,
                 session_id_hash=session_id_hash,
-                project=project,
-                provider=provider,
+                project=project or str(merged.get("project") or ""),
+                provider=provider or str(merged.get("provider") or ""),
             )
             and _repair_projected_source_hash(
-                store, state, session_id_hash, current_source_hash
+                store, state, session_id_hash, current_source_hash,
+                allow_repair=allow_repair,
             )
         ):
             return False, None
@@ -1108,15 +1296,21 @@ def _evaluate_session_change(
     pg_missing = True
     if ready_content_lookup is not None:
         try:
+            probe_scope = {
+                "session_id_hash": session_id_hash,
+                "project": project or str(merged.get("project") or ""),
+                "provider": provider or str(merged.get("provider") or ""),
+                "content_hash": str(merged.get("active_content_hash") or merged.get("projected_source_hash") or ""),
+            }
+            receipt_chunk_id = _receipt_chunk_id(merged)
             pg_missing = not bool(
-                ready_content_lookup(
-                    session_id_hash=session_id_hash,
-                    project=project,
-                    provider=provider,
-                    content_hash=str(merged.get("active_content_hash") or merged.get("projected_source_hash") or ""),
-                    chunk_id="",
-                )
+                ready_content_lookup(**probe_scope, chunk_id=receipt_chunk_id)
             )
+            if pg_missing and receipt_chunk_id:
+                # Stale receipt chunk id (see above): retry by session
+                # identity with the same content hash/scope. A ready row for
+                # different content still misses, so this cannot mask a gap.
+                pg_missing = not bool(ready_content_lookup(**probe_scope, chunk_id=""))
         except Exception:
             pg_missing = True
     if ready_content_lookup is not None and pg_missing:
@@ -1140,6 +1334,7 @@ def _select_sessions_incremental(
     ready_content_lookup=None,
     shard_index: int = 0,
     shard_count: int = 1,
+    allow_repair: bool = True,
 ) -> tuple[list[dict], dict, int]:
     """Change-feed driven selection.
 
@@ -1201,6 +1396,7 @@ def _select_sessions_incremental(
             representation=representation,
             dead_letter_lookup=dead_letter_lookup,
             ready_content_lookup=ready_content_lookup,
+            allow_repair=allow_repair,
         )
         if needs and session is not None:
             selected.append(session)
@@ -1267,6 +1463,7 @@ def _resolve_pending_sessions(
     representation: str = "session_v1",
     dead_letter_lookup=None,
     ready_content_lookup=None,
+    allow_repair: bool = True,
 ) -> list[dict]:
     """Re-select previously chosen sessions whose projection is still unfinished.
 
@@ -1290,6 +1487,7 @@ def _resolve_pending_sessions(
                 representation=representation,
                 dead_letter_lookup=dead_letter_lookup,
                 ready_content_lookup=ready_content_lookup,
+                allow_repair=allow_repair,
             )
         except ProjectionDeadLetterLookupError:
             raise
@@ -1336,7 +1534,7 @@ def _pending_state_session_ids(
         scan_limit = int(limit) * (max(1, int(shard_count)) if shard_count > 1 else 1)
     states = store.iter_by_type(
         SourceDocType.PROJECTION_STATE,
-        fields=["_id", "session_id_hash", "active_content_hash", "backend_receipts"],
+        fields=["_id", "session_id_hash", "project", "provider", "active_content_hash", "backend_receipts"],
         selector=selector,
         limit=scan_limit,
         page_size=256,
@@ -1361,17 +1559,15 @@ def _pending_state_session_ids(
             continue
         chunked += 1
         active_hash = str(state.get("active_content_hash") or "")
-        receipts = state.get("backend_receipts")
-        pg = receipts.get("postgres_pgvector") if isinstance(receipts, dict) else None
-        chunk_id = str(pg.get("session_memory_knowledge_id") or "") if isinstance(pg, dict) else ""
+        chunk_id = _receipt_chunk_id(state)
         if not active_hash:
             continue
         try:
             exists = bool(
                 ready_content_lookup(
                     session_id_hash=sid,
-                    project=project,
-                    provider=provider,
+                    project=project or str(state.get("project") or ""),
+                    provider=provider or str(state.get("provider") or ""),
                     content_hash=active_hash,
                     chunk_id=chunk_id,
                 )
@@ -1495,6 +1691,7 @@ def _select_sessions_for_cycle(
         representation=representation,
         dead_letter_lookup=dead_letter_lookup,
         ready_content_lookup=ready_content_lookup,
+        allow_repair=persist,
     )
     pending_attempts = dict(checkpoint.get("pending_session_attempts") or {})
     exhausted = dict(checkpoint.get("exhausted_session_ids") or {})
@@ -1543,6 +1740,7 @@ def _select_sessions_for_cycle(
                 ready_content_lookup=ready_content_lookup,
                 shard_index=shard_index,
                 shard_count=shard_count,
+                allow_repair=persist,
             )
         except ProjectionDeadLetterLookupError:
             raise
@@ -1595,6 +1793,7 @@ def _select_sessions_for_cycle(
             shard_index=shard_index,
             shard_count=shard_count,
             excluded_session_ids=frozenset(exhausted),
+            allow_repair=persist,
         )
         sessions = _dedupe_sessions(processed_pending + fresh)
         capped = fresh_limit is not None and fresh_limit > 0 and len(fresh) >= fresh_limit
@@ -1686,15 +1885,20 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
     }
     pending = [sid for sid in _pending_session_ids(checkpoint) if sid not in settled]
     pending_set = set(pending)
-    attempts = {
-        key: value
-        for key, value in (checkpoint.get("pending_session_attempts") or {}).items()
-        if key in pending_set
-    }
+    # Exhausted suppression is independent of pending membership: selection
+    # already removed exhausted ids from pending, so filtering on pending_set
+    # would delete the record (and its counter) in the same cycle. Only a
+    # session settled by this run leaves the exhausted set; release of the
+    # rest is delegated to the source-change check in selection.
     exhausted = {
         key: value
         for key, value in (checkpoint.get("exhausted_session_ids") or {}).items()
-        if key in pending_set
+        if key not in settled
+    }
+    attempts = {
+        key: value
+        for key, value in (checkpoint.get("pending_session_attempts") or {}).items()
+        if key in pending_set or key in exhausted
     }
     exhausted.update({sid: "terminal_input_reason" for sid in terminal if sid})
     try:
@@ -1876,43 +2080,9 @@ def main(argv: list[str] | None = None) -> int:
     if dead_letter_lookup is not None and hasattr(
         dead_letter_lookup, "find_ready_chunk_by_identity"
     ):
-        from ..model_connectors import DEFAULT_EMBEDDING_PROFILE_ID
-
-        lookup_store = dead_letter_lookup
-        lookup_profile = str(embedding_profile or DEFAULT_EMBEDDING_PROFILE_ID)
-
-        def ready_content_lookup(
-            *,
-            session_id_hash: str,
-            project: str,
-            provider: str,
-            content_hash: str,
-            chunk_id: str = "",
-        ) -> bool:
-            if not content_hash:
-                return False
-            try:
-                if chunk_id:
-                    return _ready_chunk_or_split_family_matches(
-                        lookup_store,
-                        chunk_id=chunk_id,
-                        content_hash=content_hash,
-                        session_id_hash=session_id_hash,
-                        project=project,
-                        provider=provider,
-                    )
-                return (
-                    lookup_store.find_ready_chunk_by_identity(
-                        session_id_hash=session_id_hash,
-                        project=project,
-                        provider=provider,
-                        content_hash=content_hash,
-                        embedding_model=lookup_profile,
-                    )
-                    is not None
-                )
-            except Exception:
-                return False
+        ready_content_lookup = _build_ready_content_lookup(
+            dead_letter_lookup, embedding_profile
+        )
 
     # --- Session selection --------------------------------------------------
     # A single start marker lets the checker distinguish an instrumented image

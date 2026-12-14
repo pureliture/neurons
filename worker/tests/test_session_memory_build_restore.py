@@ -30,19 +30,32 @@ class _FakeProjector:
 
 
 class _FakePgStore:
-    def __init__(self, *, expected_hash: str, raise_on_get: bool = False) -> None:
+    def __init__(self, *, expected_hash, raise_on_get: bool = False) -> None:
+        # ``expected_hash`` is one ready content hash, or a chunk_id -> hash
+        # mapping when sessions carry distinct materialized hashes.
         self.expected_hash = expected_hash
+        self.hash_by_chunk = expected_hash if isinstance(expected_hash, dict) else None
         self.raise_on_get = raise_on_get
         self.get_calls = 0
         self.identity_calls = 0
 
     def get_chunk(self, chunk_id: str):
-        del chunk_id
         self.get_calls += 1
         if self.raise_on_get:
             raise RuntimeError("simulated pg read failure")
+        if not chunk_id.startswith(CHUNK_PREFIX):
+            # Derived split-part ids are absent in this fake, like a real PG
+            # miss; returning a row for them would spin the split-family loop.
+            return None
+        content_hash = (
+            self.hash_by_chunk.get(chunk_id)
+            if self.hash_by_chunk is not None
+            else self.expected_hash
+        )
+        if content_hash is None:
+            return None
         return SimpleNamespace(
-            content_hash=self.expected_hash,
+            content_hash=content_hash,
             embedding_state="ready",
         )
 
@@ -103,13 +116,16 @@ def _seed(store: InMemoryCouchDBSourceStore, raw_id: str) -> tuple[str, str]:
     source_hash = session_source_revision_from_couchdb_source(
         session_id_hash=sid, source_store=store
     )
+    # Readiness probes the current materialized hash (PK-559), so seed the
+    # projected state's active hash with that value for the drift session.
+    active_hash = materialize_session_memory(session_id_hash=sid, store=store).content_hash
     state = dm.build_projection_state_document(
         session_id_hash=sid,
         provider=PROVIDER,
         project=PROJECT,
         projection_status=dm.ProjectionStatus.PROJECTED,
         projected_source_hash="sha256:" + "b" * 64,
-        active_content_hash="sha256:" + "a" * 64,
+        active_content_hash=active_hash,
         source_hash=source_hash,
     )
     state["backend_receipts"] = {
@@ -119,7 +135,6 @@ def _seed(store: InMemoryCouchDBSourceStore, raw_id: str) -> tuple[str, str]:
         }
     }
     store.put(state)
-    active_hash = "sha256:" + "a" * 64
     return sid, active_hash
 
 
@@ -236,12 +251,11 @@ def test_pending_fingerprint_changes_after_two_cycles(tmp_path: Path) -> None:
 
 def test_pg_lookup_calls_are_bounded_by_selection_limit(tmp_path: Path) -> None:
     store = InMemoryCouchDBSourceStore()
-    sids = []
-    expected_hash = ""
-    for index in range(5):
-        sid, expected_hash = _seed(store, f"bounded-{index}")
-        sids.append(sid)
-    pg = _FakePgStore(expected_hash=expected_hash)
+    pairs = [_seed(store, f"bounded-{index}") for index in range(5)]
+    sids = [sid for sid, _hash in pairs]
+    pg = _FakePgStore(
+        expected_hash={f"{CHUNK_PREFIX}{sid[-8:]}": content_hash for sid, content_hash in pairs}
+    )
 
     _, _, stderr, error = _run_build(
         tmp_path, store, pending=sids, pg_store=pg, limit=5
