@@ -571,6 +571,80 @@ class CouchDBHttpSourceStore:
             raise CouchDBError("bounded GET returned an invalid document")
         return payload
 
+    def list_all_docs_range(
+        self,
+        *,
+        startkey: str = "",
+        endkey: str = "",
+        limit: int = 256,
+        inclusive_end: bool = True,
+        max_response_bytes: int | None = 2 * 1024 * 1024,
+    ) -> list[dict[str, object]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("all_docs range limit must be a positive integer")
+        if not isinstance(startkey, str) or not isinstance(endkey, str):
+            raise ValueError("all_docs range keys must be strings")
+        if max_response_bytes is not None and (
+            isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or max_response_bytes < 1
+        ):
+            raise ValueError("all_docs range byte limit must be a positive integer")
+        query = [
+            "include_docs=false",
+            f"limit={limit}",
+            f"inclusive_end={'true' if inclusive_end else 'false'}",
+        ]
+        if startkey:
+            query.append("startkey=" + quote(json.dumps(startkey, ensure_ascii=True), safe=""))
+        if endkey:
+            query.append("endkey=" + quote(json.dumps(endkey, ensure_ascii=True), safe=""))
+        status, payload = self._request(
+            "GET",
+            f"/{self.db}/_all_docs?" + "&".join(query),
+            max_response_bytes=max_response_bytes,
+        )
+        if status != 200:
+            raise CouchDBError(f"GET _all_docs failed: HTTP {status}", status_code=status)
+        if not isinstance(payload, dict):
+            raise CouchDBError("GET _all_docs returned non-object payload")
+        rows = payload.get("rows")
+        if not isinstance(rows, list):
+            raise CouchDBError("GET _all_docs missing rows list")
+        if len(rows) > limit:
+            raise CouchDBError("GET _all_docs exceeded requested limit")
+        result: list[dict[str, object]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise CouchDBError("GET _all_docs row is not an object")
+            doc_id = row.get("id")
+            key = row.get("key")
+            if (
+                not isinstance(doc_id, str)
+                or not doc_id
+                or not isinstance(key, str)
+                or not key
+                or doc_id != key
+            ):
+                raise CouchDBError("GET _all_docs row id/key mismatch")
+            value = row.get("value")
+            if not isinstance(value, dict):
+                raise CouchDBError("GET _all_docs row missing value object")
+            rev = value.get("rev")
+            if not isinstance(rev, str) or not rev or COUCHDB_REV_RE.fullmatch(rev) is None:
+                raise CouchDBError("GET _all_docs row missing valid CouchDB rev")
+            if "deleted" in value and not isinstance(value.get("deleted"), bool):
+                raise CouchDBError("GET _all_docs row invalid deleted flag")
+            result.append(
+                {
+                    "id": doc_id,
+                    "key": key,
+                    "rev": rev,
+                    "deleted": bool(value.get("deleted") is True),
+                }
+            )
+        return result
+
     def head_document_size(self, doc_id: str) -> int | None:
         """Return the document's ``Content-Length`` via HEAD, else ``None``.
 

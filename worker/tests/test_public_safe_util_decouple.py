@@ -427,3 +427,38 @@ def test_safe_diagnostics_sanitize_json_diag_strictly():
     assert "json_diag" not in ps.build_safe_gap_diagnostic(
         PiStoreError("x", detail_kind="support_scope_mismatch"), stage="graph_stage"
     )
+
+
+def test_pi_alldocs_reason_codes_and_detail_kinds_are_closed_allowlist_members():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import CouchFeedError
+
+    for reason in (
+        "pi_alldocs_unavailable",
+        "pi_alldocs_order_violation",
+        "pi_alldocs_doc_mismatch",
+        "pi_alldocs_config_conflict",
+    ):
+        assert ps.classify_safe_reason_code(reason) == reason
+
+    for detail_kind in (
+        "feed_alldocs_method_missing",
+        "feed_alldocs_doc_shape",
+        "feed_alldocs_page_overflow",
+        "feed_alldocs_row_invalid",
+        "feed_alldocs_range_violation",
+        "feed_alldocs_order_violation",
+        "feed_alldocs_doc_id_mismatch",
+        "feed_cursor_mode_mismatch",
+    ):
+        diagnostic = ps.extract_safe_error_diagnostics(
+            CouchFeedError(
+                "pi_alldocs_unavailable",
+                detail_kind=detail_kind,
+                expected_count=2,
+                actual_count=1,
+            )
+        )
+        assert diagnostic["detail_kind"] == detail_kind
+        assert diagnostic["expected_count"] == 2
+        assert diagnostic["actual_count"] == 1

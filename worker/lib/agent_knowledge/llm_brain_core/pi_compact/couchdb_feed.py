@@ -518,6 +518,41 @@ PI_SCAN_INDEX_SORT = (
 )
 
 
+PI_ALLDOCS_ENUM_ENABLED_ENV = "PI_ALLDOCS_ENUM_ENABLED"
+PI_ALLDOCS_PAGE_SIZE = 256
+PI_ALLDOCS_MAX_PAGE_SIZE = 10000
+PI_ALLDOCS_SESSION_DOC_MAX_BYTES = 64 * 1024
+PI_ALLDOCS_SESSION_ID_PREFIX = f"{SourceDocType.TRANSCRIPT_SESSION}:"
+PI_ALLDOCS_SESSION_ID_ENDKEY = f"{PI_ALLDOCS_SESSION_ID_PREFIX}\ufff0"
+PI_ALLDOCS_UNAVAILABLE = "pi_alldocs_unavailable"
+PI_ALLDOCS_ORDER_VIOLATION = "pi_alldocs_order_violation"
+PI_ALLDOCS_DOC_MISMATCH = "pi_alldocs_doc_mismatch"
+PI_ALLDOCS_CONFIG_CONFLICT = "pi_alldocs_config_conflict"
+_ALLDOCS_CURSOR_TOKEN_VERSION = "pi-couchdb-feed-cursor.alldocs.v1"
+_ALLDOCS_DOC_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:+-]{0,255}\Z")
+_ALLDOCS_REVISION_COPY_PREFIXES = (
+    f"{PI_ALLDOCS_SESSION_ID_PREFIX}snapshot:",
+    f"{PI_ALLDOCS_SESSION_ID_PREFIX}current:",
+)
+
+
+def _pi_alldocs_enum_enabled() -> bool:
+    return str(os.environ.get(PI_ALLDOCS_ENUM_ENABLED_ENV) or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _is_valid_alldocs_doc_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and not value.startswith("_design/")
+        and _ALLDOCS_DOC_ID_RE.fullmatch(value) is not None
+    )
+
+
 def _pi_scan_index_enabled() -> bool:
     return str(os.environ.get(PI_SCAN_INDEX_ENABLED_ENV) or "").strip().lower() in {
         "1",
@@ -749,6 +784,11 @@ class FeedCursor:
     project: str = ""
     session_id_hash: str = ""
     cursor_migration_reason: str = field(default="", compare=False, repr=False)
+    doc_id: str = field(default="", repr=False)
+
+    @property
+    def is_doc_id_cursor(self) -> bool:
+        return bool(self.doc_id)
 
     def _invalid_key_error(self) -> CouchFeedError:
         valid_keys = int(_is_hash(self.project)) + int(_is_hash(self.session_id_hash))
@@ -760,6 +800,22 @@ class FeedCursor:
         )
 
     def __post_init__(self) -> None:
+        if self.doc_id:
+            if self.project or self.session_id_hash:
+                raise CouchFeedError(
+                    "pi_cursor_invalid",
+                    detail_kind="feed_cursor_key_invalid",
+                    expected_count=1,
+                    actual_count=1 + int(bool(self.project)) + int(bool(self.session_id_hash)),
+                )
+            if not _is_valid_alldocs_doc_id(self.doc_id):
+                raise CouchFeedError(
+                    "pi_cursor_invalid",
+                    detail_kind="feed_cursor_key_invalid",
+                    expected_count=1,
+                    actual_count=0,
+                )
+            return
         if not self.project and not self.session_id_hash:
             return
         if not (_is_hash(self.project) and _is_hash(self.session_id_hash)):
@@ -792,7 +848,32 @@ class FeedCursor:
             cursor_migration_reason=cursor_migration_reason,
         )
 
+    @classmethod
+    def from_doc_id(cls, doc_id: str) -> "FeedCursor":
+        if not isinstance(doc_id, str) or not _is_valid_alldocs_doc_id(doc_id):
+            raise CouchFeedError(
+                "pi_cursor_invalid",
+                detail_kind="feed_cursor_key_invalid",
+                expected_count=1,
+                actual_count=0,
+            )
+        return cls(doc_id=doc_id)
+
     def token(self) -> str:
+        if self.doc_id:
+            if not _is_valid_alldocs_doc_id(self.doc_id):
+                raise CouchFeedError(
+                    "pi_cursor_invalid",
+                    detail_kind="feed_cursor_key_invalid",
+                    expected_count=1,
+                    actual_count=0,
+                )
+            raw = json.dumps(
+                [_ALLDOCS_CURSOR_TOKEN_VERSION, self.doc_id],
+                ensure_ascii=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            return base64.urlsafe_b64encode(raw).decode("ascii")
         if not self.project and not self.session_id_hash:
             return ""
         if not (_is_hash(self.project) and _is_hash(self.session_id_hash)):
@@ -826,6 +907,19 @@ class FeedCursor:
                 expected_count=1,
                 actual_count=0,
             ) from exc
+        if (
+            isinstance(value, list)
+            and len(value) == 2
+            and value[0] == _ALLDOCS_CURSOR_TOKEN_VERSION
+        ):
+            if isinstance(value[1], str) and _is_valid_alldocs_doc_id(value[1]):
+                return cls.from_doc_id(value[1]), ""
+            raise CouchFeedError(
+                "pi_cursor_invalid",
+                detail_kind="feed_cursor_doc_shape",
+                expected_count=2,
+                actual_count=2,
+            )
         if (
             isinstance(value, list)
             and len(value) == 2
@@ -1592,6 +1686,224 @@ def _resolve_and_parse_session(
     raise AssertionError("unreachable ordinal retry loop exit")
 
 
+
+def iter_alldocs_range_ids(
+    store: Any,
+    *,
+    doc_type: str = SourceDocType.TRANSCRIPT_SESSION,
+    start_after_id: str = "",
+    startkey: str | None = None,
+    endkey: str | None = None,
+    page_size: int = PI_ALLDOCS_PAGE_SIZE,
+) -> Iterable[str]:
+    if (
+        isinstance(page_size, bool)
+        or not isinstance(page_size, int)
+        or page_size < 1
+        or page_size > PI_ALLDOCS_MAX_PAGE_SIZE
+    ):
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind="feed_selector_invalid",
+            expected_count=1,
+            actual_count=0,
+        )
+    list_range = getattr(store, "list_all_docs_range", None)
+    if not callable(list_range):
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind="feed_alldocs_method_missing",
+            expected_count=1,
+            actual_count=0,
+        )
+    id_prefix = f"{doc_type}:" if doc_type else ""
+    effective_start_base = id_prefix if startkey is None else str(startkey)
+    effective_endkey = (
+        (f"{id_prefix}\ufff0" if id_prefix else "") if endkey is None else str(endkey)
+    )
+    revision_copy_prefixes = (
+        (f"{id_prefix}snapshot:", f"{id_prefix}current:") if id_prefix else ()
+    )
+    page_after_id = str(start_after_id or "")
+    last_yielded_id = page_after_id
+    while True:
+        request_startkey = page_after_id if page_after_id else effective_start_base
+        request_limit = page_size + 1 if page_after_id else page_size
+        if effective_endkey and request_startkey and request_startkey > effective_endkey:
+            break
+        try:
+            raw_rows = list_range(
+                startkey=request_startkey,
+                endkey=effective_endkey,
+                limit=request_limit,
+                inclusive_end=True,
+            )
+        except CouchFeedError:
+            raise
+        except Exception as exc:
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind=_classify_store_exception(exc),
+                expected_count=1,
+                actual_count=0,
+            ) from exc
+        if not isinstance(raw_rows, list):
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind="feed_alldocs_doc_shape",
+                expected_count=1,
+                actual_count=0,
+            )
+        if len(raw_rows) > request_limit:
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind="feed_alldocs_page_overflow",
+                expected_count=request_limit,
+                actual_count=len(raw_rows),
+            )
+        if not raw_rows:
+            break
+        prev_in_page_id = ""
+        for row_index, row in enumerate(raw_rows):
+            if not isinstance(row, Mapping):
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind="feed_alldocs_row_invalid",
+                    expected_count=row_index + 1,
+                    actual_count=row_index,
+                )
+            row_id = row.get("id")
+            row_key = row.get("key")
+            if (
+                not isinstance(row_id, str)
+                or not row_id
+                or not isinstance(row_key, str)
+                or not row_key
+                or row_id != row_key
+            ):
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind="feed_alldocs_row_invalid",
+                    expected_count=row_index + 1,
+                    actual_count=row_index,
+                )
+            deleted = row.get("deleted", False)
+            if not isinstance(deleted, bool):
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind="feed_alldocs_row_invalid",
+                    expected_count=row_index + 1,
+                    actual_count=row_index,
+                )
+            rev = row.get("rev", "")
+            if rev is not None and not isinstance(rev, str):
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind="feed_alldocs_row_invalid",
+                    expected_count=row_index + 1,
+                    actual_count=row_index,
+                )
+            if (request_startkey and row_id < request_startkey) or (
+                effective_endkey and row_id > effective_endkey
+            ):
+                raise CouchFeedError(
+                    PI_ALLDOCS_ORDER_VIOLATION,
+                    detail_kind="feed_alldocs_range_violation",
+                    expected_count=row_index + 1,
+                    actual_count=row_index,
+                )
+            if row_index > 0 and row_id <= prev_in_page_id:
+                raise CouchFeedError(
+                    PI_ALLDOCS_ORDER_VIOLATION,
+                    detail_kind="feed_alldocs_order_violation",
+                    expected_count=row_index + 1,
+                    actual_count=row_index,
+                )
+            if page_after_id and row_id < page_after_id:
+                raise CouchFeedError(
+                    PI_ALLDOCS_ORDER_VIOLATION,
+                    detail_kind="feed_alldocs_order_violation",
+                    expected_count=row_index + 1,
+                    actual_count=row_index,
+                )
+            prev_in_page_id = row_id
+            if page_after_id and row_id == page_after_id:
+                continue
+            if deleted:
+                continue
+            if row_id.startswith("_design/"):
+                continue
+            if id_prefix and not row_id.startswith(id_prefix):
+                continue
+            if revision_copy_prefixes and row_id.startswith(revision_copy_prefixes):
+                continue
+            if last_yielded_id and row_id <= last_yielded_id:
+                raise CouchFeedError(
+                    PI_ALLDOCS_ORDER_VIOLATION,
+                    detail_kind="feed_alldocs_order_violation",
+                    expected_count=row_index + 1,
+                    actual_count=row_index,
+                )
+            last_yielded_id = row_id
+            yield row_id
+        last_raw_id = str(raw_rows[-1]["id"])
+        if len(raw_rows) < request_limit:
+            break
+        if page_after_id and last_raw_id <= page_after_id:
+            raise CouchFeedError(
+                PI_ALLDOCS_ORDER_VIOLATION,
+                detail_kind="feed_alldocs_order_violation",
+                expected_count=len(raw_rows),
+                actual_count=0,
+            )
+        page_after_id = last_raw_id
+
+
+def _fetch_alldocs_session_document(
+    store: Any, doc_id: str
+) -> Mapping[str, Any] | None:
+    get_bounded = getattr(store, "get_bounded", None)
+    try:
+        if callable(get_bounded):
+            document = get_bounded(
+                doc_id,
+                max_response_bytes=PI_ALLDOCS_SESSION_DOC_MAX_BYTES,
+            )
+        else:
+            document = store.get(doc_id)
+    except CouchFeedError:
+        raise
+    except Exception as exc:
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind=_classify_store_exception(exc),
+            expected_count=1,
+            actual_count=0,
+        ) from exc
+    if document is None:
+        return None
+    if not isinstance(document, Mapping):
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE,
+            detail_kind="feed_alldocs_doc_shape",
+            expected_count=1,
+            actual_count=0,
+        )
+    if document.get("_deleted") is True:
+        return None
+    if str(document.get("_id") or "") != doc_id:
+        raise CouchFeedError(
+            PI_ALLDOCS_DOC_MISMATCH,
+            detail_kind="feed_alldocs_doc_id_mismatch",
+            expected_count=1,
+            actual_count=0,
+        )
+    if str(document.get("doc_type") or "") != SourceDocType.TRANSCRIPT_SESSION:
+        return None
+    if _is_revision_copy(document) or document.get("current_source_scope"):
+        return None
+    return document
+
 def iter_eligible_session_candidates(
     store: Any,
     *,
@@ -1604,6 +1916,8 @@ def iter_eligible_session_candidates(
     require_tool_evidence: bool = False,
     scan_limit: int = 0,
     pi_scan_index: bool | None = None,
+    pi_alldocs_enum: bool | None = None,
+    alldocs_page_size: int = PI_ALLDOCS_PAGE_SIZE,
     ordinal_retry_limit: int = DEFAULT_ORDINAL_RETRY_LIMIT,
 ) -> FeedSelection:
     """Select CouchDB sessions in deterministic normalized-key order.
@@ -1659,19 +1973,55 @@ def iter_eligible_session_candidates(
     validation_exclusions: list[FeedExclusion] = []
     retry_later_items: list[FeedRetryLater] = []
     first_retry_later_key: tuple[str, str] | None = None
+    first_retry_later_doc_id: str | None = None
     ordinal_retry_recoveries = 0
     scanned = 0
     truncated = False
     scan_truncated = False
     scan_cap = max(0, int(scan_limit or 0))
-    last = FeedCursor.from_wire_keys(position.project, position.session_id_hash)
     position_key = (position.project, position.session_id_hash)
     index_enabled = (
         _pi_scan_index_enabled() if pi_scan_index is None else bool(pi_scan_index)
     )
-    # The allowlist path is already an exact lookup; the index stream only
+    alldocs_enabled = (
+        _pi_alldocs_enum_enabled() if pi_alldocs_enum is None else bool(pi_alldocs_enum)
+    )
+    if alldocs_enabled and index_enabled and not allowlist:
+        raise CouchFeedError(
+            PI_ALLDOCS_CONFIG_CONFLICT,
+            detail_kind="feed_selector_invalid",
+            expected_count=1,
+            actual_count=2,
+        )
+    # The allowlist path is already an exact lookup; streamed enumeration only
     # replaces the unbounded non-allowlist enumeration.
     use_index_path = index_enabled and not allowlist
+    use_alldocs_path = alldocs_enabled and not allowlist
+    if use_alldocs_path:
+        if position.project or position.session_id_hash:
+            raise CouchFeedError(
+                "pi_cursor_invalid",
+                detail_kind="feed_cursor_mode_mismatch",
+                expected_count=1,
+                actual_count=0,
+            )
+        if position.doc_id and not position.doc_id.startswith(PI_ALLDOCS_SESSION_ID_PREFIX):
+            raise CouchFeedError(
+                "pi_cursor_invalid",
+                detail_kind="feed_cursor_key_invalid",
+                expected_count=1,
+                actual_count=0,
+            )
+        last = FeedCursor.from_doc_id(position.doc_id) if position.doc_id else FeedCursor()
+    else:
+        if position.doc_id:
+            raise CouchFeedError(
+                "pi_cursor_invalid",
+                detail_kind="feed_cursor_mode_mismatch",
+                expected_count=2,
+                actual_count=1,
+            )
+        last = FeedCursor.from_wire_keys(position.project, position.session_id_hash)
     pi_scan_selectors = (
         _pi_scan_index_selectors(
             cursor_project=position.project,
@@ -1710,7 +2060,6 @@ def iter_eligible_session_candidates(
             return _documents()
         return store.iter_by_type(SourceDocType.TRANSCRIPT_SESSION)
 
-    documents = make_documents()
     # Bounded scan phase: choose the first ``scan_cap`` potentially selectable
     # in-scope post-cursor documents in normalized key order, then process that
     # bounded window.  Store iteration order is a CouchDB implementation detail,
@@ -1734,7 +2083,7 @@ def iter_eligible_session_candidates(
 
     def scan_budgeted_documents() -> Iterable[Mapping[str, Any]]:
         nonlocal budgeted_scan_total, terminal_scan_exclusions, terminal_scan_max_key
-        for document in documents:
+        for document in make_documents():
             if not isinstance(document, Mapping):
                 continue
             if _is_revision_copy(document):
@@ -1918,7 +2267,118 @@ def iter_eligible_session_candidates(
                 return
             yield document
 
-    if use_index_path:
+    def alldocs_classify(
+        document: Mapping[str, Any],
+    ) -> tuple[str, tuple[str, str], str, str, str]:
+        if not isinstance(document, Mapping) or _is_revision_copy(document):
+            return ("skip", ("", ""), "", "", "")
+        session_hash = str(document.get("session_id_hash") or "")
+        session_project = str(document.get("project") or "")
+        session_provider = str(document.get("provider") or "")
+        doc_id = str(document.get("_id") or "")
+        if scope_project and session_project != scope_project:
+            return ("skip", ("", ""), session_provider, doc_id, "")
+        if scope_provider and session_provider != scope_provider:
+            return ("skip", ("", ""), session_provider, doc_id, "")
+        if position.doc_id and doc_id <= position.doc_id:
+            return ("skip", ("", ""), session_provider, doc_id, "")
+        key = _scan_position_values(session_project, session_hash)
+        metadata_reason = _metadata_exclusion_reason(
+            document,
+            excluded_session_keys=excluded,
+            allowlist_session_keys=allowlist,
+        )
+        if metadata_reason and metadata_reason in _TERMINAL_EXCLUSION_REASONS:
+            return ("terminal", key, session_provider, doc_id, metadata_reason)
+        return ("budgeted", key, session_provider, doc_id, metadata_reason)
+
+    def alldocs_fetched_documents() -> Iterable[Mapping[str, Any]]:
+        for doc_id in iter_alldocs_range_ids(
+            store,
+            doc_type=SourceDocType.TRANSCRIPT_SESSION,
+            start_after_id=position.doc_id,
+            page_size=alldocs_page_size,
+        ):
+            document = _fetch_alldocs_session_document(store, doc_id)
+            if document is not None:
+                yield document
+
+    def alldocs_budgeted_documents() -> Iterable[Mapping[str, Any]]:
+        nonlocal budgeted_scan_total, terminal_scan_exclusions, terminal_scan_max_key
+        nonlocal truncated, scan_truncated, last, cursor_positions_advanced
+        stream = iter(alldocs_fetched_documents())
+
+        def peek_budgeted_exists() -> bool:
+            for _ in range(scan_cap + 1):
+                try:
+                    document = next(stream)
+                except StopIteration:
+                    return False
+                kind, _key, _provider, _doc_id, _reason = alldocs_classify(document)
+                if kind == "budgeted":
+                    return True
+            return True
+
+        for document in stream:
+            kind, key, session_provider, doc_id, metadata_reason = alldocs_classify(document)
+            if kind == "skip":
+                continue
+            if kind == "terminal":
+                terminal_scan_exclusions += 1
+                terminal_scan_counts[metadata_reason] = (
+                    terminal_scan_counts.get(metadata_reason, 0) + 1
+                )
+                if terminal_scan_max_key is None or key > terminal_scan_max_key:
+                    terminal_scan_max_key = key
+                if len(terminal_scan_documents) < _EXCLUSION_REPORT_LIMIT:
+                    terminal_scan_documents.append(
+                        {
+                            "project": key[0],
+                            "provider": session_provider,
+                            "session_id_hash": key[1],
+                            "source_status": str(document.get("source_status") or ""),
+                            "reason_code": metadata_reason,
+                        }
+                    )
+                if (
+                    (first_retry_later_doc_id is None or doc_id < first_retry_later_doc_id)
+                    and (not last.doc_id or doc_id > last.doc_id)
+                ):
+                    cursor_positions_advanced += 1
+                    last = FeedCursor.from_doc_id(doc_id)
+                continue
+            budgeted_scan_total += 1
+            if scan_cap and budgeted_scan_total >= scan_cap:
+                scan_truncated = peek_budgeted_exists()
+                if scan_truncated:
+                    truncated = True
+                yield document
+                return
+            yield document
+
+    if use_alldocs_path:
+        if (
+            isinstance(alldocs_page_size, bool)
+            or not isinstance(alldocs_page_size, int)
+            or alldocs_page_size < 1
+            or alldocs_page_size > PI_ALLDOCS_MAX_PAGE_SIZE
+        ):
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind="feed_selector_invalid",
+                expected_count=1,
+                actual_count=0,
+            )
+        if not callable(getattr(store, "list_all_docs_range", None)):
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind="feed_alldocs_method_missing",
+                expected_count=1,
+                actual_count=0,
+            )
+        collected = alldocs_budgeted_documents()
+        scan_window_end = ("", "")
+    elif use_index_path:
         # Fail-closed preflight before any query: a missing index raises here
         # instead of degrading into the unbounded legacy full scan.
         _require_pi_scan_index(store, pi_scan_selectors)
@@ -1954,9 +2414,14 @@ def iter_eligible_session_candidates(
             if scope_provider and session_provider != scope_provider:
                 continue
             current_key = _scan_position_values(session_project, session_hash)
-            last_key = (last.project, last.session_id_hash)
-            if (last.project or last.session_id_hash) and current_key <= last_key:
-                continue
+            current_doc_id = str(document.get("_id") or "")
+            if use_alldocs_path:
+                if last.doc_id and current_doc_id <= last.doc_id:
+                    continue
+            else:
+                last_key = (last.project, last.session_id_hash)
+                if (last.project or last.session_id_hash) and current_key <= last_key:
+                    continue
 
             def can_advance_to_current() -> bool:
                 return not (
@@ -1979,22 +2444,25 @@ def iter_eligible_session_candidates(
                             reason_code=reason,
                         )
                     )
-                if (
-                    reason in _TERMINAL_EXCLUSION_REASONS
-                    and can_advance_to_current()
-                    and (first_retry_later_key is None or current_key < first_retry_later_key)
-                ):
-                    next_position = FeedCursor.from_wire_keys(
-                        current_key[0],
-                        current_key[1],
-                    )
-                    if (next_position.project, next_position.session_id_hash) != (
-                        last.project,
-                        last.session_id_hash,
-                    ):
-                        cursor_positions_advanced += 1
-                        last = next_position
-                    return
+                if reason in _TERMINAL_EXCLUSION_REASONS and can_advance_to_current():
+                    if use_alldocs_path:
+                        if first_retry_later_doc_id is None or current_doc_id < first_retry_later_doc_id:
+                            if not last.doc_id or current_doc_id > last.doc_id:
+                                cursor_positions_advanced += 1
+                                last = FeedCursor.from_doc_id(current_doc_id)
+                            return
+                    elif first_retry_later_key is None or current_key < first_retry_later_key:
+                        next_position = FeedCursor.from_wire_keys(
+                            current_key[0],
+                            current_key[1],
+                        )
+                        if (next_position.project, next_position.session_id_hash) != (
+                            last.project,
+                            last.session_id_hash,
+                        ):
+                            cursor_positions_advanced += 1
+                            last = next_position
+                        return
                 scan_barrier_key = current_key
                 scan_barrier_reason_code = reason
                 raise _ScanBarrier()
@@ -2041,7 +2509,13 @@ def iter_eligible_session_candidates(
                         )
                     )
                     truncated = True
-                    if first_retry_later_key is None or current_key < first_retry_later_key:
+                    if use_alldocs_path:
+                        if (
+                            first_retry_later_doc_id is None
+                            or current_doc_id < first_retry_later_doc_id
+                        ):
+                            first_retry_later_doc_id = current_doc_id
+                    elif first_retry_later_key is None or current_key < first_retry_later_key:
                         first_retry_later_key = current_key
                     continue
                 exclude(exc.reason_code)
@@ -2131,7 +2605,14 @@ def iter_eligible_session_candidates(
                 source_work_events=tuple(source_work),
             )
             candidates.append(candidate)
-            if first_retry_later_key is None or current_key < first_retry_later_key:
+            if use_alldocs_path:
+                if (
+                    (first_retry_later_doc_id is None or current_doc_id < first_retry_later_doc_id)
+                    and (not last.doc_id or current_doc_id > last.doc_id)
+                ):
+                    cursor_positions_advanced += 1
+                    last = FeedCursor.from_doc_id(current_doc_id)
+            elif first_retry_later_key is None or current_key < first_retry_later_key:
                 if current_key != (last.project, last.session_id_hash):
                     cursor_positions_advanced += 1
                 last = FeedCursor.from_wire_keys(current_key[0], current_key[1])
@@ -2185,8 +2666,8 @@ def iter_eligible_session_candidates(
                     greatest = key
         return greatest, count, reason_counts
 
-    if use_index_path:
-        # Indexed streaming already advanced ``last`` over exactly the
+    if use_index_path or use_alldocs_path:
+        # Streamed enumeration already advanced ``last`` over exactly the
         # consumed terminal prefix; there is no watermark rescan to bound.
         indexed_exclusion_counts = dict(terminal_scan_counts)
         for reason, count in validation_exclusion_counts.items():
@@ -2438,6 +2919,16 @@ __all__ = [
     "DEFAULT_ORDINAL_RETRY_LIMIT",
     "MAX_ORDINAL_RETRY_LIMIT",
     "ORDINAL_ANOMALY_DETAIL_KINDS",
+    "PI_ALLDOCS_ENUM_ENABLED_ENV",
+    "PI_ALLDOCS_PAGE_SIZE",
+    "PI_ALLDOCS_MAX_PAGE_SIZE",
+    "PI_ALLDOCS_SESSION_DOC_MAX_BYTES",
+    "PI_ALLDOCS_SESSION_ID_PREFIX",
+    "PI_ALLDOCS_SESSION_ID_ENDKEY",
+    "PI_ALLDOCS_UNAVAILABLE",
+    "PI_ALLDOCS_ORDER_VIOLATION",
+    "PI_ALLDOCS_DOC_MISMATCH",
+    "PI_ALLDOCS_CONFIG_CONFLICT",
     "PI_SCAN_INDEX_DESIGN_DOCUMENT",
     "PI_SCAN_INDEX_ENABLED_ENV",
     "PI_SCAN_INDEX_NAME",
@@ -2454,6 +2945,7 @@ __all__ = [
     "ParsedTurn",
     "build_source_snapshot",
     "is_ordinal_anomaly_error",
+    "iter_alldocs_range_ids",
     "iter_eligible_session_candidates",
     "load_candidate_snapshot",
     "normalize_ordinal_retry_limit",

@@ -2031,3 +2031,105 @@ def test_store_rejects_invalid_readonly_request_max_retries(bad_retries):
             db="transcript_source",
             readonly_request_max_retries=bad_retries,
         )
+
+
+def _alldocs_store(payload, *, status=200, calls=None):
+    def transport(method: str, url: str, headers: dict, body: bytes) -> ProxyResponse:
+        if calls is not None:
+            calls.append({"method": method, "url": url, "body": body})
+        return ProxyResponse(status_code=status, body=json.dumps(payload).encode("utf-8"))
+
+    return CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984",
+        db="transcript_source",
+        transport=transport,
+        readonly_request_max_retries=0,
+    )
+
+
+def test_http_list_all_docs_range_builds_bounded_metadata_only_get_and_parses_rows() -> None:
+    calls = []
+    payload = {
+        "total_rows": 999,
+        "update_seq": "secret-seq",
+        "rows": [
+            {"id": "a", "key": "a", "value": {"rev": "1-abc"}},
+            {"id": "b", "key": "b", "value": {"rev": "2-def", "deleted": True}},
+        ],
+    }
+    store = _alldocs_store(payload, calls=calls)
+
+    rows = store.list_all_docs_range(
+        startkey='transcript_session:quoted"/unicode- snowman',
+        endkey="transcript_session:\ufff0",
+        limit=7,
+        inclusive_end=False,
+    )
+
+    assert rows == [
+        {"id": "a", "key": "a", "rev": "1-abc", "deleted": False},
+        {"id": "b", "key": "b", "rev": "2-def", "deleted": True},
+    ]
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["method"] == "GET"
+    parsed = urlparse(call["url"])
+    assert parsed.path == "/transcript_source/_all_docs"
+    query = parsed.query
+    assert "include_docs=false" in query
+    assert "limit=7" in query
+    assert "inclusive_end=false" in query
+    assert "startkey=" in query and "endkey=" in query
+    assert "include_docs=true" not in query
+    assert "doc" not in payload["rows"][0]
+
+
+@pytest.mark.parametrize("status", (404, 500))
+def test_http_list_all_docs_range_fails_closed_on_http_error(status) -> None:
+    store = _alldocs_store({"error": "failed"}, status=status)
+    with pytest.raises(CouchDBError) as excinfo:
+        store.list_all_docs_range()
+    assert excinfo.value.status_code == status
+    assert str(excinfo.value) == f"GET _all_docs failed: HTTP {status}"
+
+
+@pytest.mark.parametrize(
+    "payload,message",
+    (
+        ([], "non-object payload"),
+        ({"rows": {}}, "missing rows list"),
+        ({"rows": [{"id": "a", "key": "b", "value": {"rev": "1-abc"}}]}, "id/key mismatch"),
+        ({"rows": [{"id": "a", "key": "a", "value": {"rev": "bad"}}]}, "valid CouchDB rev"),
+        ({"rows": [{"id": "a", "key": "a", "value": {"rev": "1-abc", "deleted": "yes"}}]}, "invalid deleted flag"),
+        ({"rows": [{"id": "a", "key": "a"}]}, "missing value object"),
+    ),
+)
+def test_http_list_all_docs_range_rejects_malformed_payloads(payload, message) -> None:
+    store = _alldocs_store(payload)
+    with pytest.raises(CouchDBError, match=message):
+        store.list_all_docs_range()
+
+
+def test_http_list_all_docs_range_rejects_overflow_and_oversized_response() -> None:
+    rows = [
+        {"id": "a", "key": "a", "value": {"rev": "1-abc"}},
+        {"id": "b", "key": "b", "value": {"rev": "1-def"}},
+    ]
+    store = _alldocs_store({"rows": rows})
+    with pytest.raises(CouchDBError, match="exceeded requested limit"):
+        store.list_all_docs_range(limit=1)
+
+    store = _alldocs_store({"rows": rows})
+    with pytest.raises(CouchDBResponseTooLarge):
+        store.list_all_docs_range(limit=2, max_response_bytes=8)
+
+
+@pytest.mark.parametrize("bad_limit", (True, 0, -1, 1.5, "2"))
+def test_http_list_all_docs_range_rejects_invalid_inputs(bad_limit) -> None:
+    store = _alldocs_store({"rows": []})
+    with pytest.raises(ValueError, match="positive integer"):
+        store.list_all_docs_range(limit=bad_limit)
+    with pytest.raises(ValueError, match="must be strings"):
+        store.list_all_docs_range(startkey=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="byte limit"):
+        store.list_all_docs_range(max_response_bytes=0)
