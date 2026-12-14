@@ -1402,10 +1402,11 @@ def _select_sessions_bounded(
         else MAX_GRAPH_SELECTION_SIZE
     )
 
-    _active_hashes, _invalid_active = iter_active_source_hashes(source_store)
-    _legacy_hashes = iter_legacy_source_hashes(source_store)
-
     for _attempt in range(GRAPH_SELECTION_SNAPSHOT_ATTEMPTS):
+        # Re-collect bulk snapshots per attempt so a retry never reuses
+        # hashes collected for a superseded snapshot.
+        _active_hashes, _invalid_active = iter_active_source_hashes(source_store)
+        _legacy_hashes = iter_legacy_source_hashes(source_store)
         # Pass-local projection snapshot: re-read so a concurrent projection
         # state change between pass 1 and pass 2 shows up in the digest and
         # triggers the bounded retry instead of being masked by a stale cache.
@@ -1674,10 +1675,12 @@ def _iter_session_revisions(
 
     probe_done = [False]
     probe_attempts = [0]
-    # Probe a bounded active session for snapshot churn. If the first candidate
-    # exceeds the currentness read cap, defer it and try the next active session
-    # instead of treating a pending session as corrupted.
-    probe_session = next(iter(active_hashes), None)
+    # Probe the first session passing the project/provider filter for snapshot
+    # churn; picking from unfiltered active_hashes could name a session the
+    # filter drops and leave the pass without a probe. If the candidate
+    # exceeds the currentness read cap, defer it and probe the next
+    # filter-passing session instead of treating it as corrupted.
+    probe_session = None
 
     for source_session in _iter_authoritative_source_sessions(
         source_store.iter_by_type(
@@ -1708,10 +1711,7 @@ def _iter_session_revisions(
                 except SourceRevisionCurrentnessLimitError as exc:
                     session["source_hash"] = ""
                     session[SELECTION_DEFERRED_FIELD] = _selection_error_code(exc)
-                    next_probe = next(
-                        (sid for sid in active_hashes if sid != session_id_hash), None
-                    )
-                    probe_session = next_probe
+                    probe_session = None
             elif session_id_hash in invalid_active:
                 # A broken active control record must not be silently treated
                 # as a legacy session; the full resolver fails closed.
