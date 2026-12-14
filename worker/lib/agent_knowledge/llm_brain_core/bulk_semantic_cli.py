@@ -604,10 +604,13 @@ def run_couchdb_bulk_semantic_projection(
                             ):
                                 raise SourceInvalid("active source body hash mismatch")
                         conversation_keys = [
-                            f"{session_id_hash}:{chunk.key}" for chunk in builder.plan.chunks
+                            f"{session_id_hash}:{chunk.key}"
+                            f":pol={full_input_policy_version}:src={source_hash}"
+                            for chunk in builder.plan.chunks
                         ]
                         evidence_keys = [
-                            f"{session_id_hash}:ev{chunk.ordinal}"
+                            f"{session_id_hash}:ev{chunk.ordinal}:{chunk.canonical_hash}"
+                            f":pol={full_input_policy_version}:src={source_hash}"
                             for chunk in builder.evidence_plan.chunks
                         ]
                         chunk_keys = conversation_keys + evidence_keys
@@ -671,7 +674,7 @@ def run_couchdb_bulk_semantic_projection(
                                     (
                                         session,
                                         BulkSemanticSessionInput(
-                                            session_key=f"{session_id_hash}-c{chunk.ordinal}",
+                                            session_key=key,
                                             episode=chunk_episode,
                                             text=streamed[chunk.ordinal].decode("utf-8"),
                                         ),
@@ -704,7 +707,7 @@ def run_couchdb_bulk_semantic_projection(
                                     (
                                         session,
                                         BulkSemanticSessionInput(
-                                            session_key=f"{session_id_hash}-ev{chunk.ordinal}",
+                                            session_key=key,
                                             episode=evidence_episode,
                                             text=builder.render_evidence(chunk.ordinal),
                                         ),
@@ -753,17 +756,9 @@ def run_couchdb_bulk_semantic_projection(
                                     for session_key, natural_id in item_natural.items()
                                     if natural_id in written_ids
                                 }
-                            pending_map: dict[str, str] = {}
-                            for key in pending_keys:
-                                if key in conversation_keys:
-                                    session_key = (
-                                        f"{session_id_hash}-c{conversation_keys.index(key)}"
-                                    )
-                                else:
-                                    session_key = (
-                                        f"{session_id_hash}-ev{evidence_keys.index(key)}"
-                                    )
-                                pending_map[session_key] = key
+                            # session_key is now the PG chunk_key itself, so receipt
+                            # lookup by session_key maps 1:1 to the completion key.
+                            pending_map: dict[str, str] = {key: key for key in pending_keys}
 
                             verified = [
                                 (pending_map[item_key], receipts[item_key])
