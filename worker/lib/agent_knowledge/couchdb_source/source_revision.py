@@ -2597,7 +2597,12 @@ def _doc_type_index(store: CouchDBSourceStore) -> list[str] | str:
     if status != 200:
         return ""
     for index in payload.get("indexes") or []:
-        if index.get("name") == "by_type" and index.get("def", {}).get("fields") == [{"doc_type": "asc"}]:
+        if not isinstance(index, dict) or index.get("partial_filter_selector"):
+            continue
+        definition = index.get("def")
+        if not isinstance(definition, dict) or definition.get("partial_filter_selector"):
+            continue
+        if index.get("name") == "by_type" and definition.get("fields") == [{"doc_type": "asc"}]:
             ddoc = str(index.get("ddoc") or "").removeprefix("design/")
             if ddoc:
                 return [ddoc, "by_type"]

@@ -193,6 +193,7 @@ def test_backfill_apply_legacy_row_without_fingerprint_conflicts(tmp_path):
     state_db = RAGIngressStateDB(_private_db_path(tmp_path))
     key = "legacy-key"
     stamp = "2026-06-10T09:00:00+00:00"
+    payload = _payload(key=key, body="legacy body")
     with state_db.connect() as connection:
         connection.execute(
             """
@@ -201,11 +202,11 @@ def test_backfill_apply_legacy_row_without_fingerprint_conflicts(tmp_path):
                 envelope_fingerprint, status, created_at, updated_at
             ) VALUES (?, ?, ?, ?, '', ?, ?, ?)
             """,
-            ("cmd_legacy", "transcript_ingest", key, "sha256:legacy", "completed", stamp, stamp),
+            ("cmd_legacy", "transcript_ingest", key, payload["contentHash"], "completed", stamp, stamp),
         )
 
     result = apply_backfill_to_state_db(
-        state_db=state_db, payloads=[_payload(key=key, body="legacy body")], dry_run=False
+        state_db=state_db, payloads=[payload], dry_run=False
     )
     assert result["conflict_count"] == 1
     assert result["applied_count"] == 0

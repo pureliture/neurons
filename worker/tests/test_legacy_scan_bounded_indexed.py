@@ -385,3 +385,24 @@ def test_deadline_failure_keeps_nonzero_exit_code(tmp_path, monkeypatch) -> None
     assert report["step"]["exit_code"] == 1
     assert report["step"]["report"]["error_class"] == "GraphProjectionDeadlineExceeded"
     assert report["step"]["report"]["reason_code"] == "graph_projection_deadline_exceeded"
+
+
+class _IndexListStore:
+    base_url = "http://127.0.0.1:5984"
+    db = "neurons"
+
+    def __init__(self, indexes: list[Any]) -> None:
+        self._indexes = indexes
+
+    def _request(self, method: str, path: str):  # type: ignore[no-untyped-def]
+        return 200, {"indexes": self._indexes}
+
+
+def test_doc_type_index_rejects_partial_index() -> None:
+    base = {"name": "by_type", "ddoc": "design/legacy", "def": {"fields": [{"doc_type": "asc"}]}}
+    assert sr._doc_type_index(_IndexListStore([base])) == ["legacy", "by_type"]  # type: ignore[arg-type]
+    partial_top = {**base, "partial_filter_selector": {"doc_type": {"$eq": "transcript_session"}}}
+    assert sr._doc_type_index(_IndexListStore([partial_top])) == ""  # type: ignore[arg-type]
+    partial_def = {**base, "def": {**base["def"], "partial_filter_selector": {"doc_type": {"$eq": "transcript_session"}}}}
+    assert sr._doc_type_index(_IndexListStore([partial_def])) == ""  # type: ignore[arg-type]
+    assert sr._doc_type_index(_IndexListStore(["not-a-dict", base])) == ["legacy", "by_type"]  # type: ignore[arg-type]
