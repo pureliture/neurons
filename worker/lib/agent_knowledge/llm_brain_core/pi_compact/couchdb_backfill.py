@@ -416,6 +416,7 @@ def run_couchdb_pi_backfill(
             provider=provider,
             require_tool_evidence=require_tool_evidence,
             max_items=auto_max_items,
+            pi_alldocs_enum=pi_alldocs_enum,
         )
         selection = dead_letter_reprocess_result.selection
     else:

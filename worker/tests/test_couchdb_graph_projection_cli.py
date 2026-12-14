@@ -2944,3 +2944,95 @@ def test_pi_cursor_file_roundtrips_alldocs_doc_id_cursor_token(tmp_path, monkeyp
     output = capsys.readouterr()
     assert str(cursor_file) not in output.out
     assert str(cursor_file) not in output.err
+
+
+def test_pi_alldocs_enum_with_session_hash_allowlist_dry_run_select(
+    tmp_path, monkeypatch, capsys
+):
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import FeedCursor
+
+    target_hash = dm.sha256_hash("codex:cli-allowlist-target")
+    other_hash = dm.sha256_hash("codex:cli-allowlist-other")
+    target_hex = target_hash.split(":", 1)[1]
+    base = InMemoryCouchDBSourceStore()
+    for sid, label in ((target_hash, "target"), (other_hash, "other")):
+        base.put(
+            dm.build_transcript_session_document(
+                session=TranscriptSession(
+                    session_id_hash=sid,
+                    provider=PROVIDER,
+                    project=PROJECT,
+                    started_at="2026-01-01T00:00:00Z",
+                    ended_at="2026-01-01T00:05:00Z",
+                    source_locator_hash=dm.sha256_hash(f"/private/{label}.jsonl"),
+                    observed_at_start="2026-01-01T00:00:00Z",
+                    observed_at_end="2026-01-01T00:05:00Z",
+                )
+            )
+        )
+        chunk = TranscriptChunk.from_text(
+            chunk_id=f"c1-{label}",
+            session_id_hash=sid,
+            provider=PROVIDER,
+            project=PROJECT,
+            turn_start_index=1,
+            turn_end_index=2,
+            text=(
+                f"session_id_hash: {sid}\nturn_start_index: 1\n\n"
+                f"user: hello {label}\n\nassistant: world {label}"
+            ),
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:05:00Z",
+        )
+        base.put(dm.build_conversation_chunk_document(chunk=chunk))
+
+    class _TrackingCliStore:
+        def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+            self._inner = inner
+            self.range_calls: list[dict] = []
+
+        def list_all_docs_range(self, **kwargs):
+            self.range_calls.append(dict(kwargs))
+            return self._inner.list_all_docs_range(**kwargs)
+
+        def find_session_page(self, *_args, **_kwargs):
+            raise AssertionError("find_session_page must not be called")
+
+        def find_by_session(self, *_args, **_kwargs):
+            raise AssertionError("find_by_session must not be called")
+
+        def iter_by_type(self, *_args, **_kwargs):
+            raise AssertionError("iter_by_type must not be called")
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    tracking = _TrackingCliStore(base)
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: tracking)
+
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-alldocs-enum",
+        "--pi-session-hash",
+        target_hash,
+        "--dry-run-select",
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["selection"]["eligible_sessions"] == 1
+    next_cursor = FeedCursor.from_token(payload["selection"]["next_cursor"])
+    assert next_cursor.is_doc_id_cursor
+    assert next_cursor.doc_id == f"transcript_session:{target_hex}"
+    assert any(
+        call["startkey"] == f"transcript_session:{target_hex}"
+        and call["endkey"] == f"transcript_session:{target_hex}"
+        for call in tracking.range_calls
+    )
+    assert any(
+        call["startkey"] == f"conversation_chunk:{target_hex}:"
+        and call["endkey"] == f"conversation_chunk:{target_hex}:\ufff0"
+        for call in tracking.range_calls
+    )

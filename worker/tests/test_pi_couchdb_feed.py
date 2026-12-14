@@ -4865,7 +4865,7 @@ def test_alldocs_config_conflict_and_cursor_mode_mismatch_fail_closed() -> None:
 
 
 def test_alldocs_env_flag_param_override_and_allowlist_exact_path(monkeypatch) -> None:
-    base, _session_hash = _store_with_session(label="ald-env")
+    base, session_hash = _store_with_session(label="ald-env")
     store = _AllDocsTrackingStore(base)
     monkeypatch.setenv(PI_ALLDOCS_ENUM_ENABLED_ENV, "1")
 
@@ -4882,9 +4882,29 @@ def test_alldocs_env_flag_param_override_and_allowlist_exact_path(monkeypatch) -
     allowlisted = iter_eligible_session_candidates(
         store,
         limit=1,
-        allowlist_session_hashes=[enabled.candidates[0].session_id_hash],
+        allowlist_session_hashes=[session_hash],
     )
     assert len(allowlisted.candidates) == 1
+    assert allowlisted.next_cursor.is_doc_id_cursor
+    assert allowlisted.next_cursor.doc_id == session_doc_id(session_hash)
+    hash_hex = session_hash.split(":", 1)[1]
+    assert [
+        (call["startkey"], call["endkey"]) for call in store.range_calls
+    ] == [
+        (f"transcript_session:{hash_hex}", f"transcript_session:{hash_hex}"),
+        (f"conversation_chunk:{hash_hex}:", f"conversation_chunk:{hash_hex}:\ufff0"),
+        (f"tool_evidence_bundle:{hash_hex}:", f"tool_evidence_bundle:{hash_hex}:\ufff0"),
+    ]
+
+    store.range_calls.clear()
+    allowlisted_disabled = iter_eligible_session_candidates(
+        store,
+        limit=1,
+        allowlist_session_hashes=[session_hash],
+        pi_alldocs_enum=False,
+    )
+    assert len(allowlisted_disabled.candidates) == 1
+    assert not allowlisted_disabled.next_cursor.is_doc_id_cursor
     assert store.range_calls == []
 
 
@@ -5099,3 +5119,757 @@ def test_iter_alldocs_range_ids_uses_inclusive_echo_keyset_without_replaying() -
     assert store.calls[1]["limit"] == 2
     assert store.calls[2]["startkey"] == second
     assert all(call["inclusive_end"] is True for call in store.calls)
+
+
+class _NoFindAllDocsStore(_AllDocsTrackingStore):
+    def find_session_page(self, *_args, **_kwargs):
+        raise AssertionError("find_session_page must not be called in _all_docs mode")
+
+    def find_by_session(self, *_args, **_kwargs):
+        raise AssertionError("find_by_session must not be called in _all_docs mode")
+
+    def iter_by_session(self, *_args, **_kwargs):
+        raise AssertionError("iter_by_session must not be called in _all_docs mode")
+
+    def find_by_type(self, *_args, **_kwargs):
+        raise AssertionError("find_by_type must not be called in _all_docs mode")
+
+    def iter_by_type(self, *_args, **_kwargs):
+        raise AssertionError("iter_by_type must not be called in _all_docs mode")
+
+
+def _build_chunk_doc(
+    *,
+    session_hash: str,
+    chunk_id: str,
+    turn_start: int,
+    turn_end: int,
+    turns: list[tuple[str, str]],
+    part_index: int = 1,
+    part_count: int = 1,
+    project: str = "neurons",
+    provider: str = "codex",
+) -> dict:
+    if part_count > 1:
+        part_line = (
+            f"{turns[0][0]}: {turns[0][1]}" if part_index == 1 else turns[0][1]
+        )
+        lines = [
+            f"session_id_hash: {session_hash}",
+            f"turn_start_index: {turn_start}",
+            f"turn_part_index: {part_index}",
+            f"turn_part_count: {part_count}",
+            "",
+            part_line,
+        ]
+        text = "\n".join(lines)
+    else:
+        text = _chunk_body(session_hash, turn_start, turns)
+    return build_conversation_chunk_document(
+        chunk=TranscriptChunk(
+            chunk_id=chunk_id,
+            session_id_hash=session_hash,
+            provider=provider,
+            project=project,
+            turn_start_index=turn_start,
+            turn_end_index=turn_end,
+            redacted_text=text,
+            content_hash=sha256_hash(text),
+            part_index=part_index,
+            part_count=part_count,
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:10:00Z",
+        )
+    )
+
+
+def test_alldocs_allowlist_enumerates_chunks_without_ordinal_checks_or_find(
+    monkeypatch,
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_feed
+
+    base = InMemoryCouchDBSourceStore()
+    target_hash = _hash("codex:allow-scrambled-chunks")
+    target_hex = target_hash.split(":", 1)[1]
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=target_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash("/private/allow-scrambled.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:10:00Z",
+            )
+        )
+    )
+    # Chunk IDs sort in reverse/scrambled order relative to turn_start_index,
+    # including a split turn across non-adjacent pages.
+    for chunk_doc in (
+        _build_chunk_doc(
+            session_hash=target_hash,
+            chunk_id="z9_first",
+            turn_start=1,
+            turn_end=2,
+            turns=[("user", "turn-1"), ("assistant", "turn-2")],
+        ),
+        _build_chunk_doc(
+            session_hash=target_hash,
+            chunk_id="y8_t3_p2",
+            turn_start=3,
+            turn_end=3,
+            part_index=2,
+            part_count=2,
+            turns=[("user", " part-2")],
+        ),
+        _build_chunk_doc(
+            session_hash=target_hash,
+            chunk_id="w7_t3_p1",
+            turn_start=3,
+            turn_end=3,
+            part_index=1,
+            part_count=2,
+            turns=[("user", "turn-3")],
+        ),
+        _build_chunk_doc(
+            session_hash=target_hash,
+            chunk_id="b2_t4_t5",
+            turn_start=4,
+            turn_end=5,
+            turns=[("assistant", "turn-4"), ("user", "turn-5")],
+        ),
+        _build_chunk_doc(
+            session_hash=target_hash,
+            chunk_id="a1_last",
+            turn_start=6,
+            turn_end=6,
+            turns=[("assistant", "turn-6")],
+        ),
+    ):
+        base.put(chunk_doc)
+    base.put(
+        build_tool_evidence_bundle_document(
+            session_id_hash=target_hash,
+            provider="codex",
+            project="neurons",
+            part_index=1,
+            part_count=1,
+            evidence_index_start=1,
+            evidence_index_end=1,
+            record_content_hashes=[_hash("ev:allow-scrambled")],
+            body="### 1 test/passed\n- tool: shell\n- command: pytest -q\n- result: ok\n",
+            observed_at_start="2026-01-01T00:05:00Z",
+            source_locator_hash=_hash("/private/allow-scrambled-ev.jsonl"),
+        )
+    )
+
+    other_store, other_hash = _store_with_session(label="allow-other-ignored")
+    _copy_store_documents(base, other_store)
+    other_session_id = session_doc_id(other_hash)
+    other_chunk_ids = [
+        doc_id
+        for doc_id, doc in other_store._docs.items()
+        if doc.get("doc_type") == SourceDocType.CONVERSATION_CHUNK
+    ]
+    sample_chunk = copy.deepcopy(
+        base._docs[f"conversation_chunk:{target_hex}:a1_last"]
+    )
+    for copy_id, schema_key in (
+        (f"conversation_chunk:snapshot:{target_hex}:a1_last", "source_snapshot_schema_version"),
+        (f"conversation_chunk:current:{target_hex}:a1_last", "current_source_scope"),
+        (f"tool_evidence_bundle:revision:{target_hex}:p001", "source_snapshot_schema_version"),
+    ):
+        copy_doc = copy.deepcopy(sample_chunk)
+        copy_doc["_id"] = copy_id
+        copy_doc[schema_key] = _hash(copy_id)
+        base._docs[copy_id] = copy_doc
+
+    paged_calls = 0
+    parse_calls_before_chunk_pages_done = 0
+    validate_calls_before_chunk_pages_done = 0
+    chunk_range_pages_started = 0
+    original_paged = couchdb_feed._resolve_session_chunks_paged
+    original_parse = couchdb_feed._parse_session_chunks
+    original_validate = couchdb_feed.validate_turn_ordinals
+
+    def _forbid_paged(*args, **kwargs):
+        nonlocal paged_calls
+        paged_calls += 1
+        return original_paged(*args, **kwargs)
+
+    class _SpyStore(_NoFindAllDocsStore):
+        def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+            super().__init__(inner)
+            self.chunk_enumeration_finished = False
+
+        def list_all_docs_range(self, **kwargs):
+            nonlocal chunk_range_pages_started
+            rows = super().list_all_docs_range(**kwargs)
+            if str(kwargs.get("startkey") or "").startswith(
+                f"conversation_chunk:{target_hex}:"
+            ):
+                chunk_range_pages_started += 1
+                if len(rows) < int(kwargs["limit"]):
+                    self.chunk_enumeration_finished = True
+            return rows
+
+    store = _SpyStore(base)
+    parse_calls = 0
+
+    def _spy_parse(*args, **kwargs):
+        nonlocal parse_calls, parse_calls_before_chunk_pages_done
+        parse_calls += 1
+        if not store.chunk_enumeration_finished:
+            parse_calls_before_chunk_pages_done += 1
+        return original_parse(*args, **kwargs)
+
+    def _spy_validate(*args, **kwargs):
+        nonlocal validate_calls_before_chunk_pages_done
+        if not store.chunk_enumeration_finished:
+            validate_calls_before_chunk_pages_done += 1
+        return original_validate(*args, **kwargs)
+
+    monkeypatch.setattr(couchdb_feed, "_resolve_session_chunks_paged", _forbid_paged)
+    monkeypatch.setattr(couchdb_feed, "_parse_session_chunks", _spy_parse)
+    monkeypatch.setattr(couchdb_feed, "validate_turn_ordinals", _spy_validate)
+
+    selection = iter_eligible_session_candidates(
+        store,
+        allowlist_session_hashes=[target_hash],
+        pi_alldocs_enum=True,
+        alldocs_page_size=2,
+        limit=10,
+    )
+
+    assert paged_calls == 0
+    assert chunk_range_pages_started >= 3
+    assert parse_calls == 1
+    assert parse_calls_before_chunk_pages_done == 0
+    assert validate_calls_before_chunk_pages_done == 0
+    assert selection.exclusions == ()
+    assert selection.retry_later == ()
+    assert selection.ordinal_retry_recoveries == 0
+    assert [c.session_id_hash for c in selection.candidates] == [target_hash]
+    candidate = selection.candidates[0]
+    assert [t.ordinal for t in candidate.turns] == [1, 2, 3, 4, 5, 6]
+    assert candidate.turns[2].redacted_text == "turn-3 part-2"
+    assert candidate.tool_evidence_state == "available"
+    fetched_ids = set(store.get_ids) | set(store.bounded_get_ids)
+    assert other_session_id not in fetched_ids
+    assert not set(other_chunk_ids) & fetched_ids
+    assert all(
+        call["startkey"].startswith(
+            (
+                f"transcript_session:{target_hex}",
+                f"conversation_chunk:{target_hex}:",
+                f"tool_evidence_bundle:{target_hex}:",
+            )
+        )
+        for call in store.range_calls
+    )
+
+
+def test_alldocs_allowlist_http_store_never_calls_mango_find() -> None:
+    from urllib.parse import parse_qs, unquote, urlparse
+    from agent_knowledge.couchdb_source.couchdb_http_store import CouchDBHttpSourceStore
+    from agent_knowledge.transport_contract import ProxyResponse
+
+    session_hash = _hash("codex:http-allowlist-alldocs")
+    hash_hex = session_hash.split(":", 1)[1]
+    session_doc = build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:10:00Z",
+            source_locator_hash=_hash("/private/http-allowlist.jsonl"),
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:10:00Z",
+        )
+    )
+    chunks = [
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="z_part1",
+            turn_start=1,
+            turn_end=1,
+            turns=[("user", "u1")],
+        ),
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="m_part2",
+            turn_start=2,
+            turn_end=2,
+            turns=[("assistant", "a2")],
+        ),
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="b_part3",
+            turn_start=3,
+            turn_end=3,
+            turns=[("user", "u3")],
+        ),
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="a_part4",
+            turn_start=4,
+            turn_end=4,
+            turns=[("assistant", "a4")],
+        ),
+    ]
+    docs_by_id = {
+        session_doc["_id"]: session_doc,
+        **{chunk["_id"]: chunk for chunk in chunks},
+    }
+    alldocs_range_queries: list[dict] = []
+    alldocs_batch_gets: list[list[str]] = []
+
+    def _transport(method, url, _headers, body):
+        parsed = urlparse(url)
+        if parsed.path.endswith("/_find"):
+            raise AssertionError("Mango /_find must not be called in _all_docs mode")
+        if parsed.path == "/transcript_source":
+            raise AssertionError("GET /{db} update_seq read must not be called")
+        if method == "GET" and parsed.path == "/transcript_source/_all_docs":
+            qs = parse_qs(parsed.query)
+            startkey = json.loads(qs["startkey"][0]) if "startkey" in qs else ""
+            endkey = json.loads(qs["endkey"][0]) if "endkey" in qs else ""
+            limit_val = int(qs["limit"][0])
+            alldocs_range_queries.append(
+                {
+                    "include_docs": qs.get("include_docs", [""])[0],
+                    "startkey": startkey,
+                    "endkey": endkey,
+                    "limit": limit_val,
+                }
+            )
+            rows = [
+                {
+                    "id": doc_id,
+                    "key": doc_id,
+                    "value": {"rev": "1-aaa"},
+                }
+                for doc_id in sorted(docs_by_id)
+                if (not startkey or doc_id >= startkey)
+                and (not endkey or doc_id <= endkey)
+            ][:limit_val]
+            return ProxyResponse(
+                status_code=200,
+                body=json.dumps({"rows": rows}).encode("utf-8"),
+            )
+        if method == "POST" and parsed.path == "/transcript_source/_all_docs":
+            req = json.loads(body.decode("utf-8"))
+            keys = list(req["keys"])
+            alldocs_batch_gets.append(keys)
+            rows = [
+                {
+                    "id": key,
+                    "key": key,
+                    "value": {"rev": "1-aaa"},
+                    "doc": docs_by_id[key],
+                }
+                for key in keys
+                if key in docs_by_id
+            ]
+            return ProxyResponse(
+                status_code=200,
+                body=json.dumps({"rows": rows}).encode("utf-8"),
+            )
+        if method == "GET" and parsed.path.startswith("/transcript_source/"):
+            doc_id = unquote(parsed.path.removeprefix("/transcript_source/"))
+            doc = docs_by_id.get(doc_id)
+            if doc is None:
+                return ProxyResponse(status_code=404, body=b'{"error":"not_found"}')
+            return ProxyResponse(status_code=200, body=json.dumps(doc).encode("utf-8"))
+        raise AssertionError(f"unexpected HTTP call: {method} {url}")
+
+    http_store = CouchDBHttpSourceStore(
+        base_url="http://127.0.0.1:5984",
+        db="transcript_source",
+        transport=_transport,
+        readonly_request_max_retries=0,
+    )
+    selection = iter_eligible_session_candidates(
+        http_store,
+        allowlist_session_hashes=[session_hash],
+        pi_alldocs_enum=True,
+        alldocs_page_size=2,
+        limit=10,
+    )
+
+    assert len(selection.candidates) == 1
+    assert selection.ordinal_retry_recoveries == 0
+    assert selection.retry_later == ()
+    assert [t.ordinal for t in selection.candidates[0].turns] == [1, 2, 3, 4]
+    assert all(q["include_docs"] == "false" for q in alldocs_range_queries)
+    assert any(
+        q["startkey"] == f"conversation_chunk:{hash_hex}:"
+        and q["endkey"] == f"conversation_chunk:{hash_hex}:\ufff0"
+        for q in alldocs_range_queries
+    )
+    assert len(alldocs_batch_gets) == 1
+    assert set(alldocs_batch_gets[0]) == {chunk["_id"] for chunk in chunks}
+
+
+def test_alldocs_allowlist_concurrent_chunk_insert_delete_between_pages() -> None:
+    session_hash = _hash("codex:allow-concurrent-chunks")
+    hash_hex = session_hash.split(":", 1)[1]
+    base = InMemoryCouchDBSourceStore()
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash("/private/allow-concurrent.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:10:00Z",
+            )
+        )
+    )
+    for idx, cid in enumerate(("c_01", "c_02", "c_03", "c_04"), start=1):
+        base.put(
+            _build_chunk_doc(
+                session_hash=session_hash,
+                chunk_id=cid,
+                turn_start=idx,
+                turn_end=idx,
+                turns=[("user" if idx % 2 else "assistant", f"turn-{idx}")],
+            )
+        )
+
+    class ConcurrentChunkStore(_NoFindAllDocsStore):
+        def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+            super().__init__(inner)
+            self._chunk_mutated = False
+            self._vanish_after_list = f"conversation_chunk:{hash_hex}:c_04"
+
+        def list_all_docs_range(self, **kwargs):
+            rows = super().list_all_docs_range(**kwargs)
+            startkey = str(kwargs.get("startkey") or "")
+            if not self._chunk_mutated and startkey == f"conversation_chunk:{hash_hex}:":
+                self._chunk_mutated = True
+                # Delete boundary doc (c_02) and pending doc (c_03) between pages,
+                # and concurrently append c_05.
+                self._inner.delete(f"conversation_chunk:{hash_hex}:c_02")
+                self._inner.delete(f"conversation_chunk:{hash_hex}:c_03")
+                self._inner.put(
+                    _build_chunk_doc(
+                        session_hash=session_hash,
+                        chunk_id="c_05",
+                        turn_start=5,
+                        turn_end=5,
+                        turns=[("user", "turn-5-inserted")],
+                    )
+                )
+            elif self._chunk_mutated and any(
+                row["id"] == self._vanish_after_list for row in rows
+            ):
+                # Simulate c_04 being deleted after range scan before get().
+                self._inner.delete(self._vanish_after_list)
+            return rows
+
+    store = ConcurrentChunkStore(base)
+    selection = iter_eligible_session_candidates(
+        store,
+        allowlist_session_hashes=[session_hash],
+        pi_alldocs_enum=True,
+        alldocs_page_size=2,
+        limit=10,
+    )
+
+    assert len(selection.candidates) == 1
+    assert selection.exclusions == ()
+    assert selection.retry_later == ()
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [1, 5]
+
+
+def test_alldocs_allowlist_cursor_resume_and_deleted_cursor_id() -> None:
+    store = InMemoryCouchDBSourceStore()
+    allow_hashes: list[str] = []
+    allow_doc_ids: list[str] = []
+    for idx in range(3):
+        sid, doc_id = _merge_alldocs_session(store, label=f"ald-allow-resume-{idx}")
+        allow_hashes.append(sid)
+        allow_doc_ids.append(doc_id)
+    ignored_hashes: list[str] = []
+    for idx in range(2):
+        sid, _doc_id = _merge_alldocs_session(store, label=f"ald-allow-ignored-{idx}")
+        ignored_hashes.append(sid)
+
+    ordered_pairs = sorted(zip(allow_doc_ids, allow_hashes))
+    tracking = _NoFindAllDocsStore(store)
+
+    first = iter_eligible_session_candidates(
+        tracking,
+        limit=1,
+        allowlist_session_hashes=list(reversed(allow_hashes)),
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+    assert [c.session_id_hash for c in first.candidates] == [ordered_pairs[0][1]]
+    assert first.next_cursor.is_doc_id_cursor
+    assert first.next_cursor.doc_id == ordered_pairs[0][0]
+    assert first.truncated is True
+
+    # Cursor resume must still advance even if the previously consumed doc was deleted.
+    assert store.delete(ordered_pairs[0][0]) is True
+    tracking.range_calls.clear()
+    second = iter_eligible_session_candidates(
+        tracking,
+        limit=1,
+        cursor=first.next_cursor.token(),
+        allowlist_session_hashes=allow_hashes,
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+    assert [c.session_id_hash for c in second.candidates] == [ordered_pairs[1][1]]
+    assert second.next_cursor.doc_id == ordered_pairs[1][0]
+    assert not any(
+        call["startkey"] == ordered_pairs[0][0] for call in tracking.range_calls
+    )
+
+    third = iter_eligible_session_candidates(
+        tracking,
+        limit=5,
+        cursor=second.next_cursor.token(),
+        allowlist_session_hashes=allow_hashes,
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+    assert [c.session_id_hash for c in third.candidates] == [ordered_pairs[2][1]]
+    assert third.next_cursor.doc_id == ordered_pairs[2][0]
+
+    exhausted = iter_eligible_session_candidates(
+        tracking,
+        limit=5,
+        cursor=third.next_cursor.token(),
+        allowlist_session_hashes=allow_hashes,
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+    assert exhausted.candidates == ()
+    assert exhausted.next_cursor.doc_id == ordered_pairs[2][0]
+    fetched_ids = set(tracking.get_ids) | set(tracking.bounded_get_ids)
+    assert not {session_doc_id(h) for h in ignored_hashes} & fetched_ids
+
+
+def test_alldocs_allowlist_fail_closed_on_chunk_and_session_anomalies() -> None:
+    base, session_hash = _store_with_session(label="ald-allow-failclosed")
+    hash_hex = session_hash.split(":", 1)[1]
+
+    class MissingAllDocs:
+        def __init__(self) -> None:
+            self.legacy_calls = 0
+
+        def find_by_session(self, *_args, **_kwargs):
+            self.legacy_calls += 1
+            return []
+
+        def find_session_page(self, *_args, **_kwargs):
+            self.legacy_calls += 1
+            return [], ""
+
+    missing_store = MissingAllDocs()
+    with pytest.raises(CouchFeedError) as missing_exc:
+        iter_eligible_session_candidates(
+            missing_store,
+            allowlist_session_hashes=[session_hash],
+            pi_alldocs_enum=True,
+        )
+    assert missing_exc.value.reason_code == PI_ALLDOCS_UNAVAILABLE
+    assert missing_exc.value.detail_kind == "feed_alldocs_method_missing"
+    assert missing_store.legacy_calls == 0
+
+    with pytest.raises(CouchFeedError) as conflict_exc:
+        iter_eligible_session_candidates(
+            base,
+            allowlist_session_hashes=[session_hash],
+            pi_alldocs_enum=True,
+            pi_scan_index=True,
+        )
+    assert conflict_exc.value.reason_code == PI_ALLDOCS_CONFIG_CONFLICT
+
+    v2_cursor = FeedCursor.from_scan_position("neurons", session_hash)
+    with pytest.raises(CouchFeedError) as mode_exc:
+        iter_eligible_session_candidates(
+            base,
+            cursor=v2_cursor,
+            allowlist_session_hashes=[session_hash],
+            pi_alldocs_enum=True,
+        )
+    assert mode_exc.value.reason_code == "pi_cursor_invalid"
+    assert mode_exc.value.detail_kind == "feed_cursor_mode_mismatch"
+
+    class ChunkOrderViolationStore(_NoFindAllDocsStore):
+        def list_all_docs_range(self, **kwargs):
+            if str(kwargs.get("startkey") or "").startswith(
+                f"conversation_chunk:{hash_hex}:"
+            ):
+                return [
+                    _row(f"conversation_chunk:{hash_hex}:z"),
+                    _row(f"conversation_chunk:{hash_hex}:a"),
+                ]
+            return super().list_all_docs_range(**kwargs)
+
+    with pytest.raises(CouchFeedError) as order_exc:
+        iter_eligible_session_candidates(
+            ChunkOrderViolationStore(base),
+            allowlist_session_hashes=[session_hash],
+            pi_alldocs_enum=True,
+        )
+    assert order_exc.value.reason_code == PI_ALLDOCS_ORDER_VIOLATION
+    assert order_exc.value.detail_kind == "feed_alldocs_order_violation"
+
+    class ChunkTransportErrorStore(_NoFindAllDocsStore):
+        def list_all_docs_range(self, **kwargs):
+            if str(kwargs.get("startkey") or "").startswith(
+                f"conversation_chunk:{hash_hex}:"
+            ):
+                raise RuntimeError("secret-couchdb-host-leak")
+            return super().list_all_docs_range(**kwargs)
+
+    with pytest.raises(CouchFeedError) as err_exc:
+        iter_eligible_session_candidates(
+            ChunkTransportErrorStore(base),
+            allowlist_session_hashes=[session_hash],
+            pi_alldocs_enum=True,
+        )
+    assert err_exc.value.reason_code == PI_ALLDOCS_UNAVAILABLE
+    assert err_exc.value.detail_kind == "feed_store_error"
+    assert "secret-couchdb-host-leak" not in str(err_exc.value)
+
+    wrong_chunk_store = copy.deepcopy(base)
+    chunk_id = next(
+        doc_id
+        for doc_id, doc in wrong_chunk_store._docs.items()
+        if doc.get("doc_type") == SourceDocType.CONVERSATION_CHUNK
+    )
+    wrong_chunk_store._docs[chunk_id]["session_id_hash"] = _hash("codex:impostor")
+    with pytest.raises(CouchFeedError) as mismatch_exc:
+        iter_eligible_session_candidates(
+            _NoFindAllDocsStore(wrong_chunk_store),
+            allowlist_session_hashes=[session_hash],
+            pi_alldocs_enum=True,
+        )
+    assert mismatch_exc.value.reason_code == PI_ALLDOCS_DOC_MISMATCH
+    assert mismatch_exc.value.detail_kind == "feed_alldocs_doc_id_mismatch"
+
+    wrong_session_store = copy.deepcopy(base)
+    wrong_session_store._docs[session_doc_id(session_hash)]["session_id_hash"] = _hash(
+        "codex:other-impostor"
+    )
+    with pytest.raises(CouchFeedError) as sess_mismatch_exc:
+        iter_eligible_session_candidates(
+            _NoFindAllDocsStore(wrong_session_store),
+            allowlist_session_hashes=[session_hash],
+            pi_alldocs_enum=True,
+        )
+    assert sess_mismatch_exc.value.reason_code == PI_ALLDOCS_DOC_MISMATCH
+    assert sess_mismatch_exc.value.detail_kind == "feed_alldocs_doc_id_mismatch"
+
+
+def test_alldocs_allowlist_pinned_revision_uses_exact_manifest_without_find() -> None:
+    from agent_knowledge.couchdb_source.source_revision import (
+        activate_source_revision,
+        build_revision_scoped_source_documents,
+    )
+
+    store, session_hash = _store_with_session(label="ald-allow-pinned")
+    docs = [
+        copy.deepcopy(doc)
+        for doc in store._docs.values()
+        if doc.get("session_id_hash") == session_hash
+    ]
+    scoped = build_revision_scoped_source_documents(
+        documents=docs,
+        source_snapshot_hash=sha256_hash(f"pinned:{session_hash}"),
+        scope_kind="snapshot",
+    )
+    for doc in scoped:
+        store.put_if_absent(doc)
+    activate_source_revision(
+        store=store,
+        session_id_hash=session_hash,
+        source_document_ids=tuple(doc["_id"] for doc in scoped),
+    )
+    tracking = _NoFindAllDocsStore(store)
+    selection = iter_eligible_session_candidates(
+        tracking,
+        allowlist_session_hashes=[session_hash],
+        pi_alldocs_enum=True,
+    )
+    assert [c.session_id_hash for c in selection.candidates] == [session_hash]
+    assert [t.ordinal for t in selection.candidates[0].turns] == [1, 2]
+    assert tracking.range_calls
+
+
+def test_alldocs_dead_letter_reprocess_passes_alldocs_flag(
+    tmp_path, monkeypatch
+) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import FeedRetryLater
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DeadLetterLedger,
+        reprocess_dead_letter,
+    )
+
+    base, session_hash = _store_with_session(label="ald-dead-letter")
+    tracking = _NoFindAllDocsStore(base)
+    ledger_path = tmp_path / "dead-letter.json"
+    ledger = DeadLetterLedger()
+    ledger.record(
+        [
+            FeedRetryLater(
+                session_id_hash=session_hash,
+                project="neurons",
+                provider="codex",
+                reason_code="role_structure_missing",
+                detail_kind="feed_snapshot_ordinal_duplicate",
+            )
+        ]
+    )
+    ledger.save(ledger_path)
+
+    direct = reprocess_dead_letter(
+        tracking,
+        ledger,
+        pi_alldocs_enum=True,
+    )
+    assert direct.recovered_session_hashes == (session_hash,)
+    assert tracking.range_calls
+
+    tracking.range_calls.clear()
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **_kwargs: {
+            "status": "ok",
+            "pg_committed": True,
+            "promotion_stage": "graph_promoted",
+            "counts": {"windows_promoted": 1},
+            "gaps": (),
+            "skipped_operations": [],
+        },
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "_project_timeline",
+        lambda **_kwargs: ("skipped", None, "test_skip"),
+    )
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=tracking,
+        pg=object(),
+        store=object(),
+        client=object(),
+        pi_alldocs_enum=True,
+        dead_letter_path=str(ledger_path),
+        dead_letter_reprocess=True,
+    )
+    assert report["status"] == "ok"
+    assert tracking.range_calls
