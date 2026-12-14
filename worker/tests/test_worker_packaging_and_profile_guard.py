@@ -43,7 +43,7 @@ def test_builder_profile_resolution_matches_pg_projector(monkeypatch: pytest.Mon
         "LLM_BRAIN_EMBEDDING_PROFILE": "lbrain-memory-model2vec-256-v1",
         "LLM_BRAIN_EMBEDDING_MODEL": "local-model2vec-256-v1",
         "LLM_BRAIN_EMBEDDING_PROVIDER": "model2vec",
-        "LLM_BRAIN_EMBEDDING_BASE_URL": "https://automatelife-macmini.tailbf74be.ts.net/model2vec/v1",
+        "LLM_BRAIN_EMBEDDING_BASE_URL": "http://127.0.0.1:8080/model2vec/v1",
         "LLM_BRAIN_EMBEDDING_DIM": "256",
         "NEURON_LBRAIN_PGVECTOR_DSN": "postgresql://u:p@127.0.0.1:5432/db",
     }

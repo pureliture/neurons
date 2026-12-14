@@ -103,10 +103,10 @@ def _has_open_delimited_secret(normalized: str, cut: int) -> bool:
         if close_idx == -1 or close_idx >= cut:
             return True
         pos = close_idx + 1
-    tail_lower = prefix[-1024:].lower()
-    if "<private-" in tail_lower and ">" not in tail_lower[tail_lower.rfind("<private-"):]:
+    prefix_lower = prefix.lower()
+    if "<private-" in prefix_lower and ">" not in prefix_lower[prefix_lower.rfind("<private-"):]:
         return True
-    if "[private-" in tail_lower and "]" not in tail_lower[tail_lower.rfind("[private-"):]:
+    if "[private-" in prefix_lower and "]" not in prefix_lower[prefix_lower.rfind("[private-"):]:
         return True
     return False
 
