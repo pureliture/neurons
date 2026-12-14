@@ -288,6 +288,7 @@ def _select_sessions_needing_projection(
             "provider",
             "projection_status",
             "source_hash",
+            "active_content_hash",
             "failure_reason",
             "failure_source_hash",
             "projection_attempt",
@@ -500,6 +501,7 @@ def _select_sessions_needing_projection(
                 project=project,
                 provider=provider,
                 ready_content_lookup=ready_content_lookup,
+                store=store,
             )
         ):
             selected.append(session)
@@ -594,6 +596,7 @@ def _select_sessions_needing_projection(
                 project=project,
                 provider=provider,
                 ready_content_lookup=ready_content_lookup,
+                store=store,
             )
         ):
             selected.append(session)
@@ -1129,16 +1132,41 @@ def _repair_projected_source_hash(
     repaired = copy.deepcopy(canonical)
     repaired["projected_source_hash"] = current_source_hash
     repaired["source_hash_repaired_at"] = datetime.now(timezone.utc).isoformat()
+    # The caller verified the PG ready row for the *current* materialized
+    # content (see _ready_content_matches); point the stored content hash at
+    # it too, or the next ready-row probe—which reads the stored hash—misses
+    # forever and the repaired session is re-selected every cycle.
+    current_content_hash = ""
+    try:
+        from .session_memory_materializer import materialize_session_memory
+
+        current = materialize_session_memory(
+            session_id_hash=session_id_hash, store=store
+        )
+        if bool(current.fully_materialized):
+            current_content_hash = str(current.content_hash or "")
+    except Exception:
+        current_content_hash = ""
+    if current_content_hash:
+        repaired["active_content_hash"] = current_content_hash
     receipts = repaired.get("backend_receipts")
     if isinstance(receipts, dict):
         pg = receipts.get("postgres_pgvector")
         if isinstance(pg, dict):
             pg["projected_source_hash"] = current_source_hash
+            if current_content_hash:
+                for _key in ("active_content_hash", "representation_content_hash"):
+                    if _key in pg:
+                        pg[_key] = current_content_hash
         local = receipts.get("postgres_pgvector_local")
         if isinstance(local, dict):
             for receipt in local.values():
                 if isinstance(receipt, dict):
                     receipt["projected_source_hash"] = current_source_hash
+                    if current_content_hash:
+                        for _key in ("active_content_hash", "representation_content_hash"):
+                            if _key in receipt:
+                                receipt[_key] = current_content_hash
     try:
         put_if_revision = getattr(store, "put_if_revision", None)
         expected_rev = str(canonical.get("_rev") or "")
@@ -1180,6 +1208,7 @@ def _pg_ready_row_missing(
     project: str,
     provider: str,
     ready_content_lookup=None,
+    store=None,
 ) -> bool:
     """True when the PG ready row for a current receipt cannot be confirmed.
 
@@ -1188,19 +1217,39 @@ def _pg_ready_row_missing(
     retries by session identity with the same content hash/scope, so a ready
     row for different content still misses. Without a lookup the caller keeps
     its hash-only decision, so this returns False.
+
+    When the stored hash is absent (partial full-walk fields or a legacy
+    receipt carrying neither active nor representation hash), fall back to
+    the current materialized content hash, mirroring
+    ``_ready_content_matches``; if that also cannot be established, fail
+    closed (missing) instead of probing with an empty hash.
     """
     if ready_content_lookup is None:
         return False
     try:
+        content_hash = str(
+            merged_state.get("active_content_hash")
+            or merged_state.get("representation_content_hash")
+            or ""
+        )
+        if not content_hash and store is not None:
+            try:
+                from .session_memory_materializer import materialize_session_memory
+
+                current = materialize_session_memory(
+                    session_id_hash=session_id_hash, store=store
+                )
+                if bool(current.fully_materialized):
+                    content_hash = str(current.content_hash or "")
+            except Exception:
+                content_hash = ""
+        if not content_hash:
+            return True
         probe_scope = {
             "session_id_hash": session_id_hash,
             "project": project or str(merged_state.get("project") or ""),
             "provider": provider or str(merged_state.get("provider") or ""),
-            "content_hash": str(
-                merged_state.get("active_content_hash")
-                or merged_state.get("representation_content_hash")
-                or ""
-            ),
+            "content_hash": content_hash,
         }
         receipt_chunk_id = _receipt_chunk_id(merged_state)
         pg_missing = not bool(
@@ -1363,6 +1412,7 @@ def _evaluate_session_change(
         project=project,
         provider=provider,
         ready_content_lookup=ready_content_lookup,
+        store=store,
     ):
         return True, canonical if canonical is not None else (
             resolved.sessions[0] if getattr(resolved, "sessions", None) else {"session_id_hash": session_id_hash}
