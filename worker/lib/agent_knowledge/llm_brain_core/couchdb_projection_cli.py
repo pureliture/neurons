@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -914,6 +915,7 @@ def run_couchdb_projection(
     # lock 획득 직후부터 전체를 try/finally로 감싸 Ledger/store/adapter/selection
     # 구성 중 예외가 나도 lock file handle release를 보장한다.
     progress_started = False
+    run_id = ""
     try:
         ledger = Ledger(ledger_path)
         artifact_store = LedgerSessionMemoryArtifactStore(ledger)
@@ -1005,6 +1007,8 @@ def run_couchdb_projection(
         progress_started = True
 
         for index, session in enumerate(sessions, start=1):
+            if deadline_state is not None and deadline_state[2]:
+                raise GraphProjectionDeadlineExceeded()
             processed = index
             deferred_reason = str(session.get(SELECTION_DEFERRED_FIELD) or "")
             if deferred_reason:
@@ -1091,6 +1095,8 @@ def run_couchdb_projection(
                         stage="project",
                         diagnostics=error_meta,
                     )
+            except GraphProjectionDeadlineExceeded:
+                raise
             except InconsistentHermesProjectScope:
                 # Deterministic source-scope conflict: retrying cannot succeed,
                 # so count it separately instead of failing/dead-lettering, and
@@ -1275,16 +1281,19 @@ def run_couchdb_projection(
         }
     except Exception as exc:
         diag = extract_safe_error_diagnostics(exc)
-        _write_jsonl(
-            progress_jsonl,
-            {
-                "event": "failed",
-                "status": "failed",
-                "reason_code": str(diag["reason_code"]),
-                "after_start": progress_started,
-                "raw_paths_printed": False,
-            },
-        )
+        failed_payload: dict[str, Any] = {
+            "event": "failed",
+            "status": "failed",
+            "reason_code": str(diag["reason_code"]),
+            "after_start": progress_started,
+            "raw_paths_printed": False,
+        }
+        if progress_started and run_id:
+            failed_payload["run_id"] = run_id
+        try:
+            _write_jsonl(progress_jsonl, failed_payload)
+        except OSError:
+            pass
         raise
     finally:
         _stop_projection_deadline(deadline_state)
@@ -1605,17 +1614,40 @@ def _graph_environ(*, extract_entities: bool | None, reextract_entities: bool) -
     return graph_environ
 
 
-def _snapshot_projected_source_state(projection_state_store):
+def _snapshot_projected_source_state(
+    projection_state_store,
+    *,
+    project: str = "",
+    extraction_level: str | None = None,
+):
     """Compatibility accessor for projection-state stores.
 
     Alternate store implementations (including fake/test stores) may only
     implement the per-session ``has_projected_source_hash`` path. In that case
     there is no bulk snapshot to cache, so return ``None`` and let callers use
-    the existing per-session currentness checks.
+    the existing per-session currentness checks. Stores that accept a
+    project/extraction-level scope are queried with that scope so selection
+    does not load unrelated projection history; legacy no-arg snapshots keep
+    working unchanged.
     """
     snapshot = getattr(projection_state_store, "snapshot_projected_source_state", None)
     if not callable(snapshot):
         return None
+    try:
+        parameters = inspect.signature(snapshot).parameters
+    except (TypeError, ValueError):
+        return snapshot()
+    accepts_kwargs = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    scope_kwargs: dict[str, Any] = {}
+    if accepts_kwargs or "project" in parameters:
+        scope_kwargs["project"] = project or None
+    if accepts_kwargs or "extraction_level" in parameters:
+        scope_kwargs["extraction_level"] = extraction_level
+    if scope_kwargs:
+        return snapshot(**scope_kwargs)
     return snapshot()
 
 def _select_sessions(
@@ -1679,7 +1711,11 @@ def _select_sessions_bounded(
         # state change between pass 1 and pass 2 shows up in the digest and
         # triggers the bounded retry instead of being masked by a stale cache.
         _projected_state = (
-            _snapshot_projected_source_state(projection_state_store)
+            _snapshot_projected_source_state(
+                projection_state_store,
+                project=project,
+                extraction_level=extraction_level,
+            )
             if projection_state_store is not None and extraction_level is not None
             else None
         )
@@ -1760,7 +1796,11 @@ def _select_sessions_bounded(
         # Re-snapshot projection state for pass 2 so a concurrent change is
         # not masked by the pass-1 cache.
         _projected_state = (
-            _snapshot_projected_source_state(projection_state_store)
+            _snapshot_projected_source_state(
+                projection_state_store,
+                project=project,
+                extraction_level=extraction_level,
+            )
             if projection_state_store is not None and extraction_level is not None
             else None
         )
