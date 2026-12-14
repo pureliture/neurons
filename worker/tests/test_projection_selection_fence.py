@@ -117,8 +117,13 @@ def test_selection_recollects_bulk_snapshots_on_retry(monkeypatch: Any) -> None:
         calls["active"] += 1
         return {}, set()
 
-    def fake_legacy(source_store: Any) -> dict[str, str]:
+    selectors: list[dict[str, str] | None] = []
+
+    def fake_legacy(
+        source_store: Any, selector: dict[str, str] | None = None
+    ) -> dict[str, str]:
         calls["legacy"] += 1
+        selectors.append(dict(selector) if selector else None)
         return {}
 
     monkeypatch.setattr(cli, "iter_active_source_hashes", fake_active)
@@ -146,8 +151,9 @@ def test_selection_recollects_bulk_snapshots_on_retry(monkeypatch: Any) -> None:
     monkeypatch.setattr(cli, "_iter_session_revisions", fake_iter)
 
     selection = cli._select_sessions_bounded(
-        InMemoryCouchDBSourceStore(), project="", provider="", limit=10
+        InMemoryCouchDBSourceStore(), project="alpha", provider="codex", limit=10
     )
 
     assert [s["session_id_hash"] for s in selection.sessions] == ["sid-1"]
     assert calls == {"active": 2, "legacy": 2}
+    assert selectors == [{"project": "alpha", "provider": "codex"}] * 2

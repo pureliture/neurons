@@ -345,7 +345,9 @@ def _select_sessions_needing_projection(
     if use_bulk_hashes:
         # Paged control scans replace a find_by_session query per session.
         active_hashes, invalid_active = iter_active_source_hashes(store)
-        legacy_hashes = iter_legacy_source_hashes(store)
+        legacy_hashes = iter_legacy_source_hashes(
+            store, selector=dict(scope_selector) or None
+        )
         for pointer in store.iter_by_type(
             SourceDocType.ACTIVE_SOURCE_REVISION,
             fields=["session_id_hash", "project", "provider"],
