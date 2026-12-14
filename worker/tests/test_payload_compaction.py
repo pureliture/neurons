@@ -109,6 +109,33 @@ def test_decode_returns_none_for_corrupt_blob():
     assert decode_payload_row({"payload_json_zlib": None, "payload_json": "not-json"}) is None
 
 
+def test_compact_excludes_pi_source_stream_rows(tmp_path):
+    pi_env = _envelope(project="pi-project", body="P" * 20000)
+    pi_env["piSourceStream"] = {"attestation": {"provider": "pi-test"}, "records": []}
+    plain_env = _envelope(project="plain-project", body="Q" * 20000)
+    path = _db(tmp_path, [("pi-old", pi_env, OLD), ("plain-old", plain_env, OLD)])
+
+    assert plan(db_path=path, retention_days=14)["eligible"] == 1
+
+    result = compact(db_path=path, retention_days=14, vacuum=False)
+    assert result["compacted"] == 1
+
+    con = sqlite3.connect(str(path))
+    con.row_factory = sqlite3.Row
+    pi_row = dict(con.execute(
+        "SELECT * FROM delivery_payloads WHERE idempotency_key='pi-old'").fetchone())
+    plain_row = dict(con.execute(
+        "SELECT * FROM delivery_payloads WHERE idempotency_key='plain-old'").fetchone())
+    con.close()
+
+    # piSourceStream readers select on the inline JSON, so Pi envelopes are
+    # never compacted behind a stub that drops the wire field.
+    assert pi_row["payload_json_zlib"] is None
+    assert decode_payload_row(pi_row) == pi_env
+    assert plain_row["payload_json_zlib"] is not None
+    assert decode_payload_row(plain_row) == plain_env
+
+
 def test_main_activation_required(tmp_path, capsys):
     from agent_knowledge.rag_ingress import payload_compaction
     path = _db(tmp_path, [])

@@ -14,6 +14,14 @@ Compaction of an aged row therefore keeps a metadata-only JSON stub in
 the full envelope into the new ``payload_json_zlib`` BLOB column. Nothing is
 lost: :func:`decode_payload_row` restores the exact original envelope.
 
+Envelopes carrying a top-level ``piSourceStream`` wire are excluded from
+compaction. The Pi reader (``pi_compact.correction_cli``) selects rows by
+``json_type(payload_json, '$.piSourceStream')`` on the inline JSON, which the
+stub drops and SQL cannot see inside the zlib BLOB; compacting those rows
+would silently remove Pi source evidence from projection inputs. Making the
+reader decode every compacted row instead would force a full decompression
+scan per run, so exclusion at compaction time is the bounded trade-off.
+
 All operations are bounded and explicit. Importing this module never opens a
 database and planning is the default.
 """
@@ -157,7 +165,8 @@ def plan(*, db_path: str | Path, retention_days: int = DEFAULT_RETENTION_DAYS,
             "SELECT count(*) AS n, COALESCE(sum(length(payload_json)), 0) AS bytes "
             "FROM delivery_payloads "
             f"WHERE recorded_at < ?{uncompacted} "
-            "AND json_valid(payload_json)=1", (cutoff,)).fetchone()
+            "AND json_valid(payload_json)=1 "
+            "AND json_type(payload_json, '$.piSourceStream') IS NULL", (cutoff,)).fetchone()
         eligible = int(row["n"] or 0)
         raw_bytes = int(row["bytes"] or 0)
         # A small deterministic sample drives the estimate; the full scan
@@ -165,7 +174,9 @@ def plan(*, db_path: str | Path, retention_days: int = DEFAULT_RETENTION_DAYS,
         sample = list(con.execute(
             "SELECT payload_json FROM delivery_payloads "
             f"WHERE recorded_at < ?{uncompacted} "
-            "AND json_valid(payload_json)=1 ORDER BY recorded_at LIMIT 200",
+            "AND json_valid(payload_json)=1 "
+            "AND json_type(payload_json, '$.piSourceStream') IS NULL "
+            "ORDER BY recorded_at LIMIT 200",
             (cutoff,)))
         raw_sample = sum(len(str(r["payload_json"] or "").encode("utf-8")) for r in sample)
         comp_sample = sum(len(zlib.compress(
@@ -207,7 +218,9 @@ def compact(*, db_path: str | Path, retention_days: int = DEFAULT_RETENTION_DAYS
         rows = con.execute(
             "SELECT idempotency_key, payload_json FROM delivery_payloads "
             "WHERE recorded_at < ? AND payload_json_zlib IS NULL "
-            "AND json_valid(payload_json)=1 ORDER BY recorded_at LIMIT ?",
+            "AND json_valid(payload_json)=1 "
+            "AND json_type(payload_json, '$.piSourceStream') IS NULL "
+            "ORDER BY recorded_at LIMIT ?",
             (cutoff, bounded)).fetchall()
         for row in rows:
             raw = str(row["payload_json"] or "")

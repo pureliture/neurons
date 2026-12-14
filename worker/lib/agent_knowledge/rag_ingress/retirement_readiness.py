@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .payload_archive import PayloadArchive, PayloadArchiveError
+from .payload_compaction import decode_payload_row
 from .product_surface_switch_plan import (
     APPROVAL_PACKET_SCHEMA as PRODUCT_SURFACE_SWITCH_APPROVAL_PACKET_SCHEMA,
     ROLLBACK_MATERIAL_MANIFEST_SCHEMA as PRODUCT_SURFACE_SWITCH_ROLLBACK_MANIFEST_SCHEMA,
@@ -1943,13 +1944,17 @@ def _payload_for_job(
             payload_json = archive.read_text(str(payload_row.get("payload_ref") or ""))
         except (PayloadArchiveError, ValueError, OSError):
             return None
+        try:
+            payload = json.loads(payload_json)
+        except json.JSONDecodeError:
+            return None
+        return payload if isinstance(payload, dict) else None
     elif storage_kind != "sqlite_inline":
         return None
-    try:
-        payload = json.loads(payload_json)
-    except json.JSONDecodeError:
-        return None
-    return payload if isinstance(payload, dict) else None
+    # Inline rows may be payload-compacted (zlib BLOB + metadata stub);
+    # decode_payload_row restores the full envelope and falls back to the
+    # inline JSON for uncompacted rows.
+    return decode_payload_row(payload_row)
 
 
 def _payload_matches_job(payload: Mapping[str, Any], job: Mapping[str, Any]) -> bool:
