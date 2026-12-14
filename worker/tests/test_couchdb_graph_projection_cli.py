@@ -797,6 +797,166 @@ def test_prestart_failure_writes_sanitized_progress_failed_event(tmp_path, monke
     assert "raw deadline detail" not in json.dumps(events)
 
 
+def test_deadline_inside_session_loop_propagates_and_failed_carries_run_id(tmp_path, monkeypatch):
+    store = InMemoryCouchDBSourceStore()
+    _seed_session(store, raw_id="deadline-first")
+    _seed_session(store, raw_id="deadline-second")
+    progress = tmp_path / "progress.jsonl"
+    calls = {"project": 0}
+
+    def _raise_deadline(*args, **kwargs):
+        calls["project"] += 1
+        raise couchdb_projection_cli.GraphProjectionDeadlineExceeded()
+
+    monkeypatch.setattr(
+        couchdb_projection_cli, "_project_one_with_diagnostics", _raise_deadline
+    )
+    with pytest.raises(couchdb_projection_cli.GraphProjectionDeadlineExceeded):
+        _project(
+            tmp_path=tmp_path,
+            store=store,
+            graph_adapter=_EntityFlagFakeGraph(),
+            limit=2,
+            progress_jsonl=progress,
+        )
+
+    assert calls["project"] == 1
+    events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+    failed_events = [event for event in events if event["event"] == "failed"]
+    assert len(failed_events) == 1
+    assert failed_events[0]["after_start"] is True
+    assert failed_events[0]["run_id"] == events[0]["run_id"]
+
+
+def test_deadline_flag_at_loop_entry_blocks_any_session_work(tmp_path, monkeypatch):
+    import signal as _signal
+
+    store = InMemoryCouchDBSourceStore()
+    _seed_session(store, raw_id="deadline-entry")
+    progress = tmp_path / "progress.jsonl"
+    calls = {"upsert": 0}
+
+    class _CountingGraph(_EntityFlagFakeGraph):
+        def upsert_episode(self, episode):  # type: ignore[no-untyped-def]
+            calls["upsert"] += 1
+            return super().upsert_episode(episode)
+
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_start_projection_deadline",
+        lambda _seconds: [_signal.SIG_DFL, (0.0, 0.0), True],
+    )
+    with pytest.raises(couchdb_projection_cli.GraphProjectionDeadlineExceeded):
+        _project(
+            tmp_path=tmp_path,
+            store=store,
+            graph_adapter=_CountingGraph(),
+            limit=1,
+            progress_jsonl=progress,
+        )
+    assert calls["upsert"] == 0
+
+
+def test_failed_progress_write_oserror_does_not_replace_original_exception(tmp_path, monkeypatch):
+    store = InMemoryCouchDBSourceStore()
+    progress = tmp_path / "progress.jsonl"
+
+    def _raise_original(*args, **kwargs):
+        raise ValueError("synthetic selection failure")
+
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("progress destination unwritable")
+
+    monkeypatch.setattr(couchdb_projection_cli, "_select_sessions_bounded", _raise_original)
+    monkeypatch.setattr(couchdb_projection_cli, "_write_jsonl", _raise_oserror)
+    with pytest.raises(ValueError, match="synthetic selection failure"):
+        _project(
+            tmp_path=tmp_path,
+            store=store,
+            graph_adapter=_EntityFlagFakeGraph(),
+            limit=1,
+            progress_jsonl=progress,
+        )
+
+
+def test_status_attributes_prestart_failed_to_latest_attempt(tmp_path):
+    from agent_knowledge.llm_brain_core.graph_projection_status_cli import (
+        _summarize_progress,
+    )
+
+    progress = tmp_path / "progress.jsonl"
+    progress.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "start", "run_id": "run:old", "selected": 1}),
+                json.dumps(
+                    {
+                        "event": "complete",
+                        "run_id": "run:old",
+                        "status": "ok",
+                        "selected": 1,
+                        "projected": 5,
+                        "skipped_resumed": 3,
+                        "failed": 0,
+                        "completed_at": "2026-07-16T00:00:42Z",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "event": "failed",
+                        "status": "failed",
+                        "reason_code": "graph_projection_deadline_exceeded",
+                        "after_start": False,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    summary = _summarize_progress([progress])
+
+    assert summary["latest_run_completed"] is False
+    assert summary["latest_run_status"] == "failed"
+    assert summary["event_counts"]["failed"] == 1
+    assert summary["projected"] == 0
+    assert summary["skipped_resumed"] == 0
+    assert summary["latest_run_completed_at"] == ""
+
+
+def test_status_attributes_poststart_failed_with_run_id(tmp_path):
+    from agent_knowledge.llm_brain_core.graph_projection_status_cli import (
+        _summarize_progress,
+    )
+
+    progress = tmp_path / "progress.jsonl"
+    progress.write_text(
+        "\n".join(
+            [
+                json.dumps({"event": "start", "run_id": "run:cur", "selected": 2}),
+                json.dumps(
+                    {
+                        "event": "failed",
+                        "status": "failed",
+                        "run_id": "run:cur",
+                        "reason_code": "graph_projection_deadline_exceeded",
+                        "after_start": True,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    summary = _summarize_progress([progress])
+
+    assert summary["latest_run_completed"] is False
+    assert summary["latest_run_status"] == "failed"
+    assert summary["event_counts"]["failed"] == 1
+
+
 def test_projection_report_run_ref_binds_status_without_exposing_raw_run_id(tmp_path):
     store = InMemoryCouchDBSourceStore()
     _seed_session(store, raw_id="run-ref-binding")
@@ -3036,3 +3196,349 @@ def test_pi_alldocs_enum_with_session_hash_allowlist_dry_run_select(
         and call["endkey"] == f"conversation_chunk:{target_hex}:\ufff0"
         for call in tracking.range_calls
     )
+
+
+def _pi_cli_hash(label: str) -> str:
+    return dm.sha256_hash(label)
+
+
+def _seed_pi_cli_remapped_store() -> tuple[InMemoryCouchDBSourceStore, str, str, str, str]:
+    base = InMemoryCouchDBSourceStore()
+    plan_hash = _pi_cli_hash("plan:cli-remap")
+    actual_hash = _pi_cli_hash("couch:cli-actual")
+    doc = dm.build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=actual_hash,
+            provider=PROVIDER,
+            project=PROJECT,
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:05:00Z",
+            source_locator_hash=_pi_cli_hash("/private/cli-remap.jsonl"),
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:05:00Z",
+        )
+    )
+    doc["_id"] = f"transcript_session:{plan_hash.split(':', 1)[1]}"
+    base.put(doc)
+    chunk = TranscriptChunk.from_text(
+        chunk_id="c-cli-remap",
+        session_id_hash=actual_hash,
+        provider=PROVIDER,
+        project=PROJECT,
+        turn_start_index=1,
+        turn_end_index=2,
+        text=(
+            f"session_id_hash: {actual_hash}\nturn_start_index: 1\n\n"
+            "user: hello cli remap\n\nassistant: world cli remap"
+        ),
+        observed_at_start="2026-01-01T00:00:00Z",
+        observed_at_end="2026-01-01T00:05:00Z",
+    )
+    base.put(dm.build_conversation_chunk_document(chunk=chunk))
+    no_chunks_hash = _pi_cli_hash("codex:cli-no-chunks")
+    base.put(
+        dm.build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=no_chunks_hash,
+                provider=PROVIDER,
+                project=PROJECT,
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:05:00Z",
+                source_locator_hash=_pi_cli_hash("/private/cli-no-chunks.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:05:00Z",
+            )
+        )
+    )
+    missing_hash = _pi_cli_hash("codex:cli-missing")
+    return base, plan_hash, actual_hash, no_chunks_hash, missing_hash
+
+
+def test_pi_resolve_plan_only_writes_targets_file_and_roundtrips(tmp_path, monkeypatch, capsys):
+    base, plan_hash, actual_hash, no_chunks_hash, missing_hash = _seed_pi_cli_remapped_store()
+    plan_hex = plan_hash.split(":", 1)[1]
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: base)
+
+    plan_file = tmp_path / "plan-rows.jsonl"
+    plan_file.write_text(
+        "\n".join(
+            [
+                json.dumps({"session_id_hash": plan_hash}),
+                json.dumps({"session_id_hash": no_chunks_hash}),
+                json.dumps({"session_id_hash": missing_hash}),
+                "not-a-hash",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    targets_file = tmp_path / "resolved-targets.json"
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-resolve-plan-only",
+        "--pi-plan-hashes-file",
+        str(plan_file),
+        "--pi-resolved-targets-file",
+        str(targets_file),
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    assert payload["status"] == "ok"
+    assert payload["dry_run"] is True
+    assert payload["mutation_performed"] is False
+    assert payload["raw_paths_printed"] is False
+    resolution = payload["plan_resolution"]
+    assert resolution["input_targets"] == 4
+    assert resolution["resolved_targets"] == 1
+    assert resolution["skipped_targets"] == 3
+    assert resolution["remapped_identities"] == 1
+    assert resolution["filtered_no_chunks"] == 1
+    assert resolution["skip_reasons"] == {
+        "conversation_chunks_missing": 1,
+        "session_doc_missing": 1,
+        "plan_hash_invalid": 1,
+    }
+    for sensitive in (plan_hash, actual_hash, plan_hex, str(plan_file), str(targets_file)):
+        assert sensitive not in out
+
+    import stat
+
+    assert stat.S_IMODE(targets_file.stat().st_mode) == 0o600
+    written = json.loads(targets_file.read_text(encoding="utf-8"))
+    assert len(written["targets"]) == 1
+    target = written["targets"][0]
+    assert target["session_id_hash"] == actual_hash
+    assert target["session_doc_id"] == f"transcript_session:{plan_hex}"
+    assert target["identity_remapped"] is True
+    assert target["job_args"] == [
+        "--pi-session-hash",
+        actual_hash,
+        "--pi-session-doc-id",
+        f"transcript_session:{plan_hex}",
+    ]
+
+    # Round-trip: the written targets file resolves back to the same single target,
+    # proving session_doc_id takes precedence over the remapped session_id_hash.
+    roundtrip_file = tmp_path / "resolved-targets-roundtrip.json"
+    argv_roundtrip = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-resolve-plan-only",
+        "--pi-plan-hashes-file",
+        str(targets_file),
+        "--pi-resolved-targets-file",
+        str(roundtrip_file),
+    ]
+    assert couchdb_projection_cli.main(argv_roundtrip) == 0
+    roundtrip_payload = json.loads(capsys.readouterr().out)
+    assert roundtrip_payload["status"] == "ok"
+    assert roundtrip_payload["plan_resolution"]["resolved_targets"] == 1
+    roundtrip = json.loads(roundtrip_file.read_text(encoding="utf-8"))
+    assert len(roundtrip["targets"]) == 1
+    assert roundtrip["targets"][0]["session_id_hash"] == actual_hash
+    assert roundtrip["targets"][0]["session_doc_id"] == f"transcript_session:{plan_hex}"
+    assert roundtrip["targets"][0]["job_args"] == target["job_args"]
+
+
+def test_pi_resolve_plan_only_no_work_when_all_rows_unresolvable(tmp_path, monkeypatch, capsys):
+    base, _plan_hash, _actual, no_chunks_hash, missing_hash = _seed_pi_cli_remapped_store()
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: base)
+
+    plan_file = tmp_path / "plan-rows.jsonl"
+    plan_file.write_text(
+        "\n".join(
+            [
+                json.dumps({"session_id_hash": no_chunks_hash}),
+                json.dumps({"session_id_hash": missing_hash}),
+                "not-a-hash",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    targets_file = tmp_path / "resolved-targets.json"
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-resolve-plan-only",
+        "--pi-plan-hashes-file",
+        str(plan_file),
+        "--pi-resolved-targets-file",
+        str(targets_file),
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "no_work"
+    assert payload["reason_code"] == "no_eligible_work"
+    assert payload["plan_resolution"]["resolved_targets"] == 0
+    assert payload["plan_resolution"]["skipped_targets"] == 3
+    written = json.loads(targets_file.read_text(encoding="utf-8"))
+    assert written["targets"] == []
+
+
+class _TrackingCliStore:
+    def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+        self._inner = inner
+        self.range_calls: list[dict] = []
+
+    def list_all_docs_range(self, **kwargs):
+        self.range_calls.append(dict(kwargs))
+        return self._inner.list_all_docs_range(**kwargs)
+
+    def find_session_page(self, *_args, **_kwargs):
+        raise AssertionError("find_session_page must not be called")
+
+    def find_by_session(self, *_args, **_kwargs):
+        raise AssertionError("find_by_session must not be called")
+
+    def iter_by_type(self, *_args, **_kwargs):
+        raise AssertionError("iter_by_type must not be called")
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_pi_session_doc_id_alldocs_allowlist_resolves_and_conflict_fails(tmp_path, monkeypatch, capsys):
+    base, plan_hash, actual_hash, _no_chunks, _missing = _seed_pi_cli_remapped_store()
+    plan_hex = plan_hash.split(":", 1)[1]
+    tracking = _TrackingCliStore(base)
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: tracking)
+
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-alldocs-enum",
+        "--pi-session-hash",
+        actual_hash,
+        "--pi-session-doc-id",
+        f"transcript_session:{plan_hex}",
+        "--dry-run-select",
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "ok"
+    assert payload["selection"]["eligible_sessions"] == 1
+
+    # Conflicting duplicate --pi-session-doc-id mappings to the same actual hash fail closed.
+    other_plan = _pi_cli_hash("plan:cli-remap-other")
+    other_doc = dm.build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=actual_hash,
+            provider=PROVIDER,
+            project=PROJECT,
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:05:00Z",
+            source_locator_hash=_pi_cli_hash("/private/cli-remap-other.jsonl"),
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:05:00Z",
+        )
+    )
+    other_doc["_id"] = f"transcript_session:{other_plan.split(':', 1)[1]}"
+    base.put(other_doc)
+    argv_conflict = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-alldocs-enum",
+        "--pi-session-hash",
+        actual_hash,
+        "--pi-session-doc-id",
+        f"transcript_session:{plan_hex}",
+        "--pi-session-doc-id",
+        f"transcript_session:{other_plan.split(':', 1)[1]}",
+        "--dry-run-select",
+    ]
+    assert couchdb_projection_cli.main(argv_conflict) != 0
+    err = capsys.readouterr().err
+    assert "pi_alldocs_doc_mismatch" in err
+
+
+def test_pi_owner_derives_from_run_id_unless_overridden(tmp_path, monkeypatch, capsys):
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, couchdb_backfill
+
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: object(),
+    )
+    monkeypatch.setattr(
+        correction_cli,
+        "build_pi_runtime",
+        lambda **_kwargs: (object(), object(), object()),
+    )
+    captured: dict[str, Any] = {}
+
+    def _backfill(**kwargs):
+        captured.update(kwargs)
+        return {"status": "no_work"}
+
+    monkeypatch.setattr(couchdb_backfill, "run_couchdb_pi_backfill", _backfill)
+
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--run-id",
+        "tranche-1-job-02",
+    ]
+    assert couchdb_projection_cli.main(argv) == 0
+    assert captured["owner"] == f"{correction_cli.DEFAULT_OWNER}:tranche-1-job-02"
+
+    captured.clear()
+    argv_with_owner = [*argv, "--pi-owner", "custom-owner"]
+    assert couchdb_projection_cli.main(argv_with_owner) == 0
+    assert captured["owner"] == "custom-owner"
+
+
+def test_pi_cli_flag_conflicts_exit_with_usage_error(tmp_path):
+    ledger = str(tmp_path / "ledger.sqlite3")
+
+    with pytest.raises(SystemExit) as excinfo:
+        couchdb_projection_cli.main(
+            [
+                "--ledger",
+                ledger,
+                "--pi-couchdb",
+                "--pi-resolved-targets-file",
+                str(tmp_path / "targets.json"),
+            ]
+        )
+    assert excinfo.value.code == 2
+
+    with pytest.raises(SystemExit) as excinfo:
+        couchdb_projection_cli.main(
+            ["--ledger", ledger, "--pi-couchdb", "--pi-resolve-plan-only"]
+        )
+    assert excinfo.value.code == 2
+
+    with pytest.raises(SystemExit) as excinfo:
+        couchdb_projection_cli.main(
+            [
+                "--ledger",
+                ledger,
+                "--pi-couchdb",
+                "--pi-plan-session-hash",
+                dm.sha256_hash("plan:conflict"),
+                "--pi-session-hash",
+                dm.sha256_hash("couch:conflict"),
+            ]
+        )
+    assert excinfo.value.code == 2
+
+    with pytest.raises(SystemExit) as excinfo:
+        couchdb_projection_cli.main(
+            [
+                "--ledger",
+                ledger,
+                "--pi-couchdb",
+                "--pi-session-doc-id",
+                "transcript_session:" + "a" * 64,
+            ]
+        )
+    assert excinfo.value.code == 2
