@@ -230,6 +230,61 @@ def test_summarize_pending_decision_matrix():
     assert status_of({"selected": 1, "projected": 0, "failed": 0}) == "no_progress"
 
 
+def test_summarize_failed_rows_carry_error_class_counts():
+    module = _load_stream_report()
+    sid = "sha256:" + "c" * 64
+
+    def summary_of(report: dict) -> dict:
+        return module.summarize(json.dumps(report).encode())
+
+    report = {
+        "selected": 3, "projected": 0, "failed": 3,
+        "sessions": [
+            {"session_id_hash": sid, "status": "failed", "error_class": "SourceStoreError"},
+            {"session_id_hash": sid, "status": "failed", "error_class": ""},
+            {"session_id_hash": sid, "status": "failed", "error_class": "bad secret!"},
+            {"session_id_hash": sid, "status": "projected", "error_class": ""},
+        ],
+    }
+    summary = summary_of(report)
+    assert summary["status"] == "completed_with_failures"
+    assert summary["error_class_counts"] == {
+        "SourceStoreError": 1, "unspecified": 1, "unknown": 1,
+    }
+    # No valid failed rows (e.g. redacted report): counter reported as unspecified.
+    redacted = {"selected": 2, "projected": 0, "failed": 2, "sessions": []}
+    assert summary_of(redacted)["error_class_counts"] == {"unspecified": 2}
+    # Malformed-hash rows never contribute a class.
+    bad_row = {
+        "selected": 1, "projected": 0, "failed": 1,
+        "sessions": [{"session_id_hash": "nope", "status": "failed", "error_class": "Boom"}],
+    }
+    assert summary_of(bad_row)["error_class_counts"] == {"unspecified": 1}
+    # Clean cycles keep the legacy summary shape.
+    assert "error_class_counts" not in summary_of({"selected": 1, "projected": 1, "failed": 0})
+
+
+def test_progress_forwarder_relays_validated_reason_code_only():
+    import contextlib
+    import io
+    import json
+
+    module = _load_stream_report()
+
+    def forwarded(event: dict) -> dict:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            module.forward_progress(json.dumps(event).encode())
+        return json.loads(out.getvalue())
+
+    base = {"schema_version": "pipeline_progress.v1", "stage": "projection", "done": 1, "total": 2}
+    assert forwarded({**base, "reason_code": "materialization_loss"}) == {
+        **base, "reason_code": "materialization_loss",
+    }
+    assert forwarded({**base, "reason_code": "BAD SECRET"}) == base
+    assert forwarded({**base, "reason_code": "SourceStoreError"}) == base
+
+
 def test_pending_outcome_watch_acks_after_zero_rc(tmp_path):
     """With the fixed rc=0 contract, a deferred pending outcome is acked."""
     module = _load_stream_report()

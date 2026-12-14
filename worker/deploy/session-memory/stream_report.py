@@ -45,6 +45,9 @@ PROGRESS_ENUMS = {
 }
 _SESSION_HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ERROR_CLASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$")
+# Mirrors pipeline_progress.emit_progress validation for progress reason_code.
+_REASON_CODE = re.compile(r"^[a-z0-9_]{1,48}$")
+MAX_ERROR_CLASS_KEYS = 32
 _WHITESPACE = b" \t\r\f\v"
 
 
@@ -169,6 +172,9 @@ def forward_progress(raw: bytes) -> None:
         value = event.get(key)
         if isinstance(value, str) and value in allowed:
             safe[key] = value
+    reason_code = event.get("reason_code")
+    if isinstance(reason_code, str) and _REASON_CODE.fullmatch(reason_code):
+        safe["reason_code"] = reason_code
     print(json.dumps(safe, sort_keys=True, separators=(",", ":")), flush=True)
 
 
@@ -247,6 +253,41 @@ def count_pending_outcomes(report: dict) -> int:
     return count
 
 
+def _error_class_counts(report: dict, failed: int) -> dict[str, int]:
+    """Aggregate validated per-session failure classes; never session ids.
+
+    Rows are validated with the same allowlist rules as ``extract_outcomes``.
+    An empty class on a failed row counts as ``unspecified`` and a malformed
+    one as ``unknown`` so a failed cycle never looks classless. When no valid
+    failed rows survive validation (e.g. a redacted report), the failed
+    counter itself is reported as ``unspecified``.
+    """
+    counts: dict[str, int] = {}
+    counted = 0
+    rows = report.get("sessions")
+    if isinstance(rows, list):
+        for row in rows[:MAX_OUTCOME_ROWS]:
+            if not isinstance(row, dict) or row.get("status") != "failed":
+                continue
+            session_id_hash = row.get("session_id_hash")
+            if not isinstance(session_id_hash, str) or not _SESSION_HASH.fullmatch(session_id_hash):
+                continue
+            counted += 1
+            error_class = row.get("error_class")
+            if isinstance(error_class, str) and _ERROR_CLASS.fullmatch(error_class):
+                key = error_class
+            elif error_class:
+                key = "unknown"
+            else:
+                key = "unspecified"
+            if key not in counts and len(counts) >= MAX_ERROR_CLASS_KEYS:
+                key = "other"
+            counts[key] = counts.get(key, 0) + 1
+    if counted == 0:
+        return {"unspecified": failed}
+    return counts
+
+
 def summarize(raw: bytes | None) -> dict:
     if raw is None:
         return {"schema_version": SCHEMA_VERSION, "error": "missing_report"}
@@ -277,7 +318,7 @@ def summarize(raw: bytes | None) -> dict:
         status = "no_progress"
     else:
         status = "ok"
-    return {
+    summary = {
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "selected": selected,
@@ -286,6 +327,9 @@ def summarize(raw: bytes | None) -> dict:
         "skipped": skipped,
         "terminal_skipped": terminal_skipped,
     }
+    if failed > 0:
+        summary["error_class_counts"] = _error_class_counts(report, failed)
+    return summary
 
 
 def main() -> int:
