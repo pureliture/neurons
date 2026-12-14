@@ -545,3 +545,27 @@ def test_safe_gap_diagnostic_allows_version_snapshot_error_and_detail_kinds():
     assert "detail_kind" not in rejected_diag
     assert "expected_count" not in rejected_diag
     assert "actual_count" not in rejected_diag
+
+
+def test_pi_schema_evidence_and_public_safety_detail_kinds_are_allowlisted():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core.pi_compact.extractor import PiRpcError
+
+    for detail_kind in (
+        "pi_rpc_schema_type_mismatch",
+        "pi_rpc_schema_unexpected_field",
+        "pi_rpc_schema_missing_field",
+        "pi_rpc_schema_length_invalid",
+        "pi_rpc_public_safety_rejected",
+        "pi_rpc_evidence_missing",
+        "pi_rpc_evidence_ordinal_invalid",
+        "pi_rpc_evidence_base_indeterminate",
+        "pi_rpc_evidence_quote_ambiguous",
+    ):
+        exc = PiRpcError("synthetic", detail_kind=detail_kind, expected_count=1, actual_count=0)
+        direct = ps.extract_safe_error_diagnostics(exc)
+        gap = ps.build_safe_gap_diagnostic(exc, stage="extract")
+        assert direct["detail_kind"] == detail_kind
+        assert gap["detail_kind"] == detail_kind
+        assert gap["expected_count"] == 1
+        assert gap["actual_count"] == 0

@@ -25,7 +25,7 @@ from ...public_safe_util import SafeErrorClass, SafeReasonCode, build_safe_gap_d
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
 from . import contract, slicer
-from .extractor import PiRpcClient, PiRpcError, extract_window
+from .extractor import MAX_SPLIT_DEPTH_CAP, PiRpcClient, PiRpcError, extract_window
 from .models import (
     ExtractionWindow,
     GraphFactCandidate,
@@ -941,7 +941,7 @@ def run_pi_window_pipeline(
                 }
                 env_split_depth = _non_negative_int_env(os.environ, "PI_RPC_MAX_SPLIT_DEPTH")
                 if env_split_depth is not None:
-                    extract_kwargs["max_split_depth"] = min(env_split_depth, 6)
+                    extract_kwargs["max_split_depth"] = min(env_split_depth, MAX_SPLIT_DEPTH_CAP)
                 result = extract_window(window, **extract_kwargs)
                 counts["model_calls"] += 1
                 pg.renew_fenced_pi_lease(lease, ttl_seconds)

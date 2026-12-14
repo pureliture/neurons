@@ -8144,3 +8144,214 @@ def test_backfill_gap_diagnostic_for_draining_version_snapshot_is_public_safe() 
     assert diagnostic["stage"] == "reconcile"
     assert version not in repr(diagnostic)
     assert "snapshot-draining-backfill" not in repr(report)
+
+
+def test_codex_event_msg_only_and_developer_role_and_extended_content_variants_parse() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+    )
+
+    def select_records(label: str, records: list[dict], *, end: int):
+        session_hash = _hash(f"codex:{label}")
+        body = _front_matter_test_body(
+            session_hash,
+            "## Transcript\n"
+            + "\n".join(json.dumps(record, separators=(",", ":")) for record in records),
+            end=end,
+        )
+        store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, end)])
+        return iter_eligible_session_candidates(
+            store, limit=1, require_tool_evidence=False
+        )
+
+    event_only = select_records(
+        "codex-event-msg-only",
+        [
+            {
+                "type": "event_msg",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "payload": {"type": "user_message", "message": "event question"},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-01-01T00:00:02Z",
+                "payload": {"type": "agent_message", "message": "event answer"},
+            },
+        ],
+        end=2,
+    )
+    assert event_only.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in event_only.candidates[0].turns
+    ] == [("user", "event question"), ("assistant", "event answer")]
+
+    developer_mixed = select_records(
+        "codex-developer-mixed",
+        [
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "payload": {"type": "message", "role": "developer", "content": "hidden"},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "payload": {"type": "message", "role": "human", "content": "human question"},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:00:02Z",
+                "payload": {"type": "message", "role": "model", "content": "model answer"},
+            },
+        ],
+        end=2,
+    )
+    assert developer_mixed.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in developer_mixed.candidates[0].turns
+    ] == [("user", "human question"), ("assistant", "model answer")]
+    assert all("hidden" not in turn.redacted_text for turn in developer_mixed.candidates[0].turns)
+
+    developer_only = select_records(
+        "codex-developer-only",
+        [
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "payload": {"type": "message", "role": "developer", "content": "hidden"},
+            },
+            {"type": "developer", "content": "hidden top-level instructions"},
+        ],
+        end=1,
+    )
+    assert developer_only.candidates == ()
+    assert [item.reason_code for item in developer_only.exclusions] == [
+        EXCLUSION_CHUNKS_UNPARSEABLE
+    ]
+
+    extended = select_records(
+        "extended-content-shapes",
+        [
+            {"role": "user", "content": {"text": {"value": "openai question"}}},
+            {"role": "assistant", "content": {"text": {"value": "openai answer"}}},
+            {"type": "user", "parts": [{"text": "gemini parts question"}]},
+            {"type": "model", "parts": [{"text": "gemini parts answer"}]},
+            {"source": "USER", "type": "USER_INPUT", "content": "antigravity question"},
+            {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "antigravity answer"},
+        ],
+        end=6,
+    )
+    assert extended.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in extended.candidates[0].turns
+    ] == [
+        ("user", "openai question"),
+        ("assistant", "openai answer"),
+        ("user", "gemini parts question"),
+        ("assistant", "gemini parts answer"),
+        ("user", "antigravity question"),
+        ("assistant", "antigravity answer"),
+    ]
+
+    fenced_label = "fenced-jsonl-content"
+    fenced_hash = _hash(f"codex:{fenced_label}")
+    fenced_records = "\n".join(
+        [
+            json.dumps({"role": "user", "content": "fenced question"}, separators=(",", ":")),
+            json.dumps({"role": "assistant", "content": "fenced answer"}, separators=(",", ":")),
+        ]
+    )
+    fenced_body = _front_matter_test_body(
+        fenced_hash,
+        "## Transcript\n```jsonl\n" + fenced_records + "\n```\n",
+        end=2,
+    )
+    fenced_store, _ = _store_with_body_chunks(
+        label=fenced_label, chunks=[(fenced_body, 1, 2)]
+    )
+    fenced_selection = iter_eligible_session_candidates(
+        fenced_store, limit=1, require_tool_evidence=False
+    )
+    assert fenced_selection.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in fenced_selection.candidates[0].turns
+    ] == [("user", "fenced question"), ("assistant", "fenced answer")]
+
+    quoted_label = "markdown-quoted-json-not-jsonl"
+    quoted_hash = _hash(f"codex:{quoted_label}")
+    quoted_body = _front_matter_test_body(
+        quoted_hash,
+        (
+            "## Transcript\n"
+            "---\n"
+            "user: markdown question\n"
+            "  {\"type\":\"session_meta\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n"
+            "assistant: markdown answer\n"
+        ),
+        end=2,
+    )
+    quoted_store, _ = _store_with_body_chunks(
+        label=quoted_label, chunks=[(quoted_body, 1, 2)]
+    )
+    quoted_selection = iter_eligible_session_candidates(
+        quoted_store, limit=1, require_tool_evidence=False
+    )
+    assert quoted_selection.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text)
+        for turn in quoted_selection.candidates[0].turns
+    ] == [
+        (
+            "user",
+            'markdown question\n  {"type":"session_meta","timestamp":"2026-01-01T00:00:00Z"}',
+        ),
+        ("assistant", "markdown answer"),
+    ]
+
+    heading_label = "heading-level-variants"
+    heading_hash = _hash(f"codex:{heading_label}")
+    heading_body = _front_matter_test_body(
+        heading_hash,
+        (
+            "## Transcript\n"
+            "## User\n"
+            "level two question\n"
+            "#### Assistant\n"
+            "level four answer\n"
+        ),
+        end=2,
+    )
+    heading_store, _ = _store_with_body_chunks(
+        label=heading_label, chunks=[(heading_body, 1, 2)]
+    )
+    heading_selection = iter_eligible_session_candidates(
+        heading_store, limit=1, require_tool_evidence=False
+    )
+    assert heading_selection.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in heading_selection.candidates[0].turns
+    ] == [("user", "level two question"), ("assistant", "level four answer")]
+
+    legacy_hash = _hash("codex:legacy-developer-prefix")
+    legacy_body = (
+        f"session_id_hash: {legacy_hash}\n"
+        "turn_start_index: 1\n\n"
+        "developer: hidden instructions\n\n"
+        "user: legacy question\n\n"
+        "assistant: legacy answer"
+    )
+    legacy_selection = iter_eligible_session_candidates(
+        _store_with_raw_body(
+            legacy_body, label="legacy-developer-prefix", turn_end_index=3
+        ),
+        limit=1,
+        require_tool_evidence=False,
+    )
+    assert legacy_selection.exclusions == ()
+    assert [
+        (turn.ordinal, turn.role, turn.redacted_text)
+        for turn in legacy_selection.candidates[0].turns
+    ] == [
+        (2, "user", "legacy question"),
+        (3, "assistant", "legacy answer"),
+    ]
