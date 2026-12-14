@@ -264,6 +264,40 @@ def test_summarize_failed_rows_carry_error_class_counts():
     assert "error_class_counts" not in summary_of({"selected": 1, "projected": 1, "failed": 0})
 
 
+def test_summarize_failed_rows_beyond_outcome_row_cap_are_not_lost():
+    module = _load_stream_report()
+
+    def row(index: int, error_class: str) -> dict:
+        return {
+            "session_id_hash": "sha256:" + f"{index:064x}",
+            "status": "failed",
+            "error_class": error_class,
+        }
+
+    # 4097 failed rows: the known class sits only on the row past the
+    # MAX_OUTCOME_ROWS cap used by extract_outcomes. It must not be lost,
+    # and the counts must reconcile with the failed counter.
+    rows = [row(i, "") for i in range(4096)] + [row(4096, "SourceStoreError")]
+    report = {"selected": 4097, "projected": 0, "failed": 4097, "sessions": rows}
+    summary = module.summarize(json.dumps(report).encode())
+    assert summary["error_class_counts"] == {"unspecified": 4096, "SourceStoreError": 1}
+    assert sum(summary["error_class_counts"].values()) == summary["failed"]
+
+    # Validated rows short of the counter (invalid rows) reconcile into
+    # unspecified instead of silently under-reporting the failed total.
+    short = {
+        "selected": 5, "projected": 0, "failed": 5,
+        "sessions": [
+            row(1, "Boom"),
+            row(2, ""),
+            {"session_id_hash": "nope", "status": "failed", "error_class": "Boom"},
+        ],
+    }
+    summary = module.summarize(json.dumps(short).encode())
+    assert summary["error_class_counts"] == {"Boom": 1, "unspecified": 4}
+    assert sum(summary["error_class_counts"].values()) == summary["failed"]
+
+
 def test_progress_forwarder_relays_validated_reason_code_only():
     import contextlib
     import io

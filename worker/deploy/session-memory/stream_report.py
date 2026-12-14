@@ -261,12 +261,20 @@ def _error_class_counts(report: dict, failed: int) -> dict[str, int]:
     one as ``unknown`` so a failed cycle never looks classless. When no valid
     failed rows survive validation (e.g. a redacted report), the failed
     counter itself is reported as ``unspecified``.
+
+    Every row is iterated, unlike ``extract_outcomes`` whose
+    ``MAX_OUTCOME_ROWS`` cap bounds the outcomes file: the parsed report is
+    already in memory and bounded by ``MAX_REPORT_BYTES`` at scan time, and
+    the counts dict stays key-capped, so full iteration allocates nothing
+    per row. Validated rows that fall short of the ``failed`` counter
+    (invalid/redacted rows) are reconciled into ``unspecified`` so the
+    counts never silently under-report the failed total.
     """
     counts: dict[str, int] = {}
     counted = 0
     rows = report.get("sessions")
     if isinstance(rows, list):
-        for row in rows[:MAX_OUTCOME_ROWS]:
+        for row in rows:
             if not isinstance(row, dict) or row.get("status") != "failed":
                 continue
             session_id_hash = row.get("session_id_hash")
@@ -285,6 +293,9 @@ def _error_class_counts(report: dict, failed: int) -> dict[str, int]:
             counts[key] = counts.get(key, 0) + 1
     if counted == 0:
         return {"unspecified": failed}
+    remainder = failed - counted
+    if remainder > 0:
+        counts["unspecified"] = counts.get("unspecified", 0) + remainder
     return counts
 
 
