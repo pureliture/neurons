@@ -1403,7 +1403,14 @@ def _select_sessions_bounded(
     )
 
     _active_hashes, _invalid_active = iter_active_source_hashes(source_store)
-    _legacy_hashes = iter_legacy_source_hashes(source_store)
+    _legacy_selector: dict[str, str] = {}
+    if project:
+        _legacy_selector["project"] = project
+    if provider:
+        _legacy_selector["provider"] = provider
+    _legacy_hashes = iter_legacy_source_hashes(
+        source_store, selector=_legacy_selector or None
+    )
 
     for _attempt in range(GRAPH_SELECTION_SNAPSHOT_ATTEMPTS):
         # Pass-local projection snapshot: re-read so a concurrent projection
@@ -1670,7 +1677,14 @@ def _iter_session_revisions(
     if active_hashes is None or invalid_active is None:
         active_hashes, invalid_active = iter_active_source_hashes(source_store)
     if legacy_hashes is None:
-        legacy_hashes = iter_legacy_source_hashes(source_store)
+        legacy_selector: dict[str, str] = {}
+        if project:
+            legacy_selector["project"] = project
+        if provider:
+            legacy_selector["provider"] = provider
+        legacy_hashes = iter_legacy_source_hashes(
+            source_store, selector=legacy_selector or None
+        )
 
     probe_done = [False]
     probe_attempts = [0]
