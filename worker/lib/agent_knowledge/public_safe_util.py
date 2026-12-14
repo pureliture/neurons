@@ -334,6 +334,10 @@ class SafeReasonCode(StrEnum):
     PI_SCAN_INDEX_UNAVAILABLE = "pi_scan_index_unavailable"
     PI_SCAN_INDEX_KEY_MISMATCH = "pi_scan_index_key_mismatch"
     PI_SCAN_INDEX_ORDER_VIOLATION = "pi_scan_index_order_violation"
+    PI_ALLDOCS_UNAVAILABLE = "pi_alldocs_unavailable"
+    PI_ALLDOCS_ORDER_VIOLATION = "pi_alldocs_order_violation"
+    PI_ALLDOCS_DOC_MISMATCH = "pi_alldocs_doc_mismatch"
+    PI_ALLDOCS_CONFIG_CONFLICT = "pi_alldocs_config_conflict"
     PI_CURSOR_INVALID = "pi_cursor_invalid"
     ROLE_STRUCTURE_MISSING = "role_structure_missing"
     NO_DIALOGUE_TURNS = "no_dialogue_turns"
@@ -652,6 +656,14 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "feed_scan_session_key_mismatch",
         "feed_scan_key_pair_mismatch",
         "feed_scan_order_violation",
+        "feed_alldocs_method_missing",
+        "feed_alldocs_doc_shape",
+        "feed_alldocs_page_overflow",
+        "feed_alldocs_row_invalid",
+        "feed_alldocs_range_violation",
+        "feed_alldocs_order_violation",
+        "feed_alldocs_doc_id_mismatch",
+        "feed_cursor_mode_mismatch",
         "feed_cursor_key_invalid",
         "feed_cursor_too_long",
         "feed_cursor_parse_error",

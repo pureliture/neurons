@@ -291,6 +291,14 @@ def main(argv: list[str] | None = None) -> int:
         "to PI_SCAN_INDEX_ENABLED). A missing index fails closed.",
     )
     parser.add_argument(
+        "--pi-alldocs-enum",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Stream Pi enumeration through CouchDB _all_docs _id-range "
+        "pagination (--no-pi-alldocs-enum disables it; default defers to "
+        "PI_ALLDOCS_ENUM_ENABLED). Enumeration errors fail closed.",
+    )
+    parser.add_argument(
         "--pi-dead-letter-file",
         default="",
         help="Durable dead-letter ledger file recording retry_later "
@@ -396,6 +404,7 @@ def main(argv: list[str] | None = None) -> int:
                     dry_run_select=True,
                     ordinal_retry_limit=ordinal_retry_limit,
                     pi_scan_index=args.pi_scan_index,
+                    pi_alldocs_enum=args.pi_alldocs_enum,
                     dead_letter_path=str(args.pi_dead_letter_file or ""),
                     dead_letter_max_attempts=int(args.pi_dead_letter_max_attempts),
                     dead_letter_auto=bool(args.pi_dead_letter_auto),
@@ -436,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
                 fail_fast=bool(args.pi_fail_fast),
                 ordinal_retry_limit=ordinal_retry_limit,
                 pi_scan_index=args.pi_scan_index,
+                pi_alldocs_enum=args.pi_alldocs_enum,
                 dead_letter_path=str(args.pi_dead_letter_file or ""),
                 dead_letter_max_attempts=int(args.pi_dead_letter_max_attempts),
                 dead_letter_reprocess=bool(args.pi_dead_letter_reprocess),
@@ -1403,7 +1413,14 @@ def _select_sessions_bounded(
     )
 
     _active_hashes, _invalid_active = iter_active_source_hashes(source_store)
-    _legacy_hashes = iter_legacy_source_hashes(source_store)
+    _legacy_selector: dict[str, str] = {}
+    if project:
+        _legacy_selector["project"] = project
+    if provider:
+        _legacy_selector["provider"] = provider
+    _legacy_hashes = iter_legacy_source_hashes(
+        source_store, selector=_legacy_selector or None
+    )
 
     for _attempt in range(GRAPH_SELECTION_SNAPSHOT_ATTEMPTS):
         # Pass-local projection snapshot: re-read so a concurrent projection
@@ -1670,7 +1687,14 @@ def _iter_session_revisions(
     if active_hashes is None or invalid_active is None:
         active_hashes, invalid_active = iter_active_source_hashes(source_store)
     if legacy_hashes is None:
-        legacy_hashes = iter_legacy_source_hashes(source_store)
+        legacy_selector: dict[str, str] = {}
+        if project:
+            legacy_selector["project"] = project
+        if provider:
+            legacy_selector["provider"] = provider
+        legacy_hashes = iter_legacy_source_hashes(
+            source_store, selector=legacy_selector or None
+        )
 
     probe_done = [False]
     probe_attempts = [0]

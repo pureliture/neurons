@@ -358,7 +358,7 @@ def test_bulk_hash_missing_fallback_preserves_projected_blocked_and_propagates_e
     )
     _attach_local_blocked_attempt(store, blocked_sid, blk_hash)
 
-    monkeypatch.setattr(sr, "iter_legacy_source_hashes", lambda store: {})
+    monkeypatch.setattr(sr, "iter_legacy_source_hashes", lambda store, selector=None: {})
 
     selected = _select_sessions_needing_projection(
         store,
