@@ -1296,15 +1296,21 @@ def _evaluate_session_change(
     pg_missing = True
     if ready_content_lookup is not None:
         try:
+            probe_scope = {
+                "session_id_hash": session_id_hash,
+                "project": project or str(merged.get("project") or ""),
+                "provider": provider or str(merged.get("provider") or ""),
+                "content_hash": str(merged.get("active_content_hash") or merged.get("projected_source_hash") or ""),
+            }
+            receipt_chunk_id = _receipt_chunk_id(merged)
             pg_missing = not bool(
-                ready_content_lookup(
-                    session_id_hash=session_id_hash,
-                    project=project or str(merged.get("project") or ""),
-                    provider=provider or str(merged.get("provider") or ""),
-                    content_hash=str(merged.get("active_content_hash") or merged.get("projected_source_hash") or ""),
-                    chunk_id=_receipt_chunk_id(merged),
-                )
+                ready_content_lookup(**probe_scope, chunk_id=receipt_chunk_id)
             )
+            if pg_missing and receipt_chunk_id:
+                # Stale receipt chunk id (see above): retry by session
+                # identity with the same content hash/scope. A ready row for
+                # different content still misses, so this cannot mask a gap.
+                pg_missing = not bool(ready_content_lookup(**probe_scope, chunk_id=""))
         except Exception:
             pg_missing = True
     if ready_content_lookup is not None and pg_missing:
