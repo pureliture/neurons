@@ -155,8 +155,13 @@ def plan(*, db_path: str | Path, retention_days: int = DEFAULT_RETENTION_DAYS,
                 "mutation_performed": False}
     cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
     uri = path.resolve().as_uri()
-    con = sqlite3.connect(f"{uri}?mode=ro&immutable=1", uri=True)
+    # WAL-aware read-only open (mirrors RAGIngressStateDB.connect): immutable
+    # mode ignores the WAL, so plan would miss rows compact() can see.
+    wal_path = path.with_name(path.name + "-wal")
+    immutable = "" if wal_path.exists() else "&immutable=1"
+    con = sqlite3.connect(f"{uri}?mode=ro{immutable}", uri=True)
     con.row_factory = sqlite3.Row
+    con.execute("PRAGMA query_only=ON;")
     try:
         cols = {str(r[1]) for r in con.execute("PRAGMA table_info(delivery_payloads)")}
         has_blob = "payload_json_zlib" in cols
@@ -210,11 +215,14 @@ def compact(*, db_path: str | Path, retention_days: int = DEFAULT_RETENTION_DAYS
     bounded = min(max(1, batch_size), MAX_BATCH_SIZE)
     compressed = 0
     freed = 0
+    schema_added = False
+    vacuumed = False
+    vacuum_failed = False
     con = sqlite3.connect(str(path), timeout=30.0)
     con.row_factory = sqlite3.Row
     try:
         con.execute("BEGIN IMMEDIATE")
-        ensure_compaction_schema(con)
+        schema_added = ensure_compaction_schema(con)
         rows = con.execute(
             "SELECT idempotency_key, payload_json FROM delivery_payloads "
             "WHERE recorded_at < ? AND payload_json_zlib IS NULL "
@@ -239,8 +247,14 @@ def compact(*, db_path: str | Path, retention_days: int = DEFAULT_RETENTION_DAYS
             compressed += 1
             freed += max(0, len(raw.encode("utf-8")) - len(blob) - len(stub.encode("utf-8")))
         con.commit()
+        # VACUUM is a separate, optional step after the compaction commit:
+        # its failure must not rewrite the committed outcome as unmutated.
         if vacuum:
-            con.execute("VACUUM")
+            try:
+                con.execute("VACUUM")
+                vacuumed = True
+            except Exception:
+                vacuum_failed = True
     except Exception:
         con.rollback()
         raise
@@ -253,8 +267,9 @@ def compact(*, db_path: str | Path, retention_days: int = DEFAULT_RETENTION_DAYS
         "cutoff": cutoff,
         "compacted": compressed,
         "freed_bytes": freed,
-        "vacuumed": bool(vacuum),
-        "mutation_performed": True,
+        "vacuumed": vacuumed,
+        "vacuum_failed": vacuum_failed,
+        "mutation_performed": bool(compressed or schema_added),
     }
 
 

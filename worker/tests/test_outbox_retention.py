@@ -34,7 +34,7 @@ def test_retention_days_bounds():
         outbox_retention.retention_days("400")
 
 
-def test_execute_uses_only_terminal_reproducible_statuses(monkeypatch):
+def _run_execute_with_fake(monkeypatch, *, deleted_rows):
     seen = {}
 
     class FakeCursor:
@@ -54,7 +54,7 @@ def test_execute_uses_only_terminal_reproducible_statuses(monkeypatch):
             return (3, 5000)
 
         def fetchall(self):
-            return [(1000,), (2000,), (3000,)]
+            return deleted_rows
 
     class FakeConn:
         def __enter__(self):
@@ -71,8 +71,15 @@ def test_execute_uses_only_terminal_reproducible_statuses(monkeypatch):
 
     report = outbox_retention.execute_retention(
         dsn="postgresql://unused", retention_days_value=14, limit=2)
-    assert report["deleted"] == 3
-    assert report["released_bytes"] == 6000
+    return report, seen
+
+
+def test_execute_uses_only_terminal_reproducible_statuses(monkeypatch):
+    # limit=2 bounds the DELETE cohort; the backlog itself holds 3 rows.
+    report, seen = _run_execute_with_fake(monkeypatch, deleted_rows=[(1000,), (2000,)])
+    assert report["eligible"] == 3
+    assert report["deleted"] == 2
+    assert report["released_bytes"] == 3000
     assert report["mutation_performed"] is True
     assert "completed" in seen["delete_params"][0]
     assert "cas_skipped" in seen["delete_params"][0]
@@ -80,6 +87,17 @@ def test_execute_uses_only_terminal_reproducible_statuses(monkeypatch):
     assert "dead_letter" not in seen["delete_params"][0]
     assert seen["delete_params"][1] == 14
     assert seen["delete_params"][2] == 2
+
+
+def test_execute_reports_no_mutation_when_delete_returns_no_rows(monkeypatch):
+    # Backlog was counted, but a concurrent run deleted it first: the DELETE
+    # returns no rows, matching the empty-backlog idle path.
+    report, _seen = _run_execute_with_fake(monkeypatch, deleted_rows=[])
+    assert report["eligible"] == 3
+    assert report["deleted"] == 0
+    assert report["released_bytes"] == 0
+    assert report["status"] == "idle"
+    assert report["mutation_performed"] is False
 
 
 def test_execute_rejects_missing_dsn():

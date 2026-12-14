@@ -138,7 +138,7 @@ def execute_retention(*, dsn: str, retention_days_value: int = DEFAULT_RETENTION
         "eligible_bytes": on_disk,
         "deleted": deleted,
         "released_bytes": released_bytes,
-        "mutation_performed": True,
+        "mutation_performed": deleted > 0,
     }
 
 

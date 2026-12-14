@@ -6,6 +6,7 @@ import sqlite3
 import zlib
 from datetime import datetime, timedelta, timezone
 
+from agent_knowledge.rag_ingress import payload_compaction
 from agent_knowledge.rag_ingress.payload_compaction import (
     build_stub,
     compact,
@@ -134,6 +135,59 @@ def test_compact_excludes_pi_source_stream_rows(tmp_path):
     assert decode_payload_row(pi_row) == pi_env
     assert plain_row["payload_json_zlib"] is not None
     assert decode_payload_row(plain_row) == plain_env
+
+
+def test_plan_sees_committed_wal_rows_before_checkpoint(tmp_path):
+    path = tmp_path / "ingest-state.sqlite"
+    writer = sqlite3.connect(str(path))
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE delivery_payloads ("
+                       "idempotency_key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, "
+                       "payload_json TEXT NOT NULL, recorded_at TEXT NOT NULL)")
+        writer.execute(
+            "INSERT INTO delivery_payloads VALUES (?, ?, ?, ?)",
+            ("wal-old", "sha256:abc", json.dumps(_envelope(body="W" * 5000)), OLD),
+        )
+        writer.commit()
+        # Writer stays open: the row lives only in the WAL, uncheckpointed.
+        report = plan(db_path=path, retention_days=14)
+        assert report["eligible"] == 1
+    finally:
+        writer.close()
+
+
+def test_compact_reports_committed_rows_when_vacuum_fails(tmp_path, monkeypatch):
+    path = _db(tmp_path, [("old", _envelope(body="V" * 20000), OLD)])
+
+    class FailingVacuumConnection(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if str(sql).strip().upper() == "VACUUM":
+                raise sqlite3.OperationalError("vacuum failed (simulated)")
+            return super().execute(sql, *args, **kwargs)
+
+    real_connect = sqlite3.connect
+
+    def connect(*args, **kwargs):
+        kwargs["factory"] = FailingVacuumConnection
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(payload_compaction.sqlite3, "connect", connect)
+
+    report = compact(db_path=path, retention_days=14, vacuum=True)
+
+    assert report["compacted"] == 1
+    assert report["mutation_performed"] is True
+    assert report["vacuumed"] is False
+    assert report["vacuum_failed"] is True
+
+    con = sqlite3.connect(str(path))
+    con.row_factory = sqlite3.Row
+    row = dict(con.execute(
+        "SELECT * FROM delivery_payloads WHERE idempotency_key='old'").fetchone())
+    con.close()
+    assert row["payload_json_zlib"] is not None
+    assert decode_payload_row(row)["payload"]["document"]["body"] == "V" * 20000
 
 
 def test_main_activation_required(tmp_path, capsys):
