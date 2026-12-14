@@ -32,6 +32,84 @@ from ..couchdb_source.document_model import ProjectionStatus, projection_state_d
 from ..llm_brain_core.runtime import session_source_revision_from_couchdb_source
 
 
+def _derived_split_family_matches(
+    pg_store: Any,
+    *,
+    parent_chunk_id: str,
+    expected_parent_hash: str,
+    hit_id: str,
+    hit_content_hash: str,
+    session_id_hash: str,
+    project: str,
+    provider: str,
+) -> bool:
+    """Verify a derived split chunk against its receipt-approved parent.
+
+    Oversized-chunk recovery inserts ``__split_NNNN`` pieces of the parent
+    chunk without updating the CouchDB receipt. A piece is authority-backed
+    only when the whole consecutive split family reconstructs the parent body
+    whose hash the receipt pins, and the hit piece hashes to the hit content.
+    """
+    if pg_store is None or not parent_chunk_id or not expected_parent_hash:
+        return False
+    from ..couchdb_source.document_model import sha256_hash
+    from ..session_chunk_storage import derived_chunk_id, derived_split_part_index
+
+    part_index = derived_split_part_index(parent_chunk_id, hit_id)
+    if part_index is None:
+        return False
+    get_chunk = getattr(pg_store, "get_chunk", None)
+    if not callable(get_chunk):
+        return False
+
+    def _row_matches_scope(row: Any) -> bool:
+        return (
+            str(getattr(row, "session_id_hash", "") or "") == session_id_hash
+            and str(getattr(row, "project", "") or "") == project
+            and str(getattr(row, "provider", "") or "") == provider
+        )
+
+    try:
+        parent_row = get_chunk(parent_chunk_id)
+    except Exception:
+        return False
+    max_pieces = 1_000_000
+    if parent_row is not None:
+        if not _row_matches_scope(parent_row):
+            return False
+        parent_content = str(getattr(parent_row, "content_markdown", "") or "")
+        if not parent_content or sha256_hash(parent_content) != expected_parent_hash:
+            return False
+        # Every piece is a non-empty substring, so the family cannot have
+        # more pieces than the parent has characters.
+        max_pieces = len(parent_content)
+    pieces: list[str] = []
+    index = 0
+    while True:
+        if index >= max_pieces:
+            return False
+        try:
+            row = get_chunk(derived_chunk_id(parent_chunk_id, index))
+        except Exception:
+            return False
+        if row is None:
+            break
+        if not _row_matches_scope(row):
+            return False
+        content = str(getattr(row, "content_markdown", "") or "")
+        if not content or sha256_hash(content) != str(
+            getattr(row, "content_hash", "") or ""
+        ):
+            return False
+        pieces.append(content)
+        index += 1
+    if part_index >= len(pieces):
+        return False
+    if sha256_hash("".join(pieces)) != expected_parent_hash:
+        return False
+    return sha256_hash(pieces[part_index]) == hit_content_hash
+
+
 class CouchDBProjectionStateAuthorityResolver:
     """Resolve a derived hit to CouchDB projection authority by session + content_hash."""
 
@@ -139,10 +217,46 @@ class CouchDBProjectionStateAuthorityResolver:
                     try:
                         hit_index = state["segment_ids"].index(hit_id)
                     except ValueError:
-                        return None
-                    representation_hash = state["segment_content_hashes"][hit_index]
+                        hit_index = -1
+                    if hit_index >= 0:
+                        representation_hash = state["segment_content_hashes"][hit_index]
+                    else:
+                        parent_index = next(
+                            (
+                                index
+                                for index, parent_id in enumerate(state["segment_ids"])
+                                if _derived_split_family_matches(
+                                    self._pg_store,
+                                    parent_chunk_id=str(parent_id),
+                                    expected_parent_hash=str(
+                                        state["segment_content_hashes"][index]
+                                    ),
+                                    hit_id=hit_id,
+                                    hit_content_hash=content_hash,
+                                    session_id_hash=session_id_hash,
+                                    project=str(state.get("project") or ""),
+                                    provider=str(state.get("provider") or ""),
+                                )
+                            ),
+                            None,
+                        )
+                        if parent_index is None:
+                            return None
+                        representation_hash = state["segment_content_hashes"][parent_index]
+                        split_chunk_hit = True
                 elif str(state.get("session_memory_knowledge_id") or "") != hit_id:
-                    return None
+                    if not _derived_split_family_matches(
+                        self._pg_store,
+                        parent_chunk_id=str(state.get("session_memory_knowledge_id") or ""),
+                        expected_parent_hash=str(state.get("representation_content_hash") or ""),
+                        hit_id=hit_id,
+                        hit_content_hash=content_hash,
+                        session_id_hash=session_id_hash,
+                        project=str(state.get("project") or ""),
+                        provider=str(state.get("provider") or ""),
+                    ):
+                        return None
+                    split_chunk_hit = True
             if any(
                 str(state.get(key) or "") != str(hit.get(key) or "")
                 for key in ("provider", "project")
