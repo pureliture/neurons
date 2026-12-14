@@ -2198,8 +2198,8 @@ def _is_bodyless_tool_evidence_bundle(
     """True only when a tool_evidence_bundle is proven to carry no body.
 
     Streamed descriptors set ``__source_document_hash`` for every full document
-    and set ``__body_hash`` whenever a ``body`` key is present, so absence of
-    ``__body_hash`` proves no body exists. Non-streamed callers must pass
+    and set ``__body_hash`` for a present non-empty/non-null ``body``, so
+    absence of ``__body_hash`` proves no body exists. Non-streamed callers must pass
     ``full_document=True`` from a full-document read; projected metadata rows
     remain fail-closed.
     """

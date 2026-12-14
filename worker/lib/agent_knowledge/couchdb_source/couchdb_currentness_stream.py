@@ -627,7 +627,19 @@ def _parse_source_document(
                     spool.remove(entries[key])
                 entries[key] = path
                 if body_hash is not None:
-                    fields["__body_hash"] = "sha256:" + body_hash.hexdigest()
+                    # Empty/null body is bodyless on the full-document path;
+                    # omit __body_hash so streamed descriptors match it.
+                    # Canonical spool bytes are b'""' (empty string) or
+                    # b"null" (null); anything else keeps its body hash.
+                    size = path.stat().st_size
+                    is_empty_body = False
+                    if size in (2, 4):
+                        with path.open("rb") as handle:
+                            is_empty_body = handle.read(5) in (b'""', b"null")
+                    if is_empty_body:
+                        fields.pop("__body_hash", None)
+                    else:
+                        fields["__body_hash"] = "sha256:" + body_hash.hexdigest()
                 if key in _CAPTURE_FIELDS:
                     fields[key] = _read_captured_value(spool, path, field=key)
                 if len(entries) > _MAX_OBJECT_KEYS:

@@ -216,6 +216,28 @@ def test_body_bearing_bundle_without_content_hash_fails_closed(tmp_path):
         )
 
 
+@pytest.mark.parametrize("empty_body", ["", None])
+def test_empty_or_null_body_bundle_streaming_matches_full_document(tmp_path, empty_body):
+    store = InMemoryCouchDBSourceStore()
+    sid, bundle_id = _seed_legacy_session(
+        store,
+        f"empty-body-{empty_body!r}",
+        extra_bundle_fields={"body": empty_body},
+    )
+    bundle_doc = store.get(bundle_id)
+    assert bundle_doc is not None
+    assert sr._is_bodyless_tool_evidence_bundle(bundle_doc, full_document=True) is True
+
+    streamed = _streamed_descriptor(tmp_path, bundle_doc, f"empty-{empty_body!r}")
+    assert "__body_hash" not in streamed
+    assert sr._is_bodyless_tool_evidence_bundle(streamed) is True
+    # Streaming and full-document paths must both accept the bundle.
+    sr._currentness_component(streamed, budget={"rows": 1, "compact_bytes": 0})
+    sr._currentness_component(
+        bundle_doc, budget={"rows": 1, "compact_bytes": 0}, full_document=True
+    )
+
+
 @pytest.mark.parametrize("bad_body", [123, False, ["x"], {"k": "v"}])
 def test_nonstring_body_bundle_without_content_hash_fails_closed(tmp_path, bad_body):
     store = InMemoryCouchDBSourceStore()
