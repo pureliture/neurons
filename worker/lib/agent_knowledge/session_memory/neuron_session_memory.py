@@ -471,21 +471,31 @@ def _run_live(args: argparse.Namespace, raw_argv: list[str]) -> int:
         )
         return 0
 
+    cycle_session_limit = (
+        live_cycle_session_limit() if _embedding_cycle_cap_enabled() else None
+    )
+    max_processed_per_run = args.max_processed_per_run
+    if cycle_session_limit is not None:
+        max_processed_per_run = (
+            min(args.max_processed_per_run, cycle_session_limit)
+            if args.max_processed_per_run > 0
+            else cycle_session_limit
+        )
     config = DirtySessionMemorySyncConfig(
         ledger_path=Path(args.ledger),
         dataset_id=dataset_id,
         index_url=args.retired_index_bridge_url,
         runtime_dir=runtime_dir,
         batch_size=args.batch_size,
-        max_processed_per_run=args.max_processed_per_run,
+        max_processed_per_run=max_processed_per_run,
         transcript_read_source="index_read_sot",
     )
     delivery_limit = args.limit
-    if _embedding_cycle_cap_enabled():
+    if cycle_session_limit is not None:
         delivery_limit = (
-            min(args.limit, live_cycle_session_limit())
+            min(args.limit, cycle_session_limit)
             if args.limit > 0
-            else live_cycle_session_limit()
+            else cycle_session_limit
         )
     report = run_neuron_session_memory_build_once(
         config=config,
