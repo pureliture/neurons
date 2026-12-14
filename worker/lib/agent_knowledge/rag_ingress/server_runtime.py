@@ -212,7 +212,7 @@ def _leak_patterns():
             BASIC_AUTH_RE, BEARER_RE, CREDENTIAL_URL_RE, LOCAL_HOME_PATH_RE,
             LOCAL_PRIVATE_PATH_RE, LOCAL_USER_PATH_RE, LOCAL_VOLUMES_PATH_RE,
             LOWER_SECRET_ASSIGNMENT_RE, PROVIDER_TRANSCRIPT_PATH_RE,
-            SECRET_ASSIGNMENT_RE,
+            SECRET_ASSIGNMENT_RE, SPACE_SEPARATED_SECRET_RE,
         )
         _LEAK_PATTERNS = (
             ("private-path", PROVIDER_TRANSCRIPT_PATH_RE),
@@ -225,6 +225,7 @@ def _leak_patterns():
             ("credential-url", CREDENTIAL_URL_RE),
             ("secret-assignment", SECRET_ASSIGNMENT_RE),
             ("secret-assignment", LOWER_SECRET_ASSIGNMENT_RE),
+            ("secret-assignment", SPACE_SEPARATED_SECRET_RE),
         )
     return _LEAK_PATTERNS
 

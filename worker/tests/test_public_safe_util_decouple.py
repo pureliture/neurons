@@ -462,3 +462,44 @@ def test_pi_alldocs_reason_codes_and_detail_kinds_are_closed_allowlist_members()
         assert diagnostic["detail_kind"] == detail_kind
         assert diagnostic["expected_count"] == 2
         assert diagnostic["actual_count"] == 1
+
+
+def test_pg_extraction_save_error_and_plan_skip_reasons_are_public_safe():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.postgres_store.pi_checkpoint_store import PiExtractionSaveError
+
+    for reason in (
+        "plan_hash_invalid",
+        "session_doc_missing",
+        "session_doc_invalid",
+        "duplicate_resolved_session_identity",
+        "scope_filter_excluded",
+    ):
+        assert ps.classify_safe_reason_code(reason) == reason
+
+    pg_save_kinds = (
+        "pg_save_output_version_mismatch",
+        "pg_save_registry_unavailable",
+        "pg_save_lease_missing_or_expired",
+        "pg_save_lease_cursor_stale",
+        "pg_save_output_missing_after_insert",
+        "pg_save_output_scope_conflict",
+        "pg_save_output_content_conflict",
+        "pg_save_lease_expired_after_insert",
+    )
+    for kind in pg_save_kinds:
+        exc = PiExtractionSaveError(
+            "secret-raw-session-hash-sha256:" + "a" * 64,
+            detail_kind=kind,
+        )
+        diagnostic = ps.build_safe_gap_diagnostic(exc, stage="pg_save")
+        assert diagnostic["error_class"] == "PiExtractionSaveError"
+        assert diagnostic["reason_code"] == "PiExtractionSaveError"
+        assert diagnostic["detail_kind"] == kind
+        assert diagnostic["stage"] == "pg_save"
+        assert "secret-raw-session-hash" not in repr(diagnostic)
+
+    rejected = PiExtractionSaveError("secret", detail_kind="sha256:" + "f" * 64)
+    rejected_diag = ps.build_safe_gap_diagnostic(rejected, stage="pg_save")
+    assert rejected_diag["error_class"] == "PiExtractionSaveError"
+    assert "detail_kind" not in rejected_diag
