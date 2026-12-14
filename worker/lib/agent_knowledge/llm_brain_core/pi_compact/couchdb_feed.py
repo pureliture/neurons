@@ -268,7 +268,7 @@ _HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _ROLE_RE = re.compile(r"(?P<role>user|assistant): (?P<text>.*)\Z", re.DOTALL)
 _ROLE_LINE_RE = re.compile(r"(?m)^(?P<role>user|assistant): ")
 _SYSTEM_BLOCK_BOUNDARY_RE = re.compile(
-    r"\n\n(?=(?:system_observed:|user: |assistant: ))"
+    r"\n\n(?=(?:system_observed:|system:|developer:|tool:|user: |assistant: ))"
 )
 _TURN_HEADER_RE = re.compile(r"(?m)^turn_start_index: (?P<index>\d+)$")
 _PART_INDEX_RE = re.compile(r"(?m)^turn_part_index: (?P<index>\d+)$")
@@ -1229,7 +1229,7 @@ _FRONT_MATTER_BOLD_ROLE_RES = (
     ),
 )
 _FRONT_MATTER_EXACT_HEADING_ROLE_RE = re.compile(
-    r"(?im)^###[ \t]+(?P<role>user|assistant|system|tool|developer)[ \t]*\r?$"
+    r"(?im)^#{1,4}[ \t]+(?P<role>user|assistant|system|tool|developer|human|model|gemini|system_observed|synthetic)[ \t]*\r?$"
 )
 _FRONT_MATTER_OPENCODE_TOOL_RE = re.compile(
     r"(?im)^assistant[ \t]+\[tool:[^\]]+\].*$"
@@ -1320,7 +1320,7 @@ def _parse_legacy_chunk_body(
     # block still consumed a source turn ordinal, so dialogue ordinals must
     # advance past it instead of being renumbered from the chunk start.
     skipped_system_turns = 0
-    while remainder.startswith("system_observed:"):
+    while re.match(r"^(?:system_observed|system|developer|tool):", remainder):
         boundary = _SYSTEM_BLOCK_BOUNDARY_RE.search(remainder)
         if boundary is None:
             raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
@@ -1434,24 +1434,90 @@ def _front_matter_int(value: Any, *, default: int = 0) -> int:
 def _extract_jsonl_text_content(content: Any, *, claude_strict: bool = False) -> str:
     """Extract dialogue text from provider JSONL content shapes."""
 
+    excluded_types = frozenset(
+        {
+            "thinking",
+            "redacted_thinking",
+            "tool_use",
+            "tool_result",
+            "server_tool_use",
+            "tool_call",
+            "function_call",
+            "function_response",
+            "reasoning",
+            "thought",
+        }
+    )
+    strict_types = frozenset(
+        {None, "", "text", "input_text", "output_text", "markdown"}
+    )
+    loose_types = strict_types | {"output_markdown", "message"}
+
+    def allowed_item_type(item_type: Any) -> bool:
+        if isinstance(item_type, str) and item_type.lower() in excluded_types:
+            return False
+        normalized = item_type.lower() if isinstance(item_type, str) else item_type
+        return normalized in (strict_types if claude_strict else loose_types)
+
+    def extract_text_value(value: Any) -> str:
+        if isinstance(value, str):
+            return value
+        if isinstance(value, dict) and isinstance(value.get("value"), str):
+            return value["value"]
+        return ""
+
     if isinstance(content, str):
         return content
-    if isinstance(content, dict) and isinstance(content.get("text"), str):
-        return content["text"]
+    if isinstance(content, dict):
+        if not allowed_item_type(content.get("type")):
+            return ""
+        if "text" in content:
+            text = extract_text_value(content.get("text"))
+            if text:
+                return text
+        if isinstance(content.get("value"), str) and allowed_item_type(content.get("type")):
+            return content["value"]
+        if "parts" in content:
+            text = _extract_jsonl_text_content(
+                content.get("parts"), claude_strict=claude_strict
+            )
+            if text:
+                return text
+        if "content" in content:
+            text = _extract_jsonl_text_content(
+                content.get("content"), claude_strict=claude_strict
+            )
+            if text:
+                return text
+        if (
+            "text" not in content
+            and "parts" not in content
+            and "content" not in content
+            and isinstance(content.get("message"), str)
+        ):
+            return content["message"]
+        return ""
     if isinstance(content, list):
         parts: list[str] = []
         for item in content:
             if isinstance(item, str):
                 parts.append(item)
                 continue
-            if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            if not isinstance(item, dict) or not allowed_item_type(item.get("type")):
                 continue
-            item_type = item.get("type")
-            if claude_strict:
-                if item_type == "text":
-                    parts.append(item["text"])
-            elif item_type in (None, "", "text", "input_text", "output_text"):
-                parts.append(item["text"])
+            text = extract_text_value(item.get("text"))
+            if not text and isinstance(item.get("value"), str):
+                text = item["value"]
+            if not text and "content" in item:
+                text = _extract_jsonl_text_content(
+                    item.get("content"), claude_strict=claude_strict
+                )
+            if not text and "parts" in item:
+                text = _extract_jsonl_text_content(
+                    item.get("parts"), claude_strict=claude_strict
+                )
+            if text:
+                parts.append(text)
         return "".join(parts)
     return ""
 
@@ -1459,6 +1525,7 @@ def _extract_jsonl_text_content(content: Any, *, claude_strict: bool = False) ->
 def _jsonl_transcript_slice(remainder: str) -> str:
     """Locate a JSONL transcript section without treating prose as JSONL."""
 
+    marker = None
     for marker_re in (
         _FRONT_MATTER_TRANSCRIPT_RE,
         _FRONT_MATTER_TURNS_RE,
@@ -1466,14 +1533,39 @@ def _jsonl_transcript_slice(remainder: str) -> str:
     ):
         marker = marker_re.search(remainder)
         if marker is not None:
-            return _strip_tool_events_section(remainder[marker.end() :])
-    for line in remainder.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+            break
+    section = _strip_tool_events_section(remainder[marker.end() :] if marker else remainder)
+    lines = section.splitlines()
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+        if (
+            not stripped
+            or stripped.startswith("#")
+            or re.fullmatch(r"[-*_]{3,}", stripped)
+            or stripped.startswith("- ")
+            or stripped == "-"
+        ):
+            index += 1
             continue
-        if stripped.startswith("{"):
-            return _strip_tool_events_section(remainder)
+        break
+    if index >= len(lines):
         return ""
+    first = lines[index].strip()
+    if re.fullmatch(r"(?i)`{3,}(?:jsonl?|ndjson)?", first):
+        content_start = index + 1
+        while content_start < len(lines) and not lines[content_start].strip():
+            content_start += 1
+        if content_start >= len(lines) or not lines[content_start].strip().startswith("{"):
+            return ""
+        fenced_lines: list[str] = []
+        for line in lines[content_start:]:
+            if re.fullmatch(r"\s*`{3,}\s*", line):
+                break
+            fenced_lines.append(line)
+        return "\n".join(fenced_lines)
+    if first.startswith("{"):
+        return section
     return ""
 
 
@@ -1538,6 +1630,7 @@ def _parse_front_matter_jsonl_turns(
     if not transcript:
         return (), False
     turns: list[ParsedTurn] = []
+    codex_event_turns: list[tuple[str, str, str]] = []
     has_jsonl_records = False
     grok_role = ""
     grok_parts: list[str] = []
@@ -1573,6 +1666,34 @@ def _parse_front_matter_jsonl_turns(
         record_type = record.get("type")
         message_obj = record.get("message")
 
+        if record_type == "event_msg" and isinstance(payload, dict):
+            has_jsonl_records = True
+            observed_at = str(record.get("timestamp") or "")
+            if payload_type in ("user_message", "agent_message", "assistant_message"):
+                role = "user" if payload_type == "user_message" else "assistant"
+                raw_content = (
+                    payload.get("message")
+                    if "message" in payload
+                    else (payload.get("content") if "content" in payload else payload.get("text"))
+                )
+                text_content = _extract_jsonl_text_content(raw_content)
+                if text_content:
+                    codex_event_turns.append((role, text_content, observed_at))
+            elif payload_type == "message":
+                raw_role = str(payload.get("role") or "").strip().lower()
+                role = ""
+                if raw_role in ("user", "human"):
+                    role = "user"
+                elif raw_role in ("assistant", "model"):
+                    role = "assistant"
+                raw_content = (
+                    payload.get("content") if "content" in payload else payload.get("message")
+                )
+                text_content = _extract_jsonl_text_content(raw_content)
+                if role and text_content:
+                    codex_event_turns.append((role, text_content, observed_at))
+            continue
+
         # Codex response_item records. Metadata-only Codex records count as
         # recognized JSONL, but only response_item/message emits dialogue;
         # event_msg duplicates the same dialogue in real Codex transcripts.
@@ -1587,8 +1708,14 @@ def _parse_front_matter_jsonl_turns(
         if record_type == "response_item" or payload_type in codex_payload_types:
             has_jsonl_records = True
             if record_type == "response_item" and payload_type == "message":
-                role = str(payload.get("role") or "").lower()
-                if role in ("user", "assistant"):
+                raw_role = str(payload.get("role") or "").lower()
+                role = {
+                    "user": "user",
+                    "human": "user",
+                    "assistant": "assistant",
+                    "model": "assistant",
+                }.get(raw_role, "")
+                if role:
                     _append_jsonl_turn(
                         document,
                         turns,
@@ -1597,6 +1724,9 @@ def _parse_front_matter_jsonl_turns(
                         text=_extract_jsonl_text_content(payload.get("content")),
                         observed_at=str(record.get("timestamp") or ""),
                     )
+            continue
+        if record_type == "developer":
+            has_jsonl_records = True
             continue
         if record_type in ("session_meta", "turn_context", "compacted", "event_msg") and (
             isinstance(payload, dict) or "timestamp" in record
@@ -1672,17 +1802,22 @@ def _parse_front_matter_jsonl_turns(
         # Gemini CLI JSONL records.
         if (
             record_type in ("user", "gemini", "model", "assistant")
-            and "content" in record
+            and any(key in record for key in ("content", "parts", "text"))
             and not isinstance(message_obj, dict)
             and not isinstance(payload, dict)
         ):
             has_jsonl_records = True
+            gemini_content = (
+                record.get("content")
+                if "content" in record
+                else (record.get("parts") if "parts" in record else record.get("text"))
+            )
             _append_jsonl_turn(
                 document,
                 turns,
                 start_ordinal=start_ordinal,
                 role="user" if record_type == "user" else "assistant",
-                text=_extract_jsonl_text_content(record.get("content")),
+                text=_extract_jsonl_text_content(gemini_content),
                 observed_at=str(record.get("timestamp") or record.get("lastUpdated") or ""),
             )
             continue
@@ -1712,23 +1847,26 @@ def _parse_front_matter_jsonl_turns(
                 flush_grok()
             continue
 
-        # Direct OpenAI/Antigravity-style role/content JSONL.
-        direct_role = record.get("role")
+        # Antigravity source/content JSONL records.
+        source = record.get("source")
+        source_name = source.strip().upper() if isinstance(source, str) else ""
+        record_type_name = str(record_type or "").strip().lower()
         if (
-            isinstance(direct_role, str)
-            and direct_role.strip().lower() in ("user", "assistant", "model", "system", "tool", "developer")
-            and "content" in record
-            and "payload" not in record
-            and "message" not in record
+            source_name in ("USER", "MODEL", "ASSISTANT", "SYSTEM", "TOOL", "DEVELOPER")
+            and ("content" in record or record_type_name in ("user_input", "planner_response"))
         ):
             has_jsonl_records = True
-            normalized = direct_role.strip().lower()
-            if normalized in ("user", "assistant", "model"):
+            role = ""
+            if source_name == "USER" or record_type_name == "user_input":
+                role = "user"
+            elif source_name in ("MODEL", "ASSISTANT") or record_type_name == "planner_response":
+                role = "assistant"
+            if role:
                 _append_jsonl_turn(
                     document,
                     turns,
                     start_ordinal=start_ordinal,
-                    role="assistant" if normalized == "model" else normalized,
+                    role=role,
                     text=_extract_jsonl_text_content(record.get("content")),
                     observed_at=str(
                         record.get("timestamp")
@@ -1739,7 +1877,58 @@ def _parse_front_matter_jsonl_turns(
                 )
             continue
 
+        # Direct OpenAI/Antigravity-style role/content JSONL.
+        direct_role = record.get("role")
+        if (
+            isinstance(direct_role, str)
+            and direct_role.strip().lower()
+            in ("user", "human", "assistant", "model", "gemini", "system", "tool", "developer")
+            and any(key in record for key in ("content", "parts", "text"))
+            and "payload" not in record
+            and "message" not in record
+        ):
+            has_jsonl_records = True
+            normalized = direct_role.strip().lower()
+            if normalized in ("user", "human", "assistant", "model", "gemini"):
+                direct_content = (
+                    record.get("content")
+                    if "content" in record
+                    else (record.get("parts") if "parts" in record else record.get("text"))
+                )
+                _append_jsonl_turn(
+                    document,
+                    turns,
+                    start_ordinal=start_ordinal,
+                    role=(
+                        "user"
+                        if normalized == "human"
+                        else (
+                            "assistant"
+                            if normalized in ("model", "gemini")
+                            else normalized
+                        )
+                    ),
+                    text=_extract_jsonl_text_content(direct_content),
+                    observed_at=str(
+                        record.get("timestamp")
+                        or record.get("observed_at")
+                        or record.get("created_at")
+                        or ""
+                    ),
+                )
+            continue
+
     flush_grok()
+    if not turns:
+        for role, text_content, observed_at in codex_event_turns:
+            _append_jsonl_turn(
+                document,
+                turns,
+                start_ordinal=start_ordinal,
+                role=role,
+                text=text_content,
+                observed_at=observed_at,
+            )
     return tuple(turns), has_jsonl_records
 
 
@@ -1815,6 +2004,7 @@ def _parse_front_matter_role_lines(
             or stripped.startswith("#")
             or stripped.startswith("- ")
             or stripped == "-"
+            or re.fullmatch(r"[-*_]{3,}", stripped)
             or key
         ):
             continue

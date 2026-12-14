@@ -2029,3 +2029,344 @@ def test_parse_json_object_rejects_incomplete_ambiguous_and_emits_safe_diag() ->
         assert mal_exc.value.detail_kind == "pi_rpc_json_malformed"
         assert mal_exc.value.json_diag is not None
         assert "SECRET_INCH" not in repr(mal_exc.value.json_diag)
+
+
+def test_extract_window_deep_split_depth_6_and_zero_invalid_json_budget_recovers() -> None:
+    records = tuple(_record(index, f"token_{index} dense turn text") for index in range(64))
+    window = _window(*records)
+    window.context_prev_turn = "HEAD" + ("x" * 5000) + "TAIL"  # type: ignore[attr-defined]
+
+    class _DeepSplitClient:
+        def __init__(self) -> None:
+            self.messages: list[str] = []
+            self.retried_leaves: set[int] = set()
+
+        def prompt(self, message: str) -> str:
+            self.messages.append(message)
+            payload = _extract_prompt_payload(message)
+            target = payload["target_records"]
+            ordinal = int(target[0]["source_ordinal"])
+            if len(target) > 1 or ordinal not in self.retried_leaves:
+                if len(target) == 1:
+                    self.retried_leaves.add(ordinal)
+                raise PiRpcError(
+                    "pi rpc assistant response truncated",
+                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                    detail_kind="pi_rpc_stop_reason_length",
+                )
+            quote = f"token_{ordinal}"
+            return json.dumps(
+                {
+                    "entities": [],
+                    "facts": [
+                        {
+                            "fact_id": f"deep-fact-{ordinal}",
+                            "slot_key": f"deep-slot-{ordinal}",
+                            "subject_key": "deep-subject",
+                            "predicate": "contains",
+                            "object_value": quote,
+                            "object_entity_key": None,
+                            "fact_text": f"contains {quote}",
+                            "slot_cardinality": "single",
+                            "state_change": "asserted",
+                            "prior_value_hint": None,
+                            "evidence": [{"source_ordinal": ordinal, "exact_quote": quote}],
+                        }
+                    ],
+                },
+                ensure_ascii=True,
+            )
+
+    shallow_client = _DeepSplitClient()
+    with pytest.raises(PiRpcError):
+        extract_window(
+            window,  # type: ignore[arg-type]
+            client=shallow_client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            max_split_depth=4,
+            max_invalid_json_retries=0,
+            retry_backoff_seconds=0.0,
+        )
+
+    client = _DeepSplitClient()
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        max_split_depth=6,
+        max_invalid_json_retries=0,
+        retry_backoff_seconds=0.0,
+    )
+    assert len(result.facts) == 64
+    assert len(client.messages) == 192
+    leaf_payloads = [
+        _extract_prompt_payload(message)
+        for message in client.messages
+        if len(_extract_prompt_payload(message)["target_records"]) == 1
+    ]
+    assert len(leaf_payloads) == 128
+    assert all(
+        len(str(payload["context_reference_not_evidence"]["prev_turn"])) == 4096
+        for payload in leaf_payloads
+    )
+    assert all(
+        str(payload["context_reference_not_evidence"]["prev_turn"]).endswith("TAIL")
+        for payload in leaf_payloads
+    )
+    leaf_messages = [
+        message
+        for message in client.messages
+        if len(_extract_prompt_payload(message)["target_records"]) == 1
+    ]
+    assert all("output token limit again" in message for message in leaf_messages)
+
+
+def test_extract_window_single_record_splits_256_to_511_bytes_and_fails_closed_below_floor() -> None:
+    left = "a" * 20 + "LTOKEN" + "a" * 154
+    right = "b" * 170 + "RTOKEN" + "b" * 4
+    full_text = left + right
+    assert len(full_text.encode("utf-8")) == 360
+    window = _window(_record(4, full_text))
+
+    class _DenseSingleClient:
+        def __init__(self) -> None:
+            self.slices: list[str] = []
+
+        def prompt(self, message: str) -> str:
+            payload = _extract_prompt_payload(message)
+            text = str(payload["target_records"][0]["redacted_text"])
+            self.slices.append(text)
+            if "LTOKEN" in text and "RTOKEN" in text:
+                raise PiRpcError(
+                    "pi rpc assistant response truncated",
+                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                    detail_kind="pi_rpc_stop_reason_length",
+                )
+            token = "LTOKEN" if "LTOKEN" in text else "RTOKEN"
+            return json.dumps(
+                {
+                    "entities": [],
+                    "facts": [
+                        {
+                            "fact_id": f"dense-{token}",
+                            "slot_key": f"dense-{token}",
+                            "subject_key": "dense-subject",
+                            "predicate": "contains",
+                            "object_value": token,
+                            "object_entity_key": None,
+                            "fact_text": f"contains {token}",
+                            "slot_cardinality": "single",
+                            "state_change": "asserted",
+                            "prior_value_hint": None,
+                            "evidence": [{"source_ordinal": 4, "exact_quote": token}],
+                        }
+                    ],
+                },
+                ensure_ascii=True,
+            )
+
+    client = _DenseSingleClient()
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        retry_backoff_seconds=0.0,
+    )
+    assert len(client.slices) == 4
+    assert len(result.facts) == 2
+    full_bytes = full_text.encode("utf-8")
+    for fact, token in zip(result.facts, ("LTOKEN", "RTOKEN")):
+        ref = fact.evidence[0]
+        assert full_bytes[ref.redacted_utf8_start : ref.redacted_utf8_end] == token.encode("utf-8")
+
+    small_text = "dense" * 40
+    assert len(small_text.encode("utf-8")) < 256
+
+    class _AlwaysTruncatedSmallClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def prompt(self, _message: str) -> str:
+            self.calls += 1
+            raise PiRpcError(
+                "pi rpc assistant response truncated",
+                reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                detail_kind="pi_rpc_stop_reason_length",
+            )
+
+    small_client = _AlwaysTruncatedSmallClient()
+    with pytest.raises(PiRpcError) as exc:
+        extract_window(
+            _window(_record(4, small_text)),  # type: ignore[arg-type]
+            client=small_client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            retry_backoff_seconds=0.0,
+        )
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
+    assert exc.value.detail_kind == "pi_rpc_stop_reason_length"
+    assert exc.value.expected_count == 6
+    assert exc.value.actual_count == 0
+    assert small_client.calls == 3
+
+
+def test_extract_window_normalizes_lossless_schema_and_evidence_quirks_and_emits_detail_kinds() -> None:
+    window = _window(_record(4, "alpha beta"))
+    quirky_payload = {
+        "entities": [
+            {
+                "canonical_key": "entity-normalized",
+                "name": "Normalized Entity",
+                "entity_type": "concept",
+                "summary": None,
+                "evidence": {"source_ordinal": " 4 ", "quote": "alpha"},
+            }
+        ],
+        "facts": [
+            {
+                "slot_key": "normalized-slot",
+                "subject_key": "entity-normalized",
+                "predicate": "observed",
+                "object_value": 42,
+                "fact_text": "normalized fact",
+                "evidence": [{"source_ordinal": "4", "exact_quote": ""}],
+            }
+        ],
+    }
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=_FakeClient(quirky_payload),
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        retry_backoff_seconds=0.0,
+    )
+    assert result.entities[0].summary == ""
+    assert result.facts[0].object_value == "42"
+    assert result.facts[0].state_change == "asserted"
+    assert result.facts[0].slot_cardinality == "single"
+    assert result.facts[0].evidence[0].redacted_utf8_start == 0
+    assert result.facts[0].evidence[0].redacted_utf8_end == len(b"alpha beta")
+    assert "fact_id" not in quirky_payload["facts"][0]
+    assert quirky_payload["facts"][0]["evidence"][0]["source_ordinal"] == "4"
+    assert quirky_payload["facts"][0]["evidence"][0]["exact_quote"] == ""
+
+    schema_cases = (
+        ({"entities": [], "facts": "invalid"}, "pi_rpc_schema_type_mismatch"),
+        ({**_payload(), "observed_at": "not-allowed"}, "pi_rpc_schema_unexpected_field"),
+        (
+            {
+                "entities": [
+                    {
+                        key: value
+                        for key, value in _payload()["entities"][0].items()
+                        if key != "canonical_key"
+                    }
+                ],
+                "facts": [],
+            },
+            "pi_rpc_schema_missing_field",
+        ),
+        (
+            {
+                "entities": [{**_payload()["entities"][0], "name": ""}],
+                "facts": [],
+            },
+            "pi_rpc_schema_length_invalid",
+        ),
+    )
+    for bad_payload, expected_kind in schema_cases:
+        client = _ScriptedPromptClient([json.dumps(bad_payload, ensure_ascii=True)])
+        with pytest.raises(PiRpcError) as exc:
+            extract_window(
+                window,  # type: ignore[arg-type]
+                client=client,
+                extractor_version="extractor-v1",
+                prompt_version="prompt-v1",
+                operation_kind="initial",
+                retry_backoff_seconds=0.0,
+            )
+        assert exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+        assert exc.value.detail_kind == expected_kind
+        assert len(client.messages) == 1
+
+    evidence_cases = (
+        (_payload(quote="alpha", ordinal=99), "pi_rpc_evidence_ordinal_invalid"),
+        (
+            {
+                "entities": [{**_payload()["entities"][0], "evidence": []}],
+                "facts": [],
+            },
+            "pi_rpc_evidence_missing",
+        ),
+    )
+    for bad_payload, expected_kind in evidence_cases:
+        client = _ScriptedPromptClient([json.dumps(bad_payload, ensure_ascii=True)])
+        with pytest.raises(PiRpcError) as exc:
+            extract_window(
+                window,  # type: ignore[arg-type]
+                client=client,
+                extractor_version="extractor-v1",
+                prompt_version="prompt-v1",
+                operation_kind="initial",
+                retry_backoff_seconds=0.0,
+            )
+        assert exc.value.reason_code == SafeReasonCode.PI_RPC_EVIDENCE_INVALID.value
+        assert exc.value.detail_kind == expected_kind
+        assert len(client.messages) == 1
+
+
+def test_extract_window_public_safety_reprompt_recovers_and_fails_closed_when_persistent() -> None:
+    window = _window(_record(4, "alpha beta"))
+    unsafe_payload = _payload()
+    unsafe_payload["facts"][0]["fact_text"] = "path /Users/dev/project appears here"
+    safe_payload = _payload()
+    client = _ScriptedPromptClient(
+        [
+            json.dumps(unsafe_payload, ensure_ascii=True),
+            json.dumps(safe_payload, ensure_ascii=True),
+        ]
+    )
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=client,
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        retry_backoff_seconds=0.0,
+    )
+    assert result.facts
+    assert len(client.messages) == 2
+    assert "failed the public safety gate" not in client.messages[0]
+    assert "failed the public safety gate" in client.messages[1]
+    assert "paraphrase abstractly" in client.messages[1]
+
+    persistent_payload = _payload()
+    persistent_payload["facts"][0]["fact_text"] = "credential API_KEY: s3cr3t"
+    persistent_client = _ScriptedPromptClient(
+        [
+            json.dumps(persistent_payload, ensure_ascii=True),
+            json.dumps(persistent_payload, ensure_ascii=True),
+        ]
+    )
+    with pytest.raises(PiRpcError) as exc:
+        extract_window(
+            window,  # type: ignore[arg-type]
+            client=persistent_client,
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            retry_backoff_seconds=0.0,
+        )
+    assert str(exc.value) == "pi rpc output failed public safety gate"
+    assert exc.value.reason_code == SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+    assert exc.value.detail_kind == "pi_rpc_public_safety_rejected"
+    assert "s3cr3t" not in str(exc.value)
+    assert len(persistent_client.messages) == 2
