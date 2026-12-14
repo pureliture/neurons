@@ -23,6 +23,7 @@ from agent_knowledge.couchdb_source.historical_import import (
     SourceLocator,
     import_historical_source,
 )
+from agent_knowledge.couchdb_source.document_model import build_source_locator_hash
 from agent_knowledge.couchdb_source.migration_cli import main, run_migration
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 
@@ -216,3 +217,61 @@ def test_main_migration_exit_code_reflects_partial_failure(monkeypatch, capsys):
     report = json.loads(capsys.readouterr().out)
     assert rc == 1
     assert report["status"] == "error"
+
+
+def test_materialize_rejects_message_added_after_plan(tmp_path):
+    db = _db(tmp_path, sessions=[("s1", 1)])
+    manifest = _manifest(tmp_path, [(hermes_session_id_hash("s1"), 1)])
+    plan = plan_hermes_import(db, load_hermes_admission_manifest(manifest))
+
+    connection = sqlite3.connect(db)
+    connection.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, ?, ?, ?)",
+        ("s1", "user", "late-arrival", _BEFORE + 10),
+    )
+    connection.commit()
+    connection.close()
+
+    try:
+        materialize_hermes_fixtures(db, plan, tmp_path / "runtime")
+    except ValueError as exc:
+        assert str(exc) == "hermes_message_count_changed_during_materialization"
+    else:
+        raise AssertionError("message added after plan was materialized")
+
+
+def test_run_migration_report_hides_raw_root(tmp_path):
+    db = _db(tmp_path, sessions=[("s1", 2)])
+    manifest = _manifest(tmp_path, [(hermes_session_id_hash("s1"), 2)])
+    store = InMemoryCouchDBSourceStore()
+
+    report = run_migration(
+        store=store,
+        roots={"hermes": db},
+        providers=["hermes"],
+        runtime_dir=tmp_path / "runtime",
+        hermes_manifest=load_hermes_admission_manifest(manifest),
+        strict_put_if_absent=True,
+        dry_run=True,
+    )
+
+    prov = report["by_provider"]["hermes"]
+    assert "root" not in prov
+    assert prov["root_hash"] == build_source_locator_hash(str(db))
+    assert str(db) not in json.dumps(report)
+
+
+def test_main_live_strict_guard_uses_effective_providers(tmp_path, capsys):
+    db = _db(tmp_path, sessions=[("s1", 2)])
+    manifest = _manifest(tmp_path, [(hermes_session_id_hash("s1"), 2)])
+
+    rc = main(
+        [
+            "--hermes-admission-manifest", str(manifest),
+            "--source-root", f"hermes={db}",
+            "--runtime-dir", str(tmp_path / "runtime"),
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert report["error_class"] == "hermes_requires_strict_put_if_absent"

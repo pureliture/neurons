@@ -206,6 +206,8 @@ def materialize_hermes_fixtures(
                 """,
                 (session.session_id,),
             ).fetchall()
+            if len(rows) != session.message_count:
+                raise ValueError("hermes_message_count_changed_during_materialization")
             turns = []
             for role, content, timestamp in rows:
                 text = str(content or "")
