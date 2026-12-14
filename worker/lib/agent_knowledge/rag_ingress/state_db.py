@@ -24,6 +24,7 @@ from .idempotency import (
     IdempotencyOutcome,
     classify_idempotency,
     envelope_fingerprint,
+    plain_json_value,
 )
 from .payload_archive import PayloadArchive, PayloadArchiveError
 
@@ -327,9 +328,15 @@ class RAGIngressStateDB:
                 );
                 """
             )
-            _migrate_backend_neutral_delivery_schema(connection)
-            _migrate_envelope_fingerprint_schema(connection)
-            _migrate_payload_archive_schema(connection)
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                _migrate_backend_neutral_delivery_schema(connection)
+                _migrate_envelope_fingerprint_schema(connection)
+                _migrate_payload_archive_schema(connection)
+            except Exception:
+                connection.rollback()
+                raise
+            connection.commit()
 
     def command_transaction(self) -> "CommandTransaction":
         return CommandTransaction(self)
@@ -369,6 +376,7 @@ class RAGIngressStateDB:
                     """
                     SELECT * FROM inbox_events
                     WHERE idempotency_key = ?
+                    AND accept_outcome IN ('accepted', 'quarantined', 'replayable')
                     ORDER BY created_at ASC
                     LIMIT 1
                     """,
@@ -1057,6 +1065,299 @@ class RAGIngressStateDB:
                 return "conflict"
             return "recorded"
 
+    def apply_backfill_payload(
+        self,
+        payload: Mapping[str, object],
+        *,
+        event_id: str,
+        command_id: str,
+        result: CommandResultSpec,
+        domain_records: Iterable[DomainRecordSpec],
+        delivery_jobs: Iterable[DeliveryJobSpec],
+        now: datetime | None = None,
+    ) -> str:
+        """Atomically apply one backfill envelope (inbox+command+job+payload).
+
+        A matching existing command is an idempotent re-sync: the payload
+        fill-gap is verified against the stored command (and jobs for
+        REPLAYABLE rows, whose terminal status otherwise bypasses the
+        fingerprint check) and no unconsumed duplicate inbox row is added.
+        With no command, a pre-existing unconsumed accepted inbox row is
+        resumed and consumed by the command created in the same transaction;
+        a delivery_payloads conflict rolls back every other write.
+        """
+        plain_payload = plain_json_value(payload)
+        if not isinstance(plain_payload, dict):
+            raise ValueError("payload must be a mapping")
+        idempotency_key = str(plain_payload.get("idempotencyKey") or "")
+        payload_hash = str(plain_payload.get("contentHash") or "")
+        if not idempotency_key:
+            raise ValueError("idempotencyKey is required")
+        if not payload_hash:
+            raise ValueError("contentHash is required")
+        fingerprint = envelope_fingerprint(plain_payload)
+        stamp_dt = now or _utc_now()
+        stamp = _iso(stamp_dt)
+        lease_until = _iso(stamp_dt + timedelta(seconds=60))
+        domain_specs = tuple(domain_records)
+        job_specs = tuple(delivery_jobs)
+        canonical_payload_json = _json_dumps(plain_payload)
+        archive_result = None
+        if self._payload_archive is not None:
+            archive_result = self._payload_archive.write_text(canonical_payload_json)
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+
+                def _payload_outcome() -> str:
+                    row = connection.execute(
+                        "SELECT * FROM delivery_payloads WHERE idempotency_key = ?",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if row is None:
+                        return "absent"
+                    decision = classify_idempotency(
+                        _row_to_dict(row),
+                        idempotency_key=idempotency_key,
+                        payload_hash=payload_hash,
+                        envelope_fingerprint=fingerprint,
+                    )
+                    return "duplicate" if decision.duplicate else "conflict"
+
+                def _insert_payload_row() -> None:
+                    if archive_result is None:
+                        stored_payload_json = canonical_payload_json
+                        storage_kind = "sqlite_inline"
+                        payload_ref = ""
+                        payload_bytes = len(canonical_payload_json.encode("utf-8"))
+                        payload_compressed_bytes = 0
+                        payload_codec = ""
+                    else:
+                        stored_payload_json = ""
+                        storage_kind = "archive_zstd"
+                        payload_ref = archive_result.payload_ref
+                        payload_bytes = archive_result.payload_bytes
+                        payload_compressed_bytes = archive_result.payload_compressed_bytes
+                        payload_codec = archive_result.payload_codec
+                    scan_project, scan_document_type = payload_scan_metadata(plain_payload)
+                    connection.execute(
+                        """
+                        INSERT INTO delivery_payloads (
+                            idempotency_key, payload_hash, envelope_fingerprint,
+                            payload_json, recorded_at, storage_kind, payload_ref,
+                            payload_bytes, payload_compressed_bytes, payload_codec,
+                            payload_project, payload_document_type
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            idempotency_key,
+                            payload_hash,
+                            fingerprint,
+                            stored_payload_json,
+                            stamp,
+                            storage_kind,
+                            payload_ref,
+                            payload_bytes,
+                            payload_compressed_bytes,
+                            payload_codec,
+                            scan_project,
+                            scan_document_type,
+                        ),
+                    )
+
+                def _insert_inbox_row(outcome: str, reason: str) -> str:
+                    event = event_id or _new_id("inbox")
+                    while connection.execute(
+                        "SELECT 1 FROM inbox_events WHERE event_id = ?", (event,)
+                    ).fetchone() is not None:
+                        event = f"{event}_{uuid.uuid4().hex[:12]}"
+                    connection.execute(
+                        """
+                        INSERT INTO inbox_events (
+                            event_id, idempotency_key, payload_hash, envelope_fingerprint,
+                            source, kind, target_profile, payload_ref, received_at,
+                            persisted_at, accept_outcome, outcome_reason, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            event,
+                            idempotency_key,
+                            payload_hash,
+                            fingerprint,
+                            _json_dumps(plain_payload.get("source") or {}),
+                            str(plain_payload.get("kind") or ""),
+                            str(plain_payload.get("targetProfile") or ""),
+                            "",
+                            stamp,
+                            stamp,
+                            outcome,
+                            reason,
+                            stamp,
+                            stamp,
+                        ),
+                    )
+                    return event
+
+                def _matches(row: Mapping[str, object]) -> bool:
+                    return (
+                        str(row.get("envelope_fingerprint") or "") == fingerprint
+                        and bool(fingerprint)
+                        and str(row.get("payload_hash") or "") == payload_hash
+                    )
+
+                def _fill_gap_payload() -> str:
+                    outcome = _payload_outcome()
+                    if outcome == "absent":
+                        _insert_payload_row()
+                        return "already_present"
+                    if outcome == "duplicate":
+                        return "already_present"
+                    connection.rollback()
+                    return "conflict"
+
+                command_row = connection.execute(
+                    """
+                    SELECT * FROM commands
+                    WHERE idempotency_key = ?
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    (idempotency_key,),
+                ).fetchone()
+                if command_row is not None:
+                    command_dict = _row_to_dict(command_row)
+                    decision = classify_idempotency(
+                        command_dict,
+                        idempotency_key=idempotency_key,
+                        payload_hash=payload_hash,
+                        envelope_fingerprint=fingerprint,
+                    )
+                    if decision.outcome == IdempotencyOutcome.REPLAYABLE:
+                        job_rows = connection.execute(
+                            "SELECT * FROM delivery_jobs WHERE idempotency_key = ?",
+                            (idempotency_key,),
+                        ).fetchall()
+                        if not _matches(command_dict) or any(
+                            not _matches(_row_to_dict(row)) for row in job_rows
+                        ):
+                            _insert_inbox_row("conflict", "replayable_envelope_mismatch")
+                            connection.commit()
+                            return "conflict"
+                        outcome = _fill_gap_payload()
+                        if outcome == "already_present":
+                            connection.commit()
+                        return outcome
+                    if decision.duplicate:
+                        outcome = _fill_gap_payload()
+                        if outcome == "already_present":
+                            connection.commit()
+                        return outcome
+                    _insert_inbox_row(decision.outcome, decision.reason)
+                    connection.commit()
+                    return "conflict"
+
+                if _payload_outcome() == "conflict":
+                    connection.rollback()
+                    return "conflict"
+
+                inbox_row = connection.execute(
+                    """
+                    SELECT * FROM inbox_events
+                    WHERE idempotency_key = ?
+                    AND accept_outcome IN ('accepted', 'quarantined', 'replayable')
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    (idempotency_key,),
+                ).fetchone()
+                consume_event_id = ""
+                if inbox_row is not None:
+                    inbox_dict = _row_to_dict(inbox_row)
+                    inbox_decision = classify_idempotency(
+                        inbox_dict,
+                        idempotency_key=idempotency_key,
+                        payload_hash=payload_hash,
+                        envelope_fingerprint=fingerprint,
+                    )
+                    if inbox_decision.outcome == IdempotencyOutcome.REPLAYABLE and not _matches(inbox_dict):
+                        _insert_inbox_row("conflict", "replayable_envelope_mismatch")
+                        connection.commit()
+                        return "conflict"
+                    if inbox_decision.conflict:
+                        _insert_inbox_row("conflict", inbox_decision.reason)
+                        connection.commit()
+                        return "conflict"
+                    if not str(inbox_dict.get("consumed_by_command_id") or ""):
+                        consume_event_id = str(inbox_dict.get("event_id") or "")
+                if not consume_event_id:
+                    consume_event_id = _insert_inbox_row(
+                        IdempotencyOutcome.ACCEPTED, "new_idempotency_key"
+                    )
+
+                delivery_plan = _plan_delivery_jobs(connection, job_specs)
+                if delivery_plan.conflict is not None or (job_specs and not delivery_plan.to_insert):
+                    connection.rollback()
+                    return "conflict"
+
+                connection.execute(
+                    """
+                    INSERT INTO commands (
+                        command_id, command_type, resource_id_hash, session_id_hash,
+                        idempotency_key, payload_hash, envelope_fingerprint,
+                        input_epoch, status, lease_owner, lease_until,
+                        attempt_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, 1, ?, ?)
+                    """,
+                    (
+                        command_id,
+                        "transcript_ingest",
+                        "",
+                        "",
+                        idempotency_key,
+                        payload_hash,
+                        fingerprint,
+                        "",
+                        "command-transaction",
+                        lease_until,
+                        stamp,
+                        stamp,
+                    ),
+                )
+                _consume_inbox_event(connection, consume_event_id, command_id, stamp)
+                connection.execute(
+                    "UPDATE commands SET status = 'validated', updated_at = ? WHERE command_id = ?",
+                    (stamp, command_id),
+                )
+                inserted_versions = [
+                    _insert_domain_record(connection, spec, stamp, command_id=command_id)
+                    for spec in domain_specs
+                ]
+                final_result = result
+                if inserted_versions and result.domain_versions_written is None:
+                    final_result = CommandResultSpec(
+                        decision=result.decision,
+                        result_payload_ref=result.result_payload_ref,
+                        domain_versions_written={"domain_records": inserted_versions},
+                        error_class=result.error_class,
+                    )
+                _insert_command_result(connection, command_id=command_id, result=final_result, stamp=stamp)
+                for job in delivery_plan.to_insert:
+                    _insert_delivery_job(connection, job, stamp, command_id=command_id)
+                if _payload_outcome() == "absent":
+                    _insert_payload_row()
+                connection.execute(
+                    "UPDATE commands SET status = 'completed', updated_at = ? WHERE command_id = ?",
+                    (stamp, command_id),
+                )
+                connection.commit()
+                return "applied"
+            except sqlite3.IntegrityError:
+                connection.rollback()
+                return "conflict"
+            except Exception:
+                connection.rollback()
+                raise
+
     def get_delivery_payload(self, idempotency_key: str) -> dict | None:
         row = self.get_row("delivery_payloads", "idempotency_key", idempotency_key)
         if row is None:
@@ -1617,13 +1918,14 @@ def _plan_delivery_jobs(connection: sqlite3.Connection, jobs: tuple[DeliveryJobS
     duplicate_job_ids: list[str] = []
     planned_keys: dict[str, dict] = {}
     for job in jobs:
+        planned = planned_keys.get(job.idempotency_key)
         decision = classify_idempotency(
-            planned_keys.get(job.idempotency_key),
+            planned,
             idempotency_key=job.idempotency_key,
             payload_hash=job.payload_hash,
             envelope_fingerprint=job.envelope_fingerprint,
         )
-        existing_job_id = job.job_id
+        existing_job_id = str(planned["job_id"]) if planned else job.job_id
         if decision.outcome == IdempotencyOutcome.ACCEPTED:
             existing = _find_delivery_job_by_idempotency_key(connection, job.idempotency_key)
             if existing is not None:
@@ -1644,6 +1946,7 @@ def _plan_delivery_jobs(connection: sqlite3.Connection, jobs: tuple[DeliveryJobS
             "idempotency_key": job.idempotency_key,
             "payload_hash": job.payload_hash,
             "envelope_fingerprint": job.envelope_fingerprint,
+            "job_id": job.job_id,
         }
     return _DeliveryPlan(tuple(to_insert), duplicate_job_ids)
 

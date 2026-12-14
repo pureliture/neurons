@@ -12,6 +12,15 @@ from dataclasses import dataclass
 from typing import Mapping
 
 
+def plain_json_value(value: object) -> object:
+    """Recursively convert mappings/sequences to plain JSON-ready containers."""
+    if isinstance(value, Mapping):
+        return {key: plain_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [plain_json_value(item) for item in value]
+    return value
+
+
 def envelope_fingerprint(payload: Mapping[str, object]) -> str:
     """Canonical fingerprint of a complete ingress envelope.
 
@@ -21,12 +30,14 @@ def envelope_fingerprint(payload: Mapping[str, object]) -> str:
     """
 
     encoded = json.dumps(
-        payload,
+        plain_json_value(payload),
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
     )
-    return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    # surrogatepass only alters lone surrogates (0xD800..0xDFFF), which strict
+    # UTF-8 cannot encode; every normal string keeps its existing digest.
+    return "sha256:" + hashlib.sha256(encoded.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 class IdempotencyOutcome:

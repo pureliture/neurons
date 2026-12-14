@@ -18,12 +18,11 @@ Scope and safety:
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 from typing import Iterable, Mapping
 
 from .backfill import plan_backfill_from_payloads, read_payload_file
-from .idempotency import IdempotencyOutcome, envelope_fingerprint
+from .idempotency import envelope_fingerprint, plain_json_value
 from .server_runtime import job_id_for_payload, validate_ingress_payload
 from .state_db import (
     CommandResultSpec,
@@ -54,64 +53,41 @@ def _apply_one(state_db: RAGIngressStateDB, payload: Mapping[str, object]) -> st
     safe re-sync (``already_present``); any envelope mutation re-using the key --
     including metadata-only changes -- is a ``conflict``, never a clean sync.
     """
-    validate_ingress_payload(dict(payload))
-    idempotency_key = str(payload["idempotencyKey"])
-    payload_hash = str(payload["contentHash"])
-    fingerprint = envelope_fingerprint(payload)
-    job_id = job_id_for_payload(dict(payload))
-    event_id = f"backfill_{job_id}"
-
-    decision = state_db.record_inbox_shadow(dict(payload), event_id=event_id)
-    if decision.outcome == IdempotencyOutcome.CONFLICT:
-        return "conflict"
-    if decision.outcome == IdempotencyOutcome.QUARANTINED:
-        return "conflict"
-    if decision.outcome in (
-        IdempotencyOutcome.DUPLICATE,
-        IdempotencyOutcome.REPLAYABLE,
-    ):
-        # M8.1 fill-gap: candidates seeded before delivery_payloads existed get
-        # their payload persisted on the next idempotent re-sync.
-        if state_db.record_delivery_payload(payload) == "conflict":
-            return "conflict"
-        return "already_present"
-
-    try:
-        transaction = state_db.consume_inbox_with_command(
-            inbox_event_id=event_id,
-            command_id=f"cmd_{job_id}",
-            command_type="transcript_ingest",
-            idempotency_key=idempotency_key,
-            payload_hash=payload_hash,
-            envelope_fingerprint=fingerprint,
-            result=CommandResultSpec(decision="completed"),
-            domain_records=[
-                DomainRecordSpec(
-                    domain_record_id=f"domain_{job_id}",
-                    domain_kind="delivery_projection",
-                    lifecycle_status="prepared",
-                    payload_hash=payload_hash,
-                )
-            ],
-            delivery_jobs=[
-                DeliveryJobSpec(
-                    job_id=job_id,
-                    target_profile=str(payload["targetProfile"]),
-                    document_kind=str(payload["kind"]),
-                    idempotency_key=idempotency_key,
-                    payload_hash=payload_hash,
-                    envelope_fingerprint=fingerprint,
-                )
-            ],
-        )
-    except sqlite3.IntegrityError:
-        # A concurrent writer won the commands.idempotency_key race.
-        return "conflict"
-    if str(getattr(transaction, "status", "") or "") in {"quarantined", "conflict"}:
-        return "conflict"
-    if state_db.record_delivery_payload(payload) == "conflict":
-        return "conflict"
-    return "applied"
+    plain_payload = plain_json_value(payload)
+    if not isinstance(plain_payload, dict):
+        raise ValueError("payload must be a mapping")
+    validate_ingress_payload(plain_payload)
+    idempotency_key = str(plain_payload["idempotencyKey"])
+    payload_hash = str(plain_payload["contentHash"])
+    job_id = job_id_for_payload(plain_payload)
+    fingerprint = envelope_fingerprint(plain_payload)
+    # Single-transaction apply: inbox, command, domain record, delivery job,
+    # and delivery payload commit together (or roll back together), and an
+    # idempotent re-sync adds no unconsumed duplicate inbox row.
+    return state_db.apply_backfill_payload(
+        plain_payload,
+        event_id=f"backfill_{job_id}",
+        command_id=f"cmd_{job_id}",
+        result=CommandResultSpec(decision="completed"),
+        domain_records=[
+            DomainRecordSpec(
+                domain_record_id=f"domain_{job_id}",
+                domain_kind="delivery_projection",
+                lifecycle_status="prepared",
+                payload_hash=payload_hash,
+            )
+        ],
+        delivery_jobs=[
+            DeliveryJobSpec(
+                job_id=job_id,
+                target_profile=str(plain_payload["targetProfile"]),
+                document_kind=str(plain_payload["kind"]),
+                idempotency_key=idempotency_key,
+                payload_hash=payload_hash,
+                envelope_fingerprint=fingerprint,
+            )
+        ],
+    )
 
 
 def apply_backfill_to_state_db(

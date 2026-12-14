@@ -541,8 +541,11 @@ def payload_hash(document: dict) -> str:
                 }
             )
     payload = {k: v for k, v in document.items() if k not in SOURCE_STORE_BOOKKEEPING_KEYS}
-    blob = repr(sorted(payload.items()))
-    return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    try:
+        return _structured_payload_hash(payload)
+    except (TypeError, ValueError):
+        blob = repr(sorted(payload.items()))
+        return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def _structured_payload_hash(identity: dict) -> str:
