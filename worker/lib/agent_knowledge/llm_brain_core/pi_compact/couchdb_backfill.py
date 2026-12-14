@@ -348,6 +348,7 @@ def run_couchdb_pi_backfill(
     fail_fast: bool = False,
     ordinal_retry_limit: int = DEFAULT_ORDINAL_RETRY_LIMIT,
     pi_scan_index: bool | None = None,
+    pi_alldocs_enum: bool | None = None,
     dead_letter_path: str = "",
     dead_letter_max_attempts: int = DEFAULT_MAX_DEAD_LETTER_ATTEMPTS,
     dead_letter_reprocess: bool = False,
@@ -430,6 +431,7 @@ def run_couchdb_pi_backfill(
             scan_limit=scan_limit,
             ordinal_retry_limit=ordinal_retry_limit,
             pi_scan_index=pi_scan_index,
+            pi_alldocs_enum=pi_alldocs_enum,
         )
     safe_run_id = public_safe_text(str(run_id or ""), max_chars=128)
     if selection.exclusion_reason_counts is None:
@@ -747,14 +749,28 @@ def run_couchdb_pi_backfill(
         None,
     )
     if hold_index is not None and hold_index < len(selection.candidates):
+        input_cursor = FeedCursor.from_token(cursor)
+        doc_id_cursor_mode = (
+            selection.next_cursor.is_doc_id_cursor or input_cursor.is_doc_id_cursor
+        )
         if hold_index == 0:
-            hold_cursor = FeedCursor.from_token(cursor)
+            hold_cursor = input_cursor
         else:
             previous = selection.candidates[hold_index - 1]
-            hold_cursor = FeedCursor.from_scan_position(previous.project, previous.session_id_hash)
-        selection_cursor_key = (selection.next_cursor.project, selection.next_cursor.session_id_hash)
-        hold_cursor_key = (hold_cursor.project, hold_cursor.session_id_hash)
-        if not retry_later_items or hold_cursor_key < selection_cursor_key:
+            hold_cursor = (
+                FeedCursor.from_doc_id(previous.session_doc_id)
+                if doc_id_cursor_mode
+                else FeedCursor.from_scan_position(previous.project, previous.session_id_hash)
+            )
+        if doc_id_cursor_mode:
+            hold_is_before_selection = (
+                hold_cursor.doc_id < selection.next_cursor.doc_id
+            )
+        else:
+            selection_cursor_key = (selection.next_cursor.project, selection.next_cursor.session_id_hash)
+            hold_cursor_key = (hold_cursor.project, hold_cursor.session_id_hash)
+            hold_is_before_selection = hold_cursor_key < selection_cursor_key
+        if not retry_later_items or hold_is_before_selection:
             next_cursor = hold_cursor
             cursor_advance = min(cursor_advance, hold_index) if retry_later_items else hold_index
     if dead_letter_reprocess_result is not None:

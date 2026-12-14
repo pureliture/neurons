@@ -4369,3 +4369,733 @@ def test_backfill_pi_scan_index_passthrough_dry_run_matches_legacy() -> None:
     assert call["use_index"] == ["_design/pi_scan", "pi_scan_session"]
     assert call["allow_fallback"] is False
     assert "pi_scan_project_key" in call["fields"]
+
+# --- Pi _all_docs _id-range enumeration path -------------------------------
+
+import copy
+from urllib.error import URLError
+
+from agent_knowledge.couchdb_source.couchdb_http_store import CouchDBError
+from agent_knowledge.couchdb_source.source_store import SourceStoreResponseTooLarge
+from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+    PI_ALLDOCS_CONFIG_CONFLICT,
+    PI_ALLDOCS_DOC_MISMATCH,
+    PI_ALLDOCS_ENUM_ENABLED_ENV,
+    PI_ALLDOCS_ORDER_VIOLATION,
+    PI_ALLDOCS_SESSION_ID_PREFIX,
+    PI_ALLDOCS_UNAVAILABLE,
+    iter_alldocs_range_ids,
+)
+
+
+def _merge_alldocs_session(
+    destination: InMemoryCouchDBSourceStore,
+    *,
+    label: str,
+    project: str = "neurons",
+    provider: str = "codex",
+    source_status: str = "source_locator_private_spool_only",
+    doc_suffix: str = "",
+) -> tuple[str, str]:
+    source, session_hash = _store_with_session(
+        label=label,
+        project=project,
+        provider=provider,
+        source_status=source_status,
+    )
+    docs = copy.deepcopy(source._docs)
+    session_id = next(
+        doc_id
+        for doc_id, doc in docs.items()
+        if doc.get("doc_type") == SourceDocType.TRANSCRIPT_SESSION
+    )
+    if doc_suffix:
+        replacement_id = f"{PI_ALLDOCS_SESSION_ID_PREFIX}{doc_suffix}"
+        session_doc = docs.pop(session_id)
+        session_doc["_id"] = replacement_id
+        docs[replacement_id] = session_doc
+        session_id = replacement_id
+    destination._docs.update(docs)
+    return session_hash, session_id
+
+
+class _AllDocsTrackingStore:
+    def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+        self._inner = inner
+        self.range_calls: list[dict] = []
+        self.get_ids: list[str] = []
+        self.bounded_get_ids: list[str] = []
+        self.legacy_scan_calls = 0
+
+    def list_all_docs_range(self, **kwargs):
+        self.range_calls.append(dict(kwargs))
+        return self._inner.list_all_docs_range(**kwargs)
+
+    def get(self, doc_id: str):
+        self.get_ids.append(doc_id)
+        return self._inner.get(doc_id)
+
+    def get_bounded(self, doc_id: str, *, max_response_bytes: int):
+        self.bounded_get_ids.append(doc_id)
+        return self._inner.get_bounded(doc_id, max_response_bytes=max_response_bytes)
+
+    def iter_by_type(self, doc_type, **kwargs):
+        self.legacy_scan_calls += 1
+        return self._inner.iter_by_type(doc_type, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_alldocs_cursor_resume_survives_deleted_cursor_id_and_token_repr_is_safe() -> None:
+    store = InMemoryCouchDBSourceStore()
+    hashes: list[str] = []
+    doc_ids: list[str] = []
+    for index in range(3):
+        session_hash, doc_id = _merge_alldocs_session(store, label=f"ald-resume-{index}")
+        hashes.append(session_hash)
+        doc_ids.append(doc_id)
+
+    first = iter_eligible_session_candidates(
+        store,
+        limit=1,
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+    assert len(first.candidates) == 1
+    assert first.next_cursor.is_doc_id_cursor
+    first_doc_id = first.next_cursor.doc_id
+    assert first_doc_id in doc_ids
+    token = first.next_cursor.token()
+    assert FeedCursor.from_token(token) == first.next_cursor
+    assert FeedCursor.from_token(token).is_doc_id_cursor
+    cursor_repr = repr(first.next_cursor)
+    assert first_doc_id not in cursor_repr
+    assert first.candidates[0].session_id_hash not in cursor_repr
+
+    assert store.delete(first_doc_id) is True
+    resumed = iter_eligible_session_candidates(
+        store,
+        limit=2,
+        scan_limit=2,
+        cursor=token,
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+
+    resumed_hashes = [item.session_id_hash for item in resumed.candidates]
+    assert len(resumed_hashes) == 2
+    assert first.candidates[0].session_id_hash not in resumed_hashes
+    assert len(set(resumed_hashes)) == 2
+    assert resumed.next_cursor.doc_id > first_doc_id
+    final = iter_eligible_session_candidates(
+        store,
+        limit=2,
+        cursor=resumed.next_cursor.token(),
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+    assert final.candidates == ()
+    assert final.next_cursor.doc_id >= resumed.next_cursor.doc_id
+
+
+def test_alldocs_concurrent_insert_delete_update_between_pages_has_no_duplicates() -> None:
+    class ConcurrentStore(_AllDocsTrackingStore):
+        def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+            super().__init__(inner)
+            self.inserted_hash = ""
+            self.inserted_doc_id = ""
+            self.deleted_doc_id = ""
+            self.deleted_hash = ""
+            self.updated_doc_id = ""
+            self._mutated = False
+
+        def list_all_docs_range(self, **kwargs):
+            rows = super().list_all_docs_range(**kwargs)
+            if not self._mutated and rows:
+                self._mutated = True
+                ordered_ids = sorted(
+                    doc_id
+                    for doc_id, doc in self._inner._docs.items()
+                    if doc.get("doc_type") == SourceDocType.TRANSCRIPT_SESSION
+                )
+                first_page_last = str(rows[-1]["id"])
+                remaining = [doc_id for doc_id in ordered_ids if doc_id > first_page_last]
+                if len(remaining) >= 2:
+                    self.deleted_doc_id = remaining[0]
+                    self.deleted_hash = str(
+                        self._inner._docs[self.deleted_doc_id].get("session_id_hash") or ""
+                    )
+                    self.updated_doc_id = remaining[1]
+                    self._inner.delete(self.deleted_doc_id)
+                    self._inner._docs[self.updated_doc_id]["observed_at_end"] = (
+                        "2026-01-01T00:11:00Z"
+                    )
+                inserted_hash, inserted_id = _merge_alldocs_session(
+                    self._inner,
+                    label="ald-concurrent-inserted",
+                    doc_suffix=str(rows[-1]["id"]).removeprefix(
+                        PI_ALLDOCS_SESSION_ID_PREFIX
+                    )
+                    + "zz",
+                )
+                self.inserted_hash = inserted_hash
+                self.inserted_doc_id = inserted_id
+            return rows
+
+    base = InMemoryCouchDBSourceStore()
+    original_hashes: list[str] = []
+    for index in range(4):
+        session_hash, _doc_id = _merge_alldocs_session(base, label=f"ald-concurrent-{index}")
+        original_hashes.append(session_hash)
+    store = ConcurrentStore(base)
+
+    selection = iter_eligible_session_candidates(
+        store,
+        limit=10,
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+
+    selected_hashes = [item.session_id_hash for item in selection.candidates]
+    assert len(selected_hashes) == len(set(selected_hashes))
+    assert store.inserted_hash in selected_hashes
+    assert store.deleted_hash
+    assert store.deleted_hash not in selected_hashes
+    live_expected = {
+        session_hash
+        for session_hash in original_hashes
+        if any(
+            doc.get("doc_type") == SourceDocType.TRANSCRIPT_SESSION
+            and doc.get("session_id_hash") == session_hash
+            for doc in store._inner._docs.values()
+        )
+    }
+    assert live_expected | {store.inserted_hash} == set(selected_hashes)
+    assert store.updated_doc_id in {
+        item.session_doc_id for item in selection.candidates
+    }
+    assert len(store.range_calls) >= 2
+
+
+def test_alldocs_doc_type_filtering_and_bounded_fetch_never_reads_excluded_ids() -> None:
+    base = InMemoryCouchDBSourceStore()
+    eligible_hash, eligible_id = _merge_alldocs_session(base, label="ald-filter-eligible")
+    canonical_doc = base._docs[eligible_id]
+    excluded_ids = {
+        "chunk": "conversation_chunk:outside-range",
+        "tool": "tool_evidence_bundle:outside-range",
+        "coverage": "coverage_manifest:outside-range",
+        "projection": "projection_state:outside-range",
+        "design": "_design/pi_scan",
+        "tombstone": f"{PI_ALLDOCS_SESSION_ID_PREFIX}aaaa-tombstone",
+        "snapshot": f"{PI_ALLDOCS_SESSION_ID_PREFIX}snapshot:aaaa",
+        "current": f"{PI_ALLDOCS_SESSION_ID_PREFIX}current:aaaa",
+        "rogue": f"{PI_ALLDOCS_SESSION_ID_PREFIX}zzzz-rogue",
+    }
+    base._docs[excluded_ids["chunk"]] = {
+        "_id": excluded_ids["chunk"],
+        "_rev": "1-x",
+        "doc_type": SourceDocType.CONVERSATION_CHUNK,
+    }
+    for key, doc_type in (
+        ("tool", SourceDocType.TOOL_EVIDENCE_BUNDLE),
+        ("coverage", SourceDocType.COVERAGE_MANIFEST),
+        ("projection", SourceDocType.PROJECTION_STATE),
+    ):
+        base._docs[excluded_ids[key]] = {
+            "_id": excluded_ids[key],
+            "_rev": "1-x",
+            "doc_type": doc_type,
+        }
+    base._docs[excluded_ids["design"]] = {"_id": excluded_ids["design"], "_rev": "1-x"}
+    base._docs[excluded_ids["tombstone"]] = {
+        "_id": excluded_ids["tombstone"],
+        "_rev": "1-x",
+        "_deleted": True,
+    }
+    for key in ("snapshot", "current"):
+        doc = copy.deepcopy(canonical_doc)
+        doc["_id"] = excluded_ids[key]
+        doc["source_snapshot_schema_version"] = "source_snapshot.v1"
+        base._docs[excluded_ids[key]] = doc
+    rogue = copy.deepcopy(canonical_doc)
+    rogue["_id"] = excluded_ids["rogue"]
+    rogue["doc_type"] = SourceDocType.COVERAGE_MANIFEST
+    base._docs[excluded_ids["rogue"]] = rogue
+    store = _AllDocsTrackingStore(base)
+
+    selection = iter_eligible_session_candidates(
+        store,
+        limit=10,
+        pi_alldocs_enum=True,
+        alldocs_page_size=2,
+    )
+
+    assert [item.session_id_hash for item in selection.candidates] == [eligible_hash]
+    fetched_ids = set(store.get_ids) | set(store.bounded_get_ids)
+    assert eligible_id in fetched_ids
+    metadata_skipped_ids = set(excluded_ids.values()) - {excluded_ids["rogue"]}
+    assert not metadata_skipped_ids & fetched_ids
+    assert all(call.get("include_docs") is not True for call in store.range_calls)
+
+    unfiltered = list(
+        iter_alldocs_range_ids(
+            base,
+            startkey="",
+            endkey="",
+            page_size=20,
+        )
+    )
+    assert unfiltered == sorted([eligible_id, excluded_ids["rogue"]])
+
+
+class _AllDocsRowsStore:
+    def __init__(self, pages=(), *, error: BaseException | None = None) -> None:
+        self.pages = list(pages)
+        self.error = error
+        self.calls: list[dict] = []
+
+    def list_all_docs_range(self, **kwargs):
+        self.calls.append(dict(kwargs))
+        if self.error is not None:
+            raise self.error
+        if not self.pages:
+            return []
+        return self.pages.pop(0)
+
+
+def _row(doc_id: str, *, deleted: bool = False, rev: object = "1-abc") -> dict:
+    return {"id": doc_id, "key": doc_id, "rev": rev, "deleted": deleted}
+
+
+@pytest.mark.parametrize(
+    "pages,reason,detail",
+    (
+        (
+            [[_row("transcript_session:b"), _row("transcript_session:a")]],
+            PI_ALLDOCS_ORDER_VIOLATION,
+            "feed_alldocs_order_violation",
+        ),
+        (
+            [[_row("transcript_session:a"), _row("transcript_session:a")]],
+            PI_ALLDOCS_ORDER_VIOLATION,
+            "feed_alldocs_order_violation",
+        ),
+        (
+            [[{"id": "transcript_session:a", "key": "transcript_session:b", "rev": "1-a", "deleted": False}]],
+            PI_ALLDOCS_UNAVAILABLE,
+            "feed_alldocs_row_invalid",
+        ),
+        (
+            [[{"id": "transcript_session:a", "key": "transcript_session:a", "rev": "1-a", "deleted": "no"}]],
+            PI_ALLDOCS_UNAVAILABLE,
+            "feed_alldocs_row_invalid",
+        ),
+    ),
+)
+def test_iter_alldocs_range_ids_fails_closed_on_bad_row_order_and_shape(
+    pages, reason, detail
+) -> None:
+    store = _AllDocsRowsStore(pages)
+    with pytest.raises(CouchFeedError) as excinfo:
+        list(iter_alldocs_range_ids(store, page_size=2))
+    assert excinfo.value.reason_code == reason
+    assert excinfo.value.detail_kind == detail
+    assert "transcript_session:" not in str(excinfo.value)
+
+
+def test_iter_alldocs_range_ids_detects_range_violation_and_page_overflow() -> None:
+    store = _AllDocsRowsStore([[_row("transcript_session:a")]])
+    with pytest.raises(CouchFeedError) as range_exc:
+        list(
+            iter_alldocs_range_ids(
+                store,
+                startkey="transcript_session:m",
+                endkey="transcript_session:z",
+                page_size=2,
+            )
+        )
+    assert range_exc.value.reason_code == PI_ALLDOCS_ORDER_VIOLATION
+    assert range_exc.value.detail_kind == "feed_alldocs_range_violation"
+
+    overflowing = _AllDocsRowsStore(
+        [[_row("transcript_session:a"), _row("transcript_session:b"), _row("transcript_session:c")]]
+    )
+    with pytest.raises(CouchFeedError) as overflow_exc:
+        list(iter_alldocs_range_ids(overflowing, page_size=2))
+    assert overflow_exc.value.reason_code == PI_ALLDOCS_UNAVAILABLE
+    assert overflow_exc.value.detail_kind == "feed_alldocs_page_overflow"
+    assert overflow_exc.value.expected_count == 2
+    assert overflow_exc.value.actual_count == 3
+
+
+@pytest.mark.parametrize(
+    "error,detail",
+    (
+        (CouchDBError("synthetic", status_code=403), "feed_http_4xx"),
+        (CouchDBError("synthetic", status_code=500), "feed_http_5xx"),
+        (TimeoutError("synthetic private detail"), "feed_timeout"),
+        (URLError(TimeoutError("synthetic private detail")), "feed_timeout"),
+        (URLError("synthetic private detail"), "feed_transport_error"),
+        (SourceStoreResponseTooLarge("synthetic private detail"), "feed_response_too_large"),
+        (RuntimeError("synthetic private detail"), "feed_store_error"),
+    ),
+)
+def test_alldocs_store_errors_are_classified_without_leaking_messages(error, detail) -> None:
+    store = _AllDocsRowsStore(error=error)
+    with pytest.raises(CouchFeedError) as excinfo:
+        list(iter_alldocs_range_ids(store, page_size=2))
+    assert excinfo.value.reason_code == PI_ALLDOCS_UNAVAILABLE
+    assert excinfo.value.detail_kind == detail
+    assert "synthetic private detail" not in str(excinfo.value)
+
+
+def test_alldocs_scan_limit_marks_truncation_and_resumes_without_replaying() -> None:
+    store = InMemoryCouchDBSourceStore()
+    for index in range(4):
+        _merge_alldocs_session(store, label=f"ald-scan-cap-{index}")
+
+    first = iter_eligible_session_candidates(
+        store,
+        limit=10,
+        scan_limit=2,
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+    assert len(first.candidates) == 2
+    assert first.scanned_sessions == 2
+    assert first.scan_truncated is True
+    assert first.truncated is True
+
+    resumed = iter_eligible_session_candidates(
+        store,
+        limit=10,
+        cursor=first.next_cursor.token(),
+        pi_alldocs_enum=True,
+        alldocs_page_size=1,
+    )
+    assert len(resumed.candidates) == 2
+    assert not set(item.session_id_hash for item in first.candidates) & set(
+        item.session_id_hash for item in resumed.candidates
+    )
+    assert resumed.scan_truncated is False
+
+
+@pytest.mark.parametrize("bad_page_size", (True, 0, -1, 10001, 1.5, "2"))
+def test_alldocs_invalid_page_size_fails_before_enumeration(bad_page_size) -> None:
+    store = _AllDocsTrackingStore(InMemoryCouchDBSourceStore())
+    with pytest.raises(CouchFeedError) as excinfo:
+        iter_eligible_session_candidates(
+            store,
+            pi_alldocs_enum=True,
+            alldocs_page_size=bad_page_size,
+        )
+    assert excinfo.value.reason_code == PI_ALLDOCS_UNAVAILABLE
+    assert excinfo.value.detail_kind == "feed_selector_invalid"
+    assert store.range_calls == []
+
+
+def test_alldocs_missing_method_fails_closed_without_legacy_scan_fallback() -> None:
+    class MissingAllDocs:
+        def __init__(self) -> None:
+            self.legacy_calls = 0
+
+        def iter_by_type(self, *_args, **_kwargs):
+            self.legacy_calls += 1
+            return iter(())
+
+    store = MissingAllDocs()
+    with pytest.raises(CouchFeedError) as excinfo:
+        iter_eligible_session_candidates(store, pi_alldocs_enum=True)
+    assert excinfo.value.reason_code == PI_ALLDOCS_UNAVAILABLE
+    assert excinfo.value.detail_kind == "feed_alldocs_method_missing"
+    assert store.legacy_calls == 0
+
+
+def test_alldocs_exact_get_id_mismatch_is_doc_mismatch() -> None:
+    store, _session_hash = _store_with_session(label="ald-id-mismatch")
+    doc_id = next(
+        key
+        for key, doc in store._docs.items()
+        if doc.get("doc_type") == SourceDocType.TRANSCRIPT_SESSION
+    )
+    store._docs[doc_id]["_id"] = f"{PI_ALLDOCS_SESSION_ID_PREFIX}different"
+
+    with pytest.raises(CouchFeedError) as excinfo:
+        iter_eligible_session_candidates(store, pi_alldocs_enum=True)
+    assert excinfo.value.reason_code == PI_ALLDOCS_DOC_MISMATCH
+    assert excinfo.value.detail_kind == "feed_alldocs_doc_id_mismatch"
+    assert "different" not in str(excinfo.value)
+
+
+def test_alldocs_config_conflict_and_cursor_mode_mismatch_fail_closed() -> None:
+    store, session_hash = _store_with_session(label="ald-mode")
+    v2_cursor = FeedCursor.from_scan_position("neurons", session_hash)
+    with pytest.raises(CouchFeedError) as conflict:
+        iter_eligible_session_candidates(
+            store,
+            pi_alldocs_enum=True,
+            pi_scan_index=True,
+        )
+    assert conflict.value.reason_code == PI_ALLDOCS_CONFIG_CONFLICT
+
+    with pytest.raises(CouchFeedError) as wrong_v2:
+        iter_eligible_session_candidates(
+            store,
+            cursor=v2_cursor,
+            pi_alldocs_enum=True,
+        )
+    assert wrong_v2.value.reason_code == "pi_cursor_invalid"
+    assert wrong_v2.value.detail_kind == "feed_cursor_mode_mismatch"
+
+    doc_cursor = FeedCursor.from_doc_id(f"{PI_ALLDOCS_SESSION_ID_PREFIX}abcdef")
+    with pytest.raises(CouchFeedError) as wrong_doc:
+        iter_eligible_session_candidates(store, cursor=doc_cursor)
+    assert wrong_doc.value.reason_code == "pi_cursor_invalid"
+    assert wrong_doc.value.detail_kind == "feed_cursor_mode_mismatch"
+
+    with pytest.raises(CouchFeedError) as wrong_prefix:
+        iter_eligible_session_candidates(
+            store,
+            cursor=FeedCursor.from_doc_id("other_type:abcdef"),
+            pi_alldocs_enum=True,
+        )
+    assert wrong_prefix.value.detail_kind == "feed_cursor_key_invalid"
+
+
+def test_alldocs_env_flag_param_override_and_allowlist_exact_path(monkeypatch) -> None:
+    base, _session_hash = _store_with_session(label="ald-env")
+    store = _AllDocsTrackingStore(base)
+    monkeypatch.setenv(PI_ALLDOCS_ENUM_ENABLED_ENV, "1")
+
+    enabled = iter_eligible_session_candidates(store, limit=1)
+    assert len(enabled.candidates) == 1
+    assert store.range_calls
+
+    store.range_calls.clear()
+    disabled = iter_eligible_session_candidates(store, limit=1, pi_alldocs_enum=False)
+    assert len(disabled.candidates) == 1
+    assert store.range_calls == []
+
+    store.range_calls.clear()
+    allowlisted = iter_eligible_session_candidates(
+        store,
+        limit=1,
+        allowlist_session_hashes=[enabled.candidates[0].session_id_hash],
+    )
+    assert len(allowlisted.candidates) == 1
+    assert store.range_calls == []
+
+
+def test_alldocs_terminal_exclusion_advances_and_nonterminal_barrier_holds_cursor() -> None:
+    terminal_only = InMemoryCouchDBSourceStore()
+    _terminal_hash, terminal_doc_id = _merge_alldocs_session(
+        terminal_only,
+        label="ald-terminal-only",
+        source_status="abandoned",
+        doc_suffix="aaaa0000",
+    )
+    terminal_selection = iter_eligible_session_candidates(
+        terminal_only,
+        pi_alldocs_enum=True,
+    )
+    assert terminal_selection.candidates == ()
+    assert terminal_selection.next_cursor.doc_id == terminal_doc_id
+    assert dict(terminal_selection.exclusion_reason_counts)[EXCLUSION_STATUS] == 1
+
+    mixed = InMemoryCouchDBSourceStore()
+    _terminal_hash, terminal_doc_id = _merge_alldocs_session(
+        mixed,
+        label="ald-terminal-before-barrier",
+        source_status="abandoned",
+        doc_suffix="aaaa0000",
+    )
+    _barrier_hash, barrier_doc_id = _merge_alldocs_session(
+        mixed,
+        label="ald-provider-barrier",
+        provider="",
+        doc_suffix="bbbb0000",
+    )
+    selection = iter_eligible_session_candidates(
+        mixed,
+        pi_alldocs_enum=True,
+    )
+    assert selection.scan_barrier is True
+    assert selection.scan_barrier_reason_code == EXCLUSION_PROVIDER_MISSING
+    assert selection.next_cursor.doc_id == terminal_doc_id
+    assert selection.next_cursor.doc_id < barrier_doc_id
+
+
+def test_alldocs_ordinal_anomaly_quarantines_retry_later_and_holds_doc_cursor(monkeypatch) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_feed
+
+    store = InMemoryCouchDBSourceStore()
+    _valid_hash, valid_doc_id = _merge_alldocs_session(
+        store,
+        label="ald-before-ordinal",
+        doc_suffix="aaaa0000",
+    )
+    _bad_hash, bad_doc_id = _merge_alldocs_session(
+        store,
+        label="ald-ordinal-anomaly",
+        doc_suffix="bbbb0000",
+    )
+
+    original_resolve = couchdb_feed._resolve_and_parse_session
+
+    def _raise_ordinal(*args, **kwargs):
+        if kwargs.get("session_hash") == _bad_hash:
+            raise CouchFeedError(
+                "role_structure_missing",
+                detail_kind="feed_snapshot_ordinal_duplicate",
+                expected_count=3,
+                actual_count=1,
+            )
+        return original_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(couchdb_feed, "_resolve_and_parse_session", _raise_ordinal)
+    selection = iter_eligible_session_candidates(
+        store,
+        pi_alldocs_enum=True,
+    )
+    assert len(selection.candidates) == 1
+    assert len(selection.retry_later) == 1
+    assert selection.retry_later[0].session_id_hash == _bad_hash
+    assert selection.truncated is True
+    assert selection.next_cursor.doc_id == valid_doc_id
+    assert selection.next_cursor.doc_id < bad_doc_id
+
+
+def test_alldocs_backfill_passthrough_dry_run_uses_doc_id_cursor() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+
+    store, _session_hash = _store_with_session(label="ald-backfill-dry")
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=store,
+        pg=None,
+        store=None,
+        client=None,
+        dry_run_select=True,
+        pi_alldocs_enum=True,
+        project="neurons",
+    )
+    assert report["status"] == "ok"
+    token = report["selection"]["next_cursor"]
+    cursor = FeedCursor.from_token(token)
+    assert cursor.is_doc_id_cursor
+    assert cursor.doc_id.startswith(PI_ALLDOCS_SESSION_ID_PREFIX)
+    assert report["selection"]["eligible_sessions"] == 1
+
+
+@pytest.mark.parametrize("fail_fast", (False, True))
+def test_alldocs_backfill_non_dry_run_busy_holds_doc_id_cursor(monkeypatch, fail_fast) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchSessionCandidate,
+        FeedSelection,
+        ParsedTurn,
+    )
+
+    input_cursor = FeedCursor.from_doc_id(
+        f"{PI_ALLDOCS_SESSION_ID_PREFIX}aaaa0000"
+    ).token()
+    first_doc_id = f"{PI_ALLDOCS_SESSION_ID_PREFIX}bbbb0000"
+    second_doc_id = f"{PI_ALLDOCS_SESSION_ID_PREFIX}cccc0000"
+
+    def _candidate(label: str, doc_id: str) -> CouchSessionCandidate:
+        sid = _hash(f"codex:{label}")
+        return CouchSessionCandidate(
+            project="neurons",
+            provider="codex",
+            session_id_hash=sid,
+            source_hash=_hash(f"src:{label}"),
+            source_locator_hash=_hash(f"loc:{label}"),
+            session_doc_id=doc_id,
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:05:00Z",
+            turns=(
+                ParsedTurn(1, "user", "hello", None, "missing", 1, 1, "c1", _hash(f"t1:{label}")),
+                ParsedTurn(2, "assistant", "hi", None, "missing", 1, 1, "c1", _hash(f"t2:{label}")),
+            ),
+        )
+
+    first = _candidate("ald-hold-first", first_doc_id)
+    second = _candidate("ald-hold-second", second_doc_id)
+    selection = FeedSelection(
+        candidates=(first, second),
+        exclusions=(),
+        next_cursor=FeedCursor.from_doc_id(second_doc_id),
+        truncated=False,
+        scanned_sessions=2,
+        cursor_advance_count=2,
+    )
+    captured: dict[str, object] = {}
+
+    def _iter_selection(*_args, **kwargs):
+        captured.update(kwargs)
+        return selection
+
+    def _pipeline(**kwargs):
+        sid = kwargs["snapshot"]["attestation"]["session_id_hash"]
+        if sid == second.session_id_hash:
+            return {"status": "busy", "reason_code": "busy", "counts": {}, "gaps": ()}
+        return {
+            "status": "ok",
+            "pg_committed": True,
+            "promotion_stage": "graph_promoted",
+            "counts": {"windows_promoted": 1},
+            "gaps": (),
+            "skipped_operations": [],
+        }
+
+    monkeypatch.setattr(couchdb_backfill, "iter_eligible_session_candidates", _iter_selection)
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _pipeline)
+    monkeypatch.setattr(couchdb_backfill, "_project_timeline", lambda **_kwargs: ("skipped", None, "test_skip"))
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=object(),
+        store=object(),
+        client=object(),
+        cursor=input_cursor,
+        pi_alldocs_enum=True,
+        fail_fast=fail_fast,
+    )
+
+    assert captured["pi_alldocs_enum"] is True
+    held = FeedCursor.from_token(report["scheduler"]["next_cursor"])
+    assert held.is_doc_id_cursor
+    assert held.doc_id == first_doc_id
+    assert report["scheduler"]["cursor_advance"] == 1
+    assert FeedCursor.from_token(input_cursor).doc_id < held.doc_id < second_doc_id
+    assert first.session_id_hash not in json.dumps(report, sort_keys=True)
+
+
+def test_iter_alldocs_range_ids_uses_inclusive_echo_keyset_without_replaying() -> None:
+    first = "transcript_session:" + "a" * 64
+    second = "transcript_session:" + "b" * 64
+
+    class KeysetRows:
+        def __init__(self) -> None:
+            self.calls: list[dict] = []
+
+        def list_all_docs_range(self, **kwargs):
+            self.calls.append(dict(kwargs))
+            startkey = kwargs["startkey"]
+            ids = [first, second]
+            rows = [
+                {"id": doc_id, "key": doc_id, "rev": "1-abc", "deleted": False}
+                for doc_id in ids
+                if doc_id >= startkey
+            ]
+            return rows[: kwargs["limit"]]
+
+    store = KeysetRows()
+    assert list(iter_alldocs_range_ids(store, page_size=1)) == [first, second]
+    assert store.calls[0]["startkey"] == PI_ALLDOCS_SESSION_ID_PREFIX
+    assert store.calls[0]["limit"] == 1
+    assert store.calls[1]["startkey"] == first
+    assert store.calls[1]["limit"] == 2
+    assert store.calls[2]["startkey"] == second
+    assert all(call["inclusive_end"] is True for call in store.calls)
