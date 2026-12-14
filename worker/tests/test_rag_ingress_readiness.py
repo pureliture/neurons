@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from agent_knowledge.rag_ingress.retirement_readiness import (
     build_m9_legacy_retirement_readiness_report,
     build_m9_product_surface_evidence_packet,
 )
+from agent_knowledge.rag_ingress.payload_compaction import compact as compact_payloads
 from agent_knowledge.rag_ingress.state_db import (
     CommandResultSpec,
     DeliveryJobSpec,
@@ -382,6 +384,42 @@ def test_retirement_readiness_uses_archive_env_when_dir_not_passed(tmp_path: Pat
 
     assert report["blockers"] == []
     assert report["state_db_product_coverage"]["payload_missing_count"] == 0
+
+
+def test_retirement_readiness_reads_compacted_inline_payloads(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("INGRESS_PAYLOAD_ARCHIVE_DIR", raising=False)
+    private = _private_dir(tmp_path)
+    state_db_path = private / "rag-ingress-state.sqlite"
+    ledger = private / "legacy-ledger.sqlite"
+    queue = private / "queue"
+    state_db = RAGIngressStateDB(state_db_path)
+    _record_succeeded_delivery(
+        state_db,
+        _readiness_payload(key="compacted-readiness-ok", body="compacted readiness body"),
+    )
+    _legacy_ledger(ledger)
+    queue.mkdir()
+    with sqlite3.connect(str(state_db_path)) as connection:
+        connection.execute(
+            "UPDATE delivery_payloads SET recorded_at = ? WHERE idempotency_key = ?",
+            (
+                (datetime.now(timezone.utc) - timedelta(days=40)).isoformat(),
+                "compacted-readiness-ok",
+            ),
+        )
+    assert compact_payloads(db_path=state_db_path, retention_days=14)["compacted"] == 1
+    # The report opens the DB immutable, which ignores the WAL; checkpoint so
+    # the compacted stub is what the report actually reads.
+    with sqlite3.connect(str(state_db_path)) as connection:
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    report = _readiness_report(state_db_path=state_db_path, ledger=ledger, queue=queue)
+
+    coverage = report["state_db_product_coverage"]
+    assert report["blockers"] == []
+    assert coverage["payload_missing_count"] == 0
+    assert coverage["payload_hash_mismatch_count"] == 0
+    assert coverage["matched_payload_type_counts"] == {"conversation_chunk": 1}
 
 
 def test_retirement_readiness_archive_payload_fails_closed_without_archive_config(
