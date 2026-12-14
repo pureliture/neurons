@@ -1121,9 +1121,10 @@ class GraphFirstResolver:
                 "summary": safe_summary,
                 # Unknown revision/currentness must never be promoted to
                 # "current": that lets an unverified old chunk masquerade as
-                # fresh memory. Keep it explicitly unverified so the recall
-                # layer can separate past from current (or exclude it).
-                "currentness": str(row.get("currentness") or "unverified"),
+                # fresh memory. Use the public "unknown" enum value so the
+                # temporal envelope routes it to ask_user instead of the
+                # current lane's recommended_action="use".
+                "currentness": str(row.get("currentness") or "unknown"),
                 "content_hash": content_hash,
                 "source": SOURCE_SESSION_MEMORY,
             }
