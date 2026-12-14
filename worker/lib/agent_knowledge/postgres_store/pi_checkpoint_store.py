@@ -365,6 +365,23 @@ class PiTimelineReceiptError(RuntimeError):
         self.actual_count = actual_count
 
 
+class PiExtractionSaveError(RuntimeError):
+    """Fail-closed fenced PG extraction save error with safe detail_kind."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        detail_kind: str = "",
+        expected_count: int | None = None,
+        actual_count: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.detail_kind = detail_kind
+        self.expected_count = expected_count
+        self.actual_count = actual_count
+
+
 def _classify_missing_timeline_receipt(diag_row: Any) -> tuple[str, int, int]:
     """Map aggregate receipt counts to a closed public-safe detail tuple."""
     if diag_row is None:
@@ -853,7 +870,10 @@ class PiCheckpointStore:
             raise ValueError("PI output window does not match lease scope")
         output = _pi_version_safe_output(window, result)
         if stable_pi_version_key(output["extractor_version"], output["prompt_version"]) != version:
-            raise RuntimeError("PI output version does not match lease")
+            raise PiExtractionSaveError(
+                "PI output version does not match lease",
+                detail_kind="pg_save_output_version_mismatch",
+            )
         window_id = require_sha256(output["window_id"], "window_id")
         operation_id = require_sha256(output["operation_id"], "operation_id")
         output_text = _json_text(output)
@@ -868,15 +888,26 @@ class PiCheckpointStore:
                 if (registry is None or _row_value(registry, "write_version_key", 0) != version
                         or _row_value(registry, "generation", 1) != generation
                         or _row_value(registry, "transition_state", 2) != "stable"):
-                    raise RuntimeError("PI write version or generation is unavailable")
+                    raise PiExtractionSaveError(
+                        "PI write version or generation is unavailable",
+                        detail_kind="pg_save_registry_unavailable",
+                    )
                 cur.execute("""SELECT committed_cursor FROM pi_version_session_leases
                                  WHERE project=%s AND version_key=%s AND session_id_hash=%s
                                    AND generation=%s AND owner=%s AND lease_epoch=%s
                                    AND lease_until > clock_timestamp() FOR UPDATE""",
                             (project, version, session, generation, owner, epoch))
                 current = cur.fetchone()
-                if current is None or _pi_cursor_dict(_row_value(current, "committed_cursor", 0)) != expected_cursor:
-                    raise RuntimeError("PI version lease or cursor is stale")
+                if current is None:
+                    raise PiExtractionSaveError(
+                        "PI version lease or cursor is stale",
+                        detail_kind="pg_save_lease_missing_or_expired",
+                    )
+                if _pi_cursor_dict(_row_value(current, "committed_cursor", 0)) != expected_cursor:
+                    raise PiExtractionSaveError(
+                        "PI version lease or cursor is stale",
+                        detail_kind="pg_save_lease_cursor_stale",
+                    )
                 cur.execute("""INSERT INTO pi_version_extraction_outputs
                                    (project, version_key, session_id_hash, generation, lease_epoch,
                                     window_id, operation_id, window_metadata, target_cursor, output_json, output_hash)
@@ -889,21 +920,36 @@ class PiCheckpointStore:
                                 WHERE project=%s AND version_key=%s AND window_id=%s AND operation_id=%s""",
                             (project, version, window_id, operation_id))
                 saved = cur.fetchone()
-                if (saved is None or _row_value(saved, "session_id_hash", 0) != session
+                if saved is None:
+                    raise PiExtractionSaveError(
+                        "PI version output identity changed",
+                        detail_kind="pg_save_output_missing_after_insert",
+                    )
+                if (_row_value(saved, "session_id_hash", 0) != session
                         or _row_value(saved, "generation", 1) != generation
-                        or _row_value(saved, "lease_epoch", 2) != epoch
-                        or _row_value(saved, "output_hash", 3) != digest
+                        or _row_value(saved, "lease_epoch", 2) != epoch):
+                    raise PiExtractionSaveError(
+                        "PI version output identity changed",
+                        detail_kind="pg_save_output_scope_conflict",
+                    )
+                if (_row_value(saved, "output_hash", 3) != digest
                         or _json_value(_row_value(saved, "output_json", 4)) != output
                         or _json_value(_row_value(saved, "window_metadata", 5)) != metadata
                         or _pi_cursor_dict(_row_value(saved, "target_cursor", 6)) != target):
-                    raise RuntimeError("PI version output identity changed")
+                    raise PiExtractionSaveError(
+                        "PI version output identity changed",
+                        detail_kind="pg_save_output_content_conflict",
+                    )
                 cur.execute("""SELECT 1 FROM pi_version_session_leases
                                  WHERE project=%s AND version_key=%s AND session_id_hash=%s
                                    AND generation=%s AND owner=%s AND lease_epoch=%s
                                    AND lease_until > clock_timestamp()""",
                             (project, version, session, generation, owner, epoch))
                 if cur.fetchone() is None:
-                    raise RuntimeError("PI version lease expired before output save")
+                    raise PiExtractionSaveError(
+                        "PI version lease expired before output save",
+                        detail_kind="pg_save_lease_expired_after_insert",
+                    )
 
     def commit_fenced_pi_window(
         self, lease: Mapping[str, Any], window_id: str, operation_id: str,

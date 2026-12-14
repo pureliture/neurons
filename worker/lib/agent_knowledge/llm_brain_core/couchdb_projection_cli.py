@@ -40,7 +40,7 @@ from agent_knowledge.couchdb_source.source_revision import (
 from agent_knowledge.couchdb_source.source_store import CouchDBSourceStore
 from agent_knowledge.ledger import Ledger
 
-from ._util import extract_safe_error_diagnostics, extract_safe_top_frame
+from ._util import extract_safe_error_diagnostics, extract_safe_top_frame, public_safe_text
 from .ledger_adapter import (
     EXTRACTION_LEVEL_ENTITY,
     EXTRACTION_LEVEL_EPISODIC,
@@ -251,6 +251,33 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="Positive allowlist (repeatable). Only these Pi session hashes are selected.",
     )
+    parser.add_argument(
+        "--pi-plan-session-hash",
+        action="append",
+        default=[],
+        help="Plan session hash or transcript_session:<hex> doc ID (repeatable) to resolve via exact CouchDB _id lookup and chunk pre-filter.",
+    )
+    parser.add_argument(
+        "--pi-plan-hashes-file",
+        default="",
+        help="Private file of plan hashes or JSON/JSONL rows to resolve (path and hashes never printed).",
+    )
+    parser.add_argument(
+        "--pi-session-doc-id",
+        action="append",
+        default=[],
+        help="Optional exact transcript_session:<hex> doc ID paired with --pi-session-hash when the _id suffix differs from session_id_hash.",
+    )
+    parser.add_argument(
+        "--pi-resolve-plan-only",
+        action="store_true",
+        help="Read-only pre-dispatch resolution of plan targets to CouchDB session_id_hash with chunk existence pre-filter; prints count-only JSON summary.",
+    )
+    parser.add_argument(
+        "--pi-resolved-targets-file",
+        default="",
+        help="Private output JSON path (mode 0600, never printed) for resolved targets from --pi-resolve-plan-only.",
+    )
     parser.add_argument("--run-id", default="")
     parser.add_argument("--dry-run-select", action="store_true")
     parser.add_argument("--require-tool-evidence", action="store_true")
@@ -348,6 +375,24 @@ def main(argv: list[str] | None = None) -> int:
             "--pi-dead-letter-auto requires --pi-dead-letter-file "
             "(explicit persistent ledger path)"
         )
+    has_plan_input = bool(
+        args.pi_plan_session_hash or str(args.pi_plan_hashes_file or "").strip()
+    )
+    if str(args.pi_resolved_targets_file or "").strip() and not args.pi_resolve_plan_only:
+        parser.error("--pi-resolved-targets-file requires --pi-resolve-plan-only")
+    if args.pi_resolve_plan_only:
+        if not args.pi_couchdb:
+            parser.error("--pi-resolve-plan-only requires --pi-couchdb")
+        if not has_plan_input:
+            parser.error(
+                "--pi-resolve-plan-only requires --pi-plan-session-hash or --pi-plan-hashes-file"
+            )
+    if has_plan_input and (args.pi_session_hash or args.pi_session_doc_id):
+        parser.error(
+            "--pi-plan-session-hash/--pi-plan-hashes-file cannot be combined with --pi-session-hash or --pi-session-doc-id"
+        )
+    if args.pi_session_doc_id and not args.pi_session_hash:
+        parser.error("--pi-session-doc-id requires --pi-session-hash")
     if args.pi_couchdb:
         from .pi_compact.couchdb_backfill import run_couchdb_pi_backfill
         from .pi_compact.correction_cli import DEFAULT_OWNER, build_pi_runtime
@@ -382,7 +427,84 @@ def main(argv: list[str] | None = None) -> int:
             excluded = _load_public_hashes(
                 Path(args.pi_excluded_hashes) if args.pi_excluded_hashes else None
             )
+            plan_hashes = (
+                *args.pi_plan_session_hash,
+                *_load_plan_target_hashes(
+                    Path(args.pi_plan_hashes_file) if args.pi_plan_hashes_file else None
+                ),
+            )
+            if args.pi_resolve_plan_only:
+                from .pi_compact.couchdb_feed import resolve_pi_plan_targets
+
+                resolution = resolve_pi_plan_targets(
+                    source_store,
+                    plan_hashes,
+                    project=str(args.project or ""),
+                    provider=str(args.provider or ""),
+                    excluded_session_hashes=excluded,
+                    check_chunks=True,
+                    use_alldocs=args.pi_alldocs_enum,
+                )
+                if str(args.pi_resolved_targets_file or "").strip():
+                    _write_pi_resolved_targets_file(
+                        Path(args.pi_resolved_targets_file), resolution
+                    )
+                resolve_status = "ok" if resolution.targets else "no_work"
+                resolve_report: dict[str, Any] = {
+                    "schema_version": COUCHDB_GRAPH_PROJECTION_SCHEMA_VERSION,
+                    "status": resolve_status,
+                    "dry_run": True,
+                    "mutation_performed": False,
+                    "run_ref": public_safe_text(str(args.run_id or ""), max_chars=128),
+                    "plan_resolution": resolution.public_summary(),
+                    "raw_paths_printed": False,
+                }
+                if resolve_status == "no_work":
+                    resolve_report["reason_code"] = "no_eligible_work"
+                print(json.dumps(resolve_report, sort_keys=True))
+                return 0
             allowlist = _normalize_sha256_hashes(args.pi_session_hash)
+            session_doc_id_by_hash: dict[str, str] | None = None
+            if args.pi_session_doc_id:
+                from .pi_compact.couchdb_feed import (
+                    PI_ALLDOCS_DOC_MISMATCH,
+                    CouchFeedError,
+                    _fetch_exact_session_document,
+                )
+
+                doc_ids = _normalize_session_doc_ids(args.pi_session_doc_id)
+                if doc_ids:
+                    if len(allowlist) == 1 and len(doc_ids) == 1:
+                        session_doc_id_by_hash = {allowlist[0]: doc_ids[0]}
+                    else:
+                        mapped: dict[str, str] = {}
+                        allowlist_set = set(allowlist)
+                        for doc_id in doc_ids:
+                            doc, _skip = _fetch_exact_session_document(source_store, doc_id)
+                            if doc is None:
+                                raise CouchFeedError(
+                                    PI_ALLDOCS_DOC_MISMATCH,
+                                    detail_kind="feed_alldocs_doc_id_mismatch",
+                                    expected_count=1,
+                                    actual_count=0,
+                                )
+                            resolved_hash = str(doc.get("session_id_hash") or "")
+                            if resolved_hash not in allowlist_set:
+                                raise CouchFeedError(
+                                    PI_ALLDOCS_DOC_MISMATCH,
+                                    detail_kind="feed_alldocs_doc_id_mismatch",
+                                    expected_count=1,
+                                    actual_count=0,
+                                )
+                            if resolved_hash in mapped and mapped[resolved_hash] != doc_id:
+                                raise CouchFeedError(
+                                    PI_ALLDOCS_DOC_MISMATCH,
+                                    detail_kind="feed_alldocs_doc_id_mismatch",
+                                    expected_count=1,
+                                    actual_count=2,
+                                )
+                            mapped[resolved_hash] = doc_id
+                        session_doc_id_by_hash = mapped
             cursor_file = Path(args.pi_cursor_file) if args.pi_cursor_file else None
             effective_cursor = str(args.pi_cursor or "").strip()
             if not effective_cursor and cursor_file is not None:
@@ -399,6 +521,8 @@ def main(argv: list[str] | None = None) -> int:
                     cursor=effective_cursor,
                     excluded_session_hashes=excluded,
                     allowlist_session_hashes=allowlist,
+                    plan_session_hashes=plan_hashes,
+                    session_doc_id_by_hash=session_doc_id_by_hash,
                     require_tool_evidence=bool(args.require_tool_evidence),
                     scan_limit=int(args.pi_scan_limit),
                     run_id=str(args.run_id or ""),
@@ -435,10 +559,16 @@ def main(argv: list[str] | None = None) -> int:
                 cursor=effective_cursor,
                 excluded_session_hashes=excluded,
                 allowlist_session_hashes=allowlist,
+                plan_session_hashes=plan_hashes,
+                session_doc_id_by_hash=session_doc_id_by_hash,
                 require_tool_evidence=bool(args.require_tool_evidence),
                 scan_limit=int(args.pi_scan_limit),
                 run_id=str(args.run_id or ""),
-                owner=str(args.pi_owner or DEFAULT_OWNER),
+                owner=_resolve_pi_owner(
+                    str(args.pi_owner or ""),
+                    str(args.run_id or ""),
+                    default_owner=DEFAULT_OWNER,
+                ),
                 budget_bytes=int(args.pi_budget_bytes),
                 ttl_seconds=int(args.pi_ttl_seconds),
                 extractor_version=str(args.pi_extractor_version),
@@ -785,6 +915,7 @@ def run_couchdb_projection(
     # lock 획득 직후부터 전체를 try/finally로 감싸 Ledger/store/adapter/selection
     # 구성 중 예외가 나도 lock file handle release를 보장한다.
     progress_started = False
+    run_id = ""
     try:
         ledger = Ledger(ledger_path)
         artifact_store = LedgerSessionMemoryArtifactStore(ledger)
@@ -876,6 +1007,8 @@ def run_couchdb_projection(
         progress_started = True
 
         for index, session in enumerate(sessions, start=1):
+            if deadline_state is not None and deadline_state[2]:
+                raise GraphProjectionDeadlineExceeded()
             processed = index
             deferred_reason = str(session.get(SELECTION_DEFERRED_FIELD) or "")
             if deferred_reason:
@@ -962,6 +1095,8 @@ def run_couchdb_projection(
                         stage="project",
                         diagnostics=error_meta,
                     )
+            except GraphProjectionDeadlineExceeded:
+                raise
             except InconsistentHermesProjectScope:
                 # Deterministic source-scope conflict: retrying cannot succeed,
                 # so count it separately instead of failing/dead-lettering, and
@@ -1146,16 +1281,19 @@ def run_couchdb_projection(
         }
     except Exception as exc:
         diag = extract_safe_error_diagnostics(exc)
-        _write_jsonl(
-            progress_jsonl,
-            {
-                "event": "failed",
-                "status": "failed",
-                "reason_code": str(diag["reason_code"]),
-                "after_start": progress_started,
-                "raw_paths_printed": False,
-            },
-        )
+        failed_payload: dict[str, Any] = {
+            "event": "failed",
+            "status": "failed",
+            "reason_code": str(diag["reason_code"]),
+            "after_start": progress_started,
+            "raw_paths_printed": False,
+        }
+        if progress_started and run_id:
+            failed_payload["run_id"] = run_id
+        try:
+            _write_jsonl(progress_jsonl, failed_payload)
+        except OSError:
+            pass
         raise
     finally:
         _stop_projection_deadline(deadline_state)
@@ -1277,6 +1415,21 @@ def _write_scheduler_cursor(
     temporary.replace(path)
 
 
+def _resolve_pi_owner(
+    pi_owner: str,
+    run_id: str,
+    *,
+    default_owner: str = "neurons-pi-worker",
+) -> str:
+    explicit = str(pi_owner or "").strip()
+    if explicit:
+        return explicit
+    safe_run = public_safe_text(str(run_id or "").strip(), max_chars=96)
+    if safe_run:
+        return f"{default_owner}:{safe_run}"
+    return default_owner
+
+
 def _normalize_sha256_hashes(values: list[str] | tuple[str, ...]) -> tuple[str, ...]:
     normalized: list[str] = []
     for value in values:
@@ -1287,6 +1440,112 @@ def _normalize_sha256_hashes(values: list[str] | tuple[str, ...]) -> tuple[str, 
             raise ValueError("pi session hash must be sha256:<64hex>")
         normalized.append(text)
     return tuple(dict.fromkeys(normalized))
+
+
+def _normalize_session_doc_ids(values: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for value in values:
+        text = str(value or "").strip()
+        if not text:
+            continue
+        if re.fullmatch(r"transcript_session:[0-9a-f]{64}", text) is None:
+            raise ValueError("pi session doc id must be transcript_session:<64hex>")
+        normalized.append(text)
+    return tuple(dict.fromkeys(normalized))
+
+
+def _extract_plan_row_hash(item: Any) -> str:
+    if isinstance(item, str):
+        return item.strip() or "<invalid>"
+    if isinstance(item, Mapping):
+        for key in ("session_doc_id", "plan_hash", "session_id_hash", "_id"):
+            raw = item.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+        return "<invalid>"
+    return "<invalid>"
+
+
+def _load_plan_target_hashes(path: Path | None) -> tuple[str, ...]:
+    if path is None:
+        return ()
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise ValueError("pi plan hashes file read failed") from None
+    stripped = text.strip()
+    if not stripped:
+        return ()
+    if stripped.startswith(("[", "{")):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            return tuple(_extract_plan_row_hash(item) for item in parsed)
+        if isinstance(parsed, Mapping):
+            for key in ("entries", "sessions", "targets"):
+                if key in parsed:
+                    container = parsed[key]
+                    if isinstance(container, list):
+                        return tuple(_extract_plan_row_hash(item) for item in container)
+                    return ("<invalid>",)
+            return (_extract_plan_row_hash(parsed),)
+    values: list[str] = []
+    for line in text.splitlines():
+        value = line.strip()
+        if not value or value.startswith("#"):
+            continue
+        if value.startswith("{"):
+            try:
+                obj = json.loads(value)
+            except json.JSONDecodeError:
+                values.append("<invalid>")
+            else:
+                values.append(_extract_plan_row_hash(obj))
+        else:
+            values.append(value)
+    return tuple(values)
+
+
+def _write_pi_resolved_targets_file(path: Path, resolution: Any) -> None:
+    from .pi_compact.couchdb_feed import PI_PLAN_RESOLVED_TARGETS_SCHEMA_VERSION
+
+    payload = {
+        "schema_version": PI_PLAN_RESOLVED_TARGETS_SCHEMA_VERSION,
+        "summary": resolution.public_summary(),
+        "targets": [
+            {
+                "session_id_hash": target.session_id_hash,
+                "session_doc_id": target.session_doc_id,
+                "project": target.project,
+                "provider": target.provider,
+                "identity_remapped": target.identity_remapped,
+                "job_args": list(target.job_args()),
+            }
+            for target in resolution.targets
+        ],
+    }
+    tmp_name = ""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            tmp_name = handle.name
+            os.chmod(tmp_name, 0o600)
+            handle.write(json.dumps(payload, sort_keys=True, indent=2) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except OSError:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise ValueError("pi resolved targets file write failed") from None
 
 
 def _load_public_hashes(path: Path | None) -> tuple[str, ...]:

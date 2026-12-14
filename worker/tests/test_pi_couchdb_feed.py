@@ -5873,3 +5873,1001 @@ def test_alldocs_dead_letter_reprocess_passes_alldocs_flag(
     )
     assert report["status"] == "ok"
     assert tracking.range_calls
+
+
+def _remapped_session_doc(
+    *,
+    plan_hash: str,
+    actual_hash: str,
+    project: str = "neurons",
+    provider: str = "codex",
+    source_status: str = "source_locator_private_spool_only",
+) -> dict:
+    doc = build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=actual_hash,
+            provider=provider,
+            project=project,
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:10:00Z",
+            source_status=source_status,
+            source_locator_hash=_hash(f"/private/remap/{plan_hash}.jsonl"),
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:10:00Z",
+        )
+    )
+    doc["_id"] = f"transcript_session:{plan_hash.split(':', 1)[1]}"
+    return doc
+
+
+def test_resolve_pi_plan_targets_remaps_doc_id_suffix_to_session_identity() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        PI_ALLDOCS_DOC_MISMATCH,
+        CouchFeedError,
+        resolve_pi_plan_targets,
+    )
+
+    plan_hash = _hash("plan:mismatch-1")
+    plan_hex = plan_hash.split(":", 1)[1]
+    actual_hash = _hash("couch:actual-1")
+    base = InMemoryCouchDBSourceStore()
+    # Doc lives under transcript_session:<plan_hex>, but its session_id_hash field is actual_hash.
+    base.put(
+        _remapped_session_doc(plan_hash=plan_hash, actual_hash=actual_hash)
+    )
+    # Chunks live under conversation_chunk:<actual_hex>:* with session_id_hash = actual_hash.
+    base.put(
+        _build_chunk_doc(
+            session_hash=actual_hash,
+            chunk_id="c1",
+            turn_start=1,
+            turn_end=2,
+            turns=[("user", "hello remapped"), ("assistant", "hi remapped")],
+        )
+    )
+    # Deliberately verify transcript_session:<actual_hex> does not exist and plan_hash query finds 0.
+    assert base.get(f"transcript_session:{actual_hash.split(':', 1)[1]}") is None
+    assert base.find_by_session(session_id_hash=plan_hash, doc_type=SourceDocType.CONVERSATION_CHUNK) == []
+
+    tracking = _NoFindAllDocsStore(base)
+    resolution = resolve_pi_plan_targets(
+        tracking,
+        [plan_hash],
+        project="neurons",
+        provider="codex",
+    )
+    assert len(resolution.targets) == 1
+    target = resolution.targets[0]
+    assert target.plan_hash == plan_hash
+    assert target.session_doc_id == f"transcript_session:{plan_hex}"
+    assert target.session_id_hash == actual_hash
+    assert target.identity_remapped is True
+    assert target.has_conversation_chunks is True
+    assert target.job_args() == (
+        "--pi-session-hash",
+        actual_hash,
+        "--pi-session-doc-id",
+        f"transcript_session:{plan_hex}",
+    )
+    summary = resolution.public_summary()
+    assert summary == {
+        "input_targets": 1,
+        "resolved_targets": 1,
+        "skipped_targets": 0,
+        "remapped_identities": 1,
+        "deduped_identities": 0,
+        "filtered_no_chunks": 0,
+        "skip_reasons": {},
+    }
+    serialized_summary = json.dumps(summary, sort_keys=True)
+    assert plan_hash not in serialized_summary
+    assert actual_hash not in serialized_summary
+    assert f"transcript_session:{plan_hex}" not in serialized_summary
+
+    # Plan-aware selection resolves via _all_docs without _find and carries actual_hash.
+    tracking.range_calls.clear()
+    selection = iter_eligible_session_candidates(
+        tracking,
+        plan_session_hashes=[plan_hash],
+        pi_alldocs_enum=True,
+        limit=10,
+    )
+    assert len(selection.candidates) == 1
+    candidate = selection.candidates[0]
+    assert candidate.session_id_hash == actual_hash
+    assert candidate.session_doc_id == f"transcript_session:{plan_hex}"
+    assert [turn.ordinal for turn in candidate.turns] == [1, 2]
+    assert selection.plan_resolution is not None
+    assert selection.plan_resolution.remapped_count == 1
+    assert any(
+        call["startkey"] == f"transcript_session:{plan_hex}"
+        and call["endkey"] == f"transcript_session:{plan_hex}"
+        for call in tracking.range_calls
+    )
+    assert any(
+        call["startkey"] == f"conversation_chunk:{actual_hash.split(':', 1)[1]}:"
+        for call in tracking.range_calls
+    )
+
+    # Explicit allowlist + session_doc_id_by_hash also resolves the remapped session.
+    direct_selection = iter_eligible_session_candidates(
+        tracking,
+        allowlist_session_hashes=[actual_hash],
+        session_doc_id_by_hash={actual_hash: f"transcript_session:{plan_hex}"},
+        pi_alldocs_enum=True,
+        limit=10,
+    )
+    assert [c.session_id_hash for c in direct_selection.candidates] == [actual_hash]
+
+    # Strict allowlist without plan/doc-id mapping keeps failing closed on mismatch.
+    with pytest.raises(CouchFeedError) as strict_exc:
+        iter_eligible_session_candidates(
+            tracking,
+            allowlist_session_hashes=[plan_hash],
+            pi_alldocs_enum=True,
+            limit=10,
+        )
+    assert strict_exc.value.reason_code == PI_ALLDOCS_DOC_MISMATCH
+
+
+def test_resolve_pi_plan_targets_dedupes_and_prefilters_chunkless_and_unresolvable(
+    monkeypatch,
+) -> None:
+    from agent_knowledge.couchdb_source.source_revision import (
+        activate_source_revision,
+        build_revision_scoped_source_documents,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_NO_CHUNKS,
+        PI_ALLDOCS_UNAVAILABLE,
+        PLAN_SKIP_DUPLICATE_IDENTITY,
+        PLAN_SKIP_HASH_INVALID,
+        PLAN_SKIP_SCOPE_MISMATCH,
+        PLAN_SKIP_SESSION_DOC_INVALID,
+        PLAN_SKIP_SESSION_DOC_MISSING,
+        CouchFeedError,
+        resolve_pi_plan_targets,
+    )
+
+    base = InMemoryCouchDBSourceStore()
+    # 1. Valid remapped target + duplicate plan row pointing to same actual_hash.
+    plan_a = _hash("plan:dup-a")
+    plan_b = _hash("plan:dup-b")
+    actual_ab = _hash("couch:shared-ab")
+    base.put(_remapped_session_doc(plan_hash=plan_a, actual_hash=actual_ab))
+    base.put(_remapped_session_doc(plan_hash=plan_b, actual_hash=actual_ab))
+    base.put(
+        _build_chunk_doc(
+            session_hash=actual_ab,
+            chunk_id="c_ab",
+            turn_start=1,
+            turn_end=2,
+            turns=[("user", "u1"), ("assistant", "a2")],
+        )
+    )
+
+    # 2. Canonical session without any conversation_chunks.
+    no_chunks_hash = _hash("codex:plan-no-chunks")
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=no_chunks_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:05:00Z",
+                source_locator_hash=_hash("/private/no-chunks.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:05:00Z",
+            )
+        )
+    )
+
+    # 3. Remapped session without any conversation_chunks.
+    remap_no_chunks_plan = _hash("plan:remap-no-chunks")
+    remap_no_chunks_actual = _hash("couch:remap-no-chunks")
+    base.put(
+        _remapped_session_doc(
+            plan_hash=remap_no_chunks_plan,
+            actual_hash=remap_no_chunks_actual,
+        )
+    )
+
+    # 4. Pinned session whose manifest has 0 conversation_chunk members.
+    pinned_no_chunks_hash = _hash("codex:pinned-no-chunks")
+    pinned_session_doc = build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=pinned_no_chunks_hash,
+            provider="codex",
+            project="neurons",
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:05:00Z",
+            source_locator_hash=_hash("/private/pinned-no-chunks.jsonl"),
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:05:00Z",
+        )
+    )
+    base.put(pinned_session_doc)
+    scoped = build_revision_scoped_source_documents(
+        documents=[pinned_session_doc],
+        source_snapshot_hash=sha256_hash(f"pinned-empty:{pinned_no_chunks_hash}"),
+        scope_kind="snapshot",
+    )
+    for doc in scoped:
+        base.put_if_absent(doc)
+    activate_source_revision(
+        store=base,
+        session_id_hash=pinned_no_chunks_hash,
+        source_document_ids=tuple(doc["_id"] for doc in scoped),
+    )
+
+    # 5. Retired status, revision-copy doc, and other project.
+    retired_hash = _hash("codex:plan-retired")
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=retired_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                source_status="retired",
+                source_locator_hash=_hash("/private/retired.jsonl"),
+            )
+        )
+    )
+    rev_copy_hash = _hash("codex:plan-rev-copy")
+    rev_copy_doc = build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=rev_copy_hash,
+            provider="codex",
+            project="neurons",
+            started_at="2026-01-01T00:00:00Z",
+            source_locator_hash=_hash("/private/rev-copy.jsonl"),
+        )
+    )
+    rev_copy_doc["source_snapshot_schema_version"] = "couchdb_source_revision_snapshot.v1"
+    base._docs[rev_copy_doc["_id"]] = rev_copy_doc
+
+    other_proj_hash = _hash("codex:plan-other-project")
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=other_proj_hash,
+                provider="codex",
+                project="other-proj",
+                started_at="2026-01-01T00:00:00Z",
+                source_locator_hash=_hash("/private/other-proj.jsonl"),
+            )
+        )
+    )
+    base.put(
+        _build_chunk_doc(
+            session_hash=other_proj_hash,
+            chunk_id="c_other",
+            turn_start=1,
+            turn_end=1,
+            project="other-proj",
+            turns=[("user", "other project turn")],
+        )
+    )
+
+    # Unrelated valid session that must NEVER be touched by plan resolution or empty fallback.
+    unrelated_store, unrelated_hash = _store_with_session(label="plan-unrelated")
+    _copy_store_documents(base, unrelated_store)
+
+    missing_hash = _hash("codex:plan-missing")
+    plan_rows = [
+        plan_a,
+        plan_b,
+        no_chunks_hash,
+        remap_no_chunks_plan,
+        pinned_no_chunks_hash,
+        missing_hash,
+        "not-a-sha256-hash",
+        retired_hash,
+        rev_copy_hash,
+        other_proj_hash,
+    ]
+    tracking = _NoFindAllDocsStore(base)
+    resolution = resolve_pi_plan_targets(
+        tracking,
+        plan_rows,
+        project="neurons",
+        provider="codex",
+    )
+    assert [t.session_id_hash for t in resolution.targets] == [actual_ab]
+    assert resolution.input_count == 10
+    assert resolution.remapped_count == 1
+    assert resolution.deduped_count == 1
+    assert resolution.missing_chunks_count == 3
+    summary = resolution.public_summary()
+    assert summary == {
+        "input_targets": 10,
+        "resolved_targets": 1,
+        "skipped_targets": 9,
+        "remapped_identities": 1,
+        "deduped_identities": 1,
+        "filtered_no_chunks": 3,
+        "skip_reasons": {
+            EXCLUSION_NO_CHUNKS: 3,
+            PLAN_SKIP_DUPLICATE_IDENTITY: 1,
+            PLAN_SKIP_HASH_INVALID: 1,
+            PLAN_SKIP_SCOPE_MISMATCH: 1,
+            PLAN_SKIP_SESSION_DOC_INVALID: 1,
+            PLAN_SKIP_SESSION_DOC_MISSING: 1,
+            EXCLUSION_STATUS: 1,
+        },
+    }
+    serialized = json.dumps(summary, sort_keys=True)
+    for sensitive in (plan_a, plan_b, actual_ab, no_chunks_hash, missing_hash, unrelated_hash):
+        assert sensitive not in serialized
+
+    # When all targets are pre-filtered/skipped, selection returns empty without full-scan fallback.
+    tracking.range_calls.clear()
+    tracking.get_ids.clear()
+    tracking.bounded_get_ids.clear()
+    pipeline_calls = 0
+
+    def _forbid_pipeline(**_kwargs):
+        nonlocal pipeline_calls
+        pipeline_calls += 1
+        return {"status": "ok"}
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _forbid_pipeline)
+    empty_report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=tracking,
+        pg=object(),
+        store=object(),
+        client=object(),
+        project="neurons",
+        provider="codex",
+        plan_session_hashes=[no_chunks_hash, remap_no_chunks_plan, missing_hash, "bad"],
+        pi_alldocs_enum=True,
+    )
+    assert pipeline_calls == 0
+    assert empty_report["status"] == "no_work"
+    assert empty_report["reason_code"] == "no_eligible_work"
+    assert empty_report["selection"]["eligible_sessions"] == 0
+    assert empty_report["pi"]["session_counts"]["healthy"] == 0
+    assert empty_report["pi"]["session_counts"]["graph_promoted"] == 0
+    assert empty_report["plan_resolution"]["filtered_no_chunks"] == 2
+    assert empty_report["plan_resolution"]["skipped_targets"] == 4
+    assert f"transcript_session:{unrelated_hash.split(':', 1)[1]}" not in (
+        set(tracking.get_ids) | set(tracking.bounded_get_ids)
+    )
+
+    # Transport error during chunk pre-filter fails closed rather than skipping.
+    class _ChunkTransportFailureStore(_NoFindAllDocsStore):
+        def list_all_docs_range(self, **kwargs):
+            if str(kwargs.get("startkey") or "").startswith("conversation_chunk:"):
+                raise TimeoutError("private-couchdb-host-timeout")
+            return super().list_all_docs_range(**kwargs)
+
+    with pytest.raises(CouchFeedError) as err_exc:
+        resolve_pi_plan_targets(
+            _ChunkTransportFailureStore(base),
+            [no_chunks_hash],
+            use_alldocs=True,
+        )
+    assert err_exc.value.reason_code == PI_ALLDOCS_UNAVAILABLE
+    assert err_exc.value.detail_kind == "feed_timeout"
+    assert "private-couchdb-host-timeout" not in str(err_exc.value)
+
+
+def test_pg_save_runtime_error_branches_and_pipeline_diagnostics() -> None:
+    from types import SimpleNamespace
+    from agent_knowledge.llm_brain_core.pi_compact import correction_cli, pilot_runner
+    from agent_knowledge.llm_brain_core.pi_compact.models import ExtractionResult, SourceCursor, stable_operation_id, stable_pi_version_key
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
+    from agent_knowledge.llm_brain_core.pi_compact.pilot_fakes import _FakeDriver, _FakePg
+    from agent_knowledge.llm_brain_core.pi_compact.slicer import GENESIS_CURSOR_PREFIX_DIGEST
+    from agent_knowledge.postgres_store.pgvector_store import PgVectorStore
+    from agent_knowledge.postgres_store.pi_checkpoint_store import (
+        PiExtractionSaveError,
+        _json_text,
+        _pi_version_output_hash,
+        _pi_version_safe_output,
+        _pi_window_metadata,
+    )
+    from agent_knowledge.public_safe_util import build_safe_gap_diagnostic
+
+    class _Cur:
+        def __init__(self, responses: list[list[dict]]) -> None:
+            self._responses = responses
+            self._rows: list[dict] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, _sql, _params=()):
+            self._rows = list(self._responses.pop(0)) if self._responses else []
+
+        def fetchone(self):
+            return self._rows.pop(0) if self._rows else None
+
+    class _Conn:
+        def __init__(self, responses: list[list[dict]]) -> None:
+            self._responses = list(responses)
+
+        def cursor(self):
+            return _Cur(self._responses)
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    version = stable_pi_version_key(
+        correction_cli.DEFAULT_EXTRACTOR_VERSION,
+        correction_cli.DEFAULT_PROMPT_VERSION,
+    )
+    project = "pi-pilot-project"
+    session_hash = _hash("pg-save:session")
+    locator_hash = _hash("pg-save:locator")
+    window_id = _hash("pg-save:window")
+    op_id = stable_operation_id(
+        window_id,
+        correction_cli.DEFAULT_EXTRACTOR_VERSION,
+        correction_cli.DEFAULT_PROMPT_VERSION,
+        "window",
+    )
+    genesis_cursor = {
+        "source_ordinal": 0,
+        "redacted_utf8_offset": 0,
+        "prefix_digest": GENESIS_CURSOR_PREFIX_DIGEST,
+    }
+    target_cursor = SourceCursor(1, 10, _hash("pg-save:cursor-1"))
+    lease = {
+        "project": project,
+        "version_key": version,
+        "session_id_hash": session_hash,
+        "owner": "neurons-pi-worker:job-1",
+        "generation": 1,
+        "lease_epoch": 1,
+        "committed_cursor": genesis_cursor,
+    }
+    window = {
+        "project": project,
+        "session_id_hash": session_hash,
+        "window_id": window_id,
+        "provider": "synthetic-provider",
+        "observed_source_revision": "rev-1",
+        "source_locator_hash": locator_hash,
+    }
+    result = ExtractionResult(
+        window_id=window_id,
+        operation_id=op_id,
+        extractor_version=correction_cli.DEFAULT_EXTRACTOR_VERSION,
+        prompt_version=correction_cli.DEFAULT_PROMPT_VERSION,
+        operation_kind="window",
+        entities=(),
+        facts=(),
+    )
+    safe_out = _pi_version_safe_output(window, result)
+    meta = _pi_window_metadata(window, project, session_hash, window_id)
+    target_dict = {
+        "source_ordinal": target_cursor.source_ordinal,
+        "redacted_utf8_offset": target_cursor.redacted_utf8_offset,
+        "prefix_digest": target_cursor.prefix_digest,
+    }
+    digest = _pi_version_output_hash(safe_out, meta, target_dict)
+    stable_registry = [{"write_version_key": version, "generation": 1, "transition_state": "stable"}]
+    matching_lease = [{"committed_cursor": genesis_cursor}]
+    matching_saved = [
+        {
+            "session_id_hash": session_hash,
+            "generation": 1,
+            "lease_epoch": 1,
+            "output_hash": digest,
+            "output_json": _json_text(safe_out),
+            "window_metadata": _json_text(meta),
+            "target_cursor": _json_text(target_dict),
+        }
+    ]
+
+    def _run_save_with(responses: list[list[dict]], *, result_override=None):
+        pg = PgVectorStore(dsn="offline-test-only")
+        pg._open_connection = lambda: _Conn(responses)  # type: ignore[method-assign]
+        with pytest.raises(PiExtractionSaveError) as excinfo:
+            pg.save_fenced_pi_extraction(
+                lease, window, result_override or result, target_cursor
+            )
+        assert isinstance(excinfo.value, RuntimeError)
+        return excinfo.value
+
+    # 1. Version mismatch
+    wrong_ver_op = stable_operation_id(window_id, "other-ext", "other-prompt", "window")
+    ver_exc = _run_save_with(
+        [],
+        result_override=ExtractionResult(
+            window_id=window_id,
+            operation_id=wrong_ver_op,
+            extractor_version="other-ext",
+            prompt_version="other-prompt",
+            operation_kind="window",
+            entities=(),
+            facts=(),
+        ),
+    )
+    assert ver_exc.detail_kind == "pg_save_output_version_mismatch"
+
+    # 2. Registry unavailable
+    assert _run_save_with([[]]).detail_kind == "pg_save_registry_unavailable"
+
+    # 3. Lease missing or expired
+    assert (
+        _run_save_with([stable_registry, []]).detail_kind
+        == "pg_save_lease_missing_or_expired"
+    )
+
+    # 4. Concurrent same-owner race moved committed_cursor
+    stale_cursor = {
+        "source_ordinal": 2,
+        "redacted_utf8_offset": 40,
+        "prefix_digest": _hash("moved"),
+    }
+    assert (
+        _run_save_with([stable_registry, [{"committed_cursor": stale_cursor}]]).detail_kind
+        == "pg_save_lease_cursor_stale"
+    )
+
+    # 5. Output missing after insert
+    assert (
+        _run_save_with([stable_registry, matching_lease, [], []]).detail_kind
+        == "pg_save_output_missing_after_insert"
+    )
+
+    # 6. Output scope conflict (e.g., different lease_epoch won ON CONFLICT DO NOTHING)
+    scope_conflict = [{**matching_saved[0], "lease_epoch": 2}]
+    assert (
+        _run_save_with([stable_registry, matching_lease, [], scope_conflict]).detail_kind
+        == "pg_save_output_scope_conflict"
+    )
+
+    # 7. Output content conflict (same lease_epoch/owner concurrent insert with different digest)
+    content_conflict = [{**matching_saved[0], "output_hash": "0" * 64}]
+    assert (
+        _run_save_with([stable_registry, matching_lease, [], content_conflict]).detail_kind
+        == "pg_save_output_content_conflict"
+    )
+
+    # 8. Lease expired between insert and verification
+    assert (
+        _run_save_with([stable_registry, matching_lease, [], matching_saved, []]).detail_kind
+        == "pg_save_lease_expired_after_insert"
+    )
+
+    # End-to-end through run_pi_window_pipeline when concurrent worker committed and advanced cursor.
+    snapshot = pilot_runner._snapshot((pilot_runner._record(0),), revision="pg-save-race-rev")
+    race_pg = PgVectorStore(dsn="offline-test-only")
+    race_pg._open_connection = lambda: _Conn([stable_registry, [{"committed_cursor": stale_cursor}]])  # type: ignore[method-assign]
+    race_pg.read_pi_version_snapshot = lambda proj: SimpleNamespace(  # type: ignore[method-assign]
+        project=proj,
+        active_version_key=version,
+        write_version_key=version,
+        generation=1,
+        registry_epoch=1,
+    )
+    race_pg.pending_pi_graph_action = lambda *_a, **_k: None  # type: ignore[method-assign]
+    race_pg.acquire_fenced_pi_lease = lambda proj, sid, owner, _ttl, *, version_key, generation: {  # type: ignore[method-assign]
+        "project": proj,
+        "version_key": version_key,
+        "session_id_hash": sid,
+        "owner": owner,
+        "generation": generation,
+        "lease_epoch": 1,
+        "committed_cursor": genesis_cursor,
+    }
+    race_pg.load_fenced_unpromoted_pi_operations = lambda _lease: ()  # type: ignore[method-assign]
+    race_pg.load_fenced_committed_pi_receipt = lambda *_a, **_k: None  # type: ignore[method-assign]
+    race_pg.load_fenced_pi_extraction = lambda *_a, **_k: None  # type: ignore[method-assign]
+    race_pg.renew_fenced_pi_lease = lambda *_a, **_k: None  # type: ignore[method-assign]
+
+    pipeline_report = correction_cli.run_pi_window_pipeline(
+        pg=race_pg,
+        store=PiNeo4jStore(driver=_FakeDriver(), read_allowlist=(project,)),
+        client=pilot_runner._FixtureClient(),
+        snapshot=snapshot,
+        project=project,
+        owner="neurons-pi-worker:job-race",
+    )
+    assert pipeline_report["status"] == "failed"
+    assert pipeline_report["reason_code"] == "PiExtractionSaveError"
+    diag = pipeline_report["error_diagnostics"]
+    assert diag["stage"] == "pg_save"
+    assert diag["error_class"] == "PiExtractionSaveError"
+    assert diag["detail_kind"] == "pg_save_lease_cursor_stale"
+    assert diag["top_frame"] == "pi_checkpoint_store.py:save_fenced_pi_extraction"
+    assert session_hash not in json.dumps(diag)
+
+    # End-to-end pg_save_output_content_conflict: concurrent same-scope insert committed different content.
+    class _ContentConflictCur:
+        def __init__(self) -> None:
+            self._rows: list[dict] = []
+            self._inserted: tuple = ()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, sql, params=()):
+            self._rows = []
+            if "FROM pi_project_version_registry" in sql:
+                self._rows = list(stable_registry)
+            elif "FROM pi_version_session_leases" in sql and "FOR UPDATE" in sql:
+                self._rows = list(matching_lease)
+            elif "INSERT INTO pi_version_extraction_outputs" in sql:
+                self._inserted = tuple(params)
+            elif "FROM pi_version_extraction_outputs" in sql:
+                (
+                    _proj,
+                    _ver,
+                    sess,
+                    generation,
+                    epoch,
+                    _win,
+                    _op,
+                    metadata_json,
+                    target_json,
+                    output_text,
+                    _digest,
+                ) = self._inserted
+                self._rows = [
+                    {
+                        "session_id_hash": sess,
+                        "generation": generation,
+                        "lease_epoch": epoch,
+                        "output_hash": "0" * 64,
+                        "output_json": output_text,
+                        "window_metadata": metadata_json,
+                        "target_cursor": target_json,
+                    }
+                ]
+            elif "FROM pi_version_session_leases" in sql:
+                self._rows = [{"ok": 1}]
+
+        def fetchone(self):
+            return self._rows.pop(0) if self._rows else None
+
+    class _ContentConflictConn:
+        def __init__(self) -> None:
+            self._cur = _ContentConflictCur()
+
+        def cursor(self):
+            return self._cur
+
+        def commit(self):
+            pass
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    conflict_pg = PgVectorStore(dsn="offline-test-only")
+    conflict_pg._open_connection = lambda: _ContentConflictConn()  # type: ignore[method-assign]
+    conflict_pg.read_pi_version_snapshot = lambda proj: SimpleNamespace(  # type: ignore[method-assign]
+        project=proj,
+        active_version_key=version,
+        write_version_key=version,
+        generation=1,
+        registry_epoch=1,
+    )
+    conflict_pg.pending_pi_graph_action = lambda *_a, **_k: None  # type: ignore[method-assign]
+    conflict_pg.acquire_fenced_pi_lease = lambda proj, sid, owner, _ttl, *, version_key, generation: {  # type: ignore[method-assign]
+        "project": proj,
+        "version_key": version_key,
+        "session_id_hash": sid,
+        "owner": owner,
+        "generation": generation,
+        "lease_epoch": 1,
+        "committed_cursor": genesis_cursor,
+    }
+    conflict_pg.load_fenced_unpromoted_pi_operations = lambda _lease: ()  # type: ignore[method-assign]
+    conflict_pg.load_fenced_committed_pi_receipt = lambda *_a, **_k: None  # type: ignore[method-assign]
+    conflict_pg.load_fenced_pi_extraction = lambda *_a, **_k: None  # type: ignore[method-assign]
+    conflict_pg.renew_fenced_pi_lease = lambda *_a, **_k: None  # type: ignore[method-assign]
+
+    conflict_report = correction_cli.run_pi_window_pipeline(
+        pg=conflict_pg,
+        store=PiNeo4jStore(driver=_FakeDriver(), read_allowlist=(project,)),
+        client=pilot_runner._FixtureClient(),
+        snapshot=snapshot,
+        project=project,
+        owner="neurons-pi-worker:job-conflict",
+    )
+    assert conflict_report["status"] == "failed"
+    assert conflict_report["reason_code"] == "PiExtractionSaveError"
+    conflict_diag = conflict_report["error_diagnostics"]
+    assert conflict_diag["stage"] == "pg_save"
+    assert conflict_diag["detail_kind"] == "pg_save_output_content_conflict"
+    assert session_hash not in json.dumps(conflict_diag)
+
+    # Distinct per-run owners isolate concurrent workers via already_running instead of same-owner re-entry.
+    fake_pg = _FakePg()
+    lease_1 = fake_pg.acquire_fenced_pi_lease(
+        project,
+        session_hash,
+        "neurons-pi-worker:job-1",
+        900,
+        version_key=fake_pg.version,
+        generation=fake_pg.generation,
+    )
+    assert lease_1 is not None
+    # Same owner re-acquires active lease (needed by timeline projector in same process).
+    assert (
+        fake_pg.acquire_fenced_pi_lease(
+            project,
+            session_hash,
+            "neurons-pi-worker:job-1",
+            900,
+            version_key=fake_pg.version,
+            generation=fake_pg.generation,
+        )
+        is not None
+    )
+    # Distinct owner from a concurrent job is cleanly rejected -> already_running.
+    assert (
+        fake_pg.acquire_fenced_pi_lease(
+            project,
+            session_hash,
+            "neurons-pi-worker:job-2",
+            900,
+            version_key=fake_pg.version,
+            generation=fake_pg.generation,
+        )
+        is None
+    )
+    assert build_safe_gap_diagnostic(ver_exc, stage="pg_save")["error_class"] == "PiExtractionSaveError"
+
+
+def test_backfill_mixed_plan_rows_invoke_pipeline_once_with_actual_hash(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+
+    plan_hash = _hash("plan:mix-valid")
+    actual_hash = _hash("couch:mix-actual")
+    base = InMemoryCouchDBSourceStore()
+    base.put(_remapped_session_doc(plan_hash=plan_hash, actual_hash=actual_hash))
+    base.put(
+        _build_chunk_doc(
+            session_hash=actual_hash,
+            chunk_id="c_mix",
+            turn_start=1,
+            turn_end=2,
+            turns=[("user", "hello mixed"), ("assistant", "hi mixed")],
+        )
+    )
+    no_chunks_hash = _hash("codex:mix-no-chunks")
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=no_chunks_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:05:00Z",
+                source_locator_hash=_hash("/private/mix-no-chunks.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:05:00Z",
+            )
+        )
+    )
+    missing_hash = _hash("codex:mix-missing")
+    tracking = _NoFindAllDocsStore(base)
+
+    pipeline_calls: list[str] = []
+
+    def _pipeline(**kwargs):
+        pipeline_calls.append(kwargs["snapshot"]["attestation"]["session_id_hash"])
+        return {
+            "status": "ok",
+            "pg_committed": True,
+            "counts": {"windows_promoted": 1, "windows_blocked": 0},
+            "gaps": (),
+            "skipped_operations": [],
+        }
+
+    class _FakePg:
+        def read_pi_version_snapshot(self, project):
+            version = stable_pi_version_key(
+                couchdb_backfill.DEFAULT_EXTRACTOR_VERSION,
+                couchdb_backfill.DEFAULT_PROMPT_VERSION,
+            )
+            return SimpleNamespace(
+                project=project,
+                active_version_key=version,
+                write_version_key=version,
+                generation=1,
+            )
+
+        def acquire_fenced_pi_lease(self, project, sid, *_a, **_k):
+            return {"project": project, "session_id_hash": sid}
+
+        def find_fenced_timeline_receipt(self, _lease):
+            return _hash("mix-win"), _hash("mix-op")
+
+        def fenced_promoted_pi_support_ordinals(self, *_a, **_k):
+            return {1, 2}
+
+        def begin_fenced_pi_graph_action(self, *_a, phase="", action_id="", **_k):
+            return {"phase": phase, "action_id": action_id}
+
+        def finish_fenced_pi_graph_action(self, *_a, **_k):
+            return None
+
+    class _FakeTimelineStore:
+        def reconcile_session_action(self, *_a, **_k):
+            return True
+
+        def session_timeline_is_current(self, *_a, **_k):
+            return False
+
+        def stage_session_timeline(self, *_a, **_k):
+            pass
+
+        def promote_session_timeline(self, *_a, **_k):
+            pass
+
+    monkeypatch.setattr(couchdb_backfill, "run_pi_window_pipeline", _pipeline)
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=tracking,
+        pg=_FakePg(),
+        store=_FakeTimelineStore(),
+        client=object(),
+        project="neurons",
+        provider="codex",
+        plan_session_hashes=[plan_hash, no_chunks_hash, missing_hash, "not-a-hash"],
+        pi_alldocs_enum=True,
+    )
+    assert pipeline_calls == [actual_hash]
+    assert plan_hash not in pipeline_calls
+    assert report["status"] == "ok"
+    assert report["pi"]["session_counts"]["healthy"] == 1
+    resolution = report["plan_resolution"]
+    assert resolution["input_targets"] == 4
+    assert resolution["resolved_targets"] == 1
+    assert resolution["skipped_targets"] == 3
+    assert resolution["remapped_identities"] == 1
+    assert resolution["filtered_no_chunks"] == 1
+    assert resolution["skip_reasons"] == {
+        "conversation_chunks_missing": 1,
+        "session_doc_missing": 1,
+        "plan_hash_invalid": 1,
+    }
+
+
+def test_plan_session_hashes_and_doc_id_overrides_conflict_fails_closed() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        PI_ALLDOCS_CONFIG_CONFLICT,
+        CouchFeedError,
+    )
+
+    store, session_hash = _store_with_session(label="plan-docid-conflict")
+    doc_id = f"transcript_session:{session_hash.split(':', 1)[1]}"
+    with pytest.raises(CouchFeedError) as excinfo:
+        iter_eligible_session_candidates(
+            store,
+            plan_session_hashes=[session_hash],
+            session_doc_id_by_hash={session_hash: doc_id},
+            pi_alldocs_enum=True,
+        )
+    assert excinfo.value.reason_code == PI_ALLDOCS_CONFIG_CONFLICT
+    assert excinfo.value.detail_kind == "feed_selector_invalid"
+
+
+def test_non_alldocs_doc_id_override_takes_exact_precedence_over_find() -> None:
+    plan_a = _hash("plan:exact-a")
+    plan_b = _hash("plan:exact-b")
+    actual_hash = _hash("couch:exact-actual")
+    plan_b_doc_id = f"transcript_session:{plan_b.split(':', 1)[1]}"
+    base = InMemoryCouchDBSourceStore()
+    base.put(_remapped_session_doc(plan_hash=plan_a, actual_hash=actual_hash))
+    base.put(_remapped_session_doc(plan_hash=plan_b, actual_hash=actual_hash))
+    base.put(
+        _build_chunk_doc(
+            session_hash=actual_hash,
+            chunk_id="c_exact",
+            turn_start=1,
+            turn_end=2,
+            turns=[("user", "hello exact"), ("assistant", "hi exact")],
+        )
+    )
+    selection = iter_eligible_session_candidates(
+        base,
+        allowlist_session_hashes=[actual_hash],
+        session_doc_id_by_hash={actual_hash: plan_b_doc_id},
+        pi_alldocs_enum=False,
+        limit=10,
+    )
+    assert len(selection.candidates) == 1
+    candidate = selection.candidates[0]
+    assert candidate.session_id_hash == actual_hash
+    assert candidate.session_doc_id == plan_b_doc_id
+
+
+def test_resolve_pi_plan_targets_pinned_active_revision_project_overrides_legacy_doc() -> None:
+    from agent_knowledge.couchdb_source.document_model import (
+        active_source_revision_pointer_doc_id,
+    )
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        PLAN_SKIP_SCOPE_MISMATCH,
+        resolve_pi_plan_targets,
+    )
+
+    pinned_hash = _hash("codex:pinned-proj-override")
+    pinned_hex = pinned_hash.split(":", 1)[1]
+    base = InMemoryCouchDBSourceStore()
+    legacy_doc = build_transcript_session_document(
+        session=TranscriptSession(
+            session_id_hash=pinned_hash,
+            provider="codex",
+            project="neurons",
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:05:00Z",
+            source_locator_hash=_hash("/private/pinned-proj.jsonl"),
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:05:00Z",
+        )
+    )
+    base.put(legacy_doc)
+    active_session_doc = dict(legacy_doc)
+    active_session_doc["_id"] = f"transcript_session:snapshot:{pinned_hex}"
+    active_session_doc["project"] = "other-proj"
+    base.put(active_session_doc)
+    active_chunk_doc = _build_chunk_doc(
+        session_hash=pinned_hash,
+        chunk_id="c_pinned",
+        turn_start=1,
+        turn_end=2,
+        turns=[("user", "pinned hello"), ("assistant", "pinned hi")],
+    )
+    active_chunk_doc["_id"] = f"conversation_chunk:snapshot:{pinned_hex}:c_pinned"
+    base.put(active_chunk_doc)
+    manifest_id = f"source_revision_manifest:{pinned_hex}:rev-1"
+    base.put(
+        {
+            "_id": manifest_id,
+            "doc_type": SourceDocType.SOURCE_REVISION_MANIFEST,
+            "session_id_hash": pinned_hash,
+            "members": [
+                {
+                    "source_document_id": active_session_doc["_id"],
+                    "source_doc_type": SourceDocType.TRANSCRIPT_SESSION,
+                },
+                {
+                    "source_document_id": active_chunk_doc["_id"],
+                    "source_doc_type": SourceDocType.CONVERSATION_CHUNK,
+                },
+            ],
+        }
+    )
+    base.put(
+        {
+            "_id": active_source_revision_pointer_doc_id(pinned_hash),
+            "doc_type": SourceDocType.ACTIVE_SOURCE_REVISION,
+            "session_id_hash": pinned_hash,
+            "manifest_id": manifest_id,
+        }
+    )
+    resolution = resolve_pi_plan_targets(
+        base,
+        [pinned_hash],
+        project="neurons",
+        provider="codex",
+    )
+    assert resolution.targets == ()
+    assert dict(resolution.skip_reason_counts) == {PLAN_SKIP_SCOPE_MISMATCH: 1}

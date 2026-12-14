@@ -343,6 +343,11 @@ class SafeReasonCode(StrEnum):
     NO_DIALOGUE_TURNS = "no_dialogue_turns"
     CONVERSATION_CHUNKS_MISSING = "conversation_chunks_missing"
     FEED_ORDINAL_RETRY_LATER = "feed_ordinal_retry_later"
+    PLAN_HASH_INVALID = "plan_hash_invalid"
+    SESSION_DOC_MISSING = "session_doc_missing"
+    SESSION_DOC_INVALID = "session_doc_invalid"
+    DUPLICATE_RESOLVED_SESSION_IDENTITY = "duplicate_resolved_session_identity"
+    SCOPE_FILTER_EXCLUDED = "scope_filter_excluded"
     UNKNOWN_REASON_CODE = "unknown_reason_code"
 
 
@@ -573,6 +578,7 @@ class SafeErrorClass(StrEnum):
     PERMISSION_AUDIT_MARKER_ENVIRONMENT_ERROR = "PermissionAuditMarkerEnvironmentError"
     PERMISSION_AUDIT_MARKER_RUNTIME_ERROR = "PermissionAuditMarkerRuntimeError"
     PERMISSION_AUDIT_STORE_ERROR = "PermissionAuditStoreError"
+    PI_EXTRACTION_SAVE_ERROR = "PiExtractionSaveError"
     PI_FACT_OWNERSHIP_CONFLICT_ERROR = "PiFactOwnershipConflictError"
     PI_OPERATION_STATE_ERROR = "PiOperationStateError"
     PI_PIPELINE_ERROR = "PiPipelineError"
@@ -638,6 +644,14 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "timeline_receipt_epoch_ahead",
         "timeline_receipt_output_join_mismatch",
         "timeline_receipt_version_scope_mismatch",
+        "pg_save_output_version_mismatch",
+        "pg_save_registry_unavailable",
+        "pg_save_lease_missing_or_expired",
+        "pg_save_lease_cursor_stale",
+        "pg_save_output_missing_after_insert",
+        "pg_save_output_scope_conflict",
+        "pg_save_output_content_conflict",
+        "pg_save_lease_expired_after_insert",
         "feed_http_4xx",
         "feed_http_5xx",
         "feed_http_status_unexpected",
