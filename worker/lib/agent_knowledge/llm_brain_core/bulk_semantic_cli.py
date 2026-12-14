@@ -49,6 +49,7 @@ from .bulk_semantic import (
     make_bulk_session_input,
 )
 from .couchdb_projection_cli import (
+    MAX_GRAPH_SELECTION_SIZE,
     _acquire_runtime_lock,
     _build_source_store,
     _project_ref,
@@ -430,9 +431,15 @@ def run_couchdb_bulk_semantic_projection(
         )
         deferred_path = deferred_jsonl
         if deferred_path is None:
-            # Deferral state must survive even for callers that pass no runtime dir;
-            # the ledger directory is always explicit and per-brain.
-            deferred_path = Path(ledger_path).parent / "bulk-semantic-deferred.jsonl"
+            # Deferral state must survive even for callers that pass no runtime dir.
+            # Prefer the per-run runtime dir; otherwise keep one deferred file
+            # per ledger so ledgers sharing a directory cannot steal retries.
+            if runtime_dir is not None:
+                deferred_path = Path(runtime_dir) / "bulk-semantic-deferred.jsonl"
+            else:
+                deferred_path = Path(ledger_path).with_name(
+                    f"{Path(ledger_path).stem}.bulk-semantic-deferred.jsonl"
+                )
         deferred_records = _load_deferred_records(deferred_path)
         deferred_updates: dict[str, dict[str, Any]] = {}
         retried_hashes: set[str] = set()
@@ -461,9 +468,14 @@ def run_couchdb_bulk_semantic_projection(
                 session for session in selected
                 if str(session.get("session_id_hash") or "") not in deferred_hashes
             ]
-            if int(limit) > 0:
-                # Priority retries must not widen the operator-requested window.
-                selected = selected[: int(limit)]
+            # Priority retries must not widen the operator-requested window,
+            # and the window itself is capped like _select_sessions_bounded.
+            selection_limit = (
+                min(int(limit), MAX_GRAPH_SELECTION_SIZE)
+                if int(limit) > 0
+                else MAX_GRAPH_SELECTION_SIZE
+            )
+            selected = selected[:selection_limit]
 
         # Only touched sessions from this bounded selection are cached; historical
         # projection state is checked with an indexed exact-identity query above.
@@ -946,17 +958,20 @@ def run_couchdb_bulk_semantic_projection(
             relations_written += int(report["relations_written"])
     finally:
         # Persist inside the runtime lock so a successor cannot read a stale
-        # snapshot or race the same temporary file.
-        _persist_deferred_records(
-            deferred_path,
-            deferred_records,
-            deferred_updates,
-            retried_hashes,
-        )
-        if writer_owned:
-            writer.close()
-        if lock_handle is not None:
-            _release_runtime_lock(lock_handle)
+        # snapshot or race the same temporary file. The lock is released from
+        # a nested finally so a persist/close failure cannot strand it.
+        try:
+            _persist_deferred_records(
+                deferred_path,
+                deferred_records,
+                deferred_updates,
+                retried_hashes,
+            )
+            if writer_owned:
+                writer.close()
+        finally:
+            if lock_handle is not None:
+                _release_runtime_lock(lock_handle)
 
     elapsed_total_ms = int((time.monotonic() - started) * 1000)
     attempted = processed
