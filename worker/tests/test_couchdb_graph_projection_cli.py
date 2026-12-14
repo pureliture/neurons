@@ -3542,3 +3542,128 @@ def test_pi_cli_flag_conflicts_exit_with_usage_error(tmp_path):
             ]
         )
     assert excinfo.value.code == 2
+
+
+def _put_pi_cli_frontmatter_session(
+    store: InMemoryCouchDBSourceStore,
+    *,
+    label: str,
+    transcript_text: str,
+) -> str:
+    sid = _pi_cli_hash(f"codex:{label}")
+    store.put(
+        dm.build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=sid,
+                provider=PROVIDER,
+                project=PROJECT,
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:05:00Z",
+                source_locator_hash=_pi_cli_hash(f"/private/{label}.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:05:00Z",
+            )
+        )
+    )
+    body = (
+        "---\n"
+        "schema_version: agent_knowledge_document.v2\n"
+        "result_type: conversation_chunk\n"
+        f"session_id_hash: {sid}\n"
+        "turn_start_index: 1\n"
+        "turn_end_index: 2\n"
+        "part_index: 1\n"
+        "part_count: 1\n"
+        "provenance:\n"
+        "  capture_request_id: cli-test\n"
+        "---\n"
+        "# Conversation Chunk\n\n"
+        "## Transcript\n"
+        f"{transcript_text}"
+    )
+    chunk = TranscriptChunk.from_text(
+        chunk_id=f"chunk-{label}",
+        session_id_hash=sid,
+        provider=PROVIDER,
+        project=PROJECT,
+        turn_start_index=1,
+        turn_end_index=2,
+        text=body,
+        observed_at_start="2026-01-01T00:00:00Z",
+        observed_at_end="2026-01-01T00:05:00Z",
+    )
+    store.put(dm.build_conversation_chunk_document(chunk=chunk))
+    return sid
+
+
+def test_pi_resolve_plan_only_distinguishes_unparseable_frontmatter_chunks(
+    tmp_path, monkeypatch, capsys
+):
+    base = InMemoryCouchDBSourceStore()
+    valid_hash = _put_pi_cli_frontmatter_session(
+        base,
+        label="cli-rich-valid",
+        transcript_text="user: cli rich hello\nassistant: cli rich answer\n",
+    )
+    unparseable_hash = _put_pi_cli_frontmatter_session(
+        base,
+        label="cli-rich-unparseable",
+        transcript_text="plain prose without dialogue roles\n",
+    )
+    chunkless_hash = _pi_cli_hash("codex:cli-rich-chunkless")
+    base.put(
+        dm.build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=chunkless_hash,
+                provider=PROVIDER,
+                project=PROJECT,
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:05:00Z",
+                source_locator_hash=_pi_cli_hash("/private/cli-rich-chunkless.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:05:00Z",
+            )
+        )
+    )
+    monkeypatch.setattr(couchdb_projection_cli, "_build_source_store", lambda **_kwargs: base)
+
+    plan_file = tmp_path / "frontmatter-plan-rows.jsonl"
+    plan_file.write_text(
+        "\n".join(
+            json.dumps({"session_id_hash": value})
+            for value in (valid_hash, unparseable_hash, chunkless_hash)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    targets_file = tmp_path / "frontmatter-resolved-targets.json"
+    argv = [
+        "--ledger",
+        str(tmp_path / "ledger.sqlite3"),
+        "--pi-couchdb",
+        "--pi-resolve-plan-only",
+        "--pi-plan-hashes-file",
+        str(plan_file),
+        "--pi-resolved-targets-file",
+        str(targets_file),
+    ]
+
+    assert couchdb_projection_cli.main(argv) == 0
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    resolution = payload["plan_resolution"]
+    assert resolution["resolved_targets"] == 1
+    assert resolution["filtered_no_chunks"] == 1
+    assert resolution["skip_reasons"] == {
+        "conversation_chunks_missing": 1,
+        "conversation_chunks_unparseable": 1,
+    }
+    for sensitive in (
+        valid_hash,
+        unparseable_hash,
+        chunkless_hash,
+        valid_hash.split(":", 1)[1],
+        str(plan_file),
+        str(targets_file),
+    ):
+        assert sensitive not in out
