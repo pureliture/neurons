@@ -309,6 +309,50 @@ def test_candidate_tokens_are_sorted_unique_and_ignore_short_tokens() -> None:
     assert candidate_tokens(window) == ("PI_ALPHA", "PI_BETA", "PI_ZED")
 
 
+def test_candidate_tokens_limited_to_target_spans() -> None:
+    text = "plain words PI_EVIDENCE_4 trailing"
+    window = _window(_record(4, text))
+    window.target_spans = (
+        SourceSpan(
+            source_ordinal=4,
+            redacted_utf8_start=0,
+            redacted_utf8_end=5,
+            record_start_offset=0,
+        ),
+    )
+    assert candidate_tokens(window) == ()
+    window.target_spans = (
+        SourceSpan(
+            source_ordinal=4,
+            redacted_utf8_start=12,
+            redacted_utf8_end=25,
+            record_start_offset=0,
+        ),
+    )
+    assert candidate_tokens(window) == ("PI_EVIDENCE_4",)
+
+
+def test_extract_window_split_piece_partial_quote_uses_authoritative_record_base() -> None:
+    # Second budget piece of one large record: span (30, 98) of a 98-byte
+    # record whose authoritative base is 0. A partial quote inside the span
+    # must resolve at its true record-local offset (40, 58), not at a base
+    # inferred from the span start.
+    text = "x" * 40 + "needle phrase here" + "y" * 40
+    window = _window(_record(4, text), span_start=30, span_end=68)
+    window.target_spans = (
+        SourceSpan(
+            source_ordinal=4,
+            redacted_utf8_start=30,
+            redacted_utf8_end=98,
+            record_start_offset=0,
+        ),
+    )
+    window.start_cursor = SourceCursor(4, 30, _H)
+    result, _ = _run(_payload(quote="needle phrase here"), window=window)
+    ref = result.entities[0].evidence[0]
+    assert (ref.redacted_utf8_start, ref.redacted_utf8_end) == (40, 58)
+
+
 def test_normalize_state_change_keeps_nonempty_strings_only() -> None:
     assert normalize_state_change("added") == "added"
     assert normalize_state_change(" ") == " "

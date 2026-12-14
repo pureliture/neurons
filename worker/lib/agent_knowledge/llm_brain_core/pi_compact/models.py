@@ -223,6 +223,11 @@ class SourceSpan:
     source_ordinal: int
     redacted_utf8_start: int
     redacted_utf8_end: int
+    # Authoritative stream offset of the owning record's first byte, when the
+    # slicer knows it. Lets consumers convert span bounds to record-local
+    # offsets without inferring the base from span containment. Not part of
+    # stable_window_id (which encodes only ordinal/start/end).
+    record_start_offset: int | None = None
 
     def __post_init__(self) -> None:
         _require_int(self.source_ordinal, "source_ordinal")
@@ -230,6 +235,10 @@ class SourceSpan:
         end = _require_int(self.redacted_utf8_end, "redacted_utf8_end")
         if start > end:
             raise ValueError("redacted UTF-8 bounds must be ordered")
+        if self.record_start_offset is not None:
+            _require_int(self.record_start_offset, "record_start_offset")
+            if self.record_start_offset < 0 or self.record_start_offset > start:
+                raise ValueError("record_start_offset must not exceed the span start")
 
 
 @dataclass(frozen=True)
