@@ -1218,8 +1218,66 @@ _FRONT_MATTER_TURN_HEADING_RE = re.compile(
     r"(?im)^### Turn (?P<index>\d+) (?P<role>\w+)[ \t]*\r?$"
 )
 _FRONT_MATTER_ROLE_RE = re.compile(
-    r"(?im)^(?P<role>user|assistant|system_observed|system|tool|developer):(?:[ \t]+(?P<text>.*)|[ \t]*)$"
+    r"(?im)^(?P<role>user|assistant|system_observed|system|tool|developer|synthetic|function|thought|reasoning|tool_call|tool_result|human|model|gemini):(?:[ \t]+(?P<text>.*)|[ \t]*)$"
 )
+_FRONT_MATTER_BOLD_ROLE_RES = (
+    re.compile(
+        r"(?im)^\*\*(?P<role>user|assistant|system_observed|system|tool|developer|synthetic|human|model)\*\*[ \t]*:(?:[ \t]+(?P<text>.*)|[ \t]*)$"
+    ),
+    re.compile(
+        r"(?im)^\*\*(?P<role>user|assistant|system_observed|system|tool|developer|synthetic|human|model):\*\*(?:[ \t]+(?P<text>.*)|[ \t]*)$"
+    ),
+)
+_FRONT_MATTER_EXACT_HEADING_ROLE_RE = re.compile(
+    r"(?im)^###[ \t]+(?P<role>user|assistant|system|tool|developer)[ \t]*\r?$"
+)
+_FRONT_MATTER_OPENCODE_TOOL_RE = re.compile(
+    r"(?im)^assistant[ \t]+\[tool:[^\]]+\].*$"
+)
+_FRONT_MATTER_DIALOGUE_ROLE_MAP = {
+    "user": "user",
+    "human": "user",
+    "assistant": "assistant",
+    "model": "assistant",
+    "gemini": "assistant",
+}
+_FRONT_MATTER_NON_DIALOGUE_ROLES = frozenset(
+    {
+        "system_observed",
+        "system",
+        "tool",
+        "developer",
+        "synthetic",
+        "function",
+        "thought",
+        "reasoning",
+        "tool_call",
+        "tool_result",
+    }
+)
+
+
+def _match_front_matter_role_line(line: str) -> tuple[str, str | None] | None:
+    """Match one recognized role-boundary line and normalize dialogue aliases."""
+
+    match = _FRONT_MATTER_ROLE_RE.match(line)
+    if match is None:
+        for regex in _FRONT_MATTER_BOLD_ROLE_RES:
+            match = regex.match(line)
+            if match is not None:
+                break
+    if match is None:
+        match = _FRONT_MATTER_EXACT_HEADING_ROLE_RE.match(line)
+    if match is not None:
+        role = match.group("role").lower()
+        if role in _FRONT_MATTER_DIALOGUE_ROLE_MAP:
+            return _FRONT_MATTER_DIALOGUE_ROLE_MAP[role], match.groupdict().get("text")
+        if role in _FRONT_MATTER_NON_DIALOGUE_ROLES:
+            return role, match.groupdict().get("text")
+        return None
+    if _FRONT_MATTER_OPENCODE_TOOL_RE.match(line) is not None:
+        return "tool", None
+    return None
 _LEGACY_CHUNK_START_RE = re.compile(
     r"session_id_hash: (?P<hash>sha256:[0-9a-f]{64})(?:\r?\n){1,2}"
     r"turn_start_index: (?P<index>\d+)(?:\r?\n|$)"
@@ -1373,18 +1431,132 @@ def _front_matter_int(value: Any, *, default: int = 0) -> int:
         raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE) from exc
 
 
+def _extract_jsonl_text_content(content: Any, *, claude_strict: bool = False) -> str:
+    """Extract dialogue text from provider JSONL content shapes."""
+
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict) and isinstance(content.get("text"), str):
+        return content["text"]
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+                continue
+            if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+                continue
+            item_type = item.get("type")
+            if claude_strict:
+                if item_type == "text":
+                    parts.append(item["text"])
+            elif item_type in (None, "", "text", "input_text", "output_text"):
+                parts.append(item["text"])
+        return "".join(parts)
+    return ""
+
+
+def _jsonl_transcript_slice(remainder: str) -> str:
+    """Locate a JSONL transcript section without treating prose as JSONL."""
+
+    for marker_re in (
+        _FRONT_MATTER_TRANSCRIPT_RE,
+        _FRONT_MATTER_TURNS_RE,
+        _FRONT_MATTER_CHUNK_TEXT_RE,
+    ):
+        marker = marker_re.search(remainder)
+        if marker is not None:
+            return _strip_tool_events_section(remainder[marker.end() :])
+    for line in remainder.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("{"):
+            return _strip_tool_events_section(remainder)
+        return ""
+    return ""
+
+
+def _flush_grok_jsonl_turn(
+    document: Mapping[str, Any],
+    turns: list[ParsedTurn],
+    *,
+    start_ordinal: int,
+    buffered_role: str,
+    buffered_parts: list[str],
+    observed_at: str,
+) -> None:
+    if not buffered_role or not buffered_parts:
+        return
+    message = "".join(buffered_parts)
+    if not message:
+        return
+    turns.append(
+        _turn(
+            document,
+            ordinal=start_ordinal + len(turns),
+            role=buffered_role,
+            text=message,
+            part_index=1,
+            part_count=1,
+            observed_at=observed_at or None,
+        )
+    )
+
+
+def _append_jsonl_turn(
+    document: Mapping[str, Any],
+    turns: list[ParsedTurn],
+    *,
+    start_ordinal: int,
+    role: str,
+    text: str,
+    observed_at: str,
+) -> None:
+    if not text:
+        return
+    turns.append(
+        _turn(
+            document,
+            ordinal=start_ordinal + len(turns),
+            role=role,
+            text=text,
+            part_index=1,
+            part_count=1,
+            observed_at=observed_at or None,
+        )
+    )
+
+
 def _parse_front_matter_jsonl_turns(
     document: Mapping[str, Any],
     remainder: str,
     *,
     start_ordinal: int,
 ) -> tuple[tuple[ParsedTurn, ...], bool]:
-    marker = _FRONT_MATTER_TRANSCRIPT_RE.search(remainder)
-    if marker is None:
+    transcript = _jsonl_transcript_slice(remainder)
+    if not transcript:
         return (), False
-    transcript = _strip_tool_events_section(remainder[marker.end() :])
     turns: list[ParsedTurn] = []
     has_jsonl_records = False
+    grok_role = ""
+    grok_parts: list[str] = []
+    grok_observed_at = ""
+
+    def flush_grok() -> None:
+        nonlocal grok_role, grok_parts, grok_observed_at
+        _flush_grok_jsonl_turn(
+            document,
+            turns,
+            start_ordinal=start_ordinal,
+            buffered_role=grok_role,
+            buffered_parts=grok_parts,
+            observed_at=grok_observed_at,
+        )
+        grok_role = ""
+        grok_parts = []
+        grok_observed_at = ""
+
     for line in transcript.splitlines():
         text = line.strip()
         if not text.startswith("{"):
@@ -1395,43 +1567,179 @@ def _parse_front_matter_jsonl_turns(
             continue
         if not isinstance(record, dict):
             continue
+
         payload = record.get("payload")
         payload_type = payload.get("type") if isinstance(payload, dict) else None
-        if record.get("type") == "response_item" or payload_type in (
+        record_type = record.get("type")
+        message_obj = record.get("message")
+
+        # Codex response_item records. Metadata-only Codex records count as
+        # recognized JSONL, but only response_item/message emits dialogue;
+        # event_msg duplicates the same dialogue in real Codex transcripts.
+        codex_payload_types = (
             "message",
             "custom_tool_call",
             "function_call",
             "custom_tool_call_output",
             "function_call_output",
+            "reasoning",
+        )
+        if record_type == "response_item" or payload_type in codex_payload_types:
+            has_jsonl_records = True
+            if record_type == "response_item" and payload_type == "message":
+                role = str(payload.get("role") or "").lower()
+                if role in ("user", "assistant"):
+                    _append_jsonl_turn(
+                        document,
+                        turns,
+                        start_ordinal=start_ordinal,
+                        role=role,
+                        text=_extract_jsonl_text_content(payload.get("content")),
+                        observed_at=str(record.get("timestamp") or ""),
+                    )
+            continue
+        if record_type in ("session_meta", "turn_context", "compacted", "event_msg") and (
+            isinstance(payload, dict) or "timestamp" in record
         ):
             has_jsonl_records = True
-        if record.get("type") != "response_item" or payload_type != "message":
             continue
-        role = str(payload.get("role") or "")
-        if role not in ("user", "assistant"):
+
+        # Claude Code JSONL records.
+        if record_type in ("user", "assistant") and isinstance(message_obj, dict):
+            has_jsonl_records = True
+            role = str(message_obj.get("role") or "").lower()
+            if role in ("user", "assistant"):
+                _append_jsonl_turn(
+                    document,
+                    turns,
+                    start_ordinal=start_ordinal,
+                    role=role,
+                    text=_extract_jsonl_text_content(
+                        message_obj.get("content"), claude_strict=True
+                    ),
+                    observed_at=str(record.get("timestamp") or ""),
+                )
             continue
-        content = payload.get("content")
-        parts: list[str] = []
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and isinstance(item.get("text"), str):
-                    parts.append(item["text"])
-        message = "".join(parts)
-        if not message:
-            continue
-        observed_at = str(record.get("timestamp") or "")
-        quality = "exact_turn_ts" if observed_at else "missing"
-        turns.append(
-            _turn(
-                document,
-                ordinal=start_ordinal + len(turns),
-                role=role,
-                text=message,
-                part_index=1,
-                part_count=1,
-                observed_at=observed_at if quality == "exact_turn_ts" else None,
+        if record_type in (
+            "system",
+            "progress",
+            "summary",
+            "file-history-snapshot",
+            "queue-operation",
+        ) and any(
+            key in record
+            for key in (
+                "timestamp",
+                "sessionId",
+                "uuid",
+                "message",
+                "subtype",
+                "snapshot",
+                "operation",
+                "summary",
+                "data",
             )
-        )
+        ):
+            has_jsonl_records = True
+            continue
+
+        # OMP JSONL records.
+        if record_type == "message" and isinstance(message_obj, dict):
+            has_jsonl_records = True
+            role = str(message_obj.get("role") or "").lower()
+            if role in ("user", "assistant"):
+                _append_jsonl_turn(
+                    document,
+                    turns,
+                    start_ordinal=start_ordinal,
+                    role=role,
+                    text=_extract_jsonl_text_content(
+                        message_obj.get("content"), claude_strict=True
+                    ),
+                    observed_at=str(record.get("timestamp") or message_obj.get("timestamp") or ""),
+                )
+            continue
+        if record_type in (
+            "session",
+            "model_change",
+            "thinking_level_change",
+            "compaction",
+            "branch_summary",
+        ) and any(key in record for key in ("id", "timestamp", "version")):
+            has_jsonl_records = True
+            continue
+
+        # Gemini CLI JSONL records.
+        if (
+            record_type in ("user", "gemini", "model", "assistant")
+            and "content" in record
+            and not isinstance(message_obj, dict)
+            and not isinstance(payload, dict)
+        ):
+            has_jsonl_records = True
+            _append_jsonl_turn(
+                document,
+                turns,
+                start_ordinal=start_ordinal,
+                role="user" if record_type == "user" else "assistant",
+                text=_extract_jsonl_text_content(record.get("content")),
+                observed_at=str(record.get("timestamp") or record.get("lastUpdated") or ""),
+            )
+            continue
+
+        # Grok updates.jsonl stream: coalesce chunk updates into one turn.
+        params = record.get("params")
+        update = params.get("update") if isinstance(params, dict) else None
+        session_update = update.get("sessionUpdate") if isinstance(update, dict) else None
+        if isinstance(params, dict) and isinstance(update, dict) and isinstance(session_update, str):
+            has_jsonl_records = True
+            timestamp = str(record.get("timestamp") or params.get("timestamp") or "")
+            update_role = {
+                "user_message_chunk": "user",
+                "agent_message_chunk": "assistant",
+            }.get(session_update, "")
+            if update_role:
+                chunk_text = _extract_jsonl_text_content(update.get("content"))
+                if not chunk_text:
+                    continue
+                if grok_role and update_role != grok_role:
+                    flush_grok()
+                if not grok_role:
+                    grok_observed_at = timestamp
+                grok_role = update_role
+                grok_parts.append(chunk_text)
+            if session_update == "turn_completed":
+                flush_grok()
+            continue
+
+        # Direct OpenAI/Antigravity-style role/content JSONL.
+        direct_role = record.get("role")
+        if (
+            isinstance(direct_role, str)
+            and direct_role.strip().lower() in ("user", "assistant", "model", "system", "tool", "developer")
+            and "content" in record
+            and "payload" not in record
+            and "message" not in record
+        ):
+            has_jsonl_records = True
+            normalized = direct_role.strip().lower()
+            if normalized in ("user", "assistant", "model"):
+                _append_jsonl_turn(
+                    document,
+                    turns,
+                    start_ordinal=start_ordinal,
+                    role="assistant" if normalized == "model" else normalized,
+                    text=_extract_jsonl_text_content(record.get("content")),
+                    observed_at=str(
+                        record.get("timestamp")
+                        or record.get("observed_at")
+                        or record.get("created_at")
+                        or ""
+                    ),
+                )
+            continue
+
+    flush_grok()
     return tuple(turns), has_jsonl_records
 
 
@@ -1457,82 +1765,115 @@ def _parse_front_matter_role_lines(
     section: str,
     *,
     start_ordinal: int,
+    end_ordinal: int,
     part_index: int,
     part_count: int,
-) -> tuple[ParsedTurn, ...]:
+    after_section_marker: bool = False,
+) -> tuple[tuple[ParsedTurn, ...], bool]:
+    """Parse role-boundary lines; return ``(turns, has_role_structure)``."""
+
     lines = section.splitlines()
-    matches: list[tuple[int, re.Match[str]]] = []
+    matches: list[tuple[int, str, str | None]] = []
     for index, line in enumerate(lines):
-        match = _FRONT_MATTER_ROLE_RE.match(line)
-        if match is not None:
-            matches.append((index, match))
+        matched = _match_front_matter_role_line(line)
+        if matched is not None:
+            role, inline_text = matched
+            matches.append((index, role, inline_text))
 
     if not matches:
         if part_count > 1 and part_index > 1 and section.strip():
             return (
-                _turn(
-                    document,
-                    ordinal=start_ordinal,
-                    role="",
-                    text=section.strip(),
-                    part_index=part_index,
-                    part_count=part_count,
+                (
+                    _turn(
+                        document,
+                        ordinal=start_ordinal,
+                        role="",
+                        text=section.strip(),
+                        part_index=part_index,
+                        part_count=part_count,
+                    ),
                 ),
+                False,
             )
-        return ()
+        return (), False
 
     expected = str(document.get("session_id_hash") or "")
+    leading_lines: list[str] = []
+    multipart_continuation = part_count > 1 and part_index > 1
     for line in lines[: matches[0][0]]:
         stripped = line.strip()
+        key, value = _metadata_key_and_value(line)
+        if key == "session_id_hash" and expected and value and value != expected:
+            raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        if multipart_continuation and (after_section_marker or leading_lines):
+            if key:
+                continue
+            leading_lines.append(line)
+            continue
         if (
             not stripped
             or stripped.startswith("#")
             or stripped.startswith("- ")
             or stripped == "-"
+            or key
         ):
-            key, value = _metadata_key_and_value(line)
-            if (
-                key == "session_id_hash"
-                and expected
-                and value
-                and value != expected
-            ):
-                raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
             continue
-        key, value = _metadata_key_and_value(line)
-        if key:
-            if key == "session_id_hash" and expected and value and value != expected:
-                raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        if multipart_continuation:
+            leading_lines.append(line)
             continue
-        return ()
+        return (), False
 
+    leading_text = "\n".join(leading_lines).strip()
+    single_turn_split = (
+        part_count > 1
+        and start_ordinal == end_ordinal
+        and len(matches) <= 1
+        and not leading_text
+    )
     turns: list[ParsedTurn] = []
-    effective_part_index = part_index if part_count > 1 else 1
-    effective_part_count = part_count if part_count > 1 else 1
-    for offset, (line_index, match) in enumerate(matches):
-        role = match.group("role").lower()
-        next_line_index = (
-            matches[offset + 1][0] if offset + 1 < len(matches) else len(lines)
+    if leading_text:
+        turns.append(
+            _turn(
+                document,
+                ordinal=start_ordinal,
+                role="",
+                text=leading_text,
+                part_index=part_index,
+                part_count=part_count,
+            )
         )
+
+    dialogue_count = 0
+    for offset, (line_index, role, inline_text) in enumerate(matches):
+        next_line_index = matches[offset + 1][0] if offset + 1 < len(matches) else len(lines)
         block_lines: list[str] = []
-        inline_text = match.group("text")
         if inline_text is not None:
             block_lines.append(inline_text)
         block_lines.extend(lines[line_index + 1 : next_line_index])
         text = "\n".join(block_lines).strip()
         if role not in ("user", "assistant") or not text:
             continue
+        if part_count > 1 and single_turn_split:
+            effective_part_index = part_index
+            effective_part_count = part_count
+        elif part_count > 1:
+            effective_part_index = 1
+            effective_part_count = 1
+        else:
+            effective_part_index = 1
+            effective_part_count = 1
         turns.append(
             _turn(
                 document,
-                ordinal=start_ordinal + len(turns),
+                ordinal=start_ordinal + dialogue_count,
                 role=role,
                 text=text,
                 part_index=effective_part_index,
                 part_count=effective_part_count,
             )
         )
-    return tuple(turns)
+        dialogue_count += 1
+    return tuple(turns), True
 
 
 def _legacy_chunk_start_match(text: str) -> re.Match[str] | None:
@@ -1604,6 +1945,10 @@ def _parse_front_matter_chunk(
         or 1,
         default=1,
     )
+    end_raw = front.get("turn_end_index")
+    if end_raw is None or str(end_raw) == "":
+        end_raw = document.get("turn_end_index")
+    end_ordinal = _front_matter_int(end_raw, default=start_ordinal)
     if part_index < 1 or part_count < part_index:
         raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
 
@@ -1634,15 +1979,19 @@ def _parse_front_matter_chunk(
                 legacy_turns = ()
             if legacy_turns:
                 return legacy_turns
-        chunk_text_turns = _parse_front_matter_role_lines(
+        chunk_text_turns, chunk_text_has_roles = _parse_front_matter_role_lines(
             document,
             inner,
             start_ordinal=start_ordinal,
+            end_ordinal=end_ordinal,
             part_index=part_index,
             part_count=part_count,
+            after_section_marker=True,
         )
         if chunk_text_turns:
             return chunk_text_turns
+        if chunk_text_has_roles:
+            return ()
 
     heading_turns = _parse_front_matter_turn_headings(document, clean_remainder)
     if heading_turns:
@@ -1672,15 +2021,19 @@ def _parse_front_matter_chunk(
         if legacy_turns:
             return legacy_turns
 
-    role_turns = _parse_front_matter_role_lines(
+    role_turns, has_role_structure = _parse_front_matter_role_lines(
         document,
         section,
         start_ordinal=start_ordinal,
+        end_ordinal=end_ordinal,
         part_index=part_index,
         part_count=part_count,
+        after_section_marker=transcript_match is not None or turns_match is not None,
     )
     if role_turns:
         return role_turns
+    if has_role_structure:
+        return ()
     raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
 
 
@@ -1867,25 +2220,69 @@ def _parse_session_chunks(
     source_work: list[ParsedWork] = []
     v2_mode = False
     next_v2_ordinal = 1
-    ordered_chunks = sorted(
-        chunks,
-        key=lambda chunk: (
-            int(chunk.get("turn_start_index") or 0),
-            int(chunk.get("part_index") or 1),
-            str(chunk.get("_id") or ""),
-        ),
-    )
+    def chunk_sort_key(chunk: Mapping[str, Any]) -> tuple[int, int, str]:
+        front: Mapping[str, str] = {}
+        body = chunk.get("body")
+        if isinstance(body, str):
+            split = _split_front_matter(body)
+            if split is not None:
+                front = split[0]
+        start = chunk.get("turn_start_index") or front.get("turn_start_index") or 0
+        part = (
+            chunk.get("part_index")
+            or chunk.get("turn_part_index")
+            or front.get("part_index")
+            or front.get("turn_part_index")
+            or 1
+        )
+        try:
+            start_int = int(start or 0)
+        except (TypeError, ValueError):
+            start_int = 0
+        try:
+            part_int = int(part or 1)
+        except (TypeError, ValueError):
+            part_int = 1
+        return start_int, part_int, str(chunk.get("_id") or "")
+
+    ordered_chunks = sorted(chunks, key=chunk_sort_key)
     if not ordered_chunks:
         return (), (), (), False
     for chunk in ordered_chunks:
         chunk_body = chunk.get("body")
         if isinstance(chunk_body, str) and _is_v2_body(chunk_body):
             chunk_turns = _parse_chunk(chunk)
-            if any(turn.part_count > 1 for turn in chunk_turns):
+            if not chunk_turns:
+                pass
+            elif not v2_mode and any(
+                turn.part_count > 1 and turn.role != "" for turn in chunk_turns
+            ):
+                parsed.extend(chunk_turns)
+            elif (
+                not v2_mode
+                and chunk_turns
+                and all(turn.role == "" for turn in chunk_turns)
+                and any(turn.part_count > 1 for turn in chunk_turns)
+                and parsed
+                and parsed[-1].part_count > 1
+                and parsed[-1].ordinal == chunk_turns[0].ordinal
+            ):
                 parsed.extend(chunk_turns)
             else:
                 v2_mode = True
                 for turn in chunk_turns:
+                    if turn.role == "" and turn.part_count > 1:
+                        if parsed:
+                            last = parsed[-1]
+                            merged_text = f"{last.redacted_text}\n{turn.redacted_text}"
+                            parsed[-1] = replace(
+                                last,
+                                redacted_text=merged_text,
+                                chunk_body_hash=sha256_hash(
+                                    f"pi-turn.v1\n{last.ordinal}\n{last.role}\n1\n1\n{merged_text}"
+                                ),
+                            )
+                        continue
                     parsed.append(
                         replace(
                             turn,
@@ -1942,6 +2339,8 @@ def _parse_session_chunks(
                     )
                 seen_turn_keys.add(turn_key)
         turns, incomplete_ordinals = _merge_split_turns(parsed)
+        if not turns and not allow_empty_turns:
+            raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
     validate_turn_ordinals(turns)
     return turns, incomplete_ordinals, tuple(source_work), True
 
