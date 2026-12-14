@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from agent_knowledge.couchdb_source.build_cli import (
     MAX_PENDING_ATTEMPTS,
     _apply_pending_attempt_cap,
+    _persist_post_projection_pending,
+    _read_selection_checkpoint,
+    _write_selection_checkpoint,
 )
 
 
@@ -28,6 +33,35 @@ def test_cap_increments_and_preserves_attempt_counts() -> None:
     assert dropped == 0
     assert surviving == sessions
     assert updated == {"sha256:ccc": 1}
+
+
+def test_persist_preserves_exhausted_outside_pending(tmp_path: Path, monkeypatch) -> None:
+    # PK-559 (#424): exhausted records/counters persist independently of the
+    # pending list; only sessions settled by this run leave the exhausted set.
+    exhausted_sid = "sha256:" + "1" * 64
+    pending_sid = "sha256:" + "2" * 64
+    path = tmp_path / "cp.json"
+    _write_selection_checkpoint(
+        str(path),
+        "0",
+        pending_session_ids=[pending_sid],
+        pending_attempts={exhausted_sid: MAX_PENDING_ATTEMPTS, pending_sid: 1},
+        exhausted_session_ids={exhausted_sid: "sha256:" + "3" * 64},
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(path))
+
+    _persist_post_projection_pending(
+        [{"session_id_hash": pending_sid, "status": "projected"}]
+    )
+    checkpoint = _read_selection_checkpoint(str(path))
+    assert checkpoint["exhausted_session_ids"] == {exhausted_sid: "sha256:" + "3" * 64}
+    assert checkpoint["pending_session_attempts"][exhausted_sid] == MAX_PENDING_ATTEMPTS
+
+    _persist_post_projection_pending(
+        [{"session_id_hash": exhausted_sid, "status": "projected"}]
+    )
+    checkpoint = _read_selection_checkpoint(str(path))
+    assert exhausted_sid not in checkpoint.get("exhausted_session_ids", {})
 
 
 def test_pending_state_sweep_is_bounded_per_shard() -> None:
