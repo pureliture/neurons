@@ -1651,6 +1651,31 @@ def _jsonl_transcript_slice(remainder: str) -> str:
     return ""
 
 
+def _grok_turn(
+    document: Mapping[str, Any],
+    *,
+    start_ordinal: int,
+    turns_count: int,
+    buffered_role: str,
+    buffered_parts: list[str],
+    observed_at: str,
+) -> ParsedTurn | None:
+    if not buffered_role or not buffered_parts:
+        return None
+    message = "".join(buffered_parts)
+    if not message:
+        return None
+    return _turn(
+        document,
+        ordinal=start_ordinal + turns_count,
+        role=buffered_role,
+        text=message,
+        part_index=1,
+        part_count=1,
+        observed_at=observed_at or None,
+    )
+
+
 def _flush_grok_jsonl_turn(
     document: Mapping[str, Any],
     turns: list[ParsedTurn],
@@ -1660,22 +1685,16 @@ def _flush_grok_jsonl_turn(
     buffered_parts: list[str],
     observed_at: str,
 ) -> None:
-    if not buffered_role or not buffered_parts:
-        return
-    message = "".join(buffered_parts)
-    if not message:
-        return
-    turns.append(
-        _turn(
-            document,
-            ordinal=start_ordinal + len(turns),
-            role=buffered_role,
-            text=message,
-            part_index=1,
-            part_count=1,
-            observed_at=observed_at or None,
-        )
+    turn = _grok_turn(
+        document,
+        start_ordinal=start_ordinal,
+        turns_count=len(turns),
+        buffered_role=buffered_role,
+        buffered_parts=buffered_parts,
+        observed_at=observed_at,
     )
+    if turn is not None:
+        turns.append(turn)
 
 
 def _append_jsonl_turn(
@@ -1702,28 +1721,57 @@ def _append_jsonl_turn(
     )
 
 
-def _parse_front_matter_jsonl_turns(
+class _JsonlStreamState:
+    """Mutable has-records flag shared by the JSONL event generator."""
+
+    __slots__ = ("has_jsonl_records",)
+
+    def __init__(self) -> None:
+        self.has_jsonl_records = False
+
+
+def _iter_jsonl_turn_events(
     document: Mapping[str, Any],
-    remainder: str,
+    lines: Iterable[str],
     *,
     start_ordinal: int,
-) -> tuple[tuple[ParsedTurn, ...], bool]:
-    transcript = _jsonl_transcript_slice(remainder)
-    if not transcript:
-        return (), False
-    turns: list[ParsedTurn] = []
-    codex_event_turns: list[tuple[str, str, str]] = []
-    has_jsonl_records = False
+    state: _JsonlStreamState,
+) -> Iterator[tuple[str, Any]]:
+    """Yield ``("turn", ParsedTurn)`` / ``("codex", (role, text, ts))`` events.
+
+    Single record-discrimination core shared by the materialized parser
+    (:func:`_parse_front_matter_jsonl_turns`) and the streaming parser.
+    Codex ``event_msg`` events are yielded separately because the caller
+    only uses them when no direct turn was emitted at all.
+    """
+
+    emitted_count = 0
     grok_role = ""
     grok_parts: list[str] = []
     grok_observed_at = ""
 
-    def flush_grok() -> None:
-        nonlocal grok_role, grok_parts, grok_observed_at
-        _flush_grok_jsonl_turn(
+    def make_turn(role: str, text: str, observed_at: str) -> ParsedTurn | None:
+        nonlocal emitted_count
+        if not text:
+            return None
+        turn = _turn(
             document,
-            turns,
+            ordinal=start_ordinal + emitted_count,
+            role=role,
+            text=text,
+            part_index=1,
+            part_count=1,
+            observed_at=observed_at or None,
+        )
+        emitted_count += 1
+        return turn
+
+    def take_grok_turn() -> ParsedTurn | None:
+        nonlocal grok_role, grok_parts, grok_observed_at, emitted_count
+        turn = _grok_turn(
+            document,
             start_ordinal=start_ordinal,
+            turns_count=emitted_count,
             buffered_role=grok_role,
             buffered_parts=grok_parts,
             observed_at=grok_observed_at,
@@ -1731,8 +1779,11 @@ def _parse_front_matter_jsonl_turns(
         grok_role = ""
         grok_parts = []
         grok_observed_at = ""
+        if turn is not None:
+            emitted_count += 1
+        return turn
 
-    for line in transcript.splitlines():
+    for line in lines:
         text = line.strip()
         if not text.startswith("{"):
             continue
@@ -1749,7 +1800,7 @@ def _parse_front_matter_jsonl_turns(
         message_obj = record.get("message")
 
         if record_type == "event_msg" and isinstance(payload, dict):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             observed_at = str(record.get("timestamp") or "")
             if payload_type in ("user_message", "agent_message", "assistant_message"):
                 role = "user" if payload_type == "user_message" else "assistant"
@@ -1760,7 +1811,7 @@ def _parse_front_matter_jsonl_turns(
                 )
                 text_content = _extract_jsonl_text_content(raw_content)
                 if text_content:
-                    codex_event_turns.append((role, text_content, observed_at))
+                    yield "codex", (role, text_content, observed_at)
             elif payload_type == "message":
                 raw_role = str(payload.get("role") or "").strip().lower()
                 role = ""
@@ -1773,7 +1824,7 @@ def _parse_front_matter_jsonl_turns(
                 )
                 text_content = _extract_jsonl_text_content(raw_content)
                 if role and text_content:
-                    codex_event_turns.append((role, text_content, observed_at))
+                    yield "codex", (role, text_content, observed_at)
             continue
 
         # Codex response_item records. Metadata-only Codex records count as
@@ -1788,7 +1839,7 @@ def _parse_front_matter_jsonl_turns(
             "reasoning",
         )
         if record_type == "response_item" or payload_type in codex_payload_types:
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             if record_type == "response_item" and payload_type == "message":
                 raw_role = str(payload.get("role") or "").lower()
                 role = {
@@ -1798,39 +1849,37 @@ def _parse_front_matter_jsonl_turns(
                     "model": "assistant",
                 }.get(raw_role, "")
                 if role:
-                    _append_jsonl_turn(
-                        document,
-                        turns,
-                        start_ordinal=start_ordinal,
-                        role=role,
-                        text=_extract_jsonl_text_content(payload.get("content")),
-                        observed_at=str(record.get("timestamp") or ""),
+                    turn = make_turn(
+                        role,
+                        _extract_jsonl_text_content(payload.get("content")),
+                        str(record.get("timestamp") or ""),
                     )
+                    if turn is not None:
+                        yield "turn", turn
             continue
         if record_type == "developer":
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             continue
         if record_type in ("session_meta", "turn_context", "compacted", "event_msg") and (
             isinstance(payload, dict) or "timestamp" in record
         ):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             continue
 
         # Claude Code JSONL records.
         if record_type in ("user", "assistant") and isinstance(message_obj, dict):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             role = str(message_obj.get("role") or "").lower()
             if role in ("user", "assistant"):
-                _append_jsonl_turn(
-                    document,
-                    turns,
-                    start_ordinal=start_ordinal,
-                    role=role,
-                    text=_extract_jsonl_text_content(
+                turn = make_turn(
+                    role,
+                    _extract_jsonl_text_content(
                         message_obj.get("content"), claude_strict=True
                     ),
-                    observed_at=str(record.get("timestamp") or ""),
+                    str(record.get("timestamp") or ""),
                 )
+                if turn is not None:
+                    yield "turn", turn
             continue
         if record_type in (
             "system",
@@ -1852,24 +1901,23 @@ def _parse_front_matter_jsonl_turns(
                 "data",
             )
         ):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             continue
 
         # OMP JSONL records.
         if record_type == "message" and isinstance(message_obj, dict):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             role = str(message_obj.get("role") or "").lower()
             if role in ("user", "assistant"):
-                _append_jsonl_turn(
-                    document,
-                    turns,
-                    start_ordinal=start_ordinal,
-                    role=role,
-                    text=_extract_jsonl_text_content(
+                turn = make_turn(
+                    role,
+                    _extract_jsonl_text_content(
                         message_obj.get("content"), claude_strict=True
                     ),
-                    observed_at=str(record.get("timestamp") or message_obj.get("timestamp") or ""),
+                    str(record.get("timestamp") or message_obj.get("timestamp") or ""),
                 )
+                if turn is not None:
+                    yield "turn", turn
             continue
         if record_type in (
             "session",
@@ -1878,7 +1926,7 @@ def _parse_front_matter_jsonl_turns(
             "compaction",
             "branch_summary",
         ) and any(key in record for key in ("id", "timestamp", "version")):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             continue
 
         # Gemini CLI JSONL records.
@@ -1888,20 +1936,19 @@ def _parse_front_matter_jsonl_turns(
             and not isinstance(message_obj, dict)
             and not isinstance(payload, dict)
         ):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             gemini_content = (
                 record.get("content")
                 if "content" in record
                 else (record.get("parts") if "parts" in record else record.get("text"))
             )
-            _append_jsonl_turn(
-                document,
-                turns,
-                start_ordinal=start_ordinal,
-                role="user" if record_type == "user" else "assistant",
-                text=_extract_jsonl_text_content(gemini_content),
-                observed_at=str(record.get("timestamp") or record.get("lastUpdated") or ""),
+            turn = make_turn(
+                "user" if record_type == "user" else "assistant",
+                _extract_jsonl_text_content(gemini_content),
+                str(record.get("timestamp") or record.get("lastUpdated") or ""),
             )
+            if turn is not None:
+                yield "turn", turn
             continue
 
         # Grok updates.jsonl stream: coalesce chunk updates into one turn.
@@ -1909,7 +1956,7 @@ def _parse_front_matter_jsonl_turns(
         update = params.get("update") if isinstance(params, dict) else None
         session_update = update.get("sessionUpdate") if isinstance(update, dict) else None
         if isinstance(params, dict) and isinstance(update, dict) and isinstance(session_update, str):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             timestamp = str(record.get("timestamp") or params.get("timestamp") or "")
             update_role = {
                 "user_message_chunk": "user",
@@ -1920,13 +1967,17 @@ def _parse_front_matter_jsonl_turns(
                 if not chunk_text:
                     continue
                 if grok_role and update_role != grok_role:
-                    flush_grok()
+                    grok_turn = take_grok_turn()
+                    if grok_turn is not None:
+                        yield "turn", grok_turn
                 if not grok_role:
                     grok_observed_at = timestamp
                 grok_role = update_role
                 grok_parts.append(chunk_text)
             if session_update == "turn_completed":
-                flush_grok()
+                grok_turn = take_grok_turn()
+                if grok_turn is not None:
+                    yield "turn", grok_turn
             continue
 
         # Antigravity source/content JSONL records.
@@ -1937,26 +1988,25 @@ def _parse_front_matter_jsonl_turns(
             source_name in ("USER", "MODEL", "ASSISTANT", "SYSTEM", "TOOL", "DEVELOPER")
             and ("content" in record or record_type_name in ("user_input", "planner_response"))
         ):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             role = ""
             if source_name == "USER" or record_type_name == "user_input":
                 role = "user"
             elif source_name in ("MODEL", "ASSISTANT") or record_type_name == "planner_response":
                 role = "assistant"
             if role:
-                _append_jsonl_turn(
-                    document,
-                    turns,
-                    start_ordinal=start_ordinal,
-                    role=role,
-                    text=_extract_jsonl_text_content(record.get("content")),
-                    observed_at=str(
+                turn = make_turn(
+                    role,
+                    _extract_jsonl_text_content(record.get("content")),
+                    str(
                         record.get("timestamp")
                         or record.get("observed_at")
                         or record.get("created_at")
                         or ""
                     ),
                 )
+                if turn is not None:
+                    yield "turn", turn
             continue
 
         # Direct OpenAI/Antigravity-style role/content JSONL.
@@ -1969,7 +2019,7 @@ def _parse_front_matter_jsonl_turns(
             and "payload" not in record
             and "message" not in record
         ):
-            has_jsonl_records = True
+            state.has_jsonl_records = True
             normalized = direct_role.strip().lower()
             if normalized in ("user", "human", "assistant", "model", "gemini"):
                 direct_content = (
@@ -1977,11 +2027,8 @@ def _parse_front_matter_jsonl_turns(
                     if "content" in record
                     else (record.get("parts") if "parts" in record else record.get("text"))
                 )
-                _append_jsonl_turn(
-                    document,
-                    turns,
-                    start_ordinal=start_ordinal,
-                    role=(
+                turn = make_turn(
+                    (
                         "user"
                         if normalized == "human"
                         else (
@@ -1990,17 +2037,45 @@ def _parse_front_matter_jsonl_turns(
                             else normalized
                         )
                     ),
-                    text=_extract_jsonl_text_content(direct_content),
-                    observed_at=str(
+                    _extract_jsonl_text_content(direct_content),
+                    str(
                         record.get("timestamp")
                         or record.get("observed_at")
                         or record.get("created_at")
                         or ""
                     ),
                 )
+                if turn is not None:
+                    yield "turn", turn
             continue
 
-    flush_grok()
+    grok_turn = take_grok_turn()
+    if grok_turn is not None:
+        yield "turn", grok_turn
+
+
+def _parse_front_matter_jsonl_turns(
+    document: Mapping[str, Any],
+    remainder: str,
+    *,
+    start_ordinal: int,
+) -> tuple[tuple[ParsedTurn, ...], bool]:
+    transcript = _jsonl_transcript_slice(remainder)
+    if not transcript:
+        return (), False
+    state = _JsonlStreamState()
+    turns: list[ParsedTurn] = []
+    codex_event_turns: list[tuple[str, str, str]] = []
+    for kind, value in _iter_jsonl_turn_events(
+        document,
+        transcript.splitlines(),
+        start_ordinal=start_ordinal,
+        state=state,
+    ):
+        if kind == "turn":
+            turns.append(value)
+        else:
+            codex_event_turns.append(value)
     if not turns:
         for role, text_content, observed_at in codex_event_turns:
             _append_jsonl_turn(
@@ -2011,7 +2086,7 @@ def _parse_front_matter_jsonl_turns(
                 text=text_content,
                 observed_at=observed_at,
             )
-    return tuple(turns), has_jsonl_records
+    return tuple(turns), state.has_jsonl_records
 
 
 def _unquote_metadata_value(value: str) -> str:
@@ -2335,6 +2410,695 @@ def _parse_chunk(
     front, remainder = split
     return _parse_front_matter_chunk(document, body, front, remainder)
 
+
+# --- Streaming chunk parse -------------------------------------------------
+# Incremental equivalent of _parse_front_matter_chunk for front-matter
+# bodies. Memory stays bounded by one turn (PI_STREAM_DEFAULT_MAX_TURN_BYTES)
+# plus the classification counters; the full body is never materialized.
+# Unsupported shapes (no front matter, legacy chunk starts, v2 bodies)
+# raise _StreamUnsupportedChunk so callers can fall back to the existing
+# materialized path instead of silently changing behavior.
+
+PI_STREAM_MAX_FRONT_MATTER_BYTES = 1024 * 1024
+PI_STREAM_MAX_FRONT_MATTER_LINES = 1024
+PI_STREAM_DEFAULT_MAX_TURN_BYTES = 16 * 1024 * 1024
+_STREAM_PARSED_TURNS_KEY = "_pi_stream_parsed_turns"
+_STREAM_TRANSCRIPT_LINE_RE = re.compile(r"## Transcript[ \t]*\Z")
+_STREAM_TURNS_LINE_RE = re.compile(r"## Turns[ \t]*\Z")
+_STREAM_CHUNK_TEXT_LINE_RE = re.compile(r"### Chunk Text[ \t]*\Z")
+_STREAM_TOOL_EVENTS_LINE_RE = re.compile(r"## Tool Events[ \t]*\Z")
+_STREAM_LEGACY_HASH_LINE_RE = re.compile(r"session_id_hash: (sha256:[0-9a-f]{64})\Z")
+_STREAM_LEGACY_TURN_LINE_RE = re.compile(r"turn_start_index: (\d+)\Z")
+_STREAM_FENCE_RE = re.compile(r"`{3,}(?:jsonl?|ndjson)?\Z", re.IGNORECASE)
+_STREAM_FENCE_CLOSE_RE = re.compile(r"\s*`{3,}\s*\Z")
+
+
+class _StreamUnsupportedChunk(Exception):
+    """Streaming shape not supported; caller must use the materialized path."""
+
+
+def _stream_too_large() -> CouchFeedError:
+    return CouchFeedError(
+        EXCLUSION_MEMBER_TOO_LARGE,
+        detail_kind="feed_member_too_large",
+        expected_count=1,
+        actual_count=0,
+    )
+
+
+def _normalized_stream_lines(
+    lines: Iterable[str],
+) -> Iterator[str]:
+    for line in lines:
+        if line.endswith("\n"):
+            line = line[:-1]
+        if line.endswith("\r"):
+            line = line[:-1]
+        yield line
+
+
+def _stream_read_front_matter(lines: Iterator[str]) -> dict[str, str]:
+    first = next(lines, None)
+    if first is None or first != "---":
+        raise _StreamUnsupportedChunk("streaming requires front matter")
+    values: dict[str, str] = {}
+    total_bytes = 0
+    for count, line in enumerate(lines, start=1):
+        if count > PI_STREAM_MAX_FRONT_MATTER_LINES:
+            raise _StreamUnsupportedChunk("front matter exceeds line bound")
+        total_bytes += len(line.encode("utf-8")) + 1
+        if total_bytes > PI_STREAM_MAX_FRONT_MATTER_BYTES:
+            raise _StreamUnsupportedChunk("front matter exceeds byte bound")
+        if line == "---":
+            return values
+        if not line or line.startswith((" ", "\t", "#", "-")):
+            continue
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        values[key.strip()] = _unquote_metadata_value(value)
+    raise _StreamUnsupportedChunk("unterminated front matter")
+
+
+def _stream_remainder_lines(
+    line_factory: Callable[[], Iterator[str]],
+) -> Iterator[str]:
+    lines = _normalized_stream_lines(line_factory())
+    _stream_read_front_matter(lines)
+    for line in lines:
+        if _STREAM_TOOL_EVENTS_LINE_RE.match(line):
+            return
+        yield line
+
+
+def _stream_section_lines(
+    line_factory: Callable[[], Iterator[str]],
+    marker_re: re.Pattern[str] | None,
+) -> Iterator[str]:
+    seen_marker = marker_re is None
+    for line in _stream_remainder_lines(line_factory):
+        if not seen_marker:
+            if marker_re is not None and marker_re.match(line):
+                seen_marker = True
+            continue
+        yield line
+
+
+def _stream_chunk_meta(
+    document: Mapping[str, Any], front: Mapping[str, str]
+) -> tuple[int, int, int, int]:
+    result_type = str(front.get("result_type") or "")
+    if result_type and result_type != "conversation_chunk":
+        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+    if front.get("schema_version") == "agent_knowledge_document.v2":
+        raise _StreamUnsupportedChunk("v2 bodies use the materialized path")
+    expected = str(document.get("session_id_hash") or "")
+    front_session_hash = str(front.get("session_id_hash") or "")
+    if front_session_hash and expected and front_session_hash != expected:
+        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+    start_raw = front.get("turn_start_index")
+    if start_raw is None or str(start_raw) == "":
+        start_raw = document.get("turn_start_index")
+    start_ordinal = _front_matter_int(start_raw, default=0)
+    part_index = _front_matter_int(
+        front.get("part_index")
+        or front.get("turn_part_index")
+        or document.get("part_index")
+        or 1,
+        default=1,
+    )
+    part_count = _front_matter_int(
+        front.get("part_count")
+        or front.get("turn_part_count")
+        or document.get("part_count")
+        or 1,
+        default=1,
+    )
+    end_raw = front.get("turn_end_index")
+    if end_raw is None or str(end_raw) == "":
+        end_raw = document.get("turn_end_index")
+    end_ordinal = _front_matter_int(end_raw, default=start_ordinal)
+    if part_index < 1 or part_count < part_index:
+        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+    return start_ordinal, part_index, part_count, end_ordinal
+
+
+class _StreamClassification:
+    __slots__ = (
+        "has_transcript",
+        "has_turns",
+        "has_chunk_text",
+        "jsonl_slice",
+        "legacy_chunk_text",
+        "legacy_section",
+    )
+
+    def __init__(self) -> None:
+        self.has_transcript = False
+        self.has_turns = False
+        self.has_chunk_text = False
+        self.jsonl_slice = False
+        self.legacy_chunk_text = False
+        self.legacy_section = False
+
+
+def _stream_is_skippable_jsonl_preamble(line: str) -> bool:
+    stripped = line.strip()
+    return (
+        not stripped
+        or stripped.startswith("#")
+        or re.fullmatch(r"[-*_]{3,}", stripped) is not None
+        or stripped.startswith("- ")
+        or stripped == "-"
+    )
+
+
+def _stream_classify(
+    line_factory: Callable[[], Iterator[str]],
+) -> _StreamClassification:
+    """One bounded-memory pass deciding JSONL slice + legacy starts."""
+
+    result = _StreamClassification()
+    # Per-candidate JSONL state: key None = whole remainder.
+    candidates: dict[str | None, dict[str, object]] = {
+        None: {"stage": "skip", "slice": False, "fence": False},
+        "transcript": {"stage": "wait", "slice": False, "fence": False},
+        "turns": {"stage": "wait", "slice": False, "fence": False},
+        "chunk_text": {"stage": "wait", "slice": False, "fence": False},
+    }
+    # Independent legacy-start probes, one per candidate section. The
+    # section probe chosen at the end follows marker priority, matching
+    # _parse_front_matter_chunk's transcript/turns/whole-remainder choice.
+    legacy_probes: dict[str, dict[str, object]] = {
+        "chunk_text": {"stage": "seek_marker", "hit": False, "blanks": 0},
+        "transcript": {"stage": "seek_marker", "hit": False, "blanks": 0},
+        "turns": {"stage": "seek_marker", "hit": False, "blanks": 0},
+        "none": {"stage": "skip_blank", "hit": False, "blanks": 0},
+    }
+
+    def advance_legacy(probe_name: str, line: str, is_marker_line: bool) -> None:
+        probe = legacy_probes[probe_name]
+        stage = probe["stage"]
+        if stage == "done":
+            return
+        if stage == "seek_marker":
+            if is_marker_line:
+                probe["stage"] = "skip_blank"
+            return
+        if stage == "skip_blank":
+            if not line:
+                return
+            if _STREAM_LEGACY_HASH_LINE_RE.match(line):
+                probe["stage"] = "turn"
+                probe["blanks"] = 0
+            else:
+                probe["stage"] = "done"
+            return
+        # stage == "turn": legacy regex allows one blank line between fields.
+        if not line:
+            probe["blanks"] = int(probe["blanks"]) + 1
+            if int(probe["blanks"]) > 1:
+                probe["stage"] = "done"
+            return
+        if _STREAM_LEGACY_TURN_LINE_RE.match(line):
+            probe["hit"] = True
+        probe["stage"] = "done"
+
+    for line in _stream_remainder_lines(line_factory):
+        is_transcript = _STREAM_TRANSCRIPT_LINE_RE.match(line) is not None
+        first_transcript = is_transcript and not result.has_transcript
+        is_turns = _STREAM_TURNS_LINE_RE.match(line) is not None
+        first_turns = is_turns and not result.has_turns
+        is_chunk_text = _STREAM_CHUNK_TEXT_LINE_RE.match(line) is not None
+        first_chunk_text = is_chunk_text and not result.has_chunk_text
+        if first_transcript:
+            result.has_transcript = True
+            candidates["transcript"]["stage"] = "skip"
+        if first_turns:
+            result.has_turns = True
+            candidates["turns"]["stage"] = "skip"
+        if first_chunk_text:
+            result.has_chunk_text = True
+            candidates["chunk_text"]["stage"] = "skip"
+        advance_legacy("chunk_text", line, first_chunk_text)
+        advance_legacy("transcript", line, first_transcript)
+        advance_legacy("turns", line, first_turns)
+        advance_legacy("none", line, False)
+
+        for candidate in candidates.values():
+            stage = candidate["stage"]
+            if stage == "wait":
+                continue
+            if stage == "skip":
+                if _stream_is_skippable_jsonl_preamble(line):
+                    continue
+                stripped = line.strip()
+                if _STREAM_FENCE_RE.fullmatch(stripped):
+                    candidate["stage"] = "fence_blank"
+                    candidate["fence"] = True
+                    continue
+                candidate["stage"] = "done"
+                candidate["slice"] = stripped.startswith("{")
+                continue
+            if stage == "fence_blank":
+                if not line.strip():
+                    continue
+                candidate["stage"] = "done"
+                candidate["slice"] = line.strip().startswith("{")
+                continue
+
+    chosen: str | None
+    if result.has_transcript:
+        chosen = "transcript"
+    elif result.has_turns:
+        chosen = "turns"
+    elif result.has_chunk_text:
+        chosen = "chunk_text"
+    else:
+        chosen = None
+    result.jsonl_slice = bool(candidates[chosen]["slice"])
+    result.legacy_chunk_text = bool(legacy_probes["chunk_text"]["hit"])
+    section_probe = chosen if chosen in ("transcript", "turns") else "none"
+    result.legacy_section = bool(legacy_probes[section_probe]["hit"])
+    return result
+
+
+def _stream_jsonl_slice_lines(
+    line_factory: Callable[[], Iterator[str]],
+    classification: _StreamClassification,
+) -> Iterator[str]:
+    marker_re: re.Pattern[str] | None = None
+    if classification.has_transcript:
+        marker_re = _STREAM_TRANSCRIPT_LINE_RE
+    elif classification.has_turns:
+        marker_re = _STREAM_TURNS_LINE_RE
+    elif classification.has_chunk_text:
+        marker_re = _STREAM_CHUNK_TEXT_LINE_RE
+    stage = "skip"
+    fenced = False
+    for line in _stream_section_lines(line_factory, marker_re):
+        if stage == "skip":
+            if _stream_is_skippable_jsonl_preamble(line):
+                continue
+            if _STREAM_FENCE_RE.fullmatch(line.strip()):
+                stage = "fence_blank"
+                fenced = True
+                continue
+            stage = "body"
+            yield line
+            continue
+        if stage == "fence_blank":
+            if not line.strip():
+                continue
+            stage = "body"
+            yield line
+            continue
+        if fenced and _STREAM_FENCE_CLOSE_RE.match(line):
+            return
+        yield line
+    return
+
+
+def _iter_jsonl_chunk_turns(
+    document: Mapping[str, Any],
+    lines: Iterable[str],
+    *,
+    start_ordinal: int,
+    state: _JsonlStreamState,
+) -> Iterator[ParsedTurn]:
+    codex_buffer: list[tuple[str, str, str]] = []
+    emitted = 0
+    for kind, value in _iter_jsonl_turn_events(
+        document, lines, start_ordinal=start_ordinal, state=state
+    ):
+        if kind == "turn":
+            emitted += 1
+            yield value
+        else:
+            codex_buffer.append(value)
+    if emitted == 0 and codex_buffer:
+        buffer: list[ParsedTurn] = []
+        for role, text_content, observed_at in codex_buffer:
+            _append_jsonl_turn(
+                document,
+                buffer,
+                start_ordinal=start_ordinal,
+                role=role,
+                text=text_content,
+                observed_at=observed_at,
+            )
+        yield from buffer
+
+
+class _RoleStreamState:
+    __slots__ = ("enabled", "has_role_structure", "matches", "leading_lines", "saw_unrecognized_leading")
+
+    def __init__(self) -> None:
+        self.enabled = False
+        self.has_role_structure = False
+        self.matches: list[tuple[int, str, str | None]] = []
+        self.leading_lines: list[str] = []
+        self.saw_unrecognized_leading = False
+
+
+def _stream_scan_role_lines(
+    document: Mapping[str, Any],
+    section_lines: Iterable[str],
+    *,
+    start_ordinal: int,
+    end_ordinal: int,
+    part_index: int,
+    part_count: int,
+    after_section_marker: bool,
+    max_turn_bytes: int,
+    state: _RoleStreamState,
+) -> bool:
+    """Scan matches + leading lines; False means the format is rejected."""
+
+    matches = state.matches
+    leading_lines = state.leading_lines
+    expected = str(document.get("session_id_hash") or "")
+    multipart_continuation = part_count > 1 and part_index > 1
+    leading_bytes = 0
+    for index, line in enumerate(section_lines):
+        matched = _match_front_matter_role_line(line)
+        if matched is not None:
+            role, inline_text = matched
+            matches.append((index, role, inline_text))
+            continue
+        if matches:
+            continue
+        stripped = line.strip()
+        key, value = _metadata_key_and_value(line)
+        if key == "session_id_hash" and expected and value and value != expected:
+            raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        if multipart_continuation and (after_section_marker or leading_lines):
+            if key:
+                continue
+            leading_lines.append(line)
+            leading_bytes += len(line.encode("utf-8")) + 1
+            if leading_bytes > max_turn_bytes:
+                raise _stream_too_large()
+            continue
+        if (
+            not stripped
+            or stripped.startswith("#")
+            or stripped.startswith("- ")
+            or stripped == "-"
+            or re.fullmatch(r"[-*_]{3,}", stripped)
+            or key
+        ):
+            continue
+        if multipart_continuation:
+            leading_lines.append(line)
+            leading_bytes += len(line.encode("utf-8")) + 1
+            if leading_bytes > max_turn_bytes:
+                raise _stream_too_large()
+            continue
+        state.saw_unrecognized_leading = True
+    if not matches:
+        return False
+    if state.saw_unrecognized_leading:
+        expected_turns = end_ordinal - start_ordinal + 1
+        if part_count != 1 or expected_turns < 1 or len(matches) != expected_turns:
+            return False
+    state.has_role_structure = True
+    return True
+
+
+def _iter_stream_role_lines(
+    document: Mapping[str, Any],
+    section_factory: Callable[[], Iterator[str]],
+    *,
+    start_ordinal: int,
+    end_ordinal: int,
+    part_index: int,
+    part_count: int,
+    after_section_marker: bool,
+    max_turn_bytes: int,
+    state: _RoleStreamState,
+) -> Iterator[ParsedTurn]:
+    enabled = _stream_scan_role_lines(
+        document,
+        section_factory(),
+        start_ordinal=start_ordinal,
+        end_ordinal=end_ordinal,
+        part_index=part_index,
+        part_count=part_count,
+        after_section_marker=after_section_marker,
+        max_turn_bytes=max_turn_bytes,
+        state=state,
+    )
+    if not enabled:
+        if state.matches:
+            return
+        if part_count > 1 and part_index > 1:
+            buffered: list[str] = []
+            total = 0
+            for line in section_factory():
+                total += len(line.encode("utf-8")) + 1
+                if total > max_turn_bytes:
+                    raise _stream_too_large()
+                buffered.append(line)
+            text = "\n".join(buffered).strip()
+            if text:
+                yield _turn(
+                    document,
+                    ordinal=start_ordinal,
+                    role="",
+                    text=text,
+                    part_index=part_index,
+                    part_count=part_count,
+                )
+        return
+
+    leading_text = "\n".join(state.leading_lines).strip()
+    if len(leading_text.encode("utf-8")) > max_turn_bytes:
+        raise _stream_too_large()
+    single_turn_split = (
+        part_count > 1
+        and start_ordinal == end_ordinal
+        and len(state.matches) <= 1
+        and not leading_text
+    )
+    if leading_text:
+        yield _turn(
+            document,
+            ordinal=start_ordinal,
+            role="",
+            text=leading_text,
+            part_index=part_index,
+            part_count=part_count,
+        )
+    dialogue_count = 0
+    match_by_index = {idx: (role, inline) for idx, role, inline in state.matches}
+    current_role: str | None = None
+    block_lines: list[str] = []
+    block_bytes = 0
+
+    def flush_block() -> ParsedTurn | None:
+        nonlocal dialogue_count, block_lines, block_bytes
+        if current_role is None:
+            return None
+        text = "\n".join(block_lines).strip()
+        block_lines = []
+        block_bytes = 0
+        if current_role not in ("user", "assistant") or not text:
+            return None
+        if part_count > 1 and single_turn_split:
+            effective_part_index, effective_part_count = part_index, part_count
+        else:
+            effective_part_index, effective_part_count = 1, 1
+        turn = _turn(
+            document,
+            ordinal=start_ordinal + dialogue_count,
+            role=current_role,
+            text=text,
+            part_index=effective_part_index,
+            part_count=effective_part_count,
+        )
+        dialogue_count += 1
+        return turn
+
+    for index, line in enumerate(section_factory()):
+        matched = match_by_index.get(index)
+        if matched is not None:
+            turn = flush_block()
+            if turn is not None:
+                yield turn
+            current_role, inline_text = matched
+            block_lines = []
+            block_bytes = 0
+            if inline_text is not None:
+                block_lines.append(inline_text)
+                block_bytes += len(inline_text.encode("utf-8")) + 1
+                if block_bytes > max_turn_bytes:
+                    raise _stream_too_large()
+            continue
+        if current_role is None:
+            continue
+        block_bytes += len(line.encode("utf-8")) + 1
+        if block_bytes > max_turn_bytes:
+            raise _stream_too_large()
+        block_lines.append(line)
+    turn = flush_block()
+    if turn is not None:
+        yield turn
+
+
+def _iter_stream_headings(
+    document: Mapping[str, Any],
+    lines: Iterable[str],
+    *,
+    max_turn_bytes: int,
+) -> Iterator[ParsedTurn]:
+    current_index: int | None = None
+    current_role = ""
+    inline_text = ""
+    body_lines: list[str] = []
+    body_bytes = 0
+
+    def flush_turn() -> ParsedTurn | None:
+        if current_index is None:
+            return None
+        body_text = "\n".join(body_lines).strip()
+        text = "\n".join(part for part in (inline_text, body_text) if part)
+        if current_role not in ("user", "assistant") or not text:
+            return None
+        return _turn(
+            document,
+            ordinal=current_index,
+            role=current_role,
+            text=text,
+            part_index=1,
+            part_count=1,
+        )
+
+    for line in lines:
+        match = _FRONT_MATTER_TURN_HEADING_RE.match(line)
+        if match is not None:
+            turn = flush_turn()
+            if turn is not None:
+                yield turn
+            current_index = int(match.group("index"))
+            current_role = match.group("role").lower()
+            inline_text = (match.groupdict().get("text") or "").strip()
+            body_lines = []
+            body_bytes = 0
+            continue
+        if current_index is None:
+            continue
+        body_bytes += len(line.encode("utf-8")) + 1
+        if body_bytes > max_turn_bytes:
+            raise _stream_too_large()
+        body_lines.append(line)
+    turn = flush_turn()
+    if turn is not None:
+        yield turn
+
+
+def _iter_parse_chunk_stream(
+    document: Mapping[str, Any],
+    line_factory: Callable[[], Iterator[str]],
+    *,
+    max_turn_bytes: int = PI_STREAM_DEFAULT_MAX_TURN_BYTES,
+    front_sink: dict[str, str] | None = None,
+) -> Iterator[ParsedTurn]:
+    """Yield turns from a front-matter chunk body without materializing it.
+
+    ``line_factory`` must return a fresh line iterator per call (the parser
+    makes bounded-memory passes for classification and emission). Raises
+    :class:`_StreamUnsupportedChunk` for shapes routed to the materialized
+    parser, :class:`CouchFeedError` with the same reason codes as
+    :func:`_parse_chunk` for parse failures, and
+    ``EXCLUSION_MEMBER_TOO_LARGE`` when one turn exceeds ``max_turn_bytes``.
+    """
+
+    if isinstance(max_turn_bytes, bool) or not isinstance(max_turn_bytes, int) or max_turn_bytes < 1:
+        raise ValueError("max_turn_bytes must be a positive integer")
+    front_lines = _normalized_stream_lines(line_factory())
+    front = _stream_read_front_matter(front_lines)
+    if front_sink is not None:
+        front_sink.update(front)
+    start_ordinal, part_index, part_count, end_ordinal = _stream_chunk_meta(
+        document, front
+    )
+    classification = _stream_classify(line_factory)
+
+    def check_turn_size(turn: ParsedTurn) -> ParsedTurn:
+        if len(turn.redacted_text.encode("utf-8")) > max_turn_bytes:
+            raise _stream_too_large()
+        return turn
+
+    if classification.jsonl_slice:
+        state = _JsonlStreamState()
+        emitted = 0
+        for turn in _iter_jsonl_chunk_turns(
+            document,
+            _stream_jsonl_slice_lines(line_factory, classification),
+            start_ordinal=start_ordinal,
+            state=state,
+        ):
+            emitted += 1
+            yield check_turn_size(turn)
+        if emitted or state.has_jsonl_records:
+            return
+
+    if classification.has_chunk_text:
+        if classification.legacy_chunk_text:
+            raise _StreamUnsupportedChunk("legacy chunk-text start")
+        role_state = _RoleStreamState()
+        emitted = 0
+        for turn in _iter_stream_role_lines(
+            document,
+            lambda: _stream_section_lines(line_factory, _STREAM_CHUNK_TEXT_LINE_RE),
+            start_ordinal=start_ordinal,
+            end_ordinal=end_ordinal,
+            part_index=part_index,
+            part_count=part_count,
+            after_section_marker=True,
+            max_turn_bytes=max_turn_bytes,
+            state=role_state,
+        ):
+            emitted += 1
+            yield check_turn_size(turn)
+        if emitted or role_state.has_role_structure:
+            return
+
+    heading_emitted = 0
+    for turn in _iter_stream_headings(document, _stream_remainder_lines(line_factory), max_turn_bytes=max_turn_bytes):
+        heading_emitted += 1
+        yield check_turn_size(turn)
+    if heading_emitted:
+        return
+
+    if classification.legacy_section:
+        raise _StreamUnsupportedChunk("legacy section start")
+    marker_re: re.Pattern[str] | None = None
+    if classification.has_transcript:
+        marker_re = _STREAM_TRANSCRIPT_LINE_RE
+    elif classification.has_turns:
+        marker_re = _STREAM_TURNS_LINE_RE
+    role_state = _RoleStreamState()
+    emitted = 0
+    for turn in _iter_stream_role_lines(
+        document,
+        lambda marker_re=marker_re: _stream_section_lines(line_factory, marker_re),
+        start_ordinal=start_ordinal,
+        end_ordinal=end_ordinal,
+        part_index=part_index,
+        part_count=part_count,
+        after_section_marker=(classification.has_transcript or classification.has_turns),
+        max_turn_bytes=max_turn_bytes,
+        state=role_state,
+    ):
+        emitted += 1
+        yield check_turn_size(turn)
+    if emitted or role_state.has_role_structure:
+        return
+    raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+
+
 def _turn(
     document: Mapping[str, Any],
     *,
@@ -2534,7 +3298,13 @@ def _parse_session_chunks(
         return (), (), (), False
     for chunk in ordered_chunks:
         chunk_body = chunk.get("body")
-        if isinstance(chunk_body, str) and _is_v2_body(chunk_body):
+        stream_turns = chunk.get(_STREAM_PARSED_TURNS_KEY)
+        if isinstance(stream_turns, tuple):
+            # Streamed at fetch time from a hash-verified spool; the body
+            # was never materialized. Non-v2 by construction (the streaming
+            # parser rejects v2 front matter as unsupported).
+            parsed.extend(stream_turns)
+        elif isinstance(chunk_body, str) and _is_v2_body(chunk_body):
             chunk_turns = _parse_chunk(chunk)
             if not chunk_turns:
                 pass
@@ -2841,6 +3611,15 @@ PI_LEGACY_DESCRIPTOR_FIELDS = (
     "session_id_hash",
     "content_hash",
     "project",
+    # Small scalar fields the streaming chunk path needs to build an
+    # equivalent document stub without fetching the oversized body.
+    "chunk_id",
+    "turn_start_index",
+    "turn_end_index",
+    "part_index",
+    "part_count",
+    "observed_at_start",
+    "observed_at_end",
 )
 
 
@@ -2919,6 +3698,115 @@ def _fetch_spooled_member_document(store: Any, doc_id: str, expected_hash: str) 
     )
 
 
+def _fetch_streamed_chunk_document(
+    store: Any,
+    doc_id: str,
+    expected_hash: str,
+    *,
+    expected_session_hash: str,
+    metadata: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Fetch one oversized chunk via spool + incremental parse.
+
+    Returns a lightweight document (descriptor metadata, no ``body``) whose
+    ``_pi_stream_parsed_turns`` entry carries the turns parsed while the
+    spool body streamed past. The spool seam verifies
+    ``sha256(body) == expected_hash`` before any turn is produced, matching
+    the hash check in :func:`_fetch_spooled_member_document`. Unsupported
+    body shapes raise :class:`_StreamUnsupportedChunk` for materialized
+    fallback; missing documents return ``None`` like the buffered path.
+    """
+
+    from ...couchdb_source.spool_reader import SpooledText, SpoolBudgetExceeded
+
+    open_spool = getattr(store, "open_document_spool", None)
+    if not callable(open_spool) or not expected_hash:
+        raise _StreamUnsupportedChunk("store has no spool seam or no expected hash")
+    try:
+        body = open_spool(doc_id, expected_hash=expected_hash)
+    except TypeError as exc:
+        raise _StreamUnsupportedChunk("spool seam signature mismatch") from exc
+    except CouchFeedError:
+        raise
+    except Exception as exc:
+        if _is_response_too_large_error(exc) or isinstance(exc, SpoolBudgetExceeded):
+            raise _stream_too_large() from exc
+        if "HTTP 404" in str(exc):
+            return None
+        raise CouchFeedError(
+            EXCLUSION_SOURCE_UNRESOLVED,
+            detail_kind=_classify_store_exception(exc),
+            expected_count=1,
+            actual_count=0,
+        ) from exc
+    spool_metadata = getattr(body, "metadata", None) or {}
+    if spool_metadata.get("_id") and str(spool_metadata.get("_id")) != doc_id:
+        body.close()
+        raise CouchFeedError(
+            EXCLUSION_SOURCE_UNRESOLVED,
+            detail_kind="feed_member_doc_mismatch",
+            expected_count=1,
+            actual_count=0,
+        )
+    if spool_metadata.get("doc_type") and str(spool_metadata.get("doc_type")) != (
+        SourceDocType.CONVERSATION_CHUNK
+    ):
+        body.close()
+        raise CouchFeedError(
+            EXCLUSION_SOURCE_UNRESOLVED,
+            detail_kind="feed_member_doc_mismatch",
+            expected_count=1,
+            actual_count=0,
+        )
+    stub: dict[str, Any] = {
+        key: value for key, value in (metadata or {}).items() if key != "body"
+    }
+    stub["_id"] = doc_id
+    stub["doc_type"] = SourceDocType.CONVERSATION_CHUNK
+    stub["session_id_hash"] = expected_session_hash
+    stub["content_hash"] = expected_hash
+    text = SpooledText(body)
+    front_sink: dict[str, str] = {}
+    try:
+        turns = tuple(
+            _iter_parse_chunk_stream(
+                stub,
+                lambda: text.iter_lines(
+                    max_line_bytes=PI_STREAM_DEFAULT_MAX_TURN_BYTES
+                ),
+                front_sink=front_sink,
+            )
+        )
+    except _StreamUnsupportedChunk:
+        raise
+    except CouchFeedError:
+        raise
+    except SpoolBudgetExceeded as exc:
+        raise _stream_too_large() from exc
+    except Exception as exc:
+        raise CouchFeedError(
+            EXCLUSION_SOURCE_UNRESOLVED,
+            detail_kind=_classify_store_exception(exc),
+            expected_count=1,
+            actual_count=0,
+        ) from exc
+    finally:
+        text.close()
+    document = dict(stub)
+    for field in (
+        "turn_start_index",
+        "turn_end_index",
+        "part_index",
+        "part_count",
+        "turn_part_index",
+        "turn_part_count",
+    ):
+        if not document.get(field) and front_sink.get(field):
+            document[field] = front_sink[field]
+    document[_STREAM_PARSED_TURNS_KEY] = turns
+    return document
+
+
 def _fetch_legacy_member_documents(
     store: Any,
     doc_ids: Sequence[str],
@@ -2927,6 +3815,8 @@ def _fetch_legacy_member_documents(
     expected_session_hash: str,
     expected_hashes: Mapping[str, str] | None = None,
     prefetched: Mapping[str, Any] | None = None,
+    stream_chunk_turns: bool = False,
+    chunk_metadata_by_id: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Bulk-fetch legacy members with a byte cap, splitting, and spool fallback.
 
@@ -2951,6 +3841,22 @@ def _fetch_legacy_member_documents(
             actual_count=len(fetched_by_id),
         )
 
+    def fetch_oversized_single(doc_id: str) -> Any:
+        if stream_chunk_turns:
+            try:
+                return _fetch_streamed_chunk_document(
+                    store,
+                    doc_id,
+                    str(expected_hashes.get(doc_id) or ""),
+                    expected_session_hash=expected_session_hash,
+                    metadata=(chunk_metadata_by_id or {}).get(doc_id),
+                )
+            except _StreamUnsupportedChunk:
+                pass
+        return _fetch_spooled_member_document(
+            store, doc_id, str(expected_hashes.get(doc_id) or "")
+        )
+
     def fetch_single(doc_id: str) -> Any:
         try:
             return store.get(doc_id)
@@ -2958,9 +3864,7 @@ def _fetch_legacy_member_documents(
             raise
         except Exception as exc:
             if _is_response_too_large_error(exc):
-                return _fetch_spooled_member_document(
-                    store, doc_id, str(expected_hashes.get(doc_id) or "")
-                )
+                return fetch_oversized_single(doc_id)
             raise unresolved(exc) from exc
 
     get_many = getattr(store, "get_many", None)
@@ -2984,9 +3888,7 @@ def _fetch_legacy_member_documents(
                         fetch_batch(batch[:middle])
                         fetch_batch(batch[middle:])
                         return
-                    fetched_by_id[batch[0]] = _fetch_spooled_member_document(
-                        store, batch[0], str(expected_hashes.get(batch[0]) or "")
-                    )
+                    fetched_by_id[batch[0]] = fetch_oversized_single(batch[0])
                     return
                 raise unresolved(exc) from exc
             if not isinstance(result, Mapping):
@@ -3257,6 +4159,13 @@ def _resolve_legacy_unpinned_snapshot(
             str(row.get("_id") or ""): prefetched_descriptors[str(row.get("_id") or "")]
             for row in chunk_descriptors
             if str(row.get("_id") or "") in prefetched_descriptors
+        },
+        # Backfill (legacy descriptor) path only: a single chunk over the
+        # buffered cap streams from its hash-verified spool instead of
+        # materializing the body. Other paths keep the buffered fetch.
+        stream_chunk_turns=True,
+        chunk_metadata_by_id={
+            str(row.get("_id") or ""): row for row in chunk_descriptors
         },
     )
     bundles = _fetch_legacy_member_documents(

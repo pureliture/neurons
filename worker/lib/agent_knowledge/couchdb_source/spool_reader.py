@@ -319,6 +319,63 @@ class SpooledText:
         self.byte_length = body.byte_length
         self.content_hash = body.digest
 
+    def iter_lines(
+        self, *, max_line_bytes: int = 16 * 1024 * 1024
+    ) -> Iterator[str]:
+        """Yield ``\\n``-separated lines without retaining the full body.
+
+        A trailing ``\\r`` is stripped per line (CRLF documents). A single
+        line longer than ``max_line_bytes`` (UTF-8 bytes) fails closed with
+        :class:`SpoolBudgetExceeded` instead of growing memory unboundedly.
+        A final line without ``\\n`` is still yielded; a body ending in
+        ``\\n`` yields no trailing empty line (``splitlines`` semantics).
+        """
+
+        if isinstance(max_line_bytes, bool) or not isinstance(max_line_bytes, int) or max_line_bytes < 1:
+            raise ValueError("max_line_bytes must be a positive integer")
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        pending_parts: list[str] = []
+        pending_bytes = 0
+
+        def segments(text: str) -> Iterator[str]:
+            start = 0
+            while True:
+                newline = text.find("\n", start)
+                if newline < 0:
+                    if start < len(text):
+                        yield text[start:]
+                    return
+                yield text[start : newline + 1]
+                start = newline + 1
+
+        for raw in self.body.iter_bytes(64 * 1024):
+            for segment in segments(decoder.decode(raw, final=False)):
+                segment_bytes = len(segment.encode("utf-8"))
+                if segment.endswith("\n"):
+                    line_bytes = pending_bytes + segment_bytes - 1
+                    if line_bytes > max_line_bytes:
+                        raise SpoolBudgetExceeded("spooled line exceeds byte budget")
+                    line = "".join(pending_parts) + segment[:-1]
+                    pending_parts = []
+                    pending_bytes = 0
+                    yield line[:-1] if line.endswith("\r") else line
+                else:
+                    pending_bytes += segment_bytes
+                    if pending_bytes > max_line_bytes:
+                        raise SpoolBudgetExceeded("spooled line exceeds byte budget")
+                    pending_parts.append(segment)
+        for segment in segments(decoder.decode(b"", final=True)):
+            if segment.endswith("\n"):
+                line = "".join(pending_parts) + segment[:-1]
+                pending_parts = []
+                pending_bytes = 0
+                yield line[:-1] if line.endswith("\r") else line
+            else:
+                pending_parts.append(segment)
+        if pending_parts:
+            line = "".join(pending_parts)
+            yield line[:-1] if line.endswith("\r") else line
+
     def iter_pages(self, size: int = 64 * 1024) -> Iterator[str]:
         decoder = codecs.getincrementaldecoder("utf-8")("strict")
         pending = ""
@@ -361,44 +418,106 @@ def _find_key(handle, key: bytes) -> int:
 
 
 def _read_string(handle, start: int, sink=None) -> str:
+    """Decode one JSON string from ``start`` in 64 KiB blocks.
+
+    Plain runs are located with ``bytes.find`` inside the current block;
+    only escape sequences use byte-wise reads. Memory stays bounded by one
+    block plus (without ``sink``) the decoded string itself, which callers
+    only use for short metadata values.
+    """
+
     handle.seek(start)
+    buffer = b""
+    position = 0
+
+    def refill() -> bool:
+        nonlocal buffer, position
+        chunk = handle.read(64 * 1024)
+        if not chunk:
+            return False
+        buffer = chunk
+        position = 0
+        return True
+
+    def next_byte() -> bytes:
+        nonlocal position
+        while position >= len(buffer):
+            if not refill():
+                return b""
+        byte = buffer[position : position + 1]
+        position += 1
+        return byte
+
+    def read_exact(count: int) -> bytes:
+        nonlocal position
+        parts: list[bytes] = []
+        remaining = count
+        while remaining > 0:
+            if position >= len(buffer):
+                if not refill():
+                    break
+                continue
+            take = min(remaining, len(buffer) - position)
+            parts.append(buffer[position : position + take])
+            position += take
+            remaining -= take
+        return b"".join(parts)
+
     while True:
-        char = handle.read(1)
-        if not char or char not in (b" ", b"\n", b"\r", b"\t", b":"):
+        byte = next_byte()
+        if not byte or byte not in (b" ", b"\n", b"\r", b"\t", b":"):
             break
-    if char != b'"':
+    if byte != b'"':
         raise SpoolError("expected JSON string")
-    pieces: list[str] = []
+
+    pieces: list[bytes] = []
+
+    def emit(chunk: bytes) -> None:
+        if not chunk:
+            return
+        if sink is not None:
+            sink(chunk)
+        else:
+            # Accumulate bytes: a multi-byte character may straddle a
+            # block boundary, so decoding waits until the closing quote.
+            pieces.append(chunk)
+
     while True:
-        byte = handle.read(1)
-        if not byte:
-            raise SpoolError("unterminated JSON string")
-        if byte == b'"':
-            break
-        if byte != b"\\":
-            if sink is not None:
-                sink(byte)
-            else:
-                pieces.append(byte.decode("utf-8"))
+        if position >= len(buffer):
+            if not refill():
+                raise SpoolError("unterminated JSON string")
             continue
-        escaped = handle.read(1)
+        quote_at = buffer.find(b'"', position)
+        escape_at = buffer.find(b"\\", position)
+        if quote_at < 0 and escape_at < 0:
+            emit(buffer[position:])
+            position = len(buffer)
+            continue
+        if escape_at < 0 or (0 <= quote_at < escape_at):
+            stop, closing = quote_at, True
+        else:
+            stop, closing = escape_at, False
+        if stop > position:
+            emit(buffer[position:stop])
+            position = stop
+        if closing:
+            position += 1
+            break
+        position += 1  # consume the backslash
+        escaped = next_byte()
         if escaped == b"u":
-            raw = handle.read(4)
+            raw = read_exact(4)
             value = json.loads(b'"\\u' + raw + b'"')
             if 0xD800 <= ord(value) <= 0xDBFF:
-                marker = handle.read(2)
-                low = handle.read(4)
+                marker = read_exact(2)
+                low = read_exact(4)
                 if marker != b"\\u":
                     raise SpoolError("invalid surrogate pair")
                 value = json.loads(b'"\\u' + raw + b"\\u" + low + b'"')
-            encoded = value.encode("utf-8")
+            emit(value.encode("utf-8"))
         else:
-            encoded = json.loads(b'"\\' + escaped + b'"').encode("utf-8")
-        if sink is not None:
-            sink(encoded)
-        else:
-            pieces.append(encoded.decode("utf-8"))
-    return "".join(pieces)
+            emit(json.loads(b'"\\' + escaped + b'"').encode("utf-8"))
+    return b"".join(pieces).decode("utf-8")
 
 
 def load_complete_spool(directory: Path, *, expected_hash: str,
