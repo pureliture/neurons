@@ -1,0 +1,217 @@
+"""CLI: ``python -m agent_knowledge.evaluation.cli`` (graph vs PG-only A/B).
+
+Default is dry-run: validates the query set and writes a plan-only report
+without touching any datastore. ``--no-dry-run`` builds the real search
+services from existing env wiring (``NEURON_LBRAIN_PGVECTOR_DSN`` /
+``LLM_BRAIN_PGVECTOR_DSN`` / ``NEURON_LEDGER_PG_DSN``, Pi graph env) and
+executes both configurations. Output contains aggregate numbers only.
+
+There is deliberately no flag that sends hit bodies to an external API.
+Relevance judging is supported only as an in-process injection point in
+``core.run_evaluation``; this CLI never enables it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .core import (
+    SUPPORTED_CONFIGS,
+    EvaluationError,
+    QueryInput,
+    SearchFn,
+    assert_aggregate_only,
+    load_queries,
+    run_evaluation,
+)
+
+_PG_DSN_ENVS = ("NEURON_LBRAIN_PGVECTOR_DSN", "LLM_BRAIN_PGVECTOR_DSN", "NEURON_LEDGER_PG_DSN")
+
+
+def _pg_dsn(environ: Mapping[str, str]) -> str:
+    return next((str(environ.get(name) or "") for name in _PG_DSN_ENVS if environ.get(name)), "")
+
+
+def _response_hits(response: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Ordered hits from a brain_query response, without double-counting lanes.
+
+    ``results`` is the compat projection of the PG/ledger lanes; Pi graph
+    facts/events are appended after it (graph-only increment lane).
+    """
+    hits: list[Mapping[str, Any]] = []
+    for key in ("results", "session_graph", "session_graph_events"):
+        lane = response.get(key)
+        if isinstance(lane, list):
+            hits.extend(item for item in lane if isinstance(item, Mapping))
+    return hits
+
+
+def build_search_fns_from_env(
+    *,
+    configs: tuple[str, ...],
+    ledger_path: str,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict[str, SearchFn], dict[str, dict[str, bool]]]:
+    """Build real search functions mirroring ``agent_knowledge.cli`` wiring.
+
+    ``pg_only`` binds no graph adapter; ``pg_plus_graph`` binds the env Pi
+    graph adapter (shadow-wrapped exactly as the service CLI does). Fails
+    fast when the graph config is requested but no usable adapter exists,
+    so a silent pg==pg comparison can never be reported as an A/B result.
+    Returns (search_fns, lanes_bound) where lanes_bound carries booleans only.
+    """
+    env = os.environ if environ is None else environ
+    from ..knowledge_search_service import KnowledgeSearchService, build_index_client
+    from ..ledger import Ledger
+
+    ledger = Ledger.open_read_only(ledger_path)
+    pg_search = None
+    pgvector_store = None
+    if _pg_dsn(env):
+        from ..postgres_store.pgvector_store import PgVectorStore
+        from ..rag_ingress.pg_recall import build_pg_brain_query_search_from_env
+
+        pg_search = build_pg_brain_query_search_from_env(env)
+        pgvector_store = PgVectorStore(
+            dsn=_pg_dsn(env),
+            pgvector_version=env.get("LLM_BRAIN_PGVECTOR_VERSION", "0.8.0"),
+        )
+
+    graph_adapter = None
+    if "pg_plus_graph" in configs:
+        from ..llm_brain_core.graph import (
+            NullGraphMemoryAdapter,
+            UnavailableGraphMemoryAdapter,
+        )
+        from ..llm_brain_core.runtime_graph import build_graph_adapter_from_env
+        from ..llm_brain_core.shadow_search_adapter import build_shadow_search_adapter_from_env
+
+        graph_adapter = build_shadow_search_adapter_from_env(
+            build_graph_adapter_from_env(enable_flag=True),
+            pgvector_store,
+            env,
+        )
+        if isinstance(graph_adapter, (NullGraphMemoryAdapter, UnavailableGraphMemoryAdapter)):
+            raise EvaluationError(
+                "pg_plus_graph requested but no usable graph adapter from env; "
+                "set the Pi graph env (see runbook) or drop the config"
+            )
+
+    def make_service(adapter: Any) -> KnowledgeSearchService:
+        return KnowledgeSearchService(
+            ledger=ledger,
+            retired_index_bridge=build_index_client(),
+            dataset_ids=[],
+            graph_adapter=adapter,
+            pg_search=pg_search,
+            pgvector_store=pgvector_store,
+        )
+
+    fns: dict[str, SearchFn] = {}
+    lanes: dict[str, dict[str, bool]] = {}
+    for name in configs:
+        service = make_service(graph_adapter if name == "pg_plus_graph" else None)
+
+        def _search(
+            query: str,
+            brain_id: str,
+            limit_k: int,
+            *,
+            _service: KnowledgeSearchService = service,
+        ) -> list[Mapping[str, Any]]:
+            response = _service.brain_query(brain_id=brain_id, query=query, limit=limit_k)
+            return _response_hits(response)
+
+        fns[name] = _search
+        lanes[name] = {
+            "pg_recall": pg_search is not None,
+            "graph": name == "pg_plus_graph",
+        }
+    return fns, lanes
+
+
+def _parse_configs(raw: str) -> tuple[str, ...]:
+    configs = tuple(part.strip() for part in raw.split(",") if part.strip())
+    if not configs:
+        raise EvaluationError("--configs must name at least one configuration")
+    unknown = set(configs) - set(SUPPORTED_CONFIGS)
+    if unknown:
+        raise EvaluationError(f"unsupported config(s): {sorted(unknown)}; supported={list(SUPPORTED_CONFIGS)}")
+    if len(set(configs)) != len(configs):
+        raise EvaluationError("--configs contains duplicates")
+    return configs
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="graph-ab-evaluation",
+        description="Aggregate-only pg_only vs pg_plus_graph A/B evaluation",
+    )
+    parser.add_argument("--queries", required=True, help="JSON query set file")
+    parser.add_argument("--out", required=True, help="aggregate report JSON output path")
+    parser.add_argument(
+        "--configs",
+        default="pg_only,pg_plus_graph",
+        help="comma-separated subset of: pg_only,pg_plus_graph",
+    )
+    parser.add_argument("--limit-k", type=int, default=5)
+    parser.add_argument("--project", default="", help="default /project/<project> for queries without one")
+    parser.add_argument("--ledger", default="", help="ledger path (required for --no-dry-run)")
+    parser.add_argument(
+        "--dry-run",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="plan-only, no datastore access (default). Use --no-dry-run to execute.",
+    )
+    parser.add_argument(
+        "--judge",
+        choices=("none",),
+        default="none",
+        help="relevance judge selection; only 'none' exists — external judging is not supported",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        configs = _parse_configs(args.configs)
+        raw_queries = json.loads(Path(args.queries).read_text(encoding="utf-8"))
+        queries: list[QueryInput] = load_queries(raw_queries, default_project=args.project)
+
+        if args.dry_run:
+            report: dict[str, Any] = {
+                "schema": "graph_ab_evaluation.v1",
+                "mode": "dry_run",
+                "query_count": len(queries),
+                "limit_k": args.limit_k,
+                "configs_requested": list(configs),
+                "judge": None,
+            }
+            assert_aggregate_only(report)
+        else:
+            if not args.ledger:
+                raise EvaluationError("--ledger is required with --no-dry-run")
+            fns, lanes = build_search_fns_from_env(configs=configs, ledger_path=args.ledger)
+            report = run_evaluation(queries, fns, limit_k=args.limit_k)
+            report["lanes_bound"] = lanes
+            assert_aggregate_only(report)
+    except (EvaluationError, OSError, ValueError) as exc:
+        print(f"graph-ab-evaluation: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+    Path(args.out).write_text(
+        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
