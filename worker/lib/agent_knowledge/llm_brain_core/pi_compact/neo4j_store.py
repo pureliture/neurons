@@ -1005,6 +1005,28 @@ class PiNeo4jStore:
         with self._session() as session:
             return session.execute_read(read_inventory)
 
+    def legacy_pi_node_counts(self, project: str) -> dict[str, dict[str, int]]:
+        """라벨별 노드 수와 version_key 보유/미보유 수를 읽기 전용으로 센다."""
+
+        project = require_non_empty(project, "project")
+        labels = ("PiOperation", "PiFact", "PiEntity", "PiSupport", "PiSession", "PiEvent")
+        counts: dict[str, dict[str, int]] = {}
+        with self._session() as session:
+            for label in labels:
+                row = session.run(
+                    f"MATCH (n:{label} {{project:$project}}) "
+                    "RETURN count(n) AS total, count(n.version_key) AS with_version_key",
+                    project=project,
+                ).single()
+                total = int(row.get("total") or 0) if row is not None else 0
+                with_version = int(row.get("with_version_key") or 0) if row is not None else 0
+                counts[label] = {
+                    "total": total,
+                    "with_version_key": with_version,
+                    "without_version_key": total - with_version,
+                }
+        return counts
+
     def legacy_graph_provenance_inventory(self, pg: Any, project: str) -> dict[str, Any]:
         """PG receipt와 legacy graph의 provenance를 비교한다. writer fence 증거는 아니다."""
         from ...postgres_store.pi_checkpoint_store import _pi_evidence_dict
