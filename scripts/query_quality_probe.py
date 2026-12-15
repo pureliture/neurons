@@ -140,13 +140,15 @@ def readonly_scope(pg):
         yield db
 
 
-def install_readonly_scope(pg):
+def install_readonly_scope(pg, fatal=None):
     """Force every scope opened through this PgVectorStore instance read-only.
 
     The store/adapter open their own _scope() connections internally; wrapping
     the instance attribute from inside this probe makes BEGIN READ ONLY +
     statement_timeout apply to those connections too, without changing any
-    Store implementation. Raises if the settings cannot be applied.
+    Store implementation. A failure is recorded in ``fatal`` (probe-owned
+    state) and re-raised; callers must re-raise it outside their API error
+    handlers via :func:`raise_setup_failure`.
     """
     orig_scope = pg._scope
 
@@ -154,11 +156,28 @@ def install_readonly_scope(pg):
     def scoped(*args, **kwargs):
         with orig_scope(*args, **kwargs) as db:
             with db.cursor() as cur:
-                apply_readonly(cur)
+                try:
+                    apply_readonly(cur)
+                except Exception as exc:
+                    if fatal is not None:
+                        fatal.append(exc)
+                    raise
             yield db
 
     pg._scope = scoped
     return pg
+
+
+def raise_setup_failure(fatal):
+    """Abort the probe when a read-only setup failure was recorded.
+
+    The adapter/store may convert an internal setup failure into an ordinary
+    error result instead of raising it, so this is checked after every API
+    call, not only inside ``except`` blocks. Never returns when ``fatal`` is
+    non-empty.
+    """
+    if fatal:
+        raise RuntimeError("read-only setup failed") from fatal[0]
 
 
 def summarize_probes(probes):
@@ -178,7 +197,7 @@ def summarize_probes(probes):
             "missing_id_entries": missing,
             # Missing identifiers mean the duplicate metric cannot be judged
             # healthy for this API, even when duplicates == 0.
-            "duplicates_ok": missing == 0,
+            "duplicates_ok": missing == 0 and duplicates == 0,
             "duplicate_status": (
                 "missing_ids" if missing else
                 "duplicates_found" if duplicates else "ok"
@@ -188,6 +207,19 @@ def summarize_probes(probes):
             "status_counts": dict(Counter(r["status"] for r in rows)),
         }
     return by_api
+
+
+def write_result(dest, payload):
+    """Write the result JSON with private permissions before any content."""
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        # Tighten a pre-existing file before a single byte is written.
+        os.fchmod(fd, 0o600)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "w") as f:
+        json.dump(payload, f, ensure_ascii=True, separators=(",", ":"))
 
 
 def main(argv=None):
@@ -211,8 +243,10 @@ def main(argv=None):
 
     pg = PgVectorStore(dsn=dsn)
     # Every PG connection used from here on (direct or via store/adapter)
-    # is forced BEGIN READ ONLY with a 5s statement timeout; failure raises.
-    install_readonly_scope(pg)
+    # is forced BEGIN READ ONLY with a 5s statement timeout; a setup failure
+    # is recorded and re-raised outside the API error handlers below.
+    setup_failures = []
+    install_readonly_scope(pg, setup_failures)
     # Bounded read-only session on PostgreSQL.
     with pg._scope() as db:
         with db.cursor() as cur:
@@ -227,8 +261,9 @@ def main(argv=None):
             with_cards_rows = cur.fetchall()
     selected = select_projects(inventory, registered_rows, with_cards_rows)
 
-    graph = PiNeo4jStore(uri=neo_uri, user=neo_user, password=neo_pw)
-    adapter = PiNeo4jGraphMemoryAdapter(graph, pg)
+    graph = PiNeo4jStore(uri=neo_uri, user=neo_user, password=neo_pw,
+                         read_allowlist=selected)
+    adapter = PiNeo4jGraphMemoryAdapter(graph, pg, read_allowlist=selected)
 
     probes = []
     for project in selected:
@@ -249,6 +284,7 @@ def main(argv=None):
                 err = ""
             except Exception as exc:
                 status, n, dup, missing, ids, err = "exception", 0, 0, 0, [], type(exc).__name__
+            raise_setup_failure(setup_failures)
             probes.append({"api": "search_context", "project": project, "status": status,
                            "returned": n, "duplicates": dup,
                            "missing_id_entries": missing,
@@ -262,6 +298,7 @@ def main(argv=None):
                     gerr = ""
                 except Exception as exc:
                     gstatus, gn, gerr = "exception", 0, type(exc).__name__
+                raise_setup_failure(setup_failures)
                 probes.append({"api": "get_episodes_by_ids", "project": project, "status": gstatus,
                                "returned": gn, "duplicates": 0, "missing_id_entries": 0,
                                "latency_ms": round((time.monotonic() - t0) * 1000, 2), "error": gerr})
@@ -274,6 +311,7 @@ def main(argv=None):
                 cerr = ""
             except Exception as exc:
                 cstatus, cn, cdup, cmissing, cerr = "exception", 0, 0, 0, type(exc).__name__
+            raise_setup_failure(setup_failures)
             probes.append({"api": "list_context_cards", "project": project, "status": cstatus,
                            "returned": cn, "duplicates": cdup,
                            "missing_id_entries": cmissing,
@@ -293,11 +331,7 @@ def main(argv=None):
         "pg_rows": {"memory_cards": None, "session_chunks": None, "registry": None},
         "by_api": by_api,
     }
-    dest = cfg["result"]
-    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(out, f, ensure_ascii=True, separators=(",", ":"))
-    os.chmod(dest, 0o600)
+    write_result(cfg["result"], out)
     for api, v in by_api.items():
         print(f"{api} calls={v['calls']} success={v['success_rate']} returned={v['returned_total']} dup={v['duplicate_entries']} missing_id_entries={v['missing_id_entries']} duplicates_ok={v['duplicates_ok']} p50={v['p50_ms']} p95={v['p95_ms']} errors={len(v['error_classes'])}")
     print("projects_sampled", len(selected))

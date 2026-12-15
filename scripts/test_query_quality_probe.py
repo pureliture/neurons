@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Pure unit tests for scripts/query_quality_probe.py (no DB/network)."""
 import importlib.util
+import json
 import os
+import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -63,6 +65,14 @@ class DuplicateCountingTest(unittest.TestCase):
         self.assertEqual(summary["duplicate_entries"], 0)
         self.assertFalse(summary["duplicates_ok"])
         self.assertEqual(summary["duplicate_status"], "missing_ids")
+
+    def test_duplicates_block_healthy_verdict(self):
+        by_api = probe.summarize_probes([probe_row("list_context_cards", 3, 2)])
+        summary = by_api["list_context_cards"]
+        self.assertEqual(summary["duplicate_entries"], 2)
+        self.assertEqual(summary["missing_id_entries"], 0)
+        self.assertFalse(summary["duplicates_ok"])
+        self.assertEqual(summary["duplicate_status"], "duplicates_found")
 
     def test_empty_result_has_zero_duplicates(self):
         self.assertEqual(probe.duplicate_stats(probe.card_ids([])), (0, 0))
@@ -191,6 +201,22 @@ class FakePg:
 class ReadOnlyScopeTest(unittest.TestCase):
     EXPECTED = ["BEGIN READ ONLY", "SET LOCAL statement_timeout = '5s'"]
 
+    def test_setup_failure_is_recorded_and_reraised_outside_handlers(self):
+        fatal = []
+        pg = FakePg(fail=True)
+        probe.install_readonly_scope(pg, fatal)
+        with self.assertRaises(RuntimeError):
+            with pg._scope():
+                pass
+        self.assertEqual(len(fatal), 1)
+        # Even if an API handler swallowed the exception, the recorded
+        # failure aborts the probe.
+        with self.assertRaises(RuntimeError):
+            probe.raise_setup_failure(fatal)
+
+    def test_no_recorded_failure_does_not_abort(self):
+        probe.raise_setup_failure([])
+
     def test_readonly_scope_applies_begin_and_timeout(self):
         pg = FakePg()
         with probe.readonly_scope(pg):
@@ -216,6 +242,17 @@ class ReadOnlyScopeTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             with pg._scope():
                 pass
+
+
+class WriteResultTest(unittest.TestCase):
+    def test_existing_permissive_file_is_tightened_before_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "result.json"
+            dest.write_text("old")
+            os.chmod(dest, 0o644)
+            probe.write_result(dest, {"ok": True})
+            self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(dest.read_text()), {"ok": True})
 
 
 if __name__ == "__main__":
