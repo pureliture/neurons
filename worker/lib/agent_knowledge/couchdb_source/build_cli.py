@@ -2418,10 +2418,11 @@ def main(argv: list[str] | None = None) -> int:
                     # Carry the reason so downstream (stream_report) can tell a
                     # verified durable deferred embedding enqueue
                     # (embedding_chunks_pending: chunks already stored, the
-                    # embedding consumer owns the rest) from an incomplete
-                    # materialization (materialization_loss: the projector
-                    # never ran, nothing was enqueued). Only the former is
-                    # progress; both used to surface as pending with "" here.
+                    # embedding consumer owns the rest) from unverified
+                    # deferrals that enqueued nothing
+                    # (embedding_chunks_pending_unverified: cache lock
+                    # contention / budget; materialization_loss: the
+                    # projector never ran). Only the former is progress.
                     failure_reason = reason
                 else:
                     failed += 1

@@ -47,9 +47,11 @@ _SESSION_HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ERROR_CLASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$")
 # build_cli only surfaces this reason on a pending row when the projector
 # durably stored the chunks and deferred embedding to the consumer
-# (materialize_and_project EmbeddingChunksPending path). A pending row with
-# any other/empty reason (e.g. materialization_loss, projector never ran)
-# enqueued nothing and is not progress.
+# (materialize_and_project EmbeddingChunksPending path with
+# durable_deferred_enqueue=True). Every other pending reason — notably
+# embedding_chunks_pending_unverified (cache lock contention / budget, no
+# work done) and materialization_loss (projector never ran) — enqueued
+# nothing and is not progress.
 _VERIFIED_PENDING_REASON = "embedding_chunks_pending"
 # Mirrors pipeline_progress.emit_progress validation for progress reason_code.
 _REASON_CODE = re.compile(r"^[a-z0-9_]{1,48}$")

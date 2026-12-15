@@ -227,6 +227,9 @@ def test_stream_report_main_rc_tracks_progress_not_just_failure():
     # Incomplete materialization: projector never ran, nothing enqueued. A
     # pending label alone is NOT progress (PR #675 thread 1).
     incomplete_row = {"session_id_hash": sid, "status": "pending", "error_class": "materialization_loss"}
+    # Lock-contention/budget deferral: embedding never started, nothing
+    # enqueued — also NOT progress (PR #675 round 2).
+    lock_row = {"session_id_hash": sid, "status": "pending", "error_class": "embedding_chunks_pending_unverified"}
     # Progressless: all selected failed -> rc 1 (systemic outage must not pass).
     result = run({"selected": 1, "projected": 0, "failed": 1, "sessions": [failed_row]})
     assert result.returncode == 1
@@ -236,6 +239,10 @@ def test_stream_report_main_rc_tracks_progress_not_just_failure():
     assert summary["pending"] == 0
     # Failed sibling + incomplete-materialization pending only -> still rc 1.
     result = run({"selected": 2, "projected": 0, "failed": 1, "sessions": [failed_row, incomplete_row]})
+    assert result.returncode == 1
+    assert json.loads(result.stdout.strip())["pending"] == 0
+    # Failed sibling + lock-contention pending only -> still rc 1.
+    result = run({"selected": 2, "projected": 0, "failed": 1, "sessions": [failed_row, lock_row]})
     assert result.returncode == 1
     assert json.loads(result.stdout.strip())["pending"] == 0
     # Incomplete pending alone (no failures) -> no_progress, rc 1.
@@ -326,6 +333,7 @@ def test_summarize_pending_decision_matrix():
     base = {"selected": 1, "projected": 0, "failed": 0, "skipped": 1}
     assert status_of({**base, "sessions": [pending_row]}) == "ok"
     assert status_of({**base, "sessions": [incomplete_row]}) == "no_progress"
+    assert status_of({**base, "sessions": [{"session_id_hash": sid, "status": "pending", "error_class": "embedding_chunks_pending_unverified"}]}) == "no_progress"
     assert status_of({**base, "sessions": [{"session_id_hash": sid, "status": "pending", "error_class": ""}]}) == "no_progress"
     assert status_of({**base, "sessions": [{"session_id_hash": sid, "status": "skipped", "error_class": ""}]}) == "no_progress"
     assert status_of({**base, "sessions": []}) == "no_progress"
