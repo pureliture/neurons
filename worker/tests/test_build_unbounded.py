@@ -66,7 +66,8 @@ if [ "${1:-}" = "-m" ] && [ "${2:-}" = "agent_knowledge.cli" ]; then
       printf '{"selected":%s,"projected":%s,"failed":%s}\n' "${FAKE_SELECTED:-0}" "${FAKE_PROJECTED:-0}" "${FAKE_FAILED:-0}"
       exit "${FAKE_RC:-0}" ;;
     outcome_row)
-      printf '{"selected":1,"projected":0,"failed":0,"skipped":1,"sessions":[{"session_id_hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status":"%s","error_class":""}]}\n' "${FAKE_OUTCOME_STATUS:-pending}"
+      ec=""; if [ "${FAKE_OUTCOME_STATUS:-pending}" = "pending" ]; then ec="embedding_chunks_pending"; fi
+      printf '{"selected":1,"projected":0,"failed":0,"skipped":1,"sessions":[{"session_id_hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","status":"%s","error_class":"%s"}]}\n' "${FAKE_OUTCOME_STATUS:-pending}" "$ec"
       exit "${FAKE_RC:-0}" ;;
     outcomes)
       echo '{"selected":3,"projected":1,"failed":1,"sessions":[{"session_id_hash":"sha256:1111111111111111111111111111111111111111111111111111111111111111","status":"projected","error_class":""},{"session_id_hash":"sha256:2222222222222222222222222222222222222222222222222222222222222222","status":"failed","error_class":"SyntheticError","secret":"NOPE"},{"session_id_hash":"sha256:3333333333333333333333333333333333333333333333333333333333333333","status":"pending","error_class":""},{"session_id_hash":"sha256:4444444444444444444444444444444444444444444444444444444444444444","status":"skipped","error_class":""},{"session_id_hash":"sha256:5555555555555555555555555555555555555555555555555555555555555555","status":"terminal_skipped","error_class":"terminal_input_reason"}]}'
@@ -222,7 +223,10 @@ def test_stream_report_main_rc_tracks_progress_not_just_failure():
         )
 
     failed_row = {"session_id_hash": sid, "status": "failed", "error_class": "SourceStoreError"}
-    pending_row = {"session_id_hash": sid, "status": "pending", "error_class": ""}
+    pending_row = {"session_id_hash": sid, "status": "pending", "error_class": "embedding_chunks_pending"}
+    # Incomplete materialization: projector never ran, nothing enqueued. A
+    # pending label alone is NOT progress (PR #675 thread 1).
+    incomplete_row = {"session_id_hash": sid, "status": "pending", "error_class": "materialization_loss"}
     # Progressless: all selected failed -> rc 1 (systemic outage must not pass).
     result = run({"selected": 1, "projected": 0, "failed": 1, "sessions": [failed_row]})
     assert result.returncode == 1
@@ -230,12 +234,50 @@ def test_stream_report_main_rc_tracks_progress_not_just_failure():
     assert summary["status"] == "completed_with_failures"
     assert summary["error_class_counts"] == {"SourceStoreError": 1}
     assert summary["pending"] == 0
-    # Pending enqueue is durable progress -> rc 0 despite the failed sibling.
+    # Failed sibling + incomplete-materialization pending only -> still rc 1.
+    result = run({"selected": 2, "projected": 0, "failed": 1, "sessions": [failed_row, incomplete_row]})
+    assert result.returncode == 1
+    assert json.loads(result.stdout.strip())["pending"] == 0
+    # Incomplete pending alone (no failures) -> no_progress, rc 1.
+    result = run({"selected": 1, "projected": 0, "failed": 0, "skipped": 1, "sessions": [incomplete_row]})
+    assert result.returncode == 1
+    assert json.loads(result.stdout.strip())["status"] == "no_progress"
+    # Verified deferred enqueue is durable progress -> rc 0 despite the failed sibling.
     result = run({"selected": 2, "projected": 0, "failed": 1, "sessions": [failed_row, pending_row]})
     assert result.returncode == 0
     # Projected sibling progress -> rc 0.
     result = run({"selected": 2, "projected": 1, "failed": 1, "sessions": [failed_row]})
     assert result.returncode == 0
+
+
+def test_verified_pending_beyond_outcome_row_cap_counts_as_progress():
+    """A verified enqueue past MAX_OUTCOME_ROWS still counts (PR #675 thread 2).
+
+    The 4096 cap bounds only the exported outcomes file; the byte-bounded
+    parsed report is scanned in full, so row 4097 being the sole verified
+    pending progress flips a progressless-looking cycle to rc 0.
+    """
+    script = WORKER / "deploy/session-memory/stream_report.py"
+    real_py = _resolve_real_py()
+    sid = "sha256:" + "e" * 64
+    failed_row = {"session_id_hash": sid, "status": "failed", "error_class": "Boom"}
+    verified_row = {"session_id_hash": sid, "status": "pending", "error_class": "embedding_chunks_pending"}
+    incomplete_row = {"session_id_hash": sid, "status": "pending", "error_class": "materialization_loss"}
+    rows = [failed_row] * 4096 + [verified_row, incomplete_row]
+    report = {"selected": len(rows), "projected": 0, "failed": 4096, "sessions": rows}
+    result = subprocess.run(
+        [real_py, str(script)],
+        input=json.dumps(report) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout[-500:]
+    summary = json.loads(result.stdout.strip())
+    assert summary["status"] == "completed_with_failures"
+    # Only the verified row counts, even past the outcomes-file cap.
+    assert summary["pending"] == 1
+    assert _load_stream_report().count_pending_outcomes(report) == 1
 
 
 def test_deferred_pending_cycle_is_ok_and_exits_zero(tmp_path):
@@ -257,7 +299,7 @@ def test_deferred_pending_cycle_is_ok_and_exits_zero(tmp_path):
         {
             "session_id_hash": "sha256:" + "a" * 64,
             "status": "pending",
-            "error_class": "",
+            "error_class": "embedding_chunks_pending",
         }
     ]
 
@@ -276,9 +318,15 @@ def test_summarize_pending_decision_matrix():
     def status_of(report: dict) -> str:
         return module.summarize(json.dumps(report).encode())["status"]
 
-    pending_row = {"session_id_hash": sid, "status": "pending", "error_class": ""}
+    # Only a verified deferred enqueue (embedding_chunks_pending) counts as
+    # pending progress; a bare/materialization_loss pending row enqueued
+    # nothing and must not mask a no-progress cycle (PR #675 thread 1).
+    pending_row = {"session_id_hash": sid, "status": "pending", "error_class": "embedding_chunks_pending"}
+    incomplete_row = {"session_id_hash": sid, "status": "pending", "error_class": "materialization_loss"}
     base = {"selected": 1, "projected": 0, "failed": 0, "skipped": 1}
     assert status_of({**base, "sessions": [pending_row]}) == "ok"
+    assert status_of({**base, "sessions": [incomplete_row]}) == "no_progress"
+    assert status_of({**base, "sessions": [{"session_id_hash": sid, "status": "pending", "error_class": ""}]}) == "no_progress"
     assert status_of({**base, "sessions": [{"session_id_hash": sid, "status": "skipped", "error_class": ""}]}) == "no_progress"
     assert status_of({**base, "sessions": []}) == "no_progress"
     # Malformed/redacted rows must never mask a genuine no-progress cycle.
@@ -389,7 +437,7 @@ def test_pending_outcome_watch_acks_after_zero_rc(tmp_path):
         "projected": 0,
         "failed": 0,
         "skipped": 1,
-        "sessions": [{"session_id_hash": sid, "status": "pending", "error_class": ""}],
+        "sessions": [{"session_id_hash": sid, "status": "pending", "error_class": "embedding_chunks_pending"}],
     }).encode()
     assert module.summarize(report)["status"] == "ok"
 

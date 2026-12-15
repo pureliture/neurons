@@ -132,7 +132,8 @@ if [ "$child_rc" -ne 0 ]; then
   # already recorded as retryable durable pending work (selection checkpoint +
   # projection_state) and stream_report validated the final report. When the
   # filter verdict is 0 (valid report, including completed_with_failures with
-  # progress), the cycle made progress: exit 0 instead of failing the whole
+  # progress: projected / terminal_skipped / verified deferred-enqueue, as
+  # judged by stream_report), the cycle made progress: exit 0 instead of failing the whole
   # Pod/Job on a per-session failure. Progressless failures and invalid
   # reports still fail via the filter verdict below / child_exit here.
   if [ "$child_rc" -eq 1 ] && [ "$filter_rc" -eq 0 ]; then

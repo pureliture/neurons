@@ -2415,6 +2415,14 @@ def main(argv: list[str] | None = None) -> int:
                 elif status == "pending" or not result.get("fully_materialized"):
                     skipped += 1
                     outcome = "pending"
+                    # Carry the reason so downstream (stream_report) can tell a
+                    # verified durable deferred embedding enqueue
+                    # (embedding_chunks_pending: chunks already stored, the
+                    # embedding consumer owns the rest) from an incomplete
+                    # materialization (materialization_loss: the projector
+                    # never ran, nothing was enqueued). Only the former is
+                    # progress; both used to surface as pending with "" here.
+                    failure_reason = reason
                 else:
                     failed += 1
                     outcome = "failed"

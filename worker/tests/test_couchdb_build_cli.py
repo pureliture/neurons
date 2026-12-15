@@ -2129,6 +2129,9 @@ class TestExplicitSessionSelection:
         assert len(projector.calls) == 1
         assert [row["session_id_hash"] for row in report["sessions"]] == [sid1, missing]
         assert [row["status"] for row in report["sessions"]] == ["projected", "pending"]
+        # Missing source never reaches the projector: incomplete
+        # materialization, not a verified enqueue (PR #675 thread 1).
+        assert report["sessions"][1]["error_class"] == "materialization_loss"
         assert report["skipped"] == 1
         assert "explicit_target_preflight" not in report
         assert "execution_atomicity" not in report
@@ -2220,6 +2223,9 @@ def test_embedding_chunks_pending_records_pending_projection_state(tmp_path) -> 
     assert report["projected"] == 0
     assert report["failed"] == 0
     assert report["sessions"][0]["status"] == "pending"
+    # Verified-enqueue marker surfaced on the row so stream_report can count
+    # this pending outcome as durable progress (PR #675 thread 1).
+    assert report["sessions"][0]["error_class"] == "embedding_chunks_pending"
     state = store.get(dm.projection_state_doc_id(sid))
     assert state is not None
     receipt = state["backend_receipts"]["postgres_pgvector"]
