@@ -7271,6 +7271,74 @@ def test_front_matter_prose_is_unparseable_not_missing_in_scan_and_plan() -> Non
     assert resolution.missing_chunks_count == 0
     assert resolution.public_summary()["filtered_no_chunks"] == 0
 
+def test_front_matter_heading_colon_and_leading_prose_parse() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+    )
+
+    label = "turn-heading-colon"
+    session_hash = _hash(f"codex:{label}")
+    body = _front_matter_test_body(
+        session_hash,
+        "### Turn 1 user: heading hello\n### Turn 2 assistant:\nheading answer\n",
+    )
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 2)])
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+    assert selection.exclusions == ()
+    assert [
+        (turn.ordinal, turn.role, turn.redacted_text)
+        for turn in selection.candidates[0].turns
+    ] == [
+        (1, "user", "heading hello"),
+        (2, "assistant", "heading answer"),
+    ]
+
+    prose_label = "leading-prose"
+    prose_hash = _hash(f"codex:{prose_label}")
+    prose_body = _front_matter_test_body(
+        prose_hash,
+        "## Transcript\nConversation transcript below\n"
+        "user: prose hello\nassistant: prose answer\n",
+    )
+    prose_store, _ = _store_with_body_chunks(
+        label=prose_label, chunks=[(prose_body, 1, 2)]
+    )
+    prose_selection = iter_eligible_session_candidates(
+        prose_store, limit=1, require_tool_evidence=False
+    )
+    assert prose_selection.exclusions == ()
+    assert [
+        (turn.ordinal, turn.role, turn.redacted_text)
+        for turn in prose_selection.candidates[0].turns
+    ] == [
+        (1, "user", "prose hello"),
+        (2, "assistant", "prose answer"),
+    ]
+
+    # A dropped preamble that the declared range cannot account for must
+    # stay fail-closed instead of shifting ordinals.
+    mismatch_label = "leading-prose-mismatch"
+    mismatch_hash = _hash(f"codex:{mismatch_label}")
+    mismatch_body = _front_matter_test_body(
+        mismatch_hash,
+        "## Transcript\nConversation transcript below\n"
+        "user: prose hello\nassistant: prose answer\n",
+        start=1,
+        end=3,
+    )
+    mismatch_store, _ = _store_with_body_chunks(
+        label=mismatch_label, chunks=[(mismatch_body, 1, 2)]
+    )
+    mismatch_selection = iter_eligible_session_candidates(
+        mismatch_store, limit=1, require_tool_evidence=False
+    )
+    assert mismatch_selection.candidates == ()
+    assert [item.reason_code for item in mismatch_selection.exclusions] == [
+        EXCLUSION_CHUNKS_UNPARSEABLE
+    ]
+
 
 def test_tool_only_jsonl_chunk_is_unparseable_not_missing_in_scan_and_plan() -> None:
     from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (

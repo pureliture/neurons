@@ -2125,6 +2125,70 @@ def test_extract_window_deep_split_depth_6_and_zero_invalid_json_budget_recovers
     assert all("output token limit again" in message for message in leaf_messages)
 
 
+def test_extract_window_default_split_depth_recovers_beyond_depth_6() -> None:
+    # 65 equal-weight records need depth 7 to isolate leaves.  Production
+    # length failures were depth-bound at the old default
+    # (expected_count == actual_count == 6); the default now reaches the
+    # depth cap while an explicitly configured limit still binds.
+    records = tuple(_record(index, f"token_{index} dense turn text") for index in range(65))
+    window = _window(*records)
+
+    class _LeafOnlyClient:
+        def prompt(self, message: str) -> str:
+            payload = _extract_prompt_payload(message)
+            target = payload["target_records"]
+            if len(target) > 1:
+                raise PiRpcError(
+                    "pi rpc assistant response truncated",
+                    reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                    detail_kind="pi_rpc_stop_reason_length",
+                )
+            ordinal = int(target[0]["source_ordinal"])
+            quote = f"token_{ordinal}"
+            return json.dumps(
+                {
+                    "entities": [],
+                    "facts": [
+                        {
+                            "fact_id": f"default-depth-fact-{ordinal}",
+                            "slot_key": f"default-depth-slot-{ordinal}",
+                            "subject_key": "deep-subject",
+                            "predicate": "contains",
+                            "object_value": quote,
+                            "object_entity_key": None,
+                            "fact_text": f"contains {quote}",
+                            "slot_cardinality": "single",
+                            "state_change": "asserted",
+                            "prior_value_hint": None,
+                            "evidence": [{"source_ordinal": ordinal, "exact_quote": quote}],
+                        }
+                    ],
+                },
+                ensure_ascii=True,
+            )
+
+    result = extract_window(
+        window,  # type: ignore[arg-type]
+        client=_LeafOnlyClient(),
+        extractor_version="extractor-v1",
+        prompt_version="prompt-v1",
+        operation_kind="initial",
+        retry_backoff_seconds=0.0,
+    )
+    assert len(result.facts) == 65
+
+    with pytest.raises(PiRpcError):
+        extract_window(
+            window,  # type: ignore[arg-type]
+            client=_LeafOnlyClient(),
+            extractor_version="extractor-v1",
+            prompt_version="prompt-v1",
+            operation_kind="initial",
+            max_split_depth=6,
+            retry_backoff_seconds=0.0,
+        )
+
+
 def test_extract_window_single_record_splits_256_to_511_bytes_and_fails_closed_below_floor() -> None:
     left = "a" * 20 + "LTOKEN" + "a" * 154
     right = "b" * 170 + "RTOKEN" + "b" * 4
@@ -2212,7 +2276,7 @@ def test_extract_window_single_record_splits_256_to_511_bytes_and_fails_closed_b
         )
     assert exc.value.reason_code == SafeReasonCode.PI_RPC_TRUNCATED.value
     assert exc.value.detail_kind == "pi_rpc_stop_reason_length"
-    assert exc.value.expected_count == 6
+    assert exc.value.expected_count == 8
     assert exc.value.actual_count == 0
     assert small_client.calls == 3
 

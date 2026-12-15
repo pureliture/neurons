@@ -1297,7 +1297,7 @@ _FRONT_MATTER_TURNS_RE = re.compile(r"(?m)^## Turns[ \t]*\r?$")
 _FRONT_MATTER_TOOL_EVENTS_RE = re.compile(r"(?m)^## Tool Events[ \t]*\r?$")
 _FRONT_MATTER_CHUNK_TEXT_RE = re.compile(r"(?m)^### Chunk Text[ \t]*\r?$")
 _FRONT_MATTER_TURN_HEADING_RE = re.compile(
-    r"(?im)^### Turn (?P<index>\d+) (?P<role>\w+)[ \t]*\r?$"
+    r"(?im)^### Turn (?P<index>\d+) (?P<role>\w+)(?:[ \t]*:(?P<text>[^\r\n]*)|[ \t]*)\r?$"
 )
 _FRONT_MATTER_ROLE_RE = re.compile(
     r"(?im)^(?P<role>user|assistant|system_observed|system|tool|developer|synthetic|function|thought|reasoning|tool_call|tool_result|human|model|gemini):(?:[ \t]+(?P<text>.*)|[ \t]*)$"
@@ -2070,6 +2070,7 @@ def _parse_front_matter_role_lines(
 
     expected = str(document.get("session_id_hash") or "")
     leading_lines: list[str] = []
+    saw_unrecognized_leading = False
     multipart_continuation = part_count > 1 and part_index > 1
     for line in lines[: matches[0][0]]:
         stripped = line.strip()
@@ -2093,7 +2094,16 @@ def _parse_front_matter_role_lines(
         if multipart_continuation:
             leading_lines.append(line)
             continue
-        return (), False
+        # Unrecognized prose before the first role line (a title or intro
+        # line) carries no turn of its own.  Tolerate it only when the
+        # declared single-part turn range accounts for every role line
+        # exactly, so a dropped preamble turn can never shift ordinals.
+        saw_unrecognized_leading = True
+
+    if saw_unrecognized_leading:
+        expected_turns = end_ordinal - start_ordinal + 1
+        if part_count != 1 or expected_turns < 1 or len(matches) != expected_turns:
+            return (), False
 
     leading_text = "\n".join(leading_lines).strip()
     single_turn_split = (
@@ -2168,7 +2178,9 @@ def _parse_front_matter_turn_headings(
     for offset, match in enumerate(matches):
         end = matches[offset + 1].start() if offset + 1 < len(matches) else len(remainder)
         role = match.group("role").lower()
-        text = remainder[match.end() : end].strip()
+        inline_text = (match.groupdict().get("text") or "").strip()
+        body_text = remainder[match.end() : end].strip()
+        text = "\n".join(part for part in (inline_text, body_text) if part)
         if role not in ("user", "assistant") or not text:
             continue
         turns.append(
