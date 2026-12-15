@@ -3324,6 +3324,14 @@ def _parse_session_chunks(
                 parsed.extend(chunk_turns)
             else:
                 v2_mode = True
+                if parsed:
+                    # Mixed v1/v2 sessions: v2 snapshot ordinals are
+                    # session-relative (renumbered from 1 for pure-v2), so
+                    # continue after the last already-parsed turn instead of
+                    # restarting at 1 and regressing/duplicating ordinals.
+                    next_v2_ordinal = max(
+                        next_v2_ordinal, parsed[-1].ordinal + 1
+                    )
                 for turn in chunk_turns:
                     if turn.role == "" and turn.part_count > 1:
                         if parsed:
@@ -4317,8 +4325,10 @@ def _resolve_and_parse_session(
     otherwise) followed by bulk exact-ID member fetch with a byte cap,
     batch splitting, and a spool fallback for single oversized members.
     Pinned sessions resolve exact manifest/member IDs once in both modes.
-    Non-alldocs mode keeps bounded ordinal-anomaly retries (each retry
-    re-reads fresh descriptors); alldocs mode performs a single attempt.
+    Both modes keep bounded ordinal-anomaly retries (each retry re-reads
+    fresh documents; in alldocs mode the keyset ``_id`` range is
+    re-enumerated from its start), then fail closed for ``retry_later``
+    quarantine upstream. Anomalous pages are never skipped.
 
     Returns ``(resolved, in_scope, turns, incomplete_ordinals, source_work, has_parsed, retries_used)``.
     """
@@ -4335,7 +4345,7 @@ def _resolve_and_parse_session(
             actual_count=0,
         ) from exc
     if pointer is None:
-        legacy_attempts = 0 if use_alldocs else max_ordinal_retries
+        legacy_attempts = max_ordinal_retries
         for attempt in range(legacy_attempts + 1):
             try:
                 legacy = _resolve_legacy_unpinned_snapshot(
@@ -4349,7 +4359,7 @@ def _resolve_and_parse_session(
                     retries_used=attempt,
                 )
             except CouchFeedError as exc:
-                if not use_alldocs and is_ordinal_anomaly_error(exc):
+                if is_ordinal_anomaly_error(exc):
                     if attempt < legacy_attempts:
                         continue
                     raise CouchFeedError(
@@ -4366,44 +4376,60 @@ def _resolve_and_parse_session(
             break
 
     if use_alldocs:
-        try:
-            resolved = resolve_active_source_revision(
-                session_id_hash=session_hash,
-                store=store,
+        for attempt in range(max_ordinal_retries + 1):
+            try:
+                resolved = resolve_active_source_revision(
+                    session_id_hash=session_hash,
+                    store=store,
+                )
+            except (
+                CouchFeedError,
+                SourceRevisionResolutionError,
+                ValueError,
+                KeyError,
+                TypeError,
+            ):
+                raise
+            except Exception as exc:
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind=_classify_store_exception(exc),
+                    expected_count=1,
+                    actual_count=0,
+                ) from exc
+            if getattr(resolved, "is_legacy_unpinned", False):
+                raise CouchFeedError(
+                    PI_ALLDOCS_UNAVAILABLE,
+                    detail_kind="feed_alldocs_doc_shape",
+                    expected_count=1,
+                    actual_count=0,
+                )
+            active_session_meta = (
+                resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
             )
-        except (
-            CouchFeedError,
-            SourceRevisionResolutionError,
-            ValueError,
-            KeyError,
-            TypeError,
-        ):
-            raise
-        except Exception as exc:
-            raise CouchFeedError(
-                PI_ALLDOCS_UNAVAILABLE,
-                detail_kind=_classify_store_exception(exc),
-                expected_count=1,
-                actual_count=0,
-            ) from exc
-        if getattr(resolved, "is_legacy_unpinned", False):
-            raise CouchFeedError(
-                PI_ALLDOCS_UNAVAILABLE,
-                detail_kind="feed_alldocs_doc_shape",
-                expected_count=1,
-                actual_count=0,
-            )
-        active_session_meta = (
-            resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
-        )
-        active_project = str(active_session_meta.get("project") or "")
-        if scope_project and (active_project or session_project) != scope_project:
-            return resolved, False, (), (), (), False, 0
-        turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
-            getattr(resolved, "conversation_chunks", ()),
-            check_duplicates=True,
-        )
-        return resolved, True, turns, incomplete_ordinals, source_work, has_parsed, 0
+            active_project = str(active_session_meta.get("project") or "")
+            if scope_project and (active_project or session_project) != scope_project:
+                return resolved, False, (), (), (), False, attempt
+            try:
+                turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
+                    getattr(resolved, "conversation_chunks", ()),
+                    check_duplicates=True,
+                )
+                return resolved, True, turns, incomplete_ordinals, source_work, has_parsed, attempt
+            except CouchFeedError as exc:
+                if is_ordinal_anomaly_error(exc):
+                    if attempt < max_ordinal_retries:
+                        continue
+                    raise CouchFeedError(
+                        exc.reason_code,
+                        detail_kind=exc.detail_kind,
+                        expected_count=exc.expected_count,
+                        actual_count=exc.actual_count,
+                        retry_attempts=attempt,
+                        last_confirmed_bookmark_present=False,
+                    ) from exc
+                raise
+        raise AssertionError("unreachable alldocs ordinal retry loop exit")
 
     for attempt in range(max_ordinal_retries + 1):
         resolved = resolve_active_source_revision(

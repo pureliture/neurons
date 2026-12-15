@@ -2876,7 +2876,7 @@ def test_pi_couchdb_cli_emits_safe_feed_error_diagnostics(tmp_path, monkeypatch,
     from agent_knowledge.llm_brain_core.pi_compact import correction_cli
     from agent_knowledge.transport_contract import ProxyResponse
 
-    # (a) Mixed v1+v2 session reproduces build_source_snapshot CouchFeedError without unknown_reason_code.
+    # (a) Overlapping-chunk session reproduces build_source_snapshot CouchFeedError without unknown_reason_code.
     store = InMemoryCouchDBSourceStore()
     session_hash = "sha256:" + "4" * 64
     store.put(
@@ -2907,27 +2907,20 @@ def test_pi_couchdb_cli_emits_safe_feed_error_diagnostics(tmp_path, monkeypatch,
             )
         )
     )
+    # Second chunk genuinely overlaps the first (ordinal 1 again), so the
+    # parsed ordinals regress [1, 2, 1] on every attempt.
     store.put(
         dm.build_conversation_chunk_document(
             chunk=TranscriptChunk.from_text(
-                chunk_id="chunk_2_v2",
+                chunk_id="chunk_2_overlap",
                 session_id_hash=session_hash,
                 provider=PROVIDER,
                 project=PROJECT,
-                turn_start_index=3,
-                turn_end_index=4,
+                turn_start_index=1,
+                turn_end_index=1,
                 text=(
-                    "---\n"
-                    "schema_version: agent_knowledge_document.v2\n"
-                    "result_type: conversation_chunk\n"
-                    "turn_start_index: 3\n"
-                    "turn_end_index: 4\n"
-                    "part_index: 1\n"
-                    "part_count: 1\n"
-                    "---\n"
-                    "# Conversation Chunk\n"
-                    "## Transcript\n"
-                    '{"type":"response_item","timestamp":"2026-01-01T00:01:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"SECRET_CLI_V2_TEXT"}]}}\n'
+                    f"session_id_hash: {session_hash}\nturn_start_index: 1\n\n"
+                    "user: SECRET_CLI_V2_TEXT"
                 ),
             )
         )
