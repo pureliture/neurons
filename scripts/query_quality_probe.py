@@ -107,6 +107,26 @@ def episode_ids(episodes):
     return raw
 
 
+def episode_lookup_ids(episodes):
+    """Logical ids accepted by get_episodes_by_ids.
+
+    The adapter resolves a bare id as a ``fact_id`` and a ``pi_event:`` id as a
+    timeline ``event_id``; search display ids (``pi_fact:``/``pi_timeline:``)
+    are not lookup keys.
+    """
+    raw = []
+    for ep in episodes:
+        payload = extract_field(ep, "payload") or {}
+        if not isinstance(payload, Mapping):
+            continue
+        fact_id, event_id = payload.get("fact_id"), payload.get("event_id")
+        if not _is_missing(fact_id):
+            raw.append(str(fact_id))
+        elif not _is_missing(event_id):
+            raw.append("pi_event:" + str(event_id))
+    return raw
+
+
 def row_project(row):
     """Project column from a PG row: Mapping rows by name, tuples by index."""
     if isinstance(row, Mapping):
@@ -281,19 +301,21 @@ def main(argv=None):
                 n = len(eps)
                 ids = episode_ids(eps)
                 dup, missing = duplicate_stats(ids)
+                lookup_ids = episode_lookup_ids(eps)
                 err = ""
             except Exception as exc:
                 status, n, dup, missing, ids, err = "exception", 0, 0, 0, [], type(exc).__name__
+                lookup_ids = []
             raise_setup_failure(setup_failures)
             probes.append({"api": "search_context", "project": project, "status": status,
                            "returned": n, "duplicates": dup,
                            "missing_id_entries": missing,
                            "latency_ms": round((time.monotonic() - t0) * 1000, 2), "error": err})
-            # get_episodes_by_ids on ids returned above (bounded)
-            if ids:
+            # get_episodes_by_ids on lookup keys from the episodes above (bounded)
+            if lookup_ids:
                 t0 = time.monotonic()
                 try:
-                    got = adapter.get_episodes_by_ids(ids[:LIMIT], brain_id=project)
+                    got = adapter.get_episodes_by_ids(lookup_ids[:LIMIT], brain_id=project)
                     gstatus, gn = "ok", len(got)
                     gerr = ""
                 except Exception as exc:

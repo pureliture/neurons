@@ -114,6 +114,21 @@ class DuplicateCountingTest(unittest.TestCase):
         self.assertTrue(summary["duplicates_ok"])
 
 
+class EpisodeLookupIdsTest(unittest.TestCase):
+    def test_fact_episode_uses_fact_id(self):
+        ep = {"episode_id": "pi_fact:abc",
+              "payload": {"fact_id": "fact-1", "event_id": "pi_event:xyz"}}
+        self.assertEqual(probe.episode_lookup_ids([ep]), ["fact-1"])
+
+    def test_timeline_episode_uses_pi_event_prefixed_event_id(self):
+        ep = {"episode_id": "pi_timeline:abc", "payload": {"event_id": "evt-1"}}
+        self.assertEqual(probe.episode_lookup_ids([ep]), ["pi_event:evt-1"])
+
+    def test_episode_without_lookup_key_is_skipped(self):
+        episodes = [{"payload": {}}, {"payload": {"fact_id": None, "event_id": ""}}]
+        self.assertEqual(probe.episode_lookup_ids(episodes), [])
+
+
 class ProjectSelectionTest(unittest.TestCase):
     def test_mapping_and_tuple_rows_select_same_projects(self):
         inventory = ["alpha", "beta", "gamma"]
