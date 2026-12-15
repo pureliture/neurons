@@ -773,6 +773,36 @@ class CouchDBHttpSourceStore:
             raise CouchDBError("bounded GET returned an invalid document")
         return payload
 
+    def get_document_spooled(self, doc_id: str, *, max_response_bytes: int) -> dict | None:
+        """Fetch one document through the streaming spool seam under a hard cap.
+
+        Large-member fallback for buffered reads whose page cap is exceeded:
+        the single-document ``_find`` response streams to a private 0600
+        spool file and only the parsed document is retained in memory.
+        Returns ``None`` when the document does not exist.
+        """
+
+        if isinstance(max_response_bytes, bool) or int(max_response_bytes) < 1:
+            raise ValueError("spooled GET byte limit must be positive")
+        with self._request_to_spool(
+            "POST",
+            f"/{self.db}/_find",
+            json_body={"selector": {"_id": doc_id}, "limit": 1},
+            max_response_bytes=int(max_response_bytes),
+        ) as (status, response_path):
+            if status != 200:
+                raise CouchDBError(
+                    f"spooled _find failed: HTTP {status}", status_code=status
+                )
+            payload = json.loads(Path(response_path).read_text(encoding="utf-8") or "{}")
+        docs = payload.get("docs") if isinstance(payload, dict) else None
+        if not docs:
+            return None
+        document = docs[0]
+        if not isinstance(document, dict) or str(document.get("_id") or "") != doc_id:
+            raise CouchDBError("spooled _find returned a mismatched document")
+        return document
+
     def list_all_docs_range(
         self,
         *,

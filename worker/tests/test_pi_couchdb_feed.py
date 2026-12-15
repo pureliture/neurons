@@ -2960,7 +2960,9 @@ def test_ordinal_duplicate_retries_from_last_confirmed_bookmark_and_recovers() -
     )
 
     assert db_info_calls == 0
-    assert chunk_page_bookmarks == ["", "bm-1", "bm-1", "bm-1"]
+    # Unified legacy resolve re-reads fresh descriptor pages per attempt
+    # (no resume-from-bookmark), so each attempt walks "" -> "bm-1" again.
+    assert chunk_page_bookmarks == ["", "bm-1", "", "bm-1", "", "bm-1"]
     assert selection.ordinal_retry_recoveries == 1
     assert selection.retry_later == ()
     assert len(selection.candidates) == 1
@@ -3183,8 +3185,8 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
     assert [c.session_id_hash for c in selection.candidates] == [ok_before_sid, ok_after_sid]
     assert selection.truncated is True
     assert selection.next_cursor == FeedCursor.from_scan_position("neurons", ok_before_sid)
-    assert paged_store.chunk_bookmark_calls[dup_sid] == ["", "bm-1", "bm-1", "bm-1"]
-    assert paged_store.chunk_bookmark_calls[reg_sid] == ["", "bm-1", "bm-1", "bm-1"]
+    assert paged_store.chunk_bookmark_calls[dup_sid] == ["", "bm-1", "", "bm-1", "", "bm-1"]
+    assert paged_store.chunk_bookmark_calls[reg_sid] == ["", "bm-1", "", "bm-1", "", "bm-1"]
 
     by_sid = {item.session_id_hash: item for item in selection.retry_later}
     assert set(by_sid) == {dup_sid, reg_sid}
@@ -3192,12 +3194,12 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
     assert by_sid[dup_sid].expected_count == 424
     assert by_sid[dup_sid].actual_count == 1
     assert by_sid[dup_sid].retry_attempts == 2
-    assert by_sid[dup_sid].last_confirmed_bookmark_present is True
+    assert by_sid[dup_sid].last_confirmed_bookmark_present is False
     assert by_sid[reg_sid].detail_kind == "feed_snapshot_ordinal_regressed"
     assert by_sid[reg_sid].expected_count == 350
     assert by_sid[reg_sid].actual_count == 11
     assert by_sid[reg_sid].retry_attempts == 2
-    assert by_sid[reg_sid].last_confirmed_bookmark_present is True
+    assert by_sid[reg_sid].last_confirmed_bookmark_present is False
 
     with pytest.raises(ValueError, match="ordinal_retry_limit"):
         iter_eligible_session_candidates(paged_store, ordinal_retry_limit=-1)
@@ -8355,3 +8357,340 @@ def test_codex_event_msg_only_and_developer_role_and_extended_content_variants_p
         (2, "user", "legacy question"),
         (3, "assistant", "legacy answer"),
     ]
+
+
+def _seed_two_legacy_sessions() -> tuple[InMemoryCouchDBSourceStore, dict[str, tuple[str, str]]]:
+    inner = InMemoryCouchDBSourceStore()
+    hashes: dict[str, tuple[str, str]] = {}
+    for label in ("bulk-good", "bulk-huge"):
+        session_hash = _hash(f"codex:{label}")
+        inner.put(
+            build_transcript_session_document(
+                session=TranscriptSession(
+                    session_id_hash=session_hash,
+                    provider="codex",
+                    project="neurons",
+                    started_at="2026-01-01T00:00:00Z",
+                    ended_at="2026-01-01T00:10:00Z",
+                    source_locator_hash=_hash(f"/private/{label}.jsonl"),
+                )
+            )
+        )
+        body = _front_matter_test_body(
+            session_hash,
+            f"## Transcript\nuser: hello {label}\nassistant: answer {label}\n",
+        )
+        chunk_doc = _body_chunk_test_doc(
+            session_hash=session_hash, chunk_id=f"chunk_{label}", body=body
+        )
+        inner.put(chunk_doc)
+        hashes[label] = (session_hash, str(chunk_doc["_id"]))
+    return inner, hashes
+
+
+def _legacy_bulk_store(inner, *, huge_ids=(), spool_fail_ids=()):
+    from agent_knowledge.couchdb_source.couchdb_http_store import (
+        CouchDBResponseTooLarge,
+    )
+
+    class _Store:
+        def __init__(self) -> None:
+            self._inner = inner
+            self.get_many_caps: list[Any] = []
+            self.spooled_ids: list[str] = []
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def get_many(self, doc_ids, *, max_response_bytes=None):
+            self.get_many_caps.append(max_response_bytes)
+            if any(doc_id in huge_ids for doc_id in doc_ids):
+                raise CouchDBResponseTooLarge("simulated page byte cap")
+            return {doc_id: self._inner.get(doc_id) for doc_id in doc_ids}
+
+        def get_document_spooled(self, doc_id, *, max_response_bytes):
+            self.spooled_ids.append(doc_id)
+            if doc_id in spool_fail_ids:
+                raise CouchDBResponseTooLarge("simulated spool byte cap")
+            return self._inner.get(doc_id)
+
+    return _Store()
+
+
+def test_legacy_resolve_splits_oversized_batch_and_spools_single_member() -> None:
+    inner, hashes = _seed_two_legacy_sessions()
+    huge_sid, huge_chunk_id = hashes["bulk-huge"]
+    store = _legacy_bulk_store(inner, huge_ids={huge_chunk_id})
+
+    selection = iter_eligible_session_candidates(store, limit=10)
+
+    assert {c.session_id_hash for c in selection.candidates} == {
+        hashes["bulk-good"][0],
+        huge_sid,
+    }
+    assert selection.retry_later == ()
+    # Buffered fetches always carried the 8 MiB cap; the single oversized
+    # member fell back to the spool seam exactly once.
+    assert store.get_many_caps
+    assert all(cap == 8 * 1024 * 1024 for cap in store.get_many_caps)
+    assert store.spooled_ids == [huge_chunk_id]
+    huge_candidate = next(
+        c for c in selection.candidates if c.session_id_hash == huge_sid
+    )
+    assert [turn.role for turn in huge_candidate.turns] == ["user", "assistant"]
+
+
+def test_legacy_resolve_member_too_large_quarantines_session_and_continues_run() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_MEMBER_TOO_LARGE,
+    )
+
+    inner, hashes = _seed_two_legacy_sessions()
+    good_sid, _good_chunk_id = hashes["bulk-good"]
+    huge_sid, huge_chunk_id = hashes["bulk-huge"]
+    store = _legacy_bulk_store(
+        inner, huge_ids={huge_chunk_id}, spool_fail_ids={huge_chunk_id}
+    )
+
+    selection = iter_eligible_session_candidates(store, limit=10)
+
+    assert [c.session_id_hash for c in selection.candidates] == [good_sid]
+    assert len(selection.retry_later) == 1
+    item = selection.retry_later[0]
+    assert item.session_id_hash == huge_sid
+    assert item.reason_code == EXCLUSION_MEMBER_TOO_LARGE
+    assert item.detail_kind == "feed_member_too_large"
+    assert selection.truncated is True
+
+
+def test_legacy_resolve_uses_projected_descriptor_scan() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        PI_LEGACY_DESCRIPTOR_FIELDS,
+    )
+
+    inner, hashes = _seed_two_legacy_sessions()
+    recorded: list[tuple[str, Any]] = []
+
+    class _RecordingStore:
+        def __getattr__(self, name):
+            return getattr(inner, name)
+
+        def iter_by_session(self, *, session_id_hash, doc_type, fields=None, **kwargs):
+            recorded.append((doc_type, list(fields) if fields else fields))
+            return inner.iter_by_session(
+                session_id_hash=session_id_hash,
+                doc_type=doc_type,
+                fields=fields,
+                **kwargs,
+            )
+
+    selection = iter_eligible_session_candidates(_RecordingStore(), limit=1)
+
+    assert len(selection.candidates) == 1
+    chunk_scans = [
+        fields
+        for doc_type, fields in recorded
+        if doc_type == SourceDocType.CONVERSATION_CHUNK
+    ]
+    assert chunk_scans
+    assert all(fields == list(PI_LEGACY_DESCRIPTOR_FIELDS) for fields in chunk_scans)
+    assert all("body" not in fields for fields in chunk_scans)
+
+
+class _StatsCountingStore:
+    """InMemory wrapper counting /_find calls into a stats accumulator."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._stats: dict[str, Any] = {
+            "requests": 0,
+            "response_bytes": 0,
+            "wait_ms": 0,
+            "by_op": {},
+        }
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def _record(self, op: str) -> None:
+        bucket = self._stats["by_op"].setdefault(
+            op, {"requests": 0, "response_bytes": 0, "wait_ms": 0}
+        )
+        for target in (self._stats, bucket):
+            target["requests"] += 1
+            target["response_bytes"] += 10
+            target["wait_ms"] += 1
+
+    def http_stats_snapshot(self):
+        return json.loads(json.dumps(self._stats))
+
+    def http_stats_delta(self, since):
+        def _sub(now, then) -> int:
+            return max(0, int(now or 0) - int(then or 0))
+
+        by_op = {}
+        for op, bucket in self._stats["by_op"].items():
+            previous = (since.get("by_op") or {}).get(op) or {}
+            delta_bucket = {
+                key: _sub(bucket.get(key), previous.get(key))
+                for key in ("requests", "response_bytes", "wait_ms")
+            }
+            if delta_bucket["requests"] > 0:
+                by_op[op] = delta_bucket
+        return {
+            "requests": _sub(self._stats["requests"], since.get("requests")),
+            "response_bytes": _sub(
+                self._stats["response_bytes"], since.get("response_bytes")
+            ),
+            "wait_ms": _sub(self._stats["wait_ms"], since.get("wait_ms")),
+            "by_op": by_op,
+        }
+
+    def iter_by_type(self, doc_type, **kwargs):
+        self._record("POST /{db}/_find")
+        return self._inner.iter_by_type(doc_type, **kwargs)
+
+    def iter_by_session(self, **kwargs):
+        self._record("POST /{db}/_find")
+        return self._inner.iter_by_session(**kwargs)
+
+
+def test_selection_attaches_couchdb_http_deltas_per_session_and_enumeration() -> None:
+    store, session_hash = _store_with_session(label="stats-attr")
+    stats_store = _StatsCountingStore(store)
+
+    selection = iter_eligible_session_candidates(stats_store, limit=10)
+
+    assert len(selection.candidates) == 1
+    candidate = selection.candidates[0]
+    assert candidate.session_id_hash == session_hash
+    assert candidate.couchdb_http is not None
+    # Per-session resolve: three projected descriptor scans (one per type).
+    assert candidate.couchdb_http["requests"] >= 3
+    assert candidate.couchdb_http["by_op"]["POST /{db}/_find"]["requests"] >= 3
+    # Selection enumeration is attributed separately from resolve.
+    assert selection.couchdb_http_enumeration is not None
+    assert selection.couchdb_http_enumeration["requests"] >= 1
+
+
+def test_couchdb_http_stats_gate_follows_truthy_env_pattern() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        couchdb_http_stats_enabled,
+    )
+
+    for truthy in ("1", "true", "TRUE", "yes", "on"):
+        assert couchdb_http_stats_enabled(
+            {"LLM_BRAIN_COUCHDB_HTTP_STATS_ENABLED": truthy}
+        )
+    for falsy in ("0", "false", "", "off"):
+        assert not couchdb_http_stats_enabled(
+            {"LLM_BRAIN_COUCHDB_HTTP_STATS_ENABLED": falsy}
+        )
+    assert not couchdb_http_stats_enabled({})
+
+
+def test_backfill_emits_couchdb_http_metrics_only_when_gate_enabled(monkeypatch) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchSessionCandidate,
+        FeedCursor,
+        FeedRetryLater,
+        FeedSelection,
+        ParsedTurn,
+    )
+
+    sid = _hash("codex:http-stats")
+    retry_sid = _hash("codex:http-stats-retry")
+    block = {
+        "requests": 3,
+        "response_bytes": 300,
+        "wait_ms": 7,
+        "by_op": {
+            "POST /{db}/_find": {"requests": 3, "response_bytes": 300, "wait_ms": 7}
+        },
+    }
+    candidate = CouchSessionCandidate(
+        project="neurons",
+        provider="codex",
+        session_id_hash=sid,
+        source_hash=_hash(f"src:{sid}"),
+        source_locator_hash=_hash(f"loc:{sid}"),
+        session_doc_id=f"doc:{sid}",
+        observed_at_start="2026-01-01T00:00:00Z",
+        observed_at_end="2026-01-01T00:05:00Z",
+        turns=(
+            ParsedTurn(1, "user", "hello", None, "missing", 1, 1, "c1", _hash("t1")),
+            ParsedTurn(2, "assistant", "hi", None, "missing", 1, 1, "c1", _hash("t2")),
+        ),
+        couchdb_http=block,
+    )
+    retry_item = FeedRetryLater(
+        session_id_hash=retry_sid,
+        project="neurons",
+        provider="codex",
+        reason_code="source_member_too_large",
+        detail_kind="feed_member_too_large",
+        couchdb_http={
+            "requests": 2,
+            "response_bytes": 100,
+            "wait_ms": 3,
+            "by_op": {},
+        },
+    )
+    selection = FeedSelection(
+        candidates=(candidate,),
+        exclusions=(),
+        next_cursor=FeedCursor.from_scan_position("neurons", sid),
+        truncated=True,
+        scanned_sessions=2,
+        cursor_advance_count=1,
+        retry_later=(retry_item,),
+        couchdb_http_enumeration={
+            "requests": 1,
+            "response_bytes": 50,
+            "wait_ms": 2,
+            "by_op": {},
+        },
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {
+            "status": "ok",
+            "counts": {"windows_promoted": 1, "windows_blocked": 0},
+            "skipped_operations": [],
+        },
+    )
+
+    enabled = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=object(),
+        store=object(),
+        client=object(),
+        project="neurons",
+        environ={"LLM_BRAIN_COUCHDB_HTTP_STATS_ENABLED": "1"},
+    )
+    assert enabled["metrics"]["couchdb_http"]["requests"] == 5
+    assert enabled["metrics"]["couchdb_http"]["response_bytes"] == 400
+    assert enabled["metrics"]["couchdb_http"]["by_op"]["POST /{db}/_find"][
+        "requests"
+    ] == 3
+    assert enabled["metrics"]["couchdb_http_enumeration"]["requests"] == 1
+    assert isinstance(enabled["metrics"]["elapsed_total_ms"], int)
+    assert enabled["metrics"]["elapsed_total_ms"] >= 0
+
+    disabled = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=object(),
+        store=object(),
+        client=object(),
+        project="neurons",
+        environ={},
+    )
+    assert "couchdb_http" not in disabled["metrics"]
+    assert "couchdb_http_enumeration" not in disabled["metrics"]

@@ -106,6 +106,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import heapq
+import inspect
 import json
 import os
 import re
@@ -164,6 +165,7 @@ EXCLUSION_EXPLICIT = "explicitly_excluded"
 EXCLUSION_NOT_ALLOWLISTED = "not_allowlisted"
 EXCLUSION_STATUS = "source_status_excluded"
 EXCLUSION_LIMIT = "selection_limit_reached"
+EXCLUSION_MEMBER_TOO_LARGE = "source_member_too_large"
 
 PLAN_SKIP_HASH_INVALID = "plan_hash_invalid"
 PLAN_SKIP_SESSION_DOC_MISSING = "session_doc_missing"
@@ -246,6 +248,10 @@ EXCLUSION_CLASSIFICATIONS = {
     EXCLUSION_LIMIT: (
         "transient",
         "The scan bound is an invocation artifact rather than source content truth.",
+    ),
+    EXCLUSION_MEMBER_TOO_LARGE: (
+        "transient",
+        "One session member exceeds every bounded read including the spool fallback; the session is quarantined for a later retry without stopping the run.",
     ),
 }
 _TERMINAL_EXCLUSION_REASONS = frozenset(
@@ -2757,6 +2763,530 @@ def _session_member_alldocs_range(
     )
 
 
+def _materialize_member_documents(
+    fetched_by_id: dict[str, Any],
+    doc_ids: Sequence[str],
+    *,
+    expected_doc_type: str,
+    expected_session_hash: str,
+) -> list[dict[str, Any]]:
+    """Validate fetched member documents and drop missing/copies uniformly."""
+
+    documents: list[dict[str, Any]] = []
+    for doc_id in doc_ids:
+        document = fetched_by_id.get(doc_id)
+        if document is None:
+            continue
+        if not isinstance(document, Mapping):
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind="feed_alldocs_doc_shape",
+                expected_count=len(doc_ids),
+                actual_count=len(documents),
+            )
+        if document.get("_deleted") is True:
+            continue
+        if str(document.get("_id") or "") != doc_id:
+            raise CouchFeedError(
+                PI_ALLDOCS_DOC_MISMATCH,
+                detail_kind="feed_alldocs_doc_id_mismatch",
+                expected_count=1,
+                actual_count=0,
+            )
+        if str(document.get("doc_type") or "") != expected_doc_type:
+            continue
+        if _is_revision_copy(document) or _is_immutable_source_copy(document):
+            continue
+        if str(document.get("session_id_hash") or "") != expected_session_hash:
+            raise CouchFeedError(
+                PI_ALLDOCS_DOC_MISMATCH,
+                detail_kind="feed_alldocs_doc_id_mismatch",
+                expected_count=1,
+                actual_count=0,
+            )
+        documents.append(dict(document))
+    return documents
+
+
+def _is_response_too_large_error(exc: BaseException) -> bool:
+    return _classify_store_exception(exc) == "feed_response_too_large"
+
+
+def _accepts_keyword(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+PI_MEMBER_FETCH_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+PI_LEGACY_DESCRIPTOR_FIELDS = (
+    "_id",
+    "doc_type",
+    "session_id_hash",
+    "content_hash",
+    "project",
+)
+
+
+def _fetch_spooled_member_document(store: Any, doc_id: str, expected_hash: str) -> Any:
+    """Fetch one oversized member through the spool seam.
+
+    A single document can exceed the buffered page cap (8 MiB) by itself;
+    the spool fallback streams it under the spool response budget instead of
+    failing the whole session resolve closed inside the buffered path.
+    """
+
+    from ...couchdb_source.spool_reader import response_budget_bytes
+
+    spooled = getattr(store, "get_document_spooled", None)
+    if callable(spooled):
+        try:
+            document = spooled(doc_id, max_response_bytes=response_budget_bytes())
+        except CouchFeedError:
+            raise
+        except Exception as exc:
+            if _is_response_too_large_error(exc):
+                raise CouchFeedError(
+                    EXCLUSION_MEMBER_TOO_LARGE,
+                    detail_kind="feed_member_too_large",
+                    expected_count=1,
+                    actual_count=0,
+                ) from exc
+            raise CouchFeedError(
+                EXCLUSION_SOURCE_UNRESOLVED,
+                detail_kind=_classify_store_exception(exc),
+                expected_count=1,
+                actual_count=0,
+            ) from exc
+        if document is None:
+            return None
+        if not isinstance(document, Mapping) or str(document.get("_id") or "") != doc_id:
+            raise CouchFeedError(
+                EXCLUSION_SOURCE_UNRESOLVED,
+                detail_kind="feed_member_doc_mismatch",
+                expected_count=1,
+                actual_count=0,
+            )
+        if expected_hash and str(document.get("content_hash") or "") != expected_hash:
+            raise CouchFeedError(
+                EXCLUSION_SOURCE_UNRESOLVED,
+                detail_kind="feed_member_hash_mismatch",
+                expected_count=1,
+                actual_count=0,
+            )
+        return document
+    bounded = getattr(store, "get_bounded", None)
+    if callable(bounded) and _accepts_keyword(bounded, "max_response_bytes"):
+        try:
+            return bounded(doc_id, max_response_bytes=response_budget_bytes())
+        except CouchFeedError:
+            raise
+        except Exception as exc:
+            if _is_response_too_large_error(exc):
+                raise CouchFeedError(
+                    EXCLUSION_MEMBER_TOO_LARGE,
+                    detail_kind="feed_member_too_large",
+                    expected_count=1,
+                    actual_count=0,
+                ) from exc
+            raise CouchFeedError(
+                EXCLUSION_SOURCE_UNRESOLVED,
+                detail_kind=_classify_store_exception(exc),
+                expected_count=1,
+                actual_count=0,
+            ) from exc
+    raise CouchFeedError(
+        EXCLUSION_MEMBER_TOO_LARGE,
+        detail_kind="feed_member_too_large",
+        expected_count=1,
+        actual_count=0,
+    )
+
+
+def _fetch_legacy_member_documents(
+    store: Any,
+    doc_ids: Sequence[str],
+    *,
+    expected_doc_type: str,
+    expected_session_hash: str,
+    expected_hashes: Mapping[str, str] | None = None,
+    prefetched: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Bulk-fetch legacy members with a byte cap, splitting, and spool fallback.
+
+    Oversized batches split recursively; a single oversized member falls
+    back to the spool seam. Only a member that exceeds even that raises
+    :data:`EXCLUSION_MEMBER_TOO_LARGE`, which the selection loop quarantines
+    per session instead of aborting the run.
+    """
+
+    ids = [str(doc_id) for doc_id in doc_ids]
+    fetched_by_id: dict[str, Any] = {
+        str(key): value for key, value in (prefetched or {}).items()
+    }
+    remaining = [doc_id for doc_id in ids if doc_id not in fetched_by_id]
+    expected_hashes = expected_hashes or {}
+
+    def unresolved(exc: BaseException) -> CouchFeedError:
+        return CouchFeedError(
+            EXCLUSION_SOURCE_UNRESOLVED,
+            detail_kind=_classify_store_exception(exc),
+            expected_count=len(ids),
+            actual_count=len(fetched_by_id),
+        )
+
+    def fetch_single(doc_id: str) -> Any:
+        try:
+            return store.get(doc_id)
+        except CouchFeedError:
+            raise
+        except Exception as exc:
+            if _is_response_too_large_error(exc):
+                return _fetch_spooled_member_document(
+                    store, doc_id, str(expected_hashes.get(doc_id) or "")
+                )
+            raise unresolved(exc) from exc
+
+    get_many = getattr(store, "get_many", None)
+    if callable(get_many):
+
+        def fetch_batch(batch: list[str]) -> None:
+            try:
+                if _accepts_keyword(get_many, "max_response_bytes"):
+                    result = get_many(
+                        batch,
+                        max_response_bytes=PI_MEMBER_FETCH_MAX_RESPONSE_BYTES,
+                    )
+                else:
+                    result = get_many(batch)
+            except CouchFeedError:
+                raise
+            except Exception as exc:
+                if _is_response_too_large_error(exc):
+                    if len(batch) > 1:
+                        middle = len(batch) // 2
+                        fetch_batch(batch[:middle])
+                        fetch_batch(batch[middle:])
+                        return
+                    fetched_by_id[batch[0]] = _fetch_spooled_member_document(
+                        store, batch[0], str(expected_hashes.get(batch[0]) or "")
+                    )
+                    return
+                raise unresolved(exc) from exc
+            if not isinstance(result, Mapping):
+                raise CouchFeedError(
+                    EXCLUSION_SOURCE_UNRESOLVED,
+                    detail_kind="feed_member_doc_shape",
+                    expected_count=len(batch),
+                    actual_count=0,
+                )
+            for fetched_id in batch:
+                fetched_by_id[fetched_id] = result.get(fetched_id)
+
+        for start in range(0, len(remaining), PI_ALLDOCS_MEMBER_FETCH_BATCH_SIZE):
+            fetch_batch(remaining[start : start + PI_ALLDOCS_MEMBER_FETCH_BATCH_SIZE])
+    else:
+        for doc_id in remaining:
+            fetched_by_id[doc_id] = fetch_single(doc_id)
+    return _materialize_member_documents(
+        fetched_by_id,
+        ids,
+        expected_doc_type=expected_doc_type,
+        expected_session_hash=expected_session_hash,
+    )
+
+
+def _scan_legacy_session_descriptors(
+    store: Any, session_hash: str
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
+    """One projected descriptor scan for a whole legacy session.
+
+    ``fields`` projection keeps oversized member bodies out of the scan
+    response entirely, so one huge document cannot trip the page byte cap
+    during enumeration; bodies are fetched afterwards by exact ID.  Stores
+    whose paged reader ignores ``fields`` return full documents instead —
+    those rows are reported as prefetched bodies so the bulk fetch does not
+    refetch them.  Returns ``(descriptors_by_type, prefetched_by_id)``.
+    """
+
+    doc_types = (
+        SourceDocType.TRANSCRIPT_SESSION,
+        SourceDocType.CONVERSATION_CHUNK,
+        SourceDocType.TOOL_EVIDENCE_BUNDLE,
+    )
+    buckets: dict[str, list[dict[str, Any]]] = {doc_type: [] for doc_type in doc_types}
+    prefetched: dict[str, Any] = {}
+    fields = list(PI_LEGACY_DESCRIPTOR_FIELDS)
+    documents: list[Any] = []
+    try:
+        find_session_page = getattr(store, "find_session_page", None)
+        iter_by_session = getattr(store, "iter_by_session", None)
+        find_by_session = getattr(store, "find_by_session", None)
+        if callable(find_session_page):
+            # Paged reads carry no fence/cache traffic (no db-info GET).
+            page_fields: Any = fields if _accepts_keyword(find_session_page, "fields") else None
+            for doc_type in doc_types:
+                bookmark = ""
+                seen_bookmarks: set[str] = set()
+                while True:
+                    kwargs: dict[str, Any] = {}
+                    if page_fields is not None:
+                        kwargs["fields"] = page_fields
+                    page_docs, next_bookmark = find_session_page(
+                        session_id_hash=session_hash,
+                        doc_type=doc_type,
+                        bookmark=bookmark,
+                        page_size=128,
+                        **kwargs,
+                    )
+                    documents.extend(page_docs or ())
+                    if not next_bookmark:
+                        break
+                    if next_bookmark == bookmark or next_bookmark in seen_bookmarks:
+                        raise CouchFeedError(
+                            EXCLUSION_SOURCE_UNRESOLVED, detail_kind="feed_store_error"
+                        )
+                    seen_bookmarks.add(bookmark)
+                    bookmark = next_bookmark
+        elif callable(iter_by_session):
+            for doc_type in doc_types:
+                documents.extend(
+                    iter_by_session(
+                        session_id_hash=session_hash, doc_type=doc_type, fields=fields
+                    )
+                )
+        elif callable(find_by_session):
+            documents = list(
+                find_by_session(
+                    session_id_hash=session_hash, doc_type="", fields=fields
+                )
+                or ()
+            )
+        else:
+            raise CouchFeedError(
+                EXCLUSION_SOURCE_UNRESOLVED,
+                detail_kind="feed_store_error",
+                expected_count=1,
+                actual_count=0,
+            )
+    except CouchFeedError:
+        raise
+    except Exception as exc:
+        if _is_response_too_large_error(exc):
+            raise CouchFeedError(
+                EXCLUSION_MEMBER_TOO_LARGE,
+                detail_kind="feed_descriptor_too_large",
+                expected_count=1,
+                actual_count=0,
+            ) from exc
+        raise CouchFeedError(
+            EXCLUSION_SOURCE_UNRESOLVED,
+            detail_kind=_classify_store_exception(exc),
+            expected_count=1,
+            actual_count=0,
+        ) from exc
+    descriptor_keys = set(PI_LEGACY_DESCRIPTOR_FIELDS) | {"_rev"}
+    for document in documents:
+        if not isinstance(document, Mapping):
+            continue
+        if _is_immutable_source_copy(document):
+            continue
+        if str(document.get("session_id_hash") or "") != session_hash:
+            raise CouchFeedError(
+                EXCLUSION_SOURCE_UNRESOLVED,
+                detail_kind="feed_store_error",
+                expected_count=1,
+                actual_count=0,
+            )
+        doc_type = str(document.get("doc_type") or "")
+        doc_id = str(document.get("_id") or "")
+        if doc_type not in buckets or not doc_id:
+            continue
+        buckets[doc_type].append(dict(document))
+        if set(document.keys()) - descriptor_keys:
+            prefetched[doc_id] = dict(document)
+    for bucket in buckets.values():
+        bucket.sort(key=lambda descriptor: str(descriptor.get("_id") or ""))
+    return buckets, prefetched
+
+
+def _resolve_legacy_unpinned_snapshot(
+    store: Any,
+    *,
+    session_hash: str,
+    scope_project: str,
+    session_project: str,
+    session_document: Mapping[str, Any] | None,
+    use_alldocs: bool,
+    alldocs_page_size: int,
+    retries_used: int,
+) -> tuple[Any, bool, tuple[ParsedTurn, ...], tuple[int, ...], tuple[ParsedWork, ...], bool, int] | None:
+    """Resolve one unpinned session: descriptor enumeration + bulk fetch.
+
+    Returns the ``_resolve_and_parse_session`` tuple, an out-of-scope
+    sentinel tuple, or ``None`` when an active-revision pointer appeared
+    during the read (the caller then resolves the pinned revision).
+    """
+
+    if use_alldocs:
+        if isinstance(session_document, Mapping):
+            session_docs = [dict(session_document)]
+        else:
+            fetched_session = _fetch_alldocs_session_document(
+                store,
+                _session_doc_id(session_hash),
+                expected_session_hash=session_hash,
+            )
+            session_docs = [dict(fetched_session)] if fetched_session is not None else []
+        active_meta = session_docs[0] if session_docs else {}
+        active_project = str(active_meta.get("project") or "")
+        if scope_project and (active_project or session_project) != scope_project:
+            return None, False, (), (), (), False, retries_used
+
+        def collect_alldocs(doc_type: str) -> list[dict[str, Any]]:
+            startkey, endkey = _session_member_alldocs_range(doc_type, session_hash)
+            member_ids = list(
+                iter_alldocs_range_ids(
+                    store,
+                    doc_type=doc_type,
+                    startkey=startkey,
+                    endkey=endkey,
+                    page_size=alldocs_page_size,
+                )
+            )
+            return _fetch_legacy_member_documents(
+                store,
+                member_ids,
+                expected_doc_type=doc_type,
+                expected_session_hash=session_hash,
+            )
+
+        chunks = collect_alldocs(SourceDocType.CONVERSATION_CHUNK)
+        bundles = collect_alldocs(SourceDocType.TOOL_EVIDENCE_BUNDLE)
+        try:
+            pointer_after = store.get(active_source_revision_pointer_doc_id(session_hash))
+        except CouchFeedError:
+            raise
+        except Exception as exc:
+            raise CouchFeedError(
+                PI_ALLDOCS_UNAVAILABLE,
+                detail_kind=_classify_store_exception(exc),
+                expected_count=1,
+                actual_count=0,
+            ) from exc
+        if pointer_after is not None:
+            return None
+        documents = sorted(
+            [*session_docs, *chunks, *bundles],
+            key=lambda document: str(document.get("_id") or ""),
+        )
+        resolved = resolve_active_source_revision_from_snapshot(
+            session_id_hash=session_hash,
+            documents=documents,
+        )
+        turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
+            getattr(resolved, "conversation_chunks", ()),
+            check_duplicates=True,
+        )
+        return resolved, True, turns, incomplete_ordinals, source_work, has_parsed, retries_used
+
+    descriptors, prefetched_descriptors = _scan_legacy_session_descriptors(
+        store, session_hash
+    )
+    session_descriptors = descriptors[SourceDocType.TRANSCRIPT_SESSION]
+    chunk_descriptors = descriptors[SourceDocType.CONVERSATION_CHUNK]
+    bundle_descriptors = descriptors[SourceDocType.TOOL_EVIDENCE_BUNDLE]
+    meta_project = ""
+    if isinstance(session_document, Mapping):
+        meta_project = str(session_document.get("project") or "")
+    if not meta_project and session_descriptors:
+        meta_project = str(session_descriptors[0].get("project") or "")
+    if scope_project and (meta_project or session_project) != scope_project:
+        return None, False, (), (), (), False, retries_used
+
+    def descriptor_hashes(
+        rows: list[dict[str, Any]],
+    ) -> dict[str, str]:
+        return {
+            str(row.get("_id") or ""): str(row.get("content_hash") or "")
+            for row in rows
+        }
+
+    session_ids = [str(row.get("_id") or "") for row in session_descriptors]
+    prefetched: dict[str, Any] = {
+        doc_id: prefetched_descriptors[doc_id]
+        for doc_id in session_ids
+        if doc_id in prefetched_descriptors
+    }
+    if not session_ids and isinstance(session_document, Mapping):
+        session_doc_id = str(session_document.get("_id") or "")
+        if session_doc_id:
+            session_ids = [session_doc_id]
+            prefetched[session_doc_id] = dict(session_document)
+    session_docs = _fetch_legacy_member_documents(
+        store,
+        session_ids,
+        expected_doc_type=SourceDocType.TRANSCRIPT_SESSION,
+        expected_session_hash=session_hash,
+        expected_hashes=descriptor_hashes(session_descriptors),
+        prefetched=prefetched,
+    )
+    chunks = _fetch_legacy_member_documents(
+        store,
+        [str(row.get("_id") or "") for row in chunk_descriptors],
+        expected_doc_type=SourceDocType.CONVERSATION_CHUNK,
+        expected_session_hash=session_hash,
+        expected_hashes=descriptor_hashes(chunk_descriptors),
+        prefetched={
+            str(row.get("_id") or ""): prefetched_descriptors[str(row.get("_id") or "")]
+            for row in chunk_descriptors
+            if str(row.get("_id") or "") in prefetched_descriptors
+        },
+    )
+    bundles = _fetch_legacy_member_documents(
+        store,
+        [str(row.get("_id") or "") for row in bundle_descriptors],
+        expected_doc_type=SourceDocType.TOOL_EVIDENCE_BUNDLE,
+        expected_session_hash=session_hash,
+        expected_hashes=descriptor_hashes(bundle_descriptors),
+        prefetched={
+            str(row.get("_id") or ""): prefetched_descriptors[str(row.get("_id") or "")]
+            for row in bundle_descriptors
+            if str(row.get("_id") or "") in prefetched_descriptors
+        },
+    )
+    try:
+        pointer_after = store.get(active_source_revision_pointer_doc_id(session_hash))
+    except CouchFeedError:
+        raise
+    except Exception as exc:
+        raise CouchFeedError(
+            EXCLUSION_SOURCE_UNRESOLVED,
+            detail_kind=_classify_store_exception(exc),
+            expected_count=1,
+            actual_count=0,
+        ) from exc
+    if pointer_after is not None:
+        return None
+    documents = sorted(
+        [*session_docs, *chunks, *bundles],
+        key=lambda document: str(document.get("_id") or ""),
+    )
+    resolved = resolve_active_source_revision_from_snapshot(
+        session_id_hash=session_hash,
+        documents=documents,
+    )
+    turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
+        getattr(resolved, "conversation_chunks", ()),
+        check_duplicates=True,
+    )
+    return resolved, True, turns, incomplete_ordinals, source_work, has_parsed, retries_used
+
+
 def _fetch_alldocs_member_documents(
     store: Any,
     doc_ids: Sequence[str],
@@ -2807,40 +3337,12 @@ def _fetch_alldocs_member_documents(
                     actual_count=len(fetched_by_id),
                 ) from exc
 
-    documents: list[dict[str, Any]] = []
-    for doc_id in doc_ids:
-        document = fetched_by_id.get(doc_id)
-        if document is None:
-            continue
-        if not isinstance(document, Mapping):
-            raise CouchFeedError(
-                PI_ALLDOCS_UNAVAILABLE,
-                detail_kind="feed_alldocs_doc_shape",
-                expected_count=len(doc_ids),
-                actual_count=len(documents),
-            )
-        if document.get("_deleted") is True:
-            continue
-        if str(document.get("_id") or "") != doc_id:
-            raise CouchFeedError(
-                PI_ALLDOCS_DOC_MISMATCH,
-                detail_kind="feed_alldocs_doc_id_mismatch",
-                expected_count=1,
-                actual_count=0,
-            )
-        if str(document.get("doc_type") or "") != expected_doc_type:
-            continue
-        if _is_revision_copy(document) or _is_immutable_source_copy(document):
-            continue
-        if str(document.get("session_id_hash") or "") != expected_session_hash:
-            raise CouchFeedError(
-                PI_ALLDOCS_DOC_MISMATCH,
-                detail_kind="feed_alldocs_doc_id_mismatch",
-                expected_count=1,
-                actual_count=0,
-            )
-        documents.append(dict(document))
-    return documents
+    return _materialize_member_documents(
+        fetched_by_id,
+        doc_ids,
+        expected_doc_type=expected_doc_type,
+        expected_session_hash=expected_session_hash,
+    )
 
 
 def _collect_session_docs_alldocs(
@@ -2888,90 +3390,61 @@ def _resolve_and_parse_session(
 ) -> tuple[Any, bool, tuple[ParsedTurn, ...], tuple[int, ...], tuple[ParsedWork, ...], bool, int]:
     """Resolve one session and parse chunks.
 
-    In ``use_alldocs=True`` mode, unpinned sessions enumerate chunks and tool
-    evidence bundles strictly via ``_all_docs`` ``_id``-range keyset pagination
-    without ``_find`` bookmarks, per-page ordinal checks, or ordinal retry
-    loops; pinned sessions resolve exact manifest/member IDs once.  In legacy
-    non-``_all_docs`` mode, ``find_session_page`` continues to use bounded
-    ordinal-anomaly retries.
+    Unpinned (legacy) sessions resolve with the pinned structure in both
+    modes: one projected descriptor enumeration (alldocs ``_id`` ranges in
+    ``use_alldocs`` mode, a single ``fields``-projected session scan
+    otherwise) followed by bulk exact-ID member fetch with a byte cap,
+    batch splitting, and a spool fallback for single oversized members.
+    Pinned sessions resolve exact manifest/member IDs once in both modes.
+    Non-alldocs mode keeps bounded ordinal-anomaly retries (each retry
+    re-reads fresh descriptors); alldocs mode performs a single attempt.
 
     Returns ``(resolved, in_scope, turns, incomplete_ordinals, source_work, has_parsed, retries_used)``.
     """
 
-    if use_alldocs:
-        try:
-            pointer = store.get(active_source_revision_pointer_doc_id(session_hash))
-        except CouchFeedError:
-            raise
-        except Exception as exc:
-            raise CouchFeedError(
-                PI_ALLDOCS_UNAVAILABLE,
-                detail_kind=_classify_store_exception(exc),
-                expected_count=1,
-                actual_count=0,
-            ) from exc
-        if pointer is None:
-            if isinstance(session_document, Mapping):
-                session_docs = [dict(session_document)]
-            else:
-                fetched_session = _fetch_alldocs_session_document(
-                    store,
-                    _session_doc_id(session_hash),
-                    expected_session_hash=session_hash,
-                )
-                session_docs = (
-                    [dict(fetched_session)] if fetched_session is not None else []
-                )
-            active_meta = session_docs[0] if session_docs else {}
-            active_project = str(active_meta.get("project") or "")
-            if scope_project and (active_project or session_project) != scope_project:
-                return None, False, (), (), (), False, 0
-            alldocs_chunks = _collect_session_docs_alldocs(
-                store,
-                session_id_hash=session_hash,
-                doc_type=SourceDocType.CONVERSATION_CHUNK,
-                page_size=alldocs_page_size,
-            )
-            alldocs_bundles = _collect_session_docs_alldocs(
-                store,
-                session_id_hash=session_hash,
-                doc_type=SourceDocType.TOOL_EVIDENCE_BUNDLE,
-                page_size=alldocs_page_size,
-            )
+    try:
+        pointer = store.get(active_source_revision_pointer_doc_id(session_hash))
+    except CouchFeedError:
+        raise
+    except Exception as exc:
+        raise CouchFeedError(
+            PI_ALLDOCS_UNAVAILABLE if use_alldocs else EXCLUSION_SOURCE_UNRESOLVED,
+            detail_kind=_classify_store_exception(exc),
+            expected_count=1,
+            actual_count=0,
+        ) from exc
+    if pointer is None:
+        legacy_attempts = 0 if use_alldocs else max_ordinal_retries
+        for attempt in range(legacy_attempts + 1):
             try:
-                pointer_after = store.get(
-                    active_source_revision_pointer_doc_id(session_hash)
+                legacy = _resolve_legacy_unpinned_snapshot(
+                    store,
+                    session_hash=session_hash,
+                    scope_project=scope_project,
+                    session_project=session_project,
+                    session_document=session_document,
+                    use_alldocs=use_alldocs,
+                    alldocs_page_size=alldocs_page_size,
+                    retries_used=attempt,
                 )
-            except CouchFeedError:
+            except CouchFeedError as exc:
+                if not use_alldocs and is_ordinal_anomaly_error(exc):
+                    if attempt < legacy_attempts:
+                        continue
+                    raise CouchFeedError(
+                        exc.reason_code,
+                        detail_kind=exc.detail_kind,
+                        expected_count=exc.expected_count,
+                        actual_count=exc.actual_count,
+                        retry_attempts=attempt,
+                        last_confirmed_bookmark_present=False,
+                    ) from exc
                 raise
-            except Exception as exc:
-                raise CouchFeedError(
-                    PI_ALLDOCS_UNAVAILABLE,
-                    detail_kind=_classify_store_exception(exc),
-                    expected_count=1,
-                    actual_count=0,
-                ) from exc
-            if pointer_after is None:
-                resolved = resolve_active_source_revision_from_snapshot(
-                    session_id_hash=session_hash,
-                    documents=[*session_docs, *alldocs_chunks, *alldocs_bundles],
-                )
-                turns, incomplete_ordinals, source_work, has_parsed = (
-                    _parse_session_chunks(
-                        getattr(resolved, "conversation_chunks", ()),
-                        check_duplicates=True,
-                    )
-                )
-                return (
-                    resolved,
-                    True,
-                    turns,
-                    incomplete_ordinals,
-                    source_work,
-                    has_parsed,
-                    0,
-                )
+            if legacy is not None:
+                return legacy
+            break
 
+    if use_alldocs:
         try:
             resolved = resolve_active_source_revision(
                 session_id_hash=session_hash,
@@ -3010,42 +3483,6 @@ def _resolve_and_parse_session(
             check_duplicates=True,
         )
         return resolved, True, turns, incomplete_ordinals, source_work, has_parsed, 0
-
-    find_page = getattr(store, "find_session_page", None)
-    if callable(find_page):
-        pointer = store.get(active_source_revision_pointer_doc_id(session_hash))
-        if pointer is None:
-            session_docs = _collect_session_docs_paged(
-                store,
-                session_id_hash=session_hash,
-                doc_type=SourceDocType.TRANSCRIPT_SESSION,
-            )
-            if not session_docs and isinstance(session_document, Mapping):
-                session_docs = [dict(session_document)]
-            active_meta = session_docs[0] if session_docs else {}
-            active_project = str(active_meta.get("project") or "")
-            if scope_project and (active_project or session_project) != scope_project:
-                return None, False, (), (), (), False, 0
-            confirmed_chunks, retries_used, _ = _resolve_session_chunks_paged(
-                store,
-                session_id_hash=session_hash,
-                max_ordinal_retries=max_ordinal_retries,
-            )
-            bundle_docs = _collect_session_docs_paged(
-                store,
-                session_id_hash=session_hash,
-                doc_type=SourceDocType.TOOL_EVIDENCE_BUNDLE,
-            )
-            if store.get(active_source_revision_pointer_doc_id(session_hash)) is None:
-                resolved = resolve_active_source_revision_from_snapshot(
-                    session_id_hash=session_hash,
-                    documents=[*session_docs, *confirmed_chunks, *bundle_docs],
-                )
-                turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
-                    getattr(resolved, "conversation_chunks", ()),
-                    check_duplicates=True,
-                )
-                return resolved, True, turns, incomplete_ordinals, source_work, has_parsed, retries_used
 
     for attempt in range(max_ordinal_retries + 1):
         resolved = resolve_active_source_revision(
@@ -4497,6 +4934,32 @@ def iter_eligible_session_candidates(
                             actual_count=exc.actual_count,
                             retry_attempts=exc.retry_attempts,
                             last_confirmed_bookmark_present=exc.last_confirmed_bookmark_present,
+                            top_frame=extract_safe_top_frame(exc),
+                            couchdb_http=pending_http_delta,
+                        )
+                    )
+                    pending_http_delta = None
+                    truncated = True
+                    if use_alldocs_path:
+                        if (
+                            first_retry_later_doc_id is None
+                            or current_doc_id < first_retry_later_doc_id
+                        ):
+                            first_retry_later_doc_id = current_doc_id
+                    elif first_retry_later_key is None or current_key < first_retry_later_key:
+                        first_retry_later_key = current_key
+                    continue
+                if exc.reason_code == EXCLUSION_MEMBER_TOO_LARGE:
+                    retry_later_items.append(
+                        FeedRetryLater(
+                            session_id_hash=session_hash,
+                            project=session_project,
+                            provider=session_provider,
+                            reason_code=exc.reason_code,
+                            detail_kind=exc.detail_kind or "feed_member_too_large",
+                            expected_count=exc.expected_count,
+                            actual_count=exc.actual_count,
+                            retry_attempts=exc.retry_attempts,
                             top_frame=extract_safe_top_frame(exc),
                             couchdb_http=pending_http_delta,
                         )
