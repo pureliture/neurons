@@ -437,6 +437,65 @@ def test_retry_later_never_counts_as_healthy_and_pg_only_is_separated_from_graph
     assert "role_structure_missing" in mixed["pi"]["gaps"]
 
 
+
+def test_aggregate_sums_couchdb_http_blocks_and_ignores_invalid_values() -> None:
+    report = aggregate_pi_run_report(
+        [
+            {
+                "status": "ok",
+                "counts": {},
+                "couchdb_http": {
+                    "requests": 3,
+                    "response_bytes": 300,
+                    "wait_ms": 7,
+                    "by_op": {
+                        "POST /{db}/_find": {
+                            "requests": 3,
+                            "response_bytes": 300,
+                            "wait_ms": 7,
+                        }
+                    },
+                },
+            },
+            {
+                "status": "ok",
+                "counts": {},
+                "couchdb_http": {
+                    "requests": -1,
+                    "response_bytes": True,
+                    "wait_ms": "9",
+                    "by_op": {
+                        "GET /{db}/{doc}": {
+                            "requests": 2,
+                            "response_bytes": 40,
+                            "wait_ms": 1,
+                        },
+                        "POST /{db}/_find": "invalid-bucket",
+                    },
+                },
+            },
+            {"status": "ok", "counts": {}},
+        ]
+    ).to_dict(**META)
+    assert report["metrics"]["couchdb_http"] == {
+        "requests": 3,
+        "response_bytes": 300,
+        "wait_ms": 7,
+        "by_op": {
+            "POST /{db}/_find": {"requests": 3, "response_bytes": 300, "wait_ms": 7},
+            "GET /{db}/{doc}": {"requests": 2, "response_bytes": 40, "wait_ms": 1},
+        },
+    }
+    assert report["metrics"]["elapsed_total_ms"] == 12
+
+
+def test_aggregate_omits_couchdb_http_metric_without_blocks() -> None:
+    report = aggregate_pi_run_report(
+        [{"status": "ok", "counts": {}}]
+    ).to_dict(**META)
+    assert "couchdb_http" not in report["metrics"]
+
+
 def test_gap_diagnostics_key_is_omitted_when_absent() -> None:
     report = aggregate_pi_run_report([
         {"status": "ok", "counts": {}, "gaps": []},

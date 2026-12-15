@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, cast
@@ -31,6 +32,7 @@ from .couchdb_feed import (
     FeedRetryLater,
     FeedSelection,
     build_source_snapshot,
+    couchdb_http_stats_enabled,
     is_ordinal_anomaly_error,
     iter_eligible_session_candidates,
 )
@@ -65,6 +67,14 @@ _EXCLUSION_CLASSIFICATION_REPORT = {
     }
     for reason, (classification, justification) in EXCLUSION_CLASSIFICATIONS.items()
 }
+
+
+def _attach_couchdb_http(
+    report: dict[str, Any], candidate: CouchSessionCandidate, *, enabled: bool
+) -> None:
+    block = getattr(candidate, "couchdb_http", None)
+    if enabled and isinstance(block, Mapping):
+        report["couchdb_http"] = dict(block)
 
 
 def _cursor_migration_payload(selection: FeedSelection) -> dict[str, Any]:
@@ -309,7 +319,7 @@ def _retry_later_session_entry(item: Any) -> dict[str, Any]:
     gaps = [REASON_ORDINAL_RETRY_LATER]
     if reason_code and reason_code != REASON_ORDINAL_RETRY_LATER:
         gaps.append(reason_code)
-    return {
+    entry = {
         "status": "retry_later",
         "reason_code": reason_code,
         "project": str(getattr(item, "project", "") or ""),
@@ -322,6 +332,10 @@ def _retry_later_session_entry(item: Any) -> dict[str, Any]:
         "gaps": gaps,
         "error_diagnostics": diag,
     }
+    http_block = getattr(item, "couchdb_http", None)
+    if isinstance(http_block, Mapping):
+        entry["couchdb_http"] = dict(http_block)
+    return entry
 
 
 def run_couchdb_pi_backfill(
@@ -357,6 +371,7 @@ def run_couchdb_pi_backfill(
     dead_letter_auto: bool = False,
     dead_letter_auto_max_items: int = DEFAULT_DEAD_LETTER_AUTO_MAX_ITEMS,
     dead_letter_exhausted_hook: Callable[[str], None] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run Pi extraction plus timeline projection for eligible CouchDB sessions.
 
@@ -385,6 +400,8 @@ def run_couchdb_pi_backfill(
     and are never counted as success; only actual graph promotion resolves.
     """
 
+    run_started = time.monotonic()
+    http_stats_enabled = couchdb_http_stats_enabled(environ)
     auto_max_items: int | None = None
     if dead_letter_auto:
         if not str(dead_letter_path or "").strip():
@@ -514,6 +531,11 @@ def run_couchdb_pi_backfill(
                 "tool_evidence_document": "tool_evidence_bundle",
             },
         }
+        if http_stats_enabled:
+            for entry, candidate in zip(
+                report["selection"]["sessions"], selection.candidates
+            ):
+                _attach_couchdb_http(entry, candidate, enabled=True)
         if selection_status == "no_work":
             report["reason_code"] = "no_eligible_work"
         elif scan_barrier and scan_barrier_reason:
@@ -586,6 +608,9 @@ def run_couchdb_pi_backfill(
                             "gaps": (),
                         }
                     )
+                    _attach_couchdb_http(
+                        sessions[-1], candidate, enabled=http_stats_enabled
+                    )
                     promoted_dead_letter_hashes.append(candidate.session_id_hash)
                     continue
             except Exception:
@@ -623,6 +648,9 @@ def run_couchdb_pi_backfill(
                             exc, reason_code=exc.reason_code, stage="load_source"
                         ),
                     }
+                )
+                _attach_couchdb_http(
+                    sessions[-1], candidate, enabled=http_stats_enabled
                 )
                 if fail_fast:
                     stopped_on_first_failure = True
@@ -678,6 +706,7 @@ def run_couchdb_pi_backfill(
                 report["promotion_stage"] = "graph_promoted"
         if str(report.get("promotion_stage") or "") == "graph_promoted":
             promoted_dead_letter_hashes.append(candidate.session_id_hash)
+        _attach_couchdb_http(report, candidate, enabled=http_stats_enabled)
         sessions.append(report)
         if fail_fast and str(report.get("status") or "") in _FAIL_FAST_STOP_STATUSES:
             stopped_on_first_failure = True
@@ -686,6 +715,8 @@ def run_couchdb_pi_backfill(
     if retry_later_items and not stopped_on_first_failure:
         for item in retry_later_items:
             sessions.append(_retry_later_session_entry(item))
+            if not http_stats_enabled:
+                sessions[-1].pop("couchdb_http", None)
             if fail_fast:
                 stopped_on_first_failure = True
                 break
@@ -722,8 +753,11 @@ def run_couchdb_pi_backfill(
         provider=str(provider or ""),
         source_lane="couchdb",
         runtime_lock_enabled=False,
-        elapsed_ms=0,
+        elapsed_ms=max(0, int(round((time.monotonic() - run_started) * 1000))),
     )
+    enumeration_http = getattr(selection, "couchdb_http_enumeration", None)
+    if http_stats_enabled and isinstance(enumeration_http, Mapping):
+        result["metrics"]["couchdb_http_enumeration"] = dict(enumeration_http)
     if cursor_migration:
         result["cursor_migration"] = cursor_migration
     result["selection"] = {

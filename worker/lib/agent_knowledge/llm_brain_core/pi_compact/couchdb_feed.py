@@ -459,6 +459,7 @@ class CouchSessionCandidate:
     tool_evidence_state: str = "available"
     turn_gaps: tuple[str, ...] = ()
     source_work_events: tuple[ParsedWork, ...] = ()
+    couchdb_http: Any = None
 
     @property
     def ordinal_start(self) -> int:
@@ -584,6 +585,79 @@ def _pi_scan_index_enabled() -> bool:
         "true",
         "yes",
         "on",
+    }
+
+
+COUCHDB_HTTP_STATS_ENABLED_ENV = "LLM_BRAIN_COUCHDB_HTTP_STATS_ENABLED"
+_COUCHDB_HTTP_STATS_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def couchdb_http_stats_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    """Emission gate for CouchDB HTTP statistics (accumulation is always on)."""
+
+    env = os.environ if environ is None else environ
+    return str(env.get(COUCHDB_HTTP_STATS_ENABLED_ENV, "")).lower() in _COUCHDB_HTTP_STATS_TRUTHY
+
+
+def _http_stats_snapshot(store: Any) -> Any:
+    snapshot = getattr(store, "http_stats_snapshot", None)
+    if callable(snapshot):
+        try:
+            return snapshot()
+        except Exception:
+            return None
+    return None
+
+
+def _http_stats_delta(store: Any, before: Any) -> Any:
+    if before is None:
+        return None
+    delta = getattr(store, "http_stats_delta", None)
+    if callable(delta):
+        try:
+            return delta(before)
+        except Exception:
+            return None
+    return None
+
+
+def _http_stats_add(total: Any, delta: Any) -> Any:
+    """Add one validated stats block into an accumulator (either may be None)."""
+
+    def _valid(block: Any) -> dict[str, Any] | None:
+        if not isinstance(block, Mapping):
+            return None
+        out: dict[str, Any] = {}
+        for key in ("requests", "response_bytes", "wait_ms"):
+            value = block.get(key)
+            out[key] = value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+        ops = block.get("by_op")
+        out["by_op"] = ops if isinstance(ops, Mapping) else {}
+        return out
+
+    acc = _valid(total)
+    add = _valid(delta)
+    if add is None:
+        return acc
+    if acc is None:
+        acc = {"requests": 0, "response_bytes": 0, "wait_ms": 0, "by_op": {}}
+    by_op: dict[str, Any] = {}
+    for source in (acc["by_op"], add["by_op"]):
+        for op, bucket in source.items():
+            if not isinstance(bucket, Mapping):
+                continue
+            merged = by_op.setdefault(
+                str(op), {"requests": 0, "response_bytes": 0, "wait_ms": 0}
+            )
+            for key in ("requests", "response_bytes", "wait_ms"):
+                value = bucket.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    merged[key] += value
+    return {
+        "requests": acc["requests"] + add["requests"],
+        "response_bytes": acc["response_bytes"] + add["response_bytes"],
+        "wait_ms": acc["wait_ms"] + add["wait_ms"],
+        "by_op": by_op,
     }
 
 
@@ -999,6 +1073,7 @@ class FeedRetryLater:
     retry_attempts: int = 0
     last_confirmed_bookmark_present: bool = False
     top_frame: str = ""
+    couchdb_http: Any = None
 
 
 @dataclass(frozen=True)
@@ -1082,6 +1157,7 @@ class FeedSelection:
     retry_later: tuple[FeedRetryLater, ...] = ()
     ordinal_retry_recoveries: int = 0
     plan_resolution: PlanTargetResolution | None = None
+    couchdb_http_enumeration: Any = None
 
 
 def _split_front_matter(body: str) -> tuple[dict[str, str], str] | None:
@@ -3755,6 +3831,9 @@ def iter_eligible_session_candidates(
     scope_project = str(project or "")
     scope_provider = str(provider or "")
     remaining = max(0, int(limit))
+    http_entry_snapshot = _http_stats_snapshot(store)
+    http_enumeration_delta: Any = None
+    http_unattributed_delta: Any = None
     retry_limit = normalize_ordinal_retry_limit(ordinal_retry_limit)
     if isinstance(cursor, FeedCursor):
         position = cursor
@@ -4295,9 +4374,14 @@ def iter_eligible_session_candidates(
         )
         collected = list(selected_scan_documents)
         collected.sort(key=scan_sort_key)
+        http_enumeration_delta = _http_stats_delta(store, http_entry_snapshot)
     scan_barrier_key: tuple[str, str] | None = None
     scan_barrier_reason_code = ""
     candidate_limit_key: tuple[str, str] | None = None
+    if http_enumeration_delta is None:
+        # Streamed enumeration interleaves with resolution; the enumeration
+        # key then carries the pre-loop segment (plan/preflight reads).
+        http_enumeration_delta = _http_stats_delta(store, http_entry_snapshot)
     try:
         for document in collected:
             session_hash = str(document.get("session_id_hash") or "")
@@ -4315,6 +4399,8 @@ def iter_eligible_session_candidates(
                 if (last.project or last.session_id_hash) and current_key <= last_key:
                     continue
 
+            pending_http_delta: Any = None
+
             def can_advance_to_current() -> bool:
                 return not (
                     scan_truncated
@@ -4324,6 +4410,12 @@ def iter_eligible_session_candidates(
 
             def exclude(reason: str) -> None:
                 nonlocal last, validation_exclusions_total, cursor_positions_advanced, scan_barrier_key, scan_barrier_reason_code
+                nonlocal http_unattributed_delta, pending_http_delta
+                if pending_http_delta is not None:
+                    http_unattributed_delta = _http_stats_add(
+                        http_unattributed_delta, pending_http_delta
+                    )
+                    pending_http_delta = None
                 validation_exclusions_total += 1
                 validation_exclusion_counts[reason] = (
                     validation_exclusion_counts.get(reason, 0) + 1
@@ -4368,6 +4460,8 @@ def iter_eligible_session_candidates(
                 exclude(metadata_reason)
                 continue
 
+            pending_http_delta = None
+            http_before = _http_stats_snapshot(store)
             try:
                 (
                     resolved,
@@ -4390,6 +4484,7 @@ def iter_eligible_session_candidates(
             except CouchFeedError as exc:
                 if exc.reason_code in _PI_ALLDOCS_FATAL_REASONS:
                     raise
+                pending_http_delta = _http_stats_delta(store, http_before)
                 if is_ordinal_anomaly_error(exc):
                     retry_later_items.append(
                         FeedRetryLater(
@@ -4403,8 +4498,10 @@ def iter_eligible_session_candidates(
                             retry_attempts=exc.retry_attempts,
                             last_confirmed_bookmark_present=exc.last_confirmed_bookmark_present,
                             top_frame=extract_safe_top_frame(exc),
+                            couchdb_http=pending_http_delta,
                         )
                     )
+                    pending_http_delta = None
                     truncated = True
                     if use_alldocs_path:
                         if (
@@ -4418,10 +4515,16 @@ def iter_eligible_session_candidates(
                 exclude(exc.reason_code)
                 continue
             except (SourceRevisionResolutionError, ValueError, KeyError, TypeError):
+                pending_http_delta = _http_stats_delta(store, http_before)
                 exclude(EXCLUSION_SOURCE_UNRESOLVED)
                 continue
 
+            pending_http_delta = _http_stats_delta(store, http_before)
             if not in_scope:
+                http_unattributed_delta = _http_stats_add(
+                    http_unattributed_delta, pending_http_delta
+                )
+                pending_http_delta = None
                 continue
 
             # The active revision's session metadata is authoritative for
@@ -4500,7 +4603,9 @@ def iter_eligible_session_candidates(
                 tool_evidence_state=tool_evidence_state,
                 turn_gaps=tuple("split_turn_incomplete" for _ in incomplete_ordinals),
                 source_work_events=tuple(source_work),
+                couchdb_http=pending_http_delta,
             )
+            pending_http_delta = None
             candidates.append(candidate)
             if use_alldocs_path:
                 if (
@@ -4600,6 +4705,9 @@ def iter_eligible_session_candidates(
             retry_later=tuple(retry_later_items),
             ordinal_retry_recoveries=ordinal_retry_recoveries,
             plan_resolution=plan_resolution,
+            couchdb_http_enumeration=_http_stats_add(
+                http_enumeration_delta, http_unattributed_delta
+            ),
         )
 
     terminal_watermark_key = terminal_scan_max_key
@@ -4683,6 +4791,9 @@ def iter_eligible_session_candidates(
         retry_later=tuple(retry_later_items),
         ordinal_retry_recoveries=ordinal_retry_recoveries,
         plan_resolution=plan_resolution,
+        couchdb_http_enumeration=_http_stats_add(
+            http_enumeration_delta, http_unattributed_delta
+        ),
     )
 
 def build_source_snapshot(candidate: CouchSessionCandidate) -> Mapping[str, Any]:
