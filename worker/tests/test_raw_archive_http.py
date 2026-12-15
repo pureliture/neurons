@@ -227,6 +227,7 @@ def test_receive_1mib_stores_with_matching_hash_and_size(srv: _Server) -> None:
 def test_repeated_same_payload_is_idempotent_200(srv: _Server) -> None:
     body = b"same-content\n" * 100
     assert srv.post(body)[0] == 201
+    assert srv.leftovers() == []
     status, payload = srv.post(body)
     assert status == 200
     assert payload["snapshot_created"] is False
@@ -240,6 +241,44 @@ def test_content_a_b_a_creates_new_revision_each_time(srv: _Server) -> None:
         status, payload = srv.post(body)
         assert status == 201
         assert payload["snapshot_created"] is True
+        assert srv.leftovers() == []
+    assert srv.leftovers() == []
+
+
+def test_a_to_a_duplicate_leaves_no_spool_after_each_post(srv: _Server) -> None:
+    """A->A 중복 케이스: 첫 POST 201 직후와 중복 200 직후 모두 스풀이 없어야 한다."""
+    body = b"a-to-a-duplicate\n" * 100
+    assert srv.post(body)[0] == 201
+    assert srv.leftovers() == []
+    status, payload = srv.post(body)
+    assert status == 200
+    assert payload["snapshot_created"] is False
+    assert srv.leftovers() == []
+
+
+def test_spool_removed_before_response_reaches_client(
+    srv: _Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """응답 전송이 느려져도 클라이언트가 응답을 받는 시점에 스풀이 없어야 한다.
+
+    PK-681/PK-708 회귀: 서버가 응답을 먼저 보내고 스풀을 지우면, 스레드
+    스케줄이 늦은 환경에서 클라이언트가 응답을 읽은 직후 ``raw-incoming-*``
+    파일이 남아 있는 것처럼 보인다. 응답 직후 서버 스레드를 일부러 늦춰
+    그 순서를 결정적으로 재현한다.
+    """
+    original_write_json = http_module._RawArchiveHandler._write_json
+
+    def slow_write_json(self, status, value, extra=None):
+        original_write_json(self, status, value, extra)
+        time.sleep(0.3)
+
+    monkeypatch.setattr(http_module._RawArchiveHandler, "_write_json", slow_write_json)
+    body = b"spool-before-response\n" * 100
+    assert srv.post(body)[0] == 201
+    assert srv.leftovers() == []
+    status, payload = srv.post(body)
+    assert status == 200
+    assert payload["snapshot_created"] is False
     assert srv.leftovers() == []
 
 
