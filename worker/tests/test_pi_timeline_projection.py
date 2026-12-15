@@ -1058,7 +1058,7 @@ def test_scheduler_cursor_advance_includes_terminal_exclusions(monkeypatch) -> N
     assert report["selection"]["exclusions_truncated"] is False
     classifications = report["selection"]["exclusion_classifications"]
     assert set(classifications) == set(EXCLUSION_CLASSIFICATIONS)
-    assert classifications[EXCLUSION_NO_USER_TURN]["classification"] == "transient"
+    assert classifications[EXCLUSION_NO_USER_TURN]["classification"] == "terminal"
     assert classifications[EXCLUSION_ROLE_STRUCTURE_MISSING]["classification"] == "repairable"
     assert classifications[EXCLUSION_ROLE_STRUCTURE_MISSING]["justification"]
 
