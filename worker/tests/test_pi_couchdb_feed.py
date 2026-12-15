@@ -2406,7 +2406,7 @@ def test_pi_scan_index_scan_cap_peek_bounded_past_terminal_flood() -> None:
     assert dict(resumed.exclusion_reason_counts)[EXCLUSION_STATUS] == 10
 
 
-def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_details() -> None:
+def test_mixed_v1_and_v2_contiguous_chunks_parse_and_regressed_candidate_fails_closed() -> None:
     from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
         CouchSessionCandidate,
         ParsedTurn,
@@ -2476,16 +2476,13 @@ def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_
     selection = iter_eligible_session_candidates(
         regressed_store, allowlist_session_hashes=[regressed_hash], limit=10
     )
-    assert selection.candidates == ()
-    assert selection.truncated is True
-    assert len(selection.retry_later) == 1
-    regressed_item = selection.retry_later[0]
-    assert regressed_item.session_id_hash == regressed_hash
-    assert regressed_item.reason_code == "role_structure_missing"
-    assert regressed_item.detail_kind == "feed_snapshot_ordinal_regressed"
-    assert regressed_item.expected_count == 4
-    assert regressed_item.actual_count == 2
-    assert regressed_item.retry_attempts == 2
+    # Contiguous v1(1..2) -> v2(3..4) data is valid: v2 ordinals continue
+    # after the v1 turns instead of restarting at 1 and regressing.
+    assert selection.retry_later == ()
+    assert selection.truncated is False
+    assert len(selection.candidates) == 1
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [1, 2, 3, 4]
+    assert selection.ordinal_retry_recoveries == 0
 
     regressed_candidate = CouchSessionCandidate(
         project="neurons",
@@ -2535,14 +2532,9 @@ def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_
     dup_selection = iter_eligible_session_candidates(
         dup_store, allowlist_session_hashes=[dup_hash], limit=10
     )
-    assert dup_selection.candidates == ()
-    assert len(dup_selection.retry_later) == 1
-    dup_item = dup_selection.retry_later[0]
-    assert dup_item.reason_code == "role_structure_missing"
-    assert dup_item.detail_kind == "feed_snapshot_ordinal_duplicate"
-    assert dup_item.expected_count == 3
-    assert dup_item.actual_count == 1
-    assert dup_item.retry_attempts == 2
+    assert dup_selection.retry_later == ()
+    assert len(dup_selection.candidates) == 1
+    assert [turn.ordinal for turn in dup_selection.candidates[0].turns] == [1, 2, 3]
 
     dup_candidate = CouchSessionCandidate(
         project="neurons",
@@ -3085,35 +3077,6 @@ def test_ordinal_duplicate_retries_from_last_confirmed_bookmark_and_recovers() -
 
 
 def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_retry_later() -> None:
-    def _v2_body(start: int, count: int) -> str:
-        records = "\n".join(
-            json.dumps(
-                {
-                    "type": "response_item",
-                    "timestamp": "2026-01-01T00:01:00Z",
-                    "payload": {
-                        "type": "message",
-                        "role": "user" if idx % 2 == 0 else "assistant",
-                        "content": [{"type": "input_text", "text": f"v2-{idx}"}],
-                    },
-                }
-            )
-            for idx in range(count)
-        )
-        return (
-            "---\n"
-            "schema_version: agent_knowledge_document.v2\n"
-            "result_type: conversation_chunk\n"
-            f"turn_start_index: {start}\n"
-            f"turn_end_index: {start + count - 1}\n"
-            "part_index: 1\n"
-            "part_count: 1\n"
-            "---\n"
-            "# Conversation Chunk\n"
-            "## Transcript\n"
-            f"{records}\n"
-        )
-
     def _make_session_docs(label: str, *, mode: str):
         sid = _hash(f"codex:{label}")
         sdoc = build_transcript_session_document(
@@ -3141,7 +3104,8 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
                 )
             ]
             return sid, sdoc, [chunks]
-        if mode == "dup_424_1":
+        if mode == "dup_overlap":
+            # Genuinely overlapping chunks: second chunk repeats ordinal 1.
             p0 = [
                 build_conversation_chunk_document(
                     chunk=TranscriptChunk.from_text(
@@ -3162,14 +3126,18 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
                         session_id_hash=sid,
                         provider="codex",
                         project="neurons",
-                        turn_start_index=2,
-                        turn_end_index=424,
-                        text=_v2_body(2, 423),
+                        turn_start_index=1,
+                        turn_end_index=2,
+                        text=_chunk_body(
+                            sid, 1, [("user", "dup-u1"), ("assistant", "dup-a2")]
+                        ),
                     )
                 )
             ]
             return sid, sdoc, [p0, p1]
-        if mode == "reg_350_11":
+        if mode == "reg_overlap":
+            # Genuinely regressed chunks: second chunk restarts at ordinal 5
+            # after the first chunk already emitted ordinals 1..11.
             v1_turns = [
                 ("user" if idx % 2 == 0 else "assistant", f"t-{idx + 1}")
                 for idx in range(11)
@@ -3194,9 +3162,13 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
                         session_id_hash=sid,
                         provider="codex",
                         project="neurons",
-                        turn_start_index=12,
-                        turn_end_index=350,
-                        text=_v2_body(12, 339),
+                        turn_start_index=5,
+                        turn_end_index=7,
+                        text=_chunk_body(
+                            sid,
+                            5,
+                            [("user", "r5"), ("assistant", "r6"), ("user", "r7")],
+                        ),
                     )
                 )
             ]
@@ -3216,8 +3188,8 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
 
     specs = [
         _make_session_docs(ok_before_label, mode="ok"),
-        _make_session_docs(dup_label, mode="dup_424_1"),
-        _make_session_docs(reg_label, mode="reg_350_11"),
+        _make_session_docs(dup_label, mode="dup_overlap"),
+        _make_session_docs(reg_label, mode="reg_overlap"),
         _make_session_docs(ok_after_label, mode="ok"),
     ]
     sid_by_label = {label: sid for label, (sid, _sdoc, _pages) in zip(
@@ -3304,12 +3276,12 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
     by_sid = {item.session_id_hash: item for item in selection.retry_later}
     assert set(by_sid) == {dup_sid, reg_sid}
     assert by_sid[dup_sid].detail_kind == "feed_snapshot_ordinal_duplicate"
-    assert by_sid[dup_sid].expected_count == 424
+    assert by_sid[dup_sid].expected_count == 3
     assert by_sid[dup_sid].actual_count == 1
     assert by_sid[dup_sid].retry_attempts == 2
     assert by_sid[dup_sid].last_confirmed_bookmark_present is False
     assert by_sid[reg_sid].detail_kind == "feed_snapshot_ordinal_regressed"
-    assert by_sid[reg_sid].expected_count == 350
+    assert by_sid[reg_sid].expected_count == 14
     assert by_sid[reg_sid].actual_count == 11
     assert by_sid[reg_sid].retry_attempts == 2
     assert by_sid[reg_sid].last_confirmed_bookmark_present is False
@@ -3785,7 +3757,7 @@ def test_completeness_verifier_detects_missing_pg_only_retry_later_and_count_onl
 
 
 def _dead_letter_bad_store() -> tuple[InMemoryCouchDBSourceStore, str]:
-    """Session whose v1+v2 chunks regress ordinals (bounded-retry quarantine)."""
+    """Session whose overlapping chunks regress ordinals (bounded-retry quarantine)."""
 
     store = InMemoryCouchDBSourceStore()
     session_hash = _hash("codex:mixed-v1-v2")
@@ -3815,29 +3787,18 @@ def _dead_letter_bad_store() -> tuple[InMemoryCouchDBSourceStore, str]:
             )
         )
     )
-    v2_body = (
-        "---\n"
-        "schema_version: agent_knowledge_document.v2\n"
-        "result_type: conversation_chunk\n"
-        "turn_start_index: 3\n"
-        "turn_end_index: 4\n"
-        "part_index: 1\n"
-        "part_count: 1\n"
-        "---\n"
-        "# Conversation Chunk\n"
-        "## Transcript\n"
-        '{"type":"response_item","timestamp":"2026-01-01T00:01:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"again"}]}}\n'
-    )
+    # Second chunk genuinely overlaps the first (ordinal 1 again), so the
+    # parsed ordinals regress [1, 2, 1] on every attempt.
     store.put(
         build_conversation_chunk_document(
             chunk=TranscriptChunk.from_text(
-                chunk_id="chunk_2_v2",
+                chunk_id="chunk_2_overlap",
                 session_id_hash=session_hash,
                 provider="codex",
                 project="neurons",
-                turn_start_index=3,
-                turn_end_index=4,
-                text=v2_body,
+                turn_start_index=1,
+                turn_end_index=1,
+                text=_chunk_body(session_hash, 1, [("user", "again")]),
             )
         )
     )
@@ -5142,6 +5103,188 @@ def test_alldocs_ordinal_anomaly_quarantines_retry_later_and_holds_doc_cursor(mo
     assert selection.truncated is True
     assert selection.next_cursor.doc_id == valid_doc_id
     assert selection.next_cursor.doc_id < bad_doc_id
+
+def test_mixed_v1_then_v2_contiguous_chunks_parse_in_alldocs_mode() -> None:
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash("codex:ald-mixed-v1-v2")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash("/private/ald-mixed.jsonl"),
+            )
+        )
+    )
+    store.put(
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="chunk_1_v1",
+            turn_start=1,
+            turn_end=2,
+            turns=[("user", "u1"), ("assistant", "a2")],
+        )
+    )
+    v2_records = "\n".join(
+        json.dumps(
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:01:00Z",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            }
+        )
+        for role, text in (("user", "u3"), ("assistant", "a4"))
+    )
+    v2_body = (
+        "---\n"
+        "schema_version: agent_knowledge_document.v2\n"
+        "result_type: conversation_chunk\n"
+        "turn_start_index: 3\n"
+        "turn_end_index: 4\n"
+        "part_index: 1\n"
+        "part_count: 1\n"
+        "---\n"
+        "# Conversation Chunk\n"
+        "## Transcript\n"
+        f"{v2_records}\n"
+    )
+    store.put(
+        build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_2_v2",
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                turn_start_index=3,
+                turn_end_index=4,
+                text=v2_body,
+            )
+        )
+    )
+
+    selection = iter_eligible_session_candidates(
+        store,
+        allowlist_session_hashes=[session_hash],
+        limit=10,
+        pi_alldocs_enum=True,
+    )
+
+    assert selection.retry_later == ()
+    assert len(selection.candidates) == 1
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [1, 2, 3, 4]
+
+
+def _torn_alldocs_store(*, always_stale: bool):
+    """Alldocs store whose chunk_2 first fetch returns a stale overlapping revision."""
+
+    base = InMemoryCouchDBSourceStore()
+    session_hash = _hash("codex:ald-torn-read")
+    session_hex = session_hash.split(":", 1)[1]
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash("/private/ald-torn.jsonl"),
+            )
+        )
+    )
+    base.put(
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="chunk_1",
+            turn_start=1,
+            turn_end=2,
+            turns=[("user", "u1"), ("assistant", "a2")],
+        )
+    )
+    base.put(
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="chunk_2",
+            turn_start=3,
+            turn_end=4,
+            turns=[("user", "u3"), ("assistant", "a4")],
+        )
+    )
+    chunk2_id = f"conversation_chunk:{session_hex}:chunk_2"
+    stale_body = _chunk_body(
+        session_hash, 1, [("user", "stale-u1"), ("assistant", "stale-a2")]
+    )
+
+    class _TornStore(_AllDocsTrackingStore):
+        def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+            super().__init__(inner)
+            self.chunk2_fetches = 0
+
+        def get(self, doc_id: str):
+            doc = self._inner.get(doc_id)
+            if doc_id == chunk2_id:
+                self.chunk2_fetches += 1
+                if always_stale or self.chunk2_fetches == 1:
+                    stale = dict(doc)
+                    stale["body"] = stale_body
+                    stale["turn_start_index"] = 1
+                    stale["turn_end_index"] = 2
+                    stale["content_hash"] = sha256_hash(stale_body)
+                    return stale
+            return doc
+
+        def get_many(self, doc_ids, **_kwargs):
+            return {doc_id: self.get(doc_id) for doc_id in doc_ids}
+
+    return _TornStore(base), session_hash
+
+
+def test_alldocs_torn_read_ordinal_anomaly_retries_and_recovers() -> None:
+    store, session_hash = _torn_alldocs_store(always_stale=False)
+
+    selection = iter_eligible_session_candidates(
+        store,
+        allowlist_session_hashes=[session_hash],
+        limit=10,
+        pi_alldocs_enum=True,
+        ordinal_retry_limit=2,
+    )
+
+    assert selection.retry_later == ()
+    assert len(selection.candidates) == 1
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [1, 2, 3, 4]
+    assert selection.ordinal_retry_recoveries == 1
+    assert store.chunk2_fetches == 2
+
+
+def test_alldocs_ordinal_anomaly_exhausts_bounded_retries_and_quarantines_retry_later() -> None:
+    store, session_hash = _torn_alldocs_store(always_stale=True)
+
+    selection = iter_eligible_session_candidates(
+        store,
+        allowlist_session_hashes=[session_hash],
+        limit=10,
+        pi_alldocs_enum=True,
+        ordinal_retry_limit=2,
+    )
+
+    assert selection.candidates == ()
+    assert len(selection.retry_later) == 1
+    item = selection.retry_later[0]
+    assert item.session_id_hash == session_hash
+    assert item.detail_kind == "feed_snapshot_ordinal_regressed"
+    assert item.expected_count == 4
+    assert item.actual_count == 2
+    assert item.retry_attempts == 2
+    # Bounded: one fetch per attempt (initial + 2 retries), never skipped.
+    assert store.chunk2_fetches == 3
 
 
 def test_alldocs_backfill_passthrough_dry_run_uses_doc_id_cursor() -> None:
