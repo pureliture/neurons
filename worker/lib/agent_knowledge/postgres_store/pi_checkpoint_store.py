@@ -561,6 +561,70 @@ class PiCheckpointStore:
                 ensure_public_safe(snapshot, "pi_legacy_provenance_inventory")
                 return {**snapshot, "fingerprint": hash_payload(snapshot)}
 
+    def legacy_pi_counts(self, project: str) -> dict[str, int]:
+        """프로젝트별 레거시 PG 행 수를 읽기 전용으로 센다 (값은 반환하지 않는다)."""
+
+        project = _pi_require_text(project, "project")
+        tables = ("pi_session_leases", "pi_extraction_outputs", "pi_window_operations", "pi_fact_supports")
+        counts: dict[str, int] = {table: 0 for table in tables}
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                for table in tables:
+                    cur.execute("SELECT to_regclass(%s)", (table,))
+                    found = cur.fetchone()
+                    if found is None or _row_value(found, "to_regclass", 0) is None:
+                        continue
+                    cur.execute(f"SELECT count(*) AS n FROM {table} WHERE project=%s", (project,))
+                    counts[table] = int(_row_value(cur.fetchone(), "n", 0) or 0)
+                counts["active_leases"] = 0
+                if counts["pi_session_leases"]:
+                    cur.execute(
+                        """SELECT count(*) AS n FROM pi_session_leases
+                             WHERE project=%s AND lease_until > clock_timestamp()""",
+                        (project,),
+                    )
+                    counts["active_leases"] = int(_row_value(cur.fetchone(), "n", 0) or 0)
+        return counts
+
+    def pi_versioned_counts(self, project: str) -> dict[str, Any]:
+        """버전드 레인 행 수와 레지스트리 상태(해시만)를 읽기 전용으로 센다."""
+
+        project = _pi_require_text(project, "project")
+        tables = (
+            "pi_version_extraction_outputs", "pi_version_window_operations",
+            "pi_version_fact_supports", "pi_version_session_leases",
+            "pi_version_graph_actions", "pi_version_disputes",
+        )
+        counts: dict[str, int] = {table: 0 for table in tables}
+        registry: dict[str, Any] = {
+            "registered": False, "active_version_key": "", "write_version_key": "",
+            "generation": 0, "transition_state": "",
+        }
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """SELECT active_version_key, write_version_key, generation, transition_state
+                         FROM pi_project_version_registry WHERE project=%s""",
+                    (project,),
+                )
+                row = cur.fetchone()
+                if row is not None:
+                    registry = {
+                        "registered": True,
+                        "active_version_key": str(_row_value(row, "active_version_key", 0) or ""),
+                        "write_version_key": str(_row_value(row, "write_version_key", 1) or ""),
+                        "generation": int(_row_value(row, "generation", 2) or 0),
+                        "transition_state": str(_row_value(row, "transition_state", 3) or ""),
+                    }
+                for table in tables:
+                    cur.execute("SELECT to_regclass(%s)", (table,))
+                    found = cur.fetchone()
+                    if found is None or _row_value(found, "to_regclass", 0) is None:
+                        continue
+                    cur.execute(f"SELECT count(*) AS n FROM {table} WHERE project=%s", (project,))
+                    counts[table] = int(_row_value(cur.fetchone(), "n", 0) or 0)
+        return {"registry": registry, "tables": counts}
+
     def _read_pi_version_snapshot(self, project: str, *, allow_draining: bool) -> PiVersionSnapshot:
         project = _pi_require_text(project, "project")
         with self._scope(write=False) as db:
