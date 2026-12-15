@@ -1632,6 +1632,13 @@ def project_session_memory(
             LocalEmbeddingTerminalFailure,
         )
         if isinstance(exc, EmbeddingChunksPending):
+            # Only a durable deferred enqueue (chunks already in the outbox)
+            # is verified progress. Lock contention / budget deferrals
+            # enqueued nothing: same committed PENDING state for retry
+            # compatibility, but a distinct unverified reason so downstream
+            # progress accounting (build_cli -> stream_report) stays
+            # fail-closed.
+            verified_enqueue = bool(getattr(exc, "durable_deferred_enqueue", False))
             commit_status, _state = _commit_projection_state_if_source_current(
                 materialized=materialized, store=store,
                 projection_status=ProjectionStatus.PENDING,
@@ -1639,7 +1646,10 @@ def project_session_memory(
                 embedding_profile=projector_profile,
             )
             result = {"status": ProjectionStatus.PENDING,
-                      "reason": "embedding_chunks_pending", "ref": ""}
+                      "reason": (
+                          "embedding_chunks_pending" if verified_enqueue
+                          else "embedding_chunks_pending_unverified"
+                      ), "ref": ""}
             if commit_status == "source_revision_changed":
                 result["state_write_skipped"] = commit_status
             return result

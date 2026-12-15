@@ -908,7 +908,9 @@ class PgSessionMemoryProjector:
                 for segment in segments:
                     if segment.segment_id in pending_set and segment.segment_id in dead_ids:
                         raise LocalEmbeddingTerminalFailure()
-                raise EmbeddingChunksPending()
+                # All pending chunks were durably inserted with their local
+                # outbox rows above; embedding is deferred to the consumer.
+                raise EmbeddingChunksPending(durable_deferred_enqueue=True)
 
             deferred_error = None
             for segment in segments:
@@ -922,7 +924,12 @@ class PgSessionMemoryProjector:
                     )
                 except EmbeddingChunksPending as exc:
                     deferred_error = deferred_error or exc
-            raise deferred_error or EmbeddingChunksPending()
+            if deferred_error is not None:
+                # Same durable-enqueue context as the bulk branch above: the
+                # outbox inserts already committed before this classification.
+                deferred_error.durable_deferred_enqueue = True
+                raise deferred_error
+            raise EmbeddingChunksPending(durable_deferred_enqueue=True)
 
         if self._cycle_cap_enabled:
             if pending_ids and self._local_egress_remaining > 0:
