@@ -49,6 +49,7 @@ from typing import Any
 
 from .couchdb_feed import (
     DEFAULT_ORDINAL_RETRY_LIMIT,
+    EXCLUSION_CLASSIFICATIONS,
     FeedRetryLater,
     FeedSelection,
     iter_eligible_session_candidates,
@@ -88,6 +89,14 @@ DEAD_LETTER_OUTCOME_NOT_RECOVERED = "not_recovered"
 DEAD_LETTER_OUTCOME_GRAPH_PROMOTED = "graph_promoted"
 
 _HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+
+# Terminal feed exclusions are permanent scope truth, never retry reasons:
+# they must not enter the ledger or be selected for reprocessing.
+_TERMINAL_EXCLUSION_REASON_CODES = frozenset(
+    reason
+    for reason, (classification, _justification) in EXCLUSION_CLASSIFICATIONS.items()
+    if classification == "terminal"
+)
 
 
 def _utc_now_iso() -> str:
@@ -335,6 +344,8 @@ class DeadLetterLedger:
             session_id_hash = str(item.session_id_hash or "")
             if _HASH_RE.fullmatch(session_id_hash) is None:
                 continue
+            if str(item.reason_code or "") in _TERMINAL_EXCLUSION_REASON_CODES:
+                continue
             existing = self._entries.get(session_id_hash)
             attempt_count = (existing.attempt_count if existing else 0) + 1
             entry = DeadLetterEntry(
@@ -451,6 +462,7 @@ class DeadLetterLedger:
             entry
             for entry in self.unresolved_entries()
             if entry.attempt_count < self._max_attempts
+            and entry.reason_code not in _TERMINAL_EXCLUSION_REASON_CODES
         )
 
     def exhausted_entries(self) -> tuple[DeadLetterEntry, ...]:
