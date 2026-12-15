@@ -18,6 +18,7 @@ from agent_knowledge.couchdb_source.document_model import (
 )
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+    EXCLUSION_CLASSIFICATIONS,
     EXCLUSION_EXPLICIT,
     EXCLUSION_HASH_INVALID,
     EXCLUSION_NO_DIALOGUE_TURNS,
@@ -1207,7 +1208,7 @@ def test_transient_validation_exclusion_is_fail_closed_barrier() -> None:
     excluded_store, _ = _store_with_session(
         project=project,
         label=excluded_label,
-        turns=[("assistant", "assistant only")],
+        include_tool_evidence=False,
     )
     valid_store, _ = _store_with_session(
         project=project,
@@ -1216,10 +1217,14 @@ def test_transient_validation_exclusion_is_fail_closed_barrier() -> None:
     _copy_store_documents(store, excluded_store)
     _copy_store_documents(store, valid_store)
 
-    first = iter_eligible_session_candidates(store, limit=10, scan_limit=2)
+    first = iter_eligible_session_candidates(
+        store, limit=10, scan_limit=2, require_tool_evidence=True
+    )
 
     assert first.candidates == ()
-    assert [item.reason_code for item in first.exclusions] == [EXCLUSION_NO_USER_TURN]
+    assert [item.reason_code for item in first.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
     assert first.scanned_sessions == 2
     assert first.truncated is True
     assert first.next_cursor.token() == ""
@@ -1229,9 +1234,12 @@ def test_transient_validation_exclusion_is_fail_closed_barrier() -> None:
         limit=10,
         scan_limit=2,
         cursor=first.next_cursor.token(),
+        require_tool_evidence=True,
     )
     assert second.candidates == ()
-    assert [item.reason_code for item in second.exclusions] == [EXCLUSION_NO_USER_TURN]
+    assert [item.reason_code for item in second.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
 
 def test_terminal_metadata_after_candidate_does_not_extend_truncated_window() -> None:
     project = "same-project"
@@ -1316,7 +1324,7 @@ def test_allowlist_transient_validation_exclusion_is_fail_closed_barrier() -> No
     excluded_store, excluded_hash = _store_with_session(
         project=project,
         label=excluded_label,
-        turns=[("assistant", "assistant only")],
+        include_tool_evidence=False,
     )
     valid_store, valid_hash = _store_with_session(
         project=project,
@@ -1331,9 +1339,12 @@ def test_allowlist_transient_validation_exclusion_is_fail_closed_barrier() -> No
         limit=10,
         scan_limit=2,
         allowlist_session_hashes=allowlist,
+        require_tool_evidence=True,
     )
     assert first.candidates == ()
-    assert [item.reason_code for item in first.exclusions] == [EXCLUSION_NO_USER_TURN]
+    assert [item.reason_code for item in first.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
     assert first.next_cursor.token() == ""
 
     second = iter_eligible_session_candidates(
@@ -1342,9 +1353,111 @@ def test_allowlist_transient_validation_exclusion_is_fail_closed_barrier() -> No
         scan_limit=2,
         cursor=first.next_cursor.token(),
         allowlist_session_hashes=allowlist,
+        require_tool_evidence=True,
     )
     assert second.candidates == ()
-    assert [item.reason_code for item in second.exclusions] == [EXCLUSION_NO_USER_TURN]
+    assert [item.reason_code for item in second.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
+
+
+def test_no_user_turn_is_terminal_exclusion_advancing_cursor_and_not_retried() -> None:
+    project = "same-project"
+    excluded_label, valid_label = _hash_ordered_labels(
+        ["no-user-excluded", "no-user-valid"]
+    )
+    store = InMemoryCouchDBSourceStore()
+    excluded_store, excluded_hash = _store_with_session(
+        project=project,
+        label=excluded_label,
+        turns=[("assistant", "assistant only")],
+    )
+    valid_store, valid_hash = _store_with_session(
+        project=project,
+        label=valid_label,
+    )
+    _copy_store_documents(store, excluded_store)
+    _copy_store_documents(store, valid_store)
+
+    first = iter_eligible_session_candidates(store, limit=10)
+
+    assert EXCLUSION_CLASSIFICATIONS[EXCLUSION_NO_USER_TURN][0] == "terminal"
+    assert [item.session_id_hash for item in first.candidates] == [valid_hash]
+    assert [(item.session_id_hash, item.reason_code) for item in first.exclusions] == [
+        (excluded_hash, EXCLUSION_NO_USER_TURN)
+    ]
+    assert dict(first.exclusion_reason_counts or ()) == {EXCLUSION_NO_USER_TURN: 1}
+    assert first.excluded_sessions_total == 1
+    assert first.retry_later == ()
+    assert first.scan_barrier is False
+    assert first.scan_barrier_reason_code == ""
+    assert first.truncated is False
+    assert first.next_cursor.session_id_hash == valid_hash
+
+    second = iter_eligible_session_candidates(
+        store, limit=10, cursor=first.next_cursor.token()
+    )
+    assert second.candidates == ()
+    assert second.exclusions == ()
+    assert dict(second.exclusion_reason_counts or ()) == {}
+
+    allowlisted = iter_eligible_session_candidates(
+        store, limit=10, allowlist_session_hashes=[excluded_hash]
+    )
+    assert allowlisted.candidates == ()
+    assert [item.reason_code for item in allowlisted.exclusions] == [
+        EXCLUSION_NO_USER_TURN
+    ]
+    assert allowlisted.scan_barrier is False
+    assert allowlisted.retry_later == ()
+    assert allowlisted.next_cursor.session_id_hash == excluded_hash
+
+
+def test_backfill_dry_run_reports_no_user_turn_as_terminal_exclusion_not_retry() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_backfill import (
+        run_couchdb_pi_backfill,
+    )
+
+    store, _session_hash = _store_with_session(
+        label="no-user-backfill-report",
+        turns=[("assistant", "assistant only")],
+    )
+    report = run_couchdb_pi_backfill(
+        source_store=store,
+        pg=None,
+        store=None,
+        client=None,
+        limit=10,
+        dry_run_select=True,
+    )
+    selection = report["selection"]
+    assert report["status"] == "no_work"
+    assert report.get("reason_code") == "no_eligible_work"
+    assert selection["exclusion_reasons"] == {EXCLUSION_NO_USER_TURN: 1}
+    assert selection["excluded_sessions"] == 1
+    assert (
+        selection["exclusion_classifications"][EXCLUSION_NO_USER_TURN][
+            "classification"
+        ]
+        == "terminal"
+    )
+    assert selection["scan_barrier"] is False
+    assert selection["scan_barrier_reason_code"] == ""
+    assert selection["retry_later_sessions"] == 0
+    assert selection["retry_later_reasons"] == {}
+    assert selection["next_cursor"] != ""
+
+    resumed = run_couchdb_pi_backfill(
+        source_store=store,
+        pg=None,
+        store=None,
+        client=None,
+        limit=10,
+        cursor=selection["next_cursor"],
+        dry_run_select=True,
+    )
+    assert resumed["selection"]["exclusion_reasons"] == {}
+    assert resumed["selection"]["excluded_sessions"] == 0
 
 def test_exclusion_report_cap_preserves_total_counts_and_cursor_progress() -> None:
     store = InMemoryCouchDBSourceStore()
@@ -3839,6 +3952,48 @@ def test_dead_letter_attempt_cap_exhausts_and_blocks_further_reprocess() -> None
     assert blocked.exhausted_session_hashes == (bad_hash,)
     assert ledger.get(bad_hash).attempt_count == 2
     assert ledger.unresolved_session_hashes() == (bad_hash,)
+
+
+def test_dead_letter_never_records_or_reprocesses_terminal_exclusion_reasons() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import FeedRetryLater
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DEAD_LETTER_OUTCOME_EXCLUDED,
+        DeadLetterLedger,
+    )
+
+    session_hash = _hash("codex:terminal-ledger")
+    ledger = DeadLetterLedger(max_attempts=5, clock=lambda: "2026-12-14T00:00:00Z")
+    terminal_item = FeedRetryLater(
+        session_id_hash=session_hash,
+        project="neurons",
+        provider="codex",
+        reason_code=EXCLUSION_NO_USER_TURN,
+        detail_kind="",
+        retry_attempts=0,
+    )
+    assert ledger.record([terminal_item]) == ()
+    assert ledger.unresolved_entries() == ()
+
+    retry_item = FeedRetryLater(
+        session_id_hash=session_hash,
+        project="neurons",
+        provider="codex",
+        reason_code="feed_snapshot_ordinal_regressed",
+        detail_kind="feed_snapshot_ordinal_regressed",
+        retry_attempts=2,
+    )
+    (entry,) = ledger.record([retry_item])
+    assert ledger.eligible_entries() == (entry,)
+
+    ledger.record_attempt(
+        session_hash,
+        outcome=DEAD_LETTER_OUTCOME_EXCLUDED,
+        reason_code=EXCLUSION_NO_USER_TURN,
+    )
+    # Terminal exclusion: never selected for reprocess again, but the entry
+    # stays visible (fail-closed) in the unresolved set.
+    assert ledger.eligible_entries() == ()
+    assert ledger.unresolved_session_hashes() == (session_hash,)
 
 
 def test_completeness_reconciles_dead_letter_ledger_and_mismatch() -> None:

@@ -63,7 +63,7 @@ limits are invocation artifacts, not source-content barriers.
 +---------------------------------+--------------+---------------------------------------------+
 | no_dialogue_turns               | repairable   | content correction preserves the scan key   |
 +---------------------------------+--------------+---------------------------------------------+
-| no_user_turn                    | transient    | source coverage may converge                |
+| no_user_turn                    | terminal     | no user turn; not a conversation            |
 +---------------------------------+--------------+---------------------------------------------+
 | role_structure_missing          | repairable   | content correction preserves the scan key   |
 +---------------------------------+--------------+---------------------------------------------+
@@ -218,8 +218,8 @@ EXCLUSION_CLASSIFICATIONS = {
         "Malformed chunk content can be replaced with canonical dialogue structure.",
     ),
     EXCLUSION_NO_USER_TURN: (
-        "transient",
-        "User-turn coverage may be incomplete until the source revision converges.",
+        "terminal",
+        "Parsed dialogue has no user turn, so the session is not a conversation and retrying it cannot make it eligible.",
     ),
     EXCLUSION_ROLE_STRUCTURE_MISSING: (
         "repairable",
