@@ -177,6 +177,67 @@ def test_no_progress_guard_still_exits_nonzero(tmp_path):
     assert '"status":"no_progress"' in result.stdout
 
 
+def test_completed_with_failures_with_progress_exits_zero_despite_child_rc1(tmp_path):
+    """build_cli rc=1 (some session failed) must not fail a progress-making cycle.
+
+    Regression: build-once.sh turned every completed_with_failures report into
+    a Pod failure (child_exit), so one failing session permanently failed the
+    CronJob (backoffLimit retries re-ran the same head) and froze
+    lastSuccessfulTime even though other sessions projected and the failure
+    stays retryable in the selection checkpoint.
+    """
+    env = _env(tmp_path, FAKE_SELECTED="2", FAKE_PROJECTED="1", FAKE_FAILED="1", FAKE_RC="1")
+    result = _run(env)
+    assert result.returncode == 0, result.stdout
+    assert "child_exit" not in result.stdout
+    summary = json.loads(result.stdout.strip().splitlines()[-1])
+    assert summary["status"] == "completed_with_failures"
+    assert summary["selected"] == 2 and summary["projected"] == 1 and summary["failed"] == 1
+    # PR664 observability now survives the exit path (no sessions rows -> unspecified).
+    assert summary["error_class_counts"] == {"unspecified": 1}
+
+
+def test_completed_with_failures_without_progress_still_fails_cycle(tmp_path):
+    """Every selected session failed: no progress, cycle must stay nonzero."""
+    env = _env(tmp_path, FAKE_SELECTED="2", FAKE_PROJECTED="0", FAKE_FAILED="2", FAKE_RC="1")
+    result = _run(env)
+    assert result.returncode == 1
+    assert '"status":"completed_with_failures"' in result.stdout
+    assert '"error":"child_exit"' in result.stdout
+
+
+def test_stream_report_main_rc_tracks_progress_not_just_failure():
+    """Filter exit: progressless failures rc=1; projected/pending progress rc=0."""
+    script = WORKER / "deploy/session-memory/stream_report.py"
+    real_py = _resolve_real_py()
+    sid = "sha256:" + "d" * 64
+
+    def run(report: dict) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [real_py, str(script)],
+            input=json.dumps(report) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    failed_row = {"session_id_hash": sid, "status": "failed", "error_class": "SourceStoreError"}
+    pending_row = {"session_id_hash": sid, "status": "pending", "error_class": ""}
+    # Progressless: all selected failed -> rc 1 (systemic outage must not pass).
+    result = run({"selected": 1, "projected": 0, "failed": 1, "sessions": [failed_row]})
+    assert result.returncode == 1
+    summary = json.loads(result.stdout.strip())
+    assert summary["status"] == "completed_with_failures"
+    assert summary["error_class_counts"] == {"SourceStoreError": 1}
+    assert summary["pending"] == 0
+    # Pending enqueue is durable progress -> rc 0 despite the failed sibling.
+    result = run({"selected": 2, "projected": 0, "failed": 1, "sessions": [failed_row, pending_row]})
+    assert result.returncode == 0
+    # Projected sibling progress -> rc 0.
+    result = run({"selected": 2, "projected": 1, "failed": 1, "sessions": [failed_row]})
+    assert result.returncode == 0
+
+
 def test_deferred_pending_cycle_is_ok_and_exits_zero(tmp_path):
     """Defer-enabled cycle: durable pending enqueue is progress, not no_progress."""
     path = tmp_path / "outcomes.json"

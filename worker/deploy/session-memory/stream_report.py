@@ -340,6 +340,7 @@ def summarize(raw: bytes | None) -> dict:
     }
     if failed > 0:
         summary["error_class_counts"] = _error_class_counts(report, failed)
+        summary["pending"] = pending
     return summary
 
 
@@ -361,7 +362,21 @@ def main() -> int:
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
     if "error" in summary:
         return 3
-    return 1 if summary["status"] == "no_progress" else 0
+    if summary["status"] == "no_progress":
+        return 1
+    # completed_with_failures is a successful cycle only when it made durable
+    # progress (projected, terminally skipped, or pending-enqueued). A cycle
+    # whose every selected session failed made no progress and must still
+    # fail, so a systemic/projector outage cannot masquerade as Job success;
+    # the per-session failures stay retryable via the selection checkpoint.
+    if (
+        summary["status"] == "completed_with_failures"
+        and summary.get("projected", 0) == 0
+        and summary.get("terminal_skipped", 0) == 0
+        and summary.get("pending", 0) == 0
+    ):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
