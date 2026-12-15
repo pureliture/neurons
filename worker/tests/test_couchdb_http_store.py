@@ -2367,3 +2367,136 @@ def test_http_list_all_docs_range_rejects_invalid_inputs(bad_limit) -> None:
         store.list_all_docs_range(startkey=1)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="byte limit"):
         store.list_all_docs_range(max_response_bytes=0)
+
+
+class _CountingTransport:
+    """FakeCouch wrapper recording (method, url, response bytes) per call."""
+
+    def __init__(self, inner: FakeCouch) -> None:
+        self._inner = inner
+        self.calls: list[tuple[str, str, int]] = []
+
+    def __call__(self, method: str, url: str, headers: dict, body: bytes) -> ProxyResponse:
+        response = self._inner(method, url, headers, body)
+        self.calls.append((method, url, len(response.body or b"")))
+        return response
+
+
+def test_http_stats_count_buffered_requests_bytes_and_op_templates() -> None:
+    counting = _CountingTransport(FakeCouch())
+    store = _store(counting)  # type: ignore[arg-type]
+    session = _session_doc()
+    chunk = _chunk_doc("stats counted body")
+    store.put(session)
+    store.put(chunk)
+
+    baseline = store.http_stats_snapshot()
+    calls_at_baseline = len(counting.calls)
+    store.get(session["_id"])
+    store.get_many([chunk["_id"]])
+
+    window = counting.calls[calls_at_baseline:]
+    delta = store.http_stats_delta(baseline)
+    assert delta["requests"] == len(window) == 2
+    assert delta["response_bytes"] == sum(size for _m, _u, size in window)
+    assert delta["by_op"]["GET /{db}/{doc}"]["requests"] == 1
+    assert delta["by_op"]["POST /{db}/_all_docs?include_docs=true"]["requests"] == 1
+    assert delta["wait_ms"] >= 0
+    snapshot = store.http_stats_snapshot()
+    assert snapshot["requests"] >= delta["requests"]
+    assert snapshot["response_bytes"] >= delta["response_bytes"]
+    # Operation keys are templates only: no document id leaks into stats.
+    assert session["_id"] not in json.dumps(delta)
+    assert chunk["_id"] not in json.dumps(delta)
+
+
+def test_http_stats_count_spooled_find_through_get_document_spooled() -> None:
+    store = _store(FakeCouch())
+    store.put(_session_doc())
+    chunk = _chunk_doc("spooled stats body")
+    store.put(chunk)
+
+    baseline = store.http_stats_snapshot()
+    document = store.get_document_spooled(chunk["_id"], max_response_bytes=1024 * 1024)
+
+    assert document is not None
+    assert document["_id"] == chunk["_id"]
+    delta = store.http_stats_delta(baseline)
+    assert delta["requests"] == 1
+    assert delta["response_bytes"] > 0
+    assert delta["by_op"]["POST /{db}/_find"]["requests"] == 1
+
+
+class _FakeUrlopenResponse:
+    def __init__(self, payload: bytes) -> None:
+        self.status = 200
+        self.headers: dict[str, str] = {}
+        self._buffer = io.BytesIO(payload)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buffer.read(size)
+
+    def __enter__(self) -> "_FakeUrlopenResponse":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+
+def test_http_stats_count_request_to_spool_urlopen_branch(monkeypatch) -> None:
+    chunk = _chunk_doc("urlopen spool stats body")
+    payload = json.dumps({"docs": [chunk], "bookmark": ""}).encode("utf-8")
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _FakeUrlopenResponse(payload),
+    )
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984", db="transcript_source"
+    )
+
+    document = store.get_document_spooled(chunk["_id"], max_response_bytes=1024 * 1024)
+
+    assert document is not None
+    assert document["_id"] == chunk["_id"]
+    snapshot = store.http_stats_snapshot()
+    assert snapshot["requests"] == 1
+    assert snapshot["response_bytes"] == len(payload)
+    assert snapshot["by_op"]["POST /{db}/_find"]["requests"] == 1
+
+
+def test_http_stats_count_open_document_spool_urlopen(monkeypatch) -> None:
+    body_text = "spool stats body " * 10
+    content_hash = "sha256:" + hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+    doc_id = _chunk_doc("seed")["_id"]
+    payload = json.dumps(
+        {
+            "_id": doc_id,
+            "_rev": "1-stats",
+            "doc_type": dm.SourceDocType.CONVERSATION_CHUNK,
+            "session_id_hash": _sid(),
+            "content_hash": content_hash,
+            "redaction_version": "v1",
+            "body": body_text,
+        }
+    ).encode("utf-8")
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout=None: _FakeUrlopenResponse(payload),
+    )
+    store = CouchDBHttpSourceStore(
+        base_url="http://couch.test:5984", db="transcript_source"
+    )
+
+    spooled = store.open_document_spool(doc_id, expected_hash=content_hash)
+    try:
+        assert spooled.byte_length == len(body_text.encode("utf-8"))
+    finally:
+        spooled.close()
+
+    snapshot = store.http_stats_snapshot()
+    assert snapshot["requests"] == 1
+    assert snapshot["response_bytes"] == len(payload)
+    assert snapshot["by_op"]["GET /{db}/{doc}"]["requests"] == 1
+    assert doc_id not in json.dumps(snapshot["by_op"])
