@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -118,8 +119,12 @@ _DEFAULT_MAX_TRUNCATION_RETRIES = 2
 _DEFAULT_MAX_INVALID_JSON_RETRIES = 2
 _DEFAULT_RETRY_BACKOFF_SECONDS = 0.5
 _MAX_RETRY_BACKOFF_SECONDS = 5.0
-_DEFAULT_MAX_SPLIT_DEPTH = 4
-_MIN_SINGLE_RECORD_SPLIT_BYTES = 512
+_DEFAULT_MAX_SPLIT_DEPTH = 8
+MAX_SPLIT_DEPTH_CAP = 8
+_MAX_TOTAL_CALLS_CAP = 512
+_DEFAULT_MAX_PUBLIC_SAFETY_RETRIES = 1
+_MIN_SINGLE_RECORD_SPLIT_BYTES = 256
+_MAX_SPLIT_CONTEXT_CHARS = 4096
 _VALID_JSON_ESCAPES: frozenset[str] = frozenset({'"', "\\", "/", "b", "f", "n", "r", "t", "u"})
 _HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdefABCDEF")
 _MAX_STDERR_CAPTURE_BYTES = 8192
@@ -228,14 +233,23 @@ def _validate_strict(value: Any, schema: Mapping[str, Any], path: str = "$") -> 
     expected_types = expected if isinstance(expected, list) else [expected]
     if "object" in expected_types:
         if not isinstance(value, dict):
-            raise PiRpcError(f"pi rpc output {path} must be an object")
+            raise PiRpcError(
+                f"pi rpc output {path} must be an object",
+                detail_kind="pi_rpc_schema_type_mismatch",
+            )
         properties = schema.get("properties", {})
         if schema.get("additionalProperties") is False:
             if set(value) - set(properties):
-                raise PiRpcError(f"pi rpc output {path} has unexpected fields")
+                raise PiRpcError(
+                    f"pi rpc output {path} has unexpected fields",
+                    detail_kind="pi_rpc_schema_unexpected_field",
+                )
         for key in schema.get("required", ()):
             if key not in value:
-                raise PiRpcError(f"pi rpc output {path} is missing a required field")
+                raise PiRpcError(
+                    f"pi rpc output {path} is missing a required field",
+                    detail_kind="pi_rpc_schema_missing_field",
+                )
         for key, item in value.items():
             if key in properties:
                 _validate_strict(item, properties[key], f"{path}.{key}")
@@ -243,10 +257,16 @@ def _validate_strict(value: Any, schema: Mapping[str, Any], path: str = "$") -> 
     if value is None:
         if "null" in expected_types:
             return
-        raise PiRpcError(f"pi rpc output {path} must not be null")
+        raise PiRpcError(
+            f"pi rpc output {path} must not be null",
+            detail_kind="pi_rpc_schema_type_mismatch",
+        )
     if "array" in expected_types:
         if not isinstance(value, list):
-            raise PiRpcError(f"pi rpc output {path} must be an array")
+            raise PiRpcError(
+                f"pi rpc output {path} must be an array",
+                detail_kind="pi_rpc_schema_type_mismatch",
+            )
         items = schema.get("items")
         if isinstance(items, Mapping):
             for index, item in enumerate(value):
@@ -254,18 +274,33 @@ def _validate_strict(value: Any, schema: Mapping[str, Any], path: str = "$") -> 
         return
     if "string" in expected_types:
         if not isinstance(value, str):
-            raise PiRpcError(f"pi rpc output {path} must be a string")
+            raise PiRpcError(
+                f"pi rpc output {path} must be a string",
+                detail_kind="pi_rpc_schema_type_mismatch",
+            )
         if len(value) < int(schema.get("minLength", 0)):
-            raise PiRpcError(f"pi rpc output {path} is too short")
+            raise PiRpcError(
+                f"pi rpc output {path} is too short",
+                detail_kind="pi_rpc_schema_length_invalid",
+            )
         max_length = schema.get("maxLength")
         if max_length is not None and len(value) > int(max_length):
-            raise PiRpcError(f"pi rpc output {path} is too long")
+            raise PiRpcError(
+                f"pi rpc output {path} is too long",
+                detail_kind="pi_rpc_schema_length_invalid",
+            )
         return
     if "integer" in expected_types:
         if isinstance(value, bool) or not isinstance(value, int):
-            raise PiRpcError(f"pi rpc output {path} must be an integer")
+            raise PiRpcError(
+                f"pi rpc output {path} must be an integer",
+                detail_kind="pi_rpc_schema_type_mismatch",
+            )
         return
-    raise PiRpcError(f"pi rpc output {path} has an unsupported type")
+    raise PiRpcError(
+        f"pi rpc output {path} has an unsupported type",
+        detail_kind="pi_rpc_schema_type_mismatch",
+    )
 
 
 def _child_env(passthrough_names: Sequence[str]) -> dict[str, str]:
@@ -1591,6 +1626,7 @@ def _build_prompt(
     compact_level: int = 0,
     invalid_json_retry: bool = False,
     invalid_json_level: int = 0,
+    public_safety_retry: bool = False,
 ) -> str:
     target_records = [
         {
@@ -1657,15 +1693,28 @@ def _build_prompt(
             "and matching the schema, with every backslash and control character "
             "escaped, no trailing commas, no markdown fences, and no explanatory text. "
         )
+    safety_instruction = (
+        "Never emit local filesystem paths (/Users/, ~/, /Volumes/, /private/, Windows paths), "
+        "Bearer tokens, raw_transcript literals, or secret/token/api_key/password assignments "
+        "in any field; describe paths and credentials abstractly. "
+    )
+    if public_safety_retry:
+        safety_instruction += (
+            "Previous response failed the public safety gate: remove all local paths, "
+            "raw_transcript literals, Bearer tokens, and KEY=/TOKEN: assignments from every "
+            "field and paraphrase abstractly. "
+        )
     return (
         "Return one minified JSON object that matches the schema exactly. "
         "For every target_ordinal, decide whether it asserts a fact. If it does, emit a fact for it. "
         "Do not skip an assertion because the sentence is short, templated, or repetitive. "
         "Use the explicit entity token in the turn as canonical_key/name/object_value when present. "
         "Cite an exact_quote substring from that ordinal's redacted_text. "
-        "Context is reference only and is never evidence. Do not emit observed_at or timestamp_quality.\n"
+        "Context is reference only and is never evidence. Do not emit observed_at or timestamp_quality. "
+        + safety_instruction
         + compact_instruction
         + json_instruction
+        + "\n"
         + json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     )
 
@@ -1675,7 +1724,10 @@ def _safe_text(value: Any, field: str) -> str:
     try:
         ensure_public_safe(text, field)
     except ValueError:
-        raise PiRpcError("pi rpc output failed public safety gate") from None
+        raise PiRpcError(
+            "pi rpc output failed public safety gate",
+            detail_kind="pi_rpc_public_safety_rejected",
+        ) from None
     return text
 
 
@@ -1703,6 +1755,7 @@ def _base_intervals(
     spans: Mapping[int, Sequence[tuple[int, int]]],
     *,
     exact_first_base: int | None = None,
+    exact_bases: Mapping[int, int] | None = None,
 ) -> dict[int, tuple[int, int]] | None:
     """Candidate base interval per target record, or None when inconsistent.
 
@@ -1732,6 +1785,7 @@ def _base_intervals(
             return None
         intervals[ordinal] = (record_lower, low)
         lengths[ordinal] = length
+    original_intervals = dict(intervals)
     if exact_first_base is not None and ordered_records:
         first_ordinal = int(ordered_records[0].source_ordinal)
         lo, hi = intervals[first_ordinal]
@@ -1758,6 +1812,19 @@ def _base_intervals(
                 if prev_lo <= prev_base <= prev_hi:
                     intervals[prev_ordinal] = (prev_base, prev_base)
                     changed = True
+    # Authoritative slicer bases (SourceSpan.record_start_offset) override
+    # inference: a split record's later pieces carry their true base even
+    # when span containment alone leaves the base indeterminate. A base
+    # outside the span-derived interval is inconsistent, so fail closed.
+    if exact_bases:
+        for ordinal, base in exact_bases.items():
+            bounds = original_intervals.get(int(ordinal))
+            if bounds is None:
+                return None
+            lo, hi = bounds
+            if int(base) < lo or int(base) > hi:
+                return None
+            intervals[int(ordinal)] = (int(base), int(base))
     return intervals
 
 
@@ -1830,21 +1897,35 @@ def _resolve_evidence(
 ) -> tuple[EvidenceRef, ...]:
     """Attribute lexical evidence to a target record; drop exact quotes."""
     if not isinstance(raw_evidence, list) or not raw_evidence:
-        raise PiRpcError("pi rpc entity or fact has no evidence")
+        raise PiRpcError(
+            "pi rpc entity or fact has no evidence", detail_kind="pi_rpc_evidence_missing"
+        )
     refs: list[EvidenceRef] = []
     for item in raw_evidence:
         if not isinstance(item, dict):
-            raise PiRpcError("pi rpc evidence item must be an object")
+            raise PiRpcError(
+                "pi rpc evidence item must be an object",
+                detail_kind="pi_rpc_evidence_ordinal_invalid",
+            )
         ordinal = item.get("source_ordinal")
         quote_text = item.get("exact_quote")
         if not isinstance(ordinal, int) or isinstance(ordinal, bool):
-            raise PiRpcError("pi rpc evidence ordinal is invalid")
+            raise PiRpcError(
+                "pi rpc evidence ordinal is invalid",
+                detail_kind="pi_rpc_evidence_ordinal_invalid",
+            )
         record = records.get(ordinal)
         if record is None:
-            raise PiRpcError("pi rpc evidence ordinal is outside the window")
+            raise PiRpcError(
+                "pi rpc evidence ordinal is outside the window",
+                detail_kind="pi_rpc_evidence_ordinal_invalid",
+            )
         interval = base_intervals.get(ordinal)
         if interval is None:
-            raise PiRpcError("pi rpc evidence base is indeterminate")
+            raise PiRpcError(
+                "pi rpc evidence base is indeterminate",
+                detail_kind="pi_rpc_evidence_base_indeterminate",
+            )
         lower, upper = interval
         full_text = str(record.redacted_text)
         haystack = full_text.encode("utf-8")
@@ -1871,12 +1952,18 @@ def _resolve_evidence(
                 record_spans=spans.get(ordinal, ()),
             )
             if base is None:
-                raise PiRpcError("pi rpc evidence base is indeterminate")
+                raise PiRpcError(
+                    "pi rpc evidence base is indeterminate",
+                    detail_kind="pi_rpc_evidence_base_indeterminate",
+                )
             start, end = matches[0] + base, matches[0] + len(needle) + base
             chosen = (candidate, start, end)
             break
         if chosen is None:
-            raise PiRpcError("pi rpc evidence quote is not unique in the target")
+            raise PiRpcError(
+                "pi rpc evidence quote is not unique in the target",
+                detail_kind="pi_rpc_evidence_quote_ambiguous",
+            )
         quote_text, start, end = chosen
         quote = ModelEvidenceQuote(source_ordinal=ordinal, exact_quote=quote_text)
         refs.append(
@@ -1963,13 +2050,36 @@ def _find_utf8_split_offset(data: bytes) -> int | None:
     return None
 
 
+def _bound_split_context(text: str | None, *, keep_tail: bool) -> str | None:
+    if text is None or len(text) <= _MAX_SPLIT_CONTEXT_CHARS:
+        return text
+    if keep_tail:
+        return text[-_MAX_SPLIT_CONTEXT_CHARS:]
+    return text[:_MAX_SPLIT_CONTEXT_CHARS]
+
+
 def _split_extraction_slice(
     current_slice: _ExtractionSlice,
 ) -> tuple[_ExtractionSlice, _ExtractionSlice] | None:
     """Split an oversized slice by balanced records or exact single-record UTF-8 spans."""
     records = current_slice.target_records
     if len(records) >= 2:
-        weights = [max(1, len(str(record.redacted_text).encode("utf-8"))) for record in records]
+        span_weights: dict[int, int] = {}
+        for span in current_slice.target_spans:
+            ordinal = int(span.source_ordinal)
+            active = max(
+                0,
+                int(span.redacted_utf8_end) - int(span.redacted_utf8_start),
+            )
+            span_weights[ordinal] = span_weights.get(ordinal, 0) + active
+        weights = [
+            max(
+                1,
+                span_weights.get(int(record.source_ordinal), 0)
+                or len(str(record.redacted_text).encode("utf-8")),
+            )
+            for record in records
+        ]
         total_weight = sum(weights)
         half_weight = total_weight / 2.0
         default_split = len(records) // 2
@@ -1999,8 +2109,14 @@ def _split_extraction_slice(
                 window_id=current_slice.window_id,
                 target_records=left_records,
                 target_spans=left_spans,
-                context_compaction_summary=current_slice.context_compaction_summary,
-                context_prev_turn=current_slice.context_prev_turn,
+                context_compaction_summary=_bound_split_context(
+                    current_slice.context_compaction_summary,
+                    keep_tail=False,
+                ),
+                context_prev_turn=_bound_split_context(
+                    current_slice.context_prev_turn,
+                    keep_tail=True,
+                ),
                 context_known_entities=current_slice.context_known_entities,
                 base_intervals={
                     ord_: current_slice.base_intervals[ord_] for ord_ in left_ordinals
@@ -2010,8 +2126,14 @@ def _split_extraction_slice(
                 window_id=current_slice.window_id,
                 target_records=right_records,
                 target_spans=right_spans,
-                context_compaction_summary=current_slice.context_compaction_summary,
-                context_prev_turn=current_slice.context_prev_turn,
+                context_compaction_summary=_bound_split_context(
+                    current_slice.context_compaction_summary,
+                    keep_tail=False,
+                ),
+                context_prev_turn=_bound_split_context(
+                    current_slice.context_prev_turn,
+                    keep_tail=True,
+                ),
                 context_known_entities=current_slice.context_known_entities,
                 base_intervals={
                     ord_: current_slice.base_intervals[ord_] for ord_ in right_ordinals
@@ -2086,8 +2208,14 @@ def _split_extraction_slice(
             window_id=current_slice.window_id,
             target_records=(left_record,),
             target_spans=left_spans,
-            context_compaction_summary=current_slice.context_compaction_summary,
-            context_prev_turn=current_slice.context_prev_turn,
+            context_compaction_summary=_bound_split_context(
+                current_slice.context_compaction_summary,
+                keep_tail=False,
+            ),
+            context_prev_turn=_bound_split_context(
+                current_slice.context_prev_turn,
+                keep_tail=True,
+            ),
             context_known_entities=current_slice.context_known_entities,
             base_intervals={ordinal: (span_lo, span_lo)},
         ),
@@ -2095,8 +2223,14 @@ def _split_extraction_slice(
             window_id=current_slice.window_id,
             target_records=(right_record,),
             target_spans=right_spans,
-            context_compaction_summary=current_slice.context_compaction_summary,
-            context_prev_turn=current_slice.context_prev_turn,
+            context_compaction_summary=_bound_split_context(
+                current_slice.context_compaction_summary,
+                keep_tail=False,
+            ),
+            context_prev_turn=_bound_split_context(
+                current_slice.context_prev_turn,
+                keep_tail=True,
+            ),
             context_known_entities=current_slice.context_known_entities,
             base_intervals={ordinal: (mid_abs, mid_abs)},
         ),
@@ -2124,6 +2258,82 @@ def _merge_evidence_refs(
     return tuple(merged[key] for key in sorted(merged))
 
 
+def _normalize_model_output(value: Any, *, records: Mapping[int, Any]) -> Any:
+    """Losslessly normalize common model-output spelling quirks before strict validation."""
+    if not isinstance(value, dict):
+        return value
+    normalized = dict(value)
+    for collection_name in ("entities", "facts"):
+        collection = normalized.get(collection_name)
+        if not isinstance(collection, list):
+            continue
+        normalized_collection: list[Any] = []
+        for item in collection:
+            if not isinstance(item, dict):
+                normalized_collection.append(item)
+                continue
+            item_copy = dict(item)
+            evidence = item_copy.get("evidence")
+            if isinstance(evidence, dict):
+                evidence = [evidence]
+                item_copy["evidence"] = evidence
+            if isinstance(evidence, list):
+                evidence_items: list[Any] = []
+                for evidence_item in evidence:
+                    if not isinstance(evidence_item, dict):
+                        evidence_items.append(evidence_item)
+                        continue
+                    evidence_copy = dict(evidence_item)
+                    if "exact_quote" not in evidence_copy and "quote" in evidence_copy:
+                        evidence_copy["exact_quote"] = evidence_copy.pop("quote")
+                    ordinal = evidence_copy.get("source_ordinal")
+                    if (
+                        isinstance(ordinal, str)
+                        and ordinal.strip().isascii()
+                        and ordinal.strip().isdigit()
+                    ):
+                        ordinal = int(ordinal.strip())
+                        evidence_copy["source_ordinal"] = ordinal
+                    if (
+                        isinstance(ordinal, int)
+                        and not isinstance(ordinal, bool)
+                        and ordinal in records
+                        and evidence_copy.get("exact_quote") in (None, "")
+                    ):
+                        full_text = str(records[ordinal].redacted_text)
+                        if full_text:
+                            evidence_copy["exact_quote"] = full_text
+                    evidence_items.append(evidence_copy)
+                item_copy["evidence"] = evidence_items
+            if collection_name == "entities":
+                if item_copy.get("summary") is None:
+                    item_copy["summary"] = ""
+            else:
+                if item_copy.get("fact_id") is None:
+                    item_copy["fact_id"] = "llm-omitted"
+                if item_copy.get("state_change") is None:
+                    item_copy["state_change"] = ""
+                if item_copy.get("slot_cardinality") is None:
+                    item_copy["slot_cardinality"] = "single"
+                for nullable_key in (
+                    "object_value",
+                    "object_entity_key",
+                    "prior_value_hint",
+                ):
+                    if nullable_key not in item_copy:
+                        item_copy[nullable_key] = None
+                object_value = item_copy.get("object_value")
+                if isinstance(object_value, bool):
+                    item_copy["object_value"] = "true" if object_value else "false"
+                elif isinstance(object_value, int):
+                    item_copy["object_value"] = str(object_value)
+                elif isinstance(object_value, float) and math.isfinite(object_value):
+                    item_copy["object_value"] = str(object_value)
+            normalized_collection.append(item_copy)
+        normalized[collection_name] = normalized_collection
+    return normalized
+
+
 def _parse_and_build_items(
     value: dict[str, Any],
     *,
@@ -2131,6 +2341,7 @@ def _parse_and_build_items(
     spans: Mapping[int, Sequence[tuple[int, int]]],
     base_intervals: Mapping[int, tuple[int, int]],
 ) -> tuple[list[ExtractedEntity], list[ExtractedFact]]:
+    value = _normalize_model_output(value, records=records)
     _validate_strict(value, PI_GRAPH_SCHEMA)
     entities: list[ExtractedEntity] = []
     for item in value["entities"]:
@@ -2144,7 +2355,7 @@ def _parse_and_build_items(
                 evidence=evidence,
             )
         )
-    facts: list[ExtractedFact] = []
+    facts_by_id: dict[str, ExtractedFact] = {}
     for item in value["facts"]:
         evidence = _resolve_evidence(item["evidence"], records, spans, base_intervals)
         asserted_at, timestamp_quality = _source_time(evidence)
@@ -2167,28 +2378,34 @@ def _parse_and_build_items(
             object_entity_key=object_entity_key,
             fact_text=fact_text,
         )
-        facts.append(
-            ExtractedFact(
-                fact_id=fact_id,
-                slot_key=slot_key,
-                subject_key=subject_key,
-                predicate=predicate,
-                object_value=object_value,
-                object_entity_key=object_entity_key,
-                fact_text=fact_text,
-                slot_cardinality=_safe_text(item["slot_cardinality"], "slot_cardinality"),
-                state_change=contract.normalize_state_change(
-                    _safe_text(item["state_change"], "state_change")
-                ),
-                prior_value_hint=_safe_optional_text(
-                    item["prior_value_hint"], "prior_value_hint"
-                ),
-                asserted_at=asserted_at,
-                timestamp_quality=timestamp_quality,  # type: ignore[arg-type]
-                evidence=evidence,
-            )
+        fact = ExtractedFact(
+            fact_id=fact_id,
+            slot_key=slot_key,
+            subject_key=subject_key,
+            predicate=predicate,
+            object_value=object_value,
+            object_entity_key=object_entity_key,
+            fact_text=fact_text,
+            slot_cardinality=_safe_text(item["slot_cardinality"], "slot_cardinality"),
+            state_change=contract.normalize_state_change(
+                _safe_text(item["state_change"], "state_change")
+            ),
+            prior_value_hint=_safe_optional_text(
+                item["prior_value_hint"], "prior_value_hint"
+            ),
+            asserted_at=asserted_at,
+            timestamp_quality=timestamp_quality,  # type: ignore[arg-type]
+            evidence=evidence,
         )
-    return (entities, facts)
+        # The deterministic identity ignores the untrusted LLM fact_id, so
+        # repeated assertions of the same semantic fact inside one window
+        # collapse to one fact (evidence merged, source time recomputed)
+        # instead of failing the whole window as a duplicate identity.
+        existing_fact = facts_by_id.get(fact_id)
+        facts_by_id[fact_id] = (
+            fact if existing_fact is None else _merge_fact_pair(existing_fact, fact)
+        )
+    return (entities, list(facts_by_id.values()))
 
 
 def _merge_subwindow_outputs(
@@ -2218,27 +2435,32 @@ def _merge_subwindow_outputs(
     facts_by_id: dict[str, ExtractedFact] = {}
     for fact in (*left[1], *right[1]):
         existing_fact = facts_by_id.get(fact.fact_id)
-        if existing_fact is None:
-            facts_by_id[fact.fact_id] = fact
-            continue
-        merged_evidence = _merge_evidence_refs(existing_fact.evidence, fact.evidence)
-        asserted_at, timestamp_quality = _source_time(merged_evidence)
-        facts_by_id[fact.fact_id] = ExtractedFact(
-            fact_id=existing_fact.fact_id,
-            slot_key=existing_fact.slot_key,
-            subject_key=existing_fact.subject_key,
-            predicate=existing_fact.predicate,
-            object_value=existing_fact.object_value,
-            object_entity_key=existing_fact.object_entity_key,
-            fact_text=existing_fact.fact_text,
-            slot_cardinality=existing_fact.slot_cardinality,
-            state_change=existing_fact.state_change,
-            prior_value_hint=existing_fact.prior_value_hint or fact.prior_value_hint,
-            asserted_at=asserted_at,
-            timestamp_quality=timestamp_quality,  # type: ignore[arg-type]
-            evidence=merged_evidence,
+        facts_by_id[fact.fact_id] = (
+            fact if existing_fact is None else _merge_fact_pair(existing_fact, fact)
         )
     return (list(entities_by_key.values()), list(facts_by_id.values()))
+
+
+def _merge_fact_pair(existing_fact: ExtractedFact, fact: ExtractedFact) -> ExtractedFact:
+    """Merge two assertions of one semantic fact (same deterministic id)."""
+
+    merged_evidence = _merge_evidence_refs(existing_fact.evidence, fact.evidence)
+    asserted_at, timestamp_quality = _source_time(merged_evidence)
+    return ExtractedFact(
+        fact_id=existing_fact.fact_id,
+        slot_key=existing_fact.slot_key,
+        subject_key=existing_fact.subject_key,
+        predicate=existing_fact.predicate,
+        object_value=existing_fact.object_value,
+        object_entity_key=existing_fact.object_entity_key,
+        fact_text=existing_fact.fact_text,
+        slot_cardinality=existing_fact.slot_cardinality,
+        state_change=existing_fact.state_change,
+        prior_value_hint=existing_fact.prior_value_hint or fact.prior_value_hint,
+        asserted_at=asserted_at,
+        timestamp_quality=timestamp_quality,  # type: ignore[arg-type]
+        evidence=merged_evidence,
+    )
 
 
 def extract_window(
@@ -2252,6 +2474,7 @@ def extract_window(
     max_truncation_retries: int = _DEFAULT_MAX_TRUNCATION_RETRIES,
     max_invalid_json_retries: int = _DEFAULT_MAX_INVALID_JSON_RETRIES,
     max_split_depth: int = _DEFAULT_MAX_SPLIT_DEPTH,
+    max_public_safety_retries: int = _DEFAULT_MAX_PUBLIC_SAFETY_RETRIES,
     retry_backoff_seconds: float = _DEFAULT_RETRY_BACKOFF_SECONDS,
     before_retry: Callable[[], None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
@@ -2274,16 +2497,24 @@ def extract_window(
     if len(records) != len(window.target_records):
         raise PiRpcError("extraction window has duplicate source ordinals")
     spans: dict[int, list[tuple[int, int]]] = {}
+    exact_bases: dict[int, int] = {}
     for span in window.target_spans:
         lo, hi = int(span.redacted_utf8_start), int(span.redacted_utf8_end)
         if lo < 0 or hi <= lo:
             raise PiRpcError("extraction window has an invalid span")
         spans.setdefault(int(span.source_ordinal), []).append((lo, hi))
+        record_base = getattr(span, "record_start_offset", None)
+        if record_base is not None:
+            ordinal = int(span.source_ordinal)
+            if ordinal in exact_bases and exact_bases[ordinal] != int(record_base):
+                raise PiRpcError("extraction window has indeterminate record bases")
+            exact_bases[ordinal] = int(record_base)
 
     base_intervals = _base_intervals(
         window.target_records,
         spans,
         exact_first_base=_exact_first_base(window, spans),
+        exact_bases=exact_bases or None,
     )
     if base_intervals is None:
         raise PiRpcError("extraction window has indeterminate record bases")
@@ -2295,10 +2526,13 @@ def extract_window(
     base_backoff = (
         min(raw_backoff, _MAX_RETRY_BACKOFF_SECONDS) if raw_backoff > 0 else 0.0
     )
-    min_root_calls = 1 + truncation_limit + invalid_json_limit
+    public_safety_limit = max(0, int(max_public_safety_retries))
+    min_root_calls = 1 + truncation_limit + invalid_json_limit + public_safety_limit
+    capped_depth = min(split_depth_limit, MAX_SPLIT_DEPTH_CAP)
+    per_leaf_calls = 3 + min(invalid_json_limit, 2) + min(public_safety_limit, 1)
     max_total_calls = max(
         min_root_calls,
-        (1 << min(split_depth_limit, 6)) * (2 + min(invalid_json_limit, 2)) + 2,
+        min(_MAX_TOTAL_CALLS_CAP, (1 << capped_depth) * per_leaf_calls + 2),
     )
     budget = _CallBudget(max_calls=max_total_calls)
     root_slice = _ExtractionSlice(
@@ -2310,6 +2544,11 @@ def extract_window(
         context_known_entities=tuple(window.context_known_entities),
         base_intervals=base_intervals,
     )
+
+    def _attach_truncation_depth(exc: PiRpcError, split_depth: int) -> None:
+        if exc.expected_count is None and exc.actual_count is None:
+            exc.expected_count = split_depth_limit
+            exc.actual_count = split_depth
 
     def _extract_slice(
         current_slice: _ExtractionSlice,
@@ -2343,6 +2582,8 @@ def extract_window(
 
         truncation_retries = 0
         invalid_json_retries = 0
+        public_safety_retries = 0
+        public_safety_retry = False
         extra_compact_level = max(0, int(initial_compact_level))
         sleep_before_next = sleep_on_start
         renew_before_next = renew_on_start
@@ -2351,12 +2592,15 @@ def extract_window(
             if budget.calls > 0:
                 if budget.remaining() < 1:
                     if trigger_exc is not None:
+                        _attach_truncation_depth(trigger_exc, split_depth)
                         raise trigger_exc
-                    raise PiRpcError(
+                    exc = PiRpcError(
                         "pi rpc assistant response truncated",
                         reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
                         detail_kind="pi_rpc_stop_reason_length",
                     )
+                    _attach_truncation_depth(exc, split_depth)
+                    raise exc
                 if sleep_before_next and base_backoff > 0:
                     delay = min(
                         base_backoff * (2 ** min(max(0, budget.error_retries - 1), 10)),
@@ -2383,6 +2627,7 @@ def extract_window(
                         compact_level=compact_level,
                         invalid_json_retry=invalid_json_retries > 0,
                         invalid_json_level=invalid_json_retries,
+                        public_safety_retry=public_safety_retry,
                     )
                 )
                 value = _parse_json_object(raw_text)
@@ -2403,7 +2648,10 @@ def extract_window(
                     if split_children is not None and budget.remaining() >= 2:
                         budget.error_retries += 1
                         left_slice, right_slice = split_children
-                        next_compact = max(1, extra_compact_level)
+                        next_compact = min(
+                            2,
+                            max(1, extra_compact_level + (1 if split_depth >= 1 else 0)),
+                        )
                         left_items = _extract_slice(
                             left_slice,
                             split_depth=split_depth + 1,
@@ -2421,7 +2669,20 @@ def extract_window(
                             trigger_exc=exc,
                         )
                         return _merge_subwindow_outputs(left_items, right_items)
+                    _attach_truncation_depth(exc, split_depth)
                     raise
+                if (
+                    exc.reason_code == SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+                    and exc.detail_kind == "pi_rpc_public_safety_rejected"
+                    and public_safety_retries < public_safety_limit
+                    and budget.remaining() >= 1
+                ):
+                    public_safety_retries += 1
+                    public_safety_retry = True
+                    budget.error_retries += 1
+                    sleep_before_next = True
+                    renew_before_next = True
+                    continue
                 if (
                     exc.reason_code == SafeReasonCode.PI_RPC_INVALID_JSON.value
                     and invalid_json_retries < invalid_json_limit

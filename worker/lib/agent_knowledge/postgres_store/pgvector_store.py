@@ -40,7 +40,9 @@ from ..model_connectors import (
 
 from .pi_checkpoint_store import (
     PiCheckpointStore,
+    PiExtractionSaveError,
     PiTimelineReceiptError,
+    PiVersionSnapshotError,
     _PI_REASON_CODE_RE,
     _json_text,
     _json_value,
@@ -6569,7 +6571,9 @@ __all__ = [
     "OutboxJob",
     "LocalOutboxJob",
     "PgVectorStore",
+    "PiExtractionSaveError",
     "PiTimelineReceiptError",
+    "PiVersionSnapshotError",
     "WindowLease",
     "pi_support_id",
     "compute_cosine_similarity",

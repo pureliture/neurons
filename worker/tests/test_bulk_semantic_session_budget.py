@@ -461,7 +461,7 @@ def test_deferral_state_is_persisted_without_runtime_dir(
     )
 
     assert report["projection"]["deferred"] == 1
-    persisted = tmp_path / "bulk-semantic-deferred.jsonl"
+    persisted = tmp_path / "ledger.bulk-semantic-deferred.jsonl"
     assert persisted.exists()
     record = json.loads(persisted.read_text().splitlines()[0])
     assert record["attempts"] == 1

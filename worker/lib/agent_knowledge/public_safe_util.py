@@ -103,10 +103,10 @@ def _has_open_delimited_secret(normalized: str, cut: int) -> bool:
         if close_idx == -1 or close_idx >= cut:
             return True
         pos = close_idx + 1
-    tail_lower = prefix[-1024:].lower()
-    if "<private-" in tail_lower and ">" not in tail_lower[tail_lower.rfind("<private-"):]:
+    prefix_lower = prefix.lower()
+    if "<private-" in prefix_lower and ">" not in prefix_lower[prefix_lower.rfind("<private-"):]:
         return True
-    if "[private-" in tail_lower and "]" not in tail_lower[tail_lower.rfind("[private-"):]:
+    if "[private-" in prefix_lower and "]" not in prefix_lower[prefix_lower.rfind("[private-"):]:
         return True
     return False
 
@@ -334,11 +334,21 @@ class SafeReasonCode(StrEnum):
     PI_SCAN_INDEX_UNAVAILABLE = "pi_scan_index_unavailable"
     PI_SCAN_INDEX_KEY_MISMATCH = "pi_scan_index_key_mismatch"
     PI_SCAN_INDEX_ORDER_VIOLATION = "pi_scan_index_order_violation"
+    PI_ALLDOCS_UNAVAILABLE = "pi_alldocs_unavailable"
+    PI_ALLDOCS_ORDER_VIOLATION = "pi_alldocs_order_violation"
+    PI_ALLDOCS_DOC_MISMATCH = "pi_alldocs_doc_mismatch"
+    PI_ALLDOCS_CONFIG_CONFLICT = "pi_alldocs_config_conflict"
     PI_CURSOR_INVALID = "pi_cursor_invalid"
     ROLE_STRUCTURE_MISSING = "role_structure_missing"
     NO_DIALOGUE_TURNS = "no_dialogue_turns"
     CONVERSATION_CHUNKS_MISSING = "conversation_chunks_missing"
+    CONVERSATION_CHUNKS_UNPARSEABLE = "conversation_chunks_unparseable"
     FEED_ORDINAL_RETRY_LATER = "feed_ordinal_retry_later"
+    PLAN_HASH_INVALID = "plan_hash_invalid"
+    SESSION_DOC_MISSING = "session_doc_missing"
+    SESSION_DOC_INVALID = "session_doc_invalid"
+    DUPLICATE_RESOLVED_SESSION_IDENTITY = "duplicate_resolved_session_identity"
+    SCOPE_FILTER_EXCLUDED = "scope_filter_excluded"
     UNKNOWN_REASON_CODE = "unknown_reason_code"
 
 
@@ -569,6 +579,7 @@ class SafeErrorClass(StrEnum):
     PERMISSION_AUDIT_MARKER_ENVIRONMENT_ERROR = "PermissionAuditMarkerEnvironmentError"
     PERMISSION_AUDIT_MARKER_RUNTIME_ERROR = "PermissionAuditMarkerRuntimeError"
     PERMISSION_AUDIT_STORE_ERROR = "PermissionAuditStoreError"
+    PI_EXTRACTION_SAVE_ERROR = "PiExtractionSaveError"
     PI_FACT_OWNERSHIP_CONFLICT_ERROR = "PiFactOwnershipConflictError"
     PI_OPERATION_STATE_ERROR = "PiOperationStateError"
     PI_PIPELINE_ERROR = "PiPipelineError"
@@ -577,6 +588,7 @@ class SafeErrorClass(StrEnum):
     PI_STALE_EPOCH_ERROR = "PiStaleEpochError"
     PI_STORE_ERROR = "PiStoreError"
     PI_TIMELINE_RECEIPT_ERROR = "PiTimelineReceiptError"
+    PI_VERSION_SNAPSHOT_ERROR = "PiVersionSnapshotError"
     POLICY_VIOLATION = "PolicyViolation"
     POSTGRES_EXACT_MUTATION_MARKER_ERROR = "PostgresExactMutationMarkerError"
     PRODUCT_MARKER_ACTIVATION_CLI_ERROR = "ProductMarkerActivationCliError"
@@ -634,6 +646,21 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "timeline_receipt_epoch_ahead",
         "timeline_receipt_output_join_mismatch",
         "timeline_receipt_version_scope_mismatch",
+        "pi_version_snapshot_row_missing",
+        "pi_version_snapshot_state_draining",
+        "pi_version_snapshot_state_invalid",
+        "pi_version_snapshot_row_invalid",
+        "pi_version_snapshot_version_key_invalid",
+        "pi_version_snapshot_generation_invalid",
+        "pi_version_snapshot_epoch_invalid",
+        "pg_save_output_version_mismatch",
+        "pg_save_registry_unavailable",
+        "pg_save_lease_missing_or_expired",
+        "pg_save_lease_cursor_stale",
+        "pg_save_output_missing_after_insert",
+        "pg_save_output_scope_conflict",
+        "pg_save_output_content_conflict",
+        "pg_save_lease_expired_after_insert",
         "feed_http_4xx",
         "feed_http_5xx",
         "feed_http_status_unexpected",
@@ -652,6 +679,14 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "feed_scan_session_key_mismatch",
         "feed_scan_key_pair_mismatch",
         "feed_scan_order_violation",
+        "feed_alldocs_method_missing",
+        "feed_alldocs_doc_shape",
+        "feed_alldocs_page_overflow",
+        "feed_alldocs_row_invalid",
+        "feed_alldocs_range_violation",
+        "feed_alldocs_order_violation",
+        "feed_alldocs_doc_id_mismatch",
+        "feed_cursor_mode_mismatch",
         "feed_cursor_key_invalid",
         "feed_cursor_too_long",
         "feed_cursor_parse_error",
@@ -659,7 +694,31 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "feed_snapshot_turns_empty",
         "feed_snapshot_ordinal_duplicate",
         "feed_snapshot_ordinal_regressed",
+        "feed_body_missing",
+        "feed_legacy_session_mismatch",
+        "feed_turn_header_missing",
+        "feed_role_marker_missing",
+        "feed_turn_range_mismatch",
+        "feed_split_part_invalid",
+        "feed_front_matter_invalid",
+        "feed_chunk_session_mismatch",
+        "feed_chunk_format_unknown",
+        "feed_zero_dialogue_records",
+        "feed_split_incomplete",
+        "feed_dialogue_boundary_missing",
+        "feed_system_only",
+        "feed_dialogue_empty",
+        "feed_exclusion_unclassified",
         "pi_rpc_stop_reason_length",
+        "pi_rpc_schema_type_mismatch",
+        "pi_rpc_schema_unexpected_field",
+        "pi_rpc_schema_missing_field",
+        "pi_rpc_schema_length_invalid",
+        "pi_rpc_public_safety_rejected",
+        "pi_rpc_evidence_missing",
+        "pi_rpc_evidence_ordinal_invalid",
+        "pi_rpc_evidence_base_indeterminate",
+        "pi_rpc_evidence_quote_ambiguous",
         "pi_rpc_missing_message_end",
         "pi_rpc_output_cap_exceeded",
         "pi_rpc_stream_cap_exceeded",

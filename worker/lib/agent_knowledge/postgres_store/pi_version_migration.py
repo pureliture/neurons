@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
 from ..public_safe_util import ensure_public_safe, hash_payload, require_sha256
+from ..llm_brain_core.neo4j_write_policy import require_neo4j_writes_enabled
 from ..llm_brain_core.pi_compact.models import stable_pi_version_key
 
 from .pi_checkpoint_store import (
@@ -460,6 +461,7 @@ def execute_pi_migration(
     crash-injection and writer-fence verification in disposable tests.
     """
 
+    require_neo4j_writes_enabled()
     project = _pi_require_text(project, "project")
     legacy, graph_inventory, version = _validate_both_stores(pg, graph, project)
     provenance = _graph_provenance(graph, project)
@@ -537,6 +539,7 @@ def execute_pi_migration(
 def _backfill_label(graph: Any, project: str, version: str, generation: int, label: str) -> list[str]:
     """Idempotently set version scope on one label; conflict is a hard error."""
 
+    require_neo4j_writes_enabled()
     id_field = _LABEL_ID_FIELDS[label]
     with_generation = label in _GENERATION_LABELS
 
@@ -742,6 +745,7 @@ def rollback_pi_migration(
     labels) in one transaction after validating the graph inventory.
     """
 
+    require_neo4j_writes_enabled()
     project = _pi_require_text(project, "project")
     legacy, graph_inventory, derived_version = _validate_both_stores(pg, graph, project)
     if execution is not None:
@@ -791,6 +795,8 @@ def rollback_pi_migration(
 
 def _strip_backfill(graph: Any, project: str, version: str, generation: int) -> dict[str, int]:
     """Remove backfilled properties in one transaction; conflicts refuse."""
+
+    require_neo4j_writes_enabled()
 
     def work(tx: Any) -> dict[str, int]:
         for label in _BACKFILL_LABELS:
@@ -935,15 +941,40 @@ def _constraint_matches_spec(constraint: Mapping[str, Any], spec: PiIdentityCons
     )
 
 
+def _find_spec_constraint(
+    constraints: Any, spec: PiIdentityConstraintSpec,
+) -> tuple[Mapping[str, Any] | None, bool]:
+    """Find the constraint satisfying ``spec`` by definition, not by name.
+
+    Returns ``(constraint, conflict)``. A constraint carrying the spec name
+    with a different definition is a conflict (creation under that name
+    would be skipped). Otherwise an equivalent constraint under any name
+    satisfies the spec; the spec-named one wins when present.
+    """
+
+    named: Mapping[str, Any] | None = None
+    matching: list[Mapping[str, Any]] = []
+    for item in constraints or ():
+        if not isinstance(item, Mapping):
+            continue
+        if str(item.get("name") or "") == spec.name:
+            named = item
+        if _constraint_matches_spec(item, spec):
+            matching.append(item)
+    if named is not None and not _constraint_matches_spec(named, spec):
+        return None, True
+    if named is not None:
+        return named, False
+    if matching:
+        return sorted(matching, key=lambda c: str(c.get("name") or ""))[0], False
+    return None, False
+
+
 def audit_pi_identity_constraints(graph: Any) -> dict[str, Any]:
     """Read-only aggregate audit for composite Pi identity constraints."""
 
     inventory = graph.identity_schema_inventory()
-    constraints_by_name = {
-        str(item.get("name") or ""): item
-        for item in (inventory.get("constraints") or ())
-        if isinstance(item, Mapping)
-    }
+    inventory_constraints = list(inventory.get("constraints") or ())
 
     def read_audit(tx: Any) -> tuple[list[dict[str, Any]], int]:
         entries: list[dict[str, Any]] = []
@@ -955,14 +986,14 @@ def audit_pi_identity_constraints(graph: Any) -> dict[str, Any]:
             duplicate_groups = int(_row_value(dup_row, "duplicate_groups", 0) or 0) if dup_row is not None else 0
             excess_nodes = int(_row_value(dup_row, "excess_nodes", 1) or 0) if dup_row is not None else 0
             null_key_nodes = int(_row_value(null_row, "null_key_nodes", 0) or 0) if null_row is not None else 0
-            existing = constraints_by_name.get(spec.name)
-            if existing is None:
-                constraint_status = "missing"
-            elif _constraint_matches_spec(existing, spec):
-                constraint_status = "present"
-            else:
+            existing, named_conflict = _find_spec_constraint(inventory_constraints, spec)
+            if named_conflict:
                 constraint_status = "conflict"
                 conflicts += 1
+            elif existing is None:
+                constraint_status = "missing"
+            else:
+                constraint_status = "present"
             entries.append(
                 {
                     "constraint": spec.name,
@@ -1012,19 +1043,16 @@ def _require_no_active_pi_leases(pg: Any) -> None:
 def _verify_applied_constraints_online(graph: Any) -> tuple[dict[str, int], str]:
     online_counts = _require_online_identity_indexes(graph)
     post_inventory = graph.identity_schema_inventory()
-    constraints_by_name = {
-        str(item.get("name") or ""): item
-        for item in (post_inventory.get("constraints") or ())
-        if isinstance(item, Mapping)
-    }
     indexes_by_name = {
         str(item.get("name") or ""): item
         for item in (post_inventory.get("indexes") or ())
         if isinstance(item, Mapping)
     }
     for spec in PI_IDENTITY_CONSTRAINT_SPECS:
-        constraint = constraints_by_name.get(spec.name)
-        if constraint is None or not _constraint_matches_spec(constraint, spec):
+        constraint, named_conflict = _find_spec_constraint(
+            post_inventory.get("constraints") or (), spec,
+        )
+        if named_conflict or constraint is None:
             raise PiMigrationError("pi identity constraints are not online")
         owned_index = str(constraint.get("ownedIndex") or "")
         index = indexes_by_name.get(owned_index)
@@ -1042,6 +1070,8 @@ def apply_pi_identity_constraints(
 ) -> dict[str, Any]:
     """Audit and optionally apply the 10 fenced composite Pi identity constraints."""
 
+    if execute:
+        require_neo4j_writes_enabled()
     audit = audit_pi_identity_constraints(graph)
     if audit["conflicting_constraints"] > 0:
         raise PiMigrationError("pi identity constraint definition conflict")

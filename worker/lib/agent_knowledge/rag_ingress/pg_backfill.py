@@ -16,7 +16,10 @@ import os
 from typing import Any
 
 from ..couchdb_source.document_model import assert_index_target_allowed, sha256_hash
-from ..local_embedding.canonical import canonical_input_hash_v1, canonical_session_input_v1
+from ..local_embedding.canonical import (
+    canonical_input_hash_v1, canonical_session_input_v1, split_utf8_chunks_v1,
+)
+from ..local_embedding.profile import LOCAL_MODEL2VEC_MAX_CHUNK_BYTES
 from ..model_connectors import (
     DEFAULT_EMBEDDING_DIM,
     DEFAULT_EMBEDDING_MODEL,
@@ -296,6 +299,22 @@ def _local_cycle_embedding_budget() -> int:
     return min(value, 1000)
 
 
+def _local_embedding_actual_chunks(text: str) -> int:
+    """Actual canonical chunks one local embed call sends for ``text``.
+
+    The local client splits a document into <=8192-byte chunks internally,
+    so one outbox job can egress many chunks. Count with the same splitter
+    the client uses; fall back to a byte ceiling if it cannot process text.
+    """
+    try:
+        return max(1, len(split_utf8_chunks_v1(text)))
+    except Exception:
+        return max(
+            1,
+            -(-len(text.encode("utf-8", "surrogatepass")) // LOCAL_MODEL2VEC_MAX_CHUNK_BYTES),
+        )
+
+
 def _local_claim_batch_size() -> int:
     """Bounded single-claim size for inline local embedding work."""
     from ..postgres_store.outbox_worker import (
@@ -548,6 +567,12 @@ class PgSessionMemoryProjector:
         else:
             if self._chunk_embedder is None:
                 raise ValueError("bounded PG chunk embedder is required")
+            if chunked and isinstance(self._chunk_embedder, _CycleBudgetEmbedder):
+                # The fallback forwards the whole body unsplit; storing its
+                # vector under CHUNKED_PROFILE/revision 2 would fabricate
+                # chunk-aggregated provenance. Require a chunk-capable
+                # embedder, as in the non-cycle branch above.
+                raise ValueError("bounded PG chunk embedder is required for large input")
             vector = self._chunk_embedder.embed(body, content_hash=content_hash)
         if len(vector) != embedding_size:
             raise ValueError(
@@ -883,7 +908,9 @@ class PgSessionMemoryProjector:
                 for segment in segments:
                     if segment.segment_id in pending_set and segment.segment_id in dead_ids:
                         raise LocalEmbeddingTerminalFailure()
-                raise EmbeddingChunksPending()
+                # All pending chunks were durably inserted with their local
+                # outbox rows above; embedding is deferred to the consumer.
+                raise EmbeddingChunksPending(durable_deferred_enqueue=True)
 
             deferred_error = None
             for segment in segments:
@@ -897,13 +924,35 @@ class PgSessionMemoryProjector:
                     )
                 except EmbeddingChunksPending as exc:
                     deferred_error = deferred_error or exc
-            raise deferred_error or EmbeddingChunksPending()
+            if deferred_error is not None:
+                # Same durable-enqueue context as the bulk branch above: the
+                # outbox inserts already committed before this classification.
+                deferred_error.durable_deferred_enqueue = True
+                raise deferred_error
+            raise EmbeddingChunksPending(durable_deferred_enqueue=True)
 
         if self._cycle_cap_enabled:
             if pending_ids and self._local_egress_remaining > 0:
-                budget = min(self._local_egress_remaining, len(pending_ids))
+                segment_by_id = {segment.segment_id: segment for segment in segments}
+                pending_costs = [
+                    _local_embedding_actual_chunks(segment_by_id[pid].text)
+                    for pid in pending_ids
+                    if pid in segment_by_id
+                ]
+                # Claim only jobs whose cumulative actual chunk cost fits the
+                # remaining budget; the rest stay pending for the next cycle.
+                job_budget = 0
+                cumulative = 0
+                for cost in pending_costs:
+                    if cumulative + cost > self._local_egress_remaining:
+                        break
+                    cumulative += cost
+                    job_budget += 1
                 claim_batch_size = _local_claim_batch_size()
-                remaining = budget
+                # ``remaining`` counts jobs (bounded repeated claims); the
+                # chunk budget itself is charged per actual chunk below.
+                remaining = job_budget
+                cost_index = 0
                 while remaining > 0:
                     worker = LocalEmbeddingOutboxWorker(
                         store=self._store,
@@ -912,13 +961,19 @@ class PgSessionMemoryProjector:
                         lease_seconds=60,
                         embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
                     )
-                    worker.run_once()
-                    attempted = int(getattr(worker, "last_batch_attempted", 0) or 0)
+                    try:
+                        worker.run_once()
+                    finally:
+                        attempted = int(getattr(worker, "last_batch_attempted", 0) or 0)
+                        if attempted > 0:
+                            charge = sum(pending_costs[cost_index:cost_index + attempted]) or attempted
+                            self._local_egress_remaining = max(
+                                0, self._local_egress_remaining - charge
+                            )
+                            cost_index += attempted
                     if attempted < 1:
                         break
-                    consumed = min(attempted, remaining)
-                    self._local_egress_remaining = max(0, self._local_egress_remaining - consumed)
-                    remaining -= consumed
+                    remaining -= min(attempted, remaining)
                     if worker.last_batch_failed and not self._allow_deferred:
                         raise RuntimeError("local embedding model call failed during projection")
                     if attempted < worker.batch_size:
@@ -1207,25 +1262,36 @@ class PgSessionMemoryProjector:
         if (
             outbox_id is not None
             and not _defer_local_embedding_enabled()
-            and (not self._cycle_cap_enabled or self._local_egress_remaining > 0)
             and callable(getattr(self._embed, "embed", None))
         ):
-            from ..postgres_store.outbox_worker import LocalEmbeddingOutboxWorker
-
-            worker = LocalEmbeddingOutboxWorker(
-                store=self._store,
-                embedding_fn=self._embed.embed,
-                batch_size=1,
-                lease_seconds=60,
-                embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+            # One job egresses as many canonical chunks as the body splits
+            # into; only run inline when they all fit the remaining budget,
+            # otherwise leave the durable outbox job pending for next cycle.
+            actual_chunks = (
+                _local_embedding_actual_chunks(body) if self._cycle_cap_enabled else 0
             )
-            worker.run_once()
-            if self._cycle_cap_enabled:
-                self._local_egress_remaining -= int(
-                    getattr(worker, "last_batch_attempted", 1) or 0
+            if not self._cycle_cap_enabled or actual_chunks <= self._local_egress_remaining:
+                from ..postgres_store.outbox_worker import LocalEmbeddingOutboxWorker
+
+                worker = LocalEmbeddingOutboxWorker(
+                    store=self._store,
+                    embedding_fn=self._embed.embed,
+                    batch_size=1,
+                    lease_seconds=60,
+                    embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
                 )
-            if worker.last_batch_failed and not self._allow_deferred:
-                raise RuntimeError("local embedding model call failed during projection")
+                try:
+                    worker.run_once()
+                finally:
+                    if self._cycle_cap_enabled:
+                        attempted = int(getattr(worker, "last_batch_attempted", 1) or 0)
+                        if attempted > 0:
+                            self._local_egress_remaining = max(
+                                0,
+                                self._local_egress_remaining - actual_chunks * attempted,
+                            )
+                if worker.last_batch_failed and not self._allow_deferred:
+                    raise RuntimeError("local embedding model call failed during projection")
 
         stored = self._store.get_chunk(chosen_id)
         if stored is None:

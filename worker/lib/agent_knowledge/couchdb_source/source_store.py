@@ -245,6 +245,16 @@ class CouchDBSourceStore(Protocol):
 
     def get_bounded(self, doc_id: str, *, max_response_bytes: int) -> dict | None: ...
 
+    def list_all_docs_range(
+        self,
+        *,
+        startkey: str = "",
+        endkey: str = "",
+        limit: int = 256,
+        inclusive_end: bool = True,
+        max_response_bytes: int | None = 2 * 1024 * 1024,
+    ) -> list[dict[str, object]]: ...
+
     def put_if_revision(
         self,
         document: dict,
@@ -531,8 +541,11 @@ def payload_hash(document: dict) -> str:
                 }
             )
     payload = {k: v for k, v in document.items() if k not in SOURCE_STORE_BOOKKEEPING_KEYS}
-    blob = repr(sorted(payload.items()))
-    return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    try:
+        return _structured_payload_hash(payload)
+    except (TypeError, ValueError):
+        blob = repr(sorted(payload.items()))
+        return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def _structured_payload_hash(identity: dict) -> str:
@@ -947,6 +960,39 @@ class InMemoryCouchDBSourceStore:
                 raise SourceStoreResponseTooLarge("bounded GET response byte limit exceeded")
         return copy.deepcopy(stored)
 
+    def list_all_docs_range(
+        self,
+        *,
+        startkey: str = "",
+        endkey: str = "",
+        limit: int = 256,
+        inclusive_end: bool = True,
+        max_response_bytes: int | None = 2 * 1024 * 1024,
+    ) -> list[dict[str, object]]:
+        del max_response_bytes
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("all_docs range limit must be a positive integer")
+        if not isinstance(startkey, str) or not isinstance(endkey, str):
+            raise ValueError("all_docs range keys must be strings")
+        rows: list[dict[str, object]] = []
+        for doc_id in sorted(self._docs):
+            if startkey and doc_id < startkey:
+                continue
+            if endkey and (doc_id > endkey if inclusive_end else doc_id >= endkey):
+                continue
+            doc = self._docs[doc_id]
+            rows.append(
+                {
+                    "id": doc_id,
+                    "key": doc_id,
+                    "rev": str(doc.get("_rev") or ""),
+                    "deleted": bool(doc.get("_deleted")),
+                }
+            )
+            if len(rows) >= limit:
+                break
+        return rows
+
     def put_if_revision(
         self,
         document: dict,
@@ -1214,6 +1260,9 @@ class InMemoryCouchDBSourceStore:
         return {
             "db_name": self._db_name,
             "instance_start_time": self._instance_start_time,
+            "db_instance_id": sha256_hash(
+                f"in-memory-db-instance:{self._db_name}:{self._instance_start_time}:{self._base_url or 'in-memory'}"
+            ),
             "update_seq": str(self._change_seq),
             "doc_count": len(self._docs),
             "url_fingerprint": sha256_hash(self._base_url or "in-memory"),

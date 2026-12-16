@@ -29,12 +29,13 @@ import shutil
 import tempfile
 import time
 import threading
+import uuid
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from contextlib import contextmanager
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from .couchdb_currentness_stream import (
     parse_spooled_descriptor_page,
@@ -101,6 +102,7 @@ def basic_auth_header(*, user: str, password: str) -> str:
 
 
 DEFAULT_COUCHDB_DB = "transcript_source"
+DB_IDENTITY_SENTINEL_DOC_ID = "_local/neurons-db-instance-v1"
 DEFAULT_COUCHDB_REQUEST_TIMEOUT_SECONDS = 30.0
 DEFAULT_READONLY_REQUEST_MAX_RETRIES = 1
 COUCHDB_REV_RE = re.compile(r"^\d+-[0-9A-Za-z]+$", re.ASCII)
@@ -174,6 +176,22 @@ def _urllib_transport(
         raise CouchDBError(f"connection failed: {exc}") from exc
 
 
+class _SessionScanInflight:
+    """Leader scan state shared with coalesced waiters for one cache key.
+
+    The leader publishes its result (or exception) here before setting
+    ``event`` so waiters can share the scan even when the snapshot was not
+    cacheable (oversized or fence moved during the scan).
+    """
+
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: list[dict] | None = None
+        self.error: BaseException | None = None
+
+
 class CouchDBHttpSourceStore:
     """CouchDB-backed :class:`CouchDBSourceStore`.
 
@@ -219,7 +237,7 @@ class CouchDBHttpSourceStore:
         self._session_scan_cache_bytes = 0
         self._session_scan_cache_lock = threading.Lock()
         self._session_scan_inflight: dict[
-            tuple[str, str, tuple[str, ...]], threading.Event
+            tuple[str, str, tuple[str, ...]], _SessionScanInflight
         ] = {}
         self._session_scan_inflight_lock = threading.Lock()
         self._session_query_cache: OrderedDict[
@@ -232,6 +250,110 @@ class CouchDBHttpSourceStore:
             tuple[tuple[object, ...], str], threading.Event
         ] = {}
         self._session_query_inflight_lock = threading.Lock()
+        self._http_stats_lock = threading.Lock()
+        self._http_stats = {
+            "requests": 0,
+            "response_bytes": 0,
+            "wait_ms": 0,
+            "by_op": {},
+        }
+
+    # --- HTTP request statistics ---------------------------------------------
+    # Accumulation is always on (two counters plus a monotonic read per
+    # transport call); whether a snapshot is emitted into a report is gated
+    # by the caller (see the Pi feed/backfill ``LLM_BRAIN_*_ENABLED`` env
+    # pattern). Operation keys are method + path templates only: no document
+    # ids, hosts, or credentials ever enter the accumulator.
+
+    def _http_op_template(self, method: str, path: str) -> str:
+        split = urlsplit(path)
+        clean = split.path or "/"
+        db_prefix = f"/{self.db}"
+        if clean == db_prefix:
+            template = "/{db}"
+        elif clean.startswith(db_prefix + "/"):
+            rest = clean[len(db_prefix) + 1:]
+            if rest == "_find":
+                template = "/{db}/_find"
+            elif rest == "_all_docs":
+                include_docs = (parse_qs(split.query).get("include_docs") or [""])[0]
+                template = "/{db}/_all_docs" + (
+                    f"?include_docs={include_docs}" if include_docs else ""
+                )
+            elif rest == "_explain":
+                template = "/{db}/_explain"
+            elif rest == "_changes":
+                template = "/{db}/_changes"
+            else:
+                template = "/{db}/{doc}"
+        elif clean == "/":
+            template = "/"
+        else:
+            template = "/{path}"
+        return f"{method.upper()} {template}"
+
+    def _record_http_stats(
+        self, op: str, *, response_bytes: int, elapsed_seconds: float
+    ) -> None:
+        wait_ms = max(0, int(round(elapsed_seconds * 1000)))
+        nbytes = max(0, int(response_bytes))
+        with self._http_stats_lock:
+            self._http_stats["requests"] += 1
+            self._http_stats["response_bytes"] += nbytes
+            self._http_stats["wait_ms"] += wait_ms
+            bucket = self._http_stats["by_op"].setdefault(
+                op, {"requests": 0, "response_bytes": 0, "wait_ms": 0}
+            )
+            bucket["requests"] += 1
+            bucket["response_bytes"] += nbytes
+            bucket["wait_ms"] += wait_ms
+
+    def http_stats_snapshot(self) -> dict:
+        """Return a copy of the accumulated HTTP request statistics."""
+
+        with self._http_stats_lock:
+            return {
+                "requests": int(self._http_stats["requests"]),
+                "response_bytes": int(self._http_stats["response_bytes"]),
+                "wait_ms": int(self._http_stats["wait_ms"]),
+                "by_op": {
+                    op: dict(bucket)
+                    for op, bucket in self._http_stats["by_op"].items()
+                },
+            }
+
+    def http_stats_delta(self, since: object) -> dict:
+        """Return the statistics accumulated after ``since`` (a snapshot)."""
+
+        current = self.http_stats_snapshot()
+        if not isinstance(since, dict):
+            return current
+
+        def _sub(now: object, then: object) -> int:
+            now_i = now if isinstance(now, int) and not isinstance(now, bool) else 0
+            then_i = then if isinstance(then, int) and not isinstance(then, bool) else 0
+            return max(0, now_i - then_i)
+
+        previous_ops = since.get("by_op") if isinstance(since.get("by_op"), dict) else {}
+        by_op: dict[str, dict[str, int]] = {}
+        for op, bucket in current["by_op"].items():
+            previous = previous_ops.get(op) if isinstance(previous_ops, dict) else None
+            previous = previous if isinstance(previous, dict) else {}
+            delta_bucket = {
+                "requests": _sub(bucket.get("requests"), previous.get("requests")),
+                "response_bytes": _sub(
+                    bucket.get("response_bytes"), previous.get("response_bytes")
+                ),
+                "wait_ms": _sub(bucket.get("wait_ms"), previous.get("wait_ms")),
+            }
+            if delta_bucket["requests"] > 0 or delta_bucket["response_bytes"] > 0:
+                by_op[op] = delta_bucket
+        return {
+            "requests": _sub(current["requests"], since.get("requests")),
+            "response_bytes": _sub(current["response_bytes"], since.get("response_bytes")),
+            "wait_ms": _sub(current["wait_ms"], since.get("wait_ms")),
+            "by_op": by_op,
+        }
 
     # --- HTTP plumbing --------------------------------------------------------
 
@@ -293,6 +415,8 @@ class CouchDBHttpSourceStore:
             else 0
         )
         for attempt in range(max_retries + 1):
+            started = time.monotonic()
+            attempt_bytes = 0
             try:
                 response = self._send(
                     method,
@@ -300,6 +424,7 @@ class CouchDBHttpSourceStore:
                     json_body=json_body,
                     max_response_bytes=max_response_bytes,
                 )
+                attempt_bytes = len(response.body or b"")
                 break
             except Exception as exc:
                 if attempt >= max_retries or not _is_retryable_connection_error(exc):
@@ -309,6 +434,12 @@ class CouchDBHttpSourceStore:
                     and (self.deadline_monotonic - time.monotonic()) <= 0
                 ):
                     raise
+            finally:
+                self._record_http_stats(
+                    self._http_op_template(method, path),
+                    response_bytes=attempt_bytes,
+                    elapsed_seconds=time.monotonic() - started,
+                )
         if max_response_bytes is not None and len(response.body) > int(max_response_bytes):
             raise CouchDBResponseTooLarge("CouchDB response exceeded configured byte limit")
         try:
@@ -350,6 +481,8 @@ class CouchDBHttpSourceStore:
         try:
             descriptor = os.open(response_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "wb") as sink:
+                spool_total = [0]
+
                 def copy_limited(source) -> None:
                     total = 0
                     while True:
@@ -357,6 +490,7 @@ class CouchDBHttpSourceStore:
                         if not chunk:
                             break
                         total += len(chunk)
+                        spool_total[0] = total
                         if total > limit:
                             raise CouchDBResponseTooLarge(
                                 "CouchDB response exceeded configured byte limit"
@@ -373,15 +507,27 @@ class CouchDBHttpSourceStore:
                         headers=headers,
                         method=method,
                     )
+                    spool_started = time.monotonic()
                     try:
                         with request.urlopen(req, timeout=timeout_seconds) as response:
                             status = int(response.status)
                             copy_limited(response)
+                        # HTTPError responses are copied above and still
+                        # yielded to the caller; record their bytes too.
                     except HTTPError as exc:
                         status = int(exc.code)
                         copy_limited(exc)
                     except (URLError, TimeoutError) as exc:
                         raise CouchDBError(f"connection failed: {exc}") from exc
+                    finally:
+                        # The injected-transport branch below delegates to
+                        # ``_request`` and is already counted there; only the
+                        # direct ``urlopen`` copy is recorded here.
+                        self._record_http_stats(
+                            self._http_op_template(method, path),
+                            response_bytes=spool_total[0],
+                            elapsed_seconds=time.monotonic() - spool_started,
+                        )
                 else:
                     status, payload = self._request(
                         method, path, json_body=json_body, max_response_bytes=limit
@@ -413,6 +559,38 @@ class CouchDBHttpSourceStore:
         status, _ = self._request("PUT", f"/{self.db}")
         if status not in (201, 202, 412):  # 412 = already exists
             raise CouchDBError(f"could not ensure database {self.db!r}: HTTP {status}", status_code=status)
+        self._ensure_db_identity_sentinel()
+
+    def _db_identity_sentinel_path(self) -> str:
+        return f"/{self.db}/{DB_IDENTITY_SENTINEL_DOC_ID}"
+
+    def _ensure_db_identity_sentinel(self) -> None:
+        path = self._db_identity_sentinel_path()
+        status, payload = self._request("GET", path)
+        if status == 200 and str(payload.get("sentinel_uuid") or ""):
+            return
+        if status != 404:
+            raise CouchDBError(
+                f"database identity sentinel read failed: HTTP {status}",
+                status_code=status,
+            )
+        status, _ = self._request(
+            "PUT",
+            path,
+            json_body={
+                "_id": DB_IDENTITY_SENTINEL_DOC_ID,
+                "sentinel_uuid": uuid.uuid4().hex,
+            },
+        )
+        if status == 409:  # created concurrently; the existing sentinel wins
+            status, payload = self._request("GET", path)
+            if status == 200 and str(payload.get("sentinel_uuid") or ""):
+                return
+        if status not in (201, 202):
+            raise CouchDBError(
+                f"database identity sentinel write failed: HTTP {status}",
+                status_code=status,
+            )
 
     # --- CouchDBSourceStore protocol -----------------------------------------
 
@@ -469,9 +647,33 @@ class CouchDBHttpSourceStore:
                 "database identity read failed",
                 status_code=status if status != 200 else None,
             )
+        db_name = str(payload.get("db_name") or self.db)
+        server_status, server_payload = self._request("GET", "/")
+        server_uuid = (
+            str(server_payload.get("uuid") or "")
+            if server_status == 200 and isinstance(server_payload, dict)
+            else ""
+        )
+        sentinel_status, sentinel_payload = self._request(
+            "GET", self._db_identity_sentinel_path()
+        )
+        sentinel_uuid = (
+            str(sentinel_payload.get("sentinel_uuid") or "")
+            if sentinel_status == 200 and isinstance(sentinel_payload, dict)
+            else ""
+        )
+        # instance_start_time is always "0" in CouchDB 3.x GET /{db} and cannot
+        # distinguish a replacement database; bind identity to the per-database
+        # sentinel (created once at DB init) plus the server uuid instead.
+        db_instance_id = (
+            sha256_hash(f"{server_uuid}:{sentinel_uuid}:{db_name}")
+            if server_uuid and sentinel_uuid
+            else ""
+        )
         return {
-            "db_name": str(payload.get("db_name") or self.db),
+            "db_name": db_name,
             "instance_start_time": str(payload.get("instance_start_time") or ""),
+            "db_instance_id": db_instance_id,
             "update_seq": str(payload.get("update_seq") or ""),
             "doc_count": int(payload.get("doc_count") or 0),
             "url_fingerprint": sha256_hash(self.base_url),
@@ -571,6 +773,110 @@ class CouchDBHttpSourceStore:
             raise CouchDBError("bounded GET returned an invalid document")
         return payload
 
+    def get_document_spooled(self, doc_id: str, *, max_response_bytes: int) -> dict | None:
+        """Fetch one document through the streaming spool seam under a hard cap.
+
+        Large-member fallback for buffered reads whose page cap is exceeded:
+        the single-document ``_find`` response streams to a private 0600
+        spool file and only the parsed document is retained in memory.
+        Returns ``None`` when the document does not exist.
+        """
+
+        if isinstance(max_response_bytes, bool) or int(max_response_bytes) < 1:
+            raise ValueError("spooled GET byte limit must be positive")
+        with self._request_to_spool(
+            "POST",
+            f"/{self.db}/_find",
+            json_body={"selector": {"_id": doc_id}, "limit": 1},
+            max_response_bytes=int(max_response_bytes),
+        ) as (status, response_path):
+            if status != 200:
+                raise CouchDBError(
+                    f"spooled _find failed: HTTP {status}", status_code=status
+                )
+            payload = json.loads(Path(response_path).read_text(encoding="utf-8") or "{}")
+        docs = payload.get("docs") if isinstance(payload, dict) else None
+        if not docs:
+            return None
+        document = docs[0]
+        if not isinstance(document, dict) or str(document.get("_id") or "") != doc_id:
+            raise CouchDBError("spooled _find returned a mismatched document")
+        return document
+
+    def list_all_docs_range(
+        self,
+        *,
+        startkey: str = "",
+        endkey: str = "",
+        limit: int = 256,
+        inclusive_end: bool = True,
+        max_response_bytes: int | None = 2 * 1024 * 1024,
+    ) -> list[dict[str, object]]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("all_docs range limit must be a positive integer")
+        if not isinstance(startkey, str) or not isinstance(endkey, str):
+            raise ValueError("all_docs range keys must be strings")
+        if max_response_bytes is not None and (
+            isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or max_response_bytes < 1
+        ):
+            raise ValueError("all_docs range byte limit must be a positive integer")
+        query = [
+            "include_docs=false",
+            f"limit={limit}",
+            f"inclusive_end={'true' if inclusive_end else 'false'}",
+        ]
+        if startkey:
+            query.append("startkey=" + quote(json.dumps(startkey, ensure_ascii=True), safe=""))
+        if endkey:
+            query.append("endkey=" + quote(json.dumps(endkey, ensure_ascii=True), safe=""))
+        status, payload = self._request(
+            "GET",
+            f"/{self.db}/_all_docs?" + "&".join(query),
+            max_response_bytes=max_response_bytes,
+        )
+        if status != 200:
+            raise CouchDBError(f"GET _all_docs failed: HTTP {status}", status_code=status)
+        if not isinstance(payload, dict):
+            raise CouchDBError("GET _all_docs returned non-object payload")
+        rows = payload.get("rows")
+        if not isinstance(rows, list):
+            raise CouchDBError("GET _all_docs missing rows list")
+        if len(rows) > limit:
+            raise CouchDBError("GET _all_docs exceeded requested limit")
+        result: list[dict[str, object]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise CouchDBError("GET _all_docs row is not an object")
+            doc_id = row.get("id")
+            key = row.get("key")
+            if (
+                not isinstance(doc_id, str)
+                or not doc_id
+                or not isinstance(key, str)
+                or not key
+                or doc_id != key
+            ):
+                raise CouchDBError("GET _all_docs row id/key mismatch")
+            value = row.get("value")
+            if not isinstance(value, dict):
+                raise CouchDBError("GET _all_docs row missing value object")
+            rev = value.get("rev")
+            if not isinstance(rev, str) or not rev or COUCHDB_REV_RE.fullmatch(rev) is None:
+                raise CouchDBError("GET _all_docs row missing valid CouchDB rev")
+            if "deleted" in value and not isinstance(value.get("deleted"), bool):
+                raise CouchDBError("GET _all_docs row invalid deleted flag")
+            result.append(
+                {
+                    "id": doc_id,
+                    "key": key,
+                    "rev": rev,
+                    "deleted": bool(value.get("deleted") is True),
+                }
+            )
+        return result
+
     def head_document_size(self, doc_id: str) -> int | None:
         """Return the document's ``Content-Length`` via HEAD, else ``None``.
 
@@ -615,6 +921,9 @@ class CouchDBHttpSourceStore:
         body_limit = body_budget_bytes() if max_body_bytes is None else max_body_bytes
         response_limit = response_budget_bytes() if max_response_bytes is None else max_response_bytes
         owner = worker_id or current_worker_id()
+        spool_started = time.monotonic()
+        spool_total = 0
+        spool_attempted = False
         cleanup_stale_spools(current_worker_id=owner)
         directory, lease = acquire_spool(doc_id, expected_hash, worker_id=owner)
         raw_path = directory / "response.json"
@@ -635,6 +944,7 @@ class CouchDBHttpSourceStore:
                 f"{self.base_url}{self._doc_path(doc_id)}",
                 headers=headers, method="GET",
             )
+            spool_attempted = True
             with request.urlopen(req, timeout=self.request_timeout_seconds) as response:
                 if response.status != 200:
                     raise CouchDBError(f"spool GET failed: HTTP {response.status}")
@@ -645,6 +955,7 @@ class CouchDBHttpSourceStore:
                         if not chunk:
                             break
                         total += len(chunk)
+                        spool_total = total
                         if total > response_limit:
                             raise CouchDBResponseTooLarge("spool response exceeds bound")
                         try:
@@ -658,8 +969,19 @@ class CouchDBHttpSourceStore:
                 directory=directory, doc_id=doc_id, worker_id=owner, response_bytes=total,
             )
             body._lease = lease
+            self._record_http_stats(
+                self._http_op_template("GET", self._doc_path(doc_id)),
+                response_bytes=spool_total,
+                elapsed_seconds=time.monotonic() - spool_started,
+            )
             return body
         except Exception:
+            if spool_attempted:
+                self._record_http_stats(
+                    self._http_op_template("GET", self._doc_path(doc_id)),
+                    response_bytes=spool_total,
+                    elapsed_seconds=time.monotonic() - spool_started,
+                )
             raw_path.unlink(missing_ok=True)
             remove_spool(directory)
             try:
@@ -1323,7 +1645,7 @@ class CouchDBHttpSourceStore:
             # Count serialized bytes before retaining the page. Page responses
             # are individually bounded, but a session can span many pages.
             total_bytes += sum(
-                len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
+                len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
                 for doc in page
             )
             if total_bytes > SESSION_SCAN_MAX_TOTAL_BYTES:
@@ -1352,6 +1674,9 @@ class CouchDBHttpSourceStore:
         # snapshots are returned but never retained.
         if fence and self._session_scan_fence() == fence and total_bytes <= SESSION_SCAN_CACHE_MAX_BYTES:
             with self._session_scan_cache_lock:
+                previous = self._session_scan_cache.pop(cache_key, None)
+                if previous is not None:
+                    self._session_scan_cache_bytes -= previous[2]
                 self._session_scan_cache[cache_key] = (
                     fence,
                     tuple(copy.deepcopy(doc) for doc in docs),
@@ -1359,7 +1684,7 @@ class CouchDBHttpSourceStore:
                 )
                 self._session_scan_cache.move_to_end(cache_key)
                 self._session_scan_cache_bytes += total_bytes
-                while (
+                while self._session_scan_cache and (
                     len(self._session_scan_cache) > SESSION_SCAN_CACHE_MAX_ENTRIES
                     or self._session_scan_cache_bytes > SESSION_SCAN_CACHE_MAX_BYTES
                 ):
@@ -1392,28 +1717,44 @@ class CouchDBHttpSourceStore:
                 return docs
             # Concurrent messages for the same session share one bounded scan.
             with self._session_scan_inflight_lock:
-                waiter = self._session_scan_inflight.get(cache_key)
-                if waiter is None:
-                    waiter = threading.Event()
-                    self._session_scan_inflight[cache_key] = waiter
+                inflight = self._session_scan_inflight.get(cache_key)
+                if inflight is None:
+                    inflight = _SessionScanInflight()
+                    self._session_scan_inflight[cache_key] = inflight
                     leader = True
                 else:
                     leader = False
             if not leader:
-                waiter.wait()
+                inflight.event.wait()
+                if inflight.error is not None:
+                    raise inflight.error
+                if inflight.result is not None:
+                    docs = copy.deepcopy(inflight.result)
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(len(docs), 0)
+                        except Exception:
+                            pass
+                    return docs
                 continue
             try:
-                return self._scan_session(
+                result = self._scan_session(
                     cache_key=cache_key,
                     selector=selector,
                     fields=fields,
                     fence=self._session_scan_fence(),
                     progress_callback=progress_callback,
                 )
+            except BaseException as exc:
+                inflight.error = exc
+                raise
+            else:
+                inflight.result = result
+                return result
             finally:
                 with self._session_scan_inflight_lock:
                     self._session_scan_inflight.pop(cache_key, None)
-                waiter.set()
+                inflight.event.set()
 
     def iter_by_session(
         self,
@@ -1530,11 +1871,14 @@ class CouchDBHttpSourceStore:
                     raise CouchDBError("_find by session bookmark did not advance")
                 if cacheable and fence:
                     page_bytes = sum(
-                        len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False))
+                        len(json.dumps(doc, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
                         for doc in docs
                     )
                     if page_bytes <= SESSION_QUERY_CACHE_PAGE_MAX_BYTES:
                         with self._session_query_cache_lock:
+                            previous = self._session_query_cache.pop(page_key, None)
+                            if previous is not None:
+                                self._session_query_cache_bytes -= previous[2]
                             self._session_query_cache[page_key] = (
                                 fence,
                                 (
@@ -1545,7 +1889,7 @@ class CouchDBHttpSourceStore:
                             )
                             self._session_query_cache.move_to_end(page_key)
                             self._session_query_cache_bytes += page_bytes
-                            while (
+                            while self._session_query_cache and (
                                 len(self._session_query_cache) > SESSION_QUERY_CACHE_MAX_ENTRIES
                                 or self._session_query_cache_bytes > SESSION_QUERY_CACHE_MAX_BYTES
                             ):

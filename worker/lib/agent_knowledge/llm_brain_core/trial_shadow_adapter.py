@@ -7,6 +7,7 @@ exercised with isolated synthetic graph data.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from neo4j import GraphDatabase
@@ -41,6 +42,13 @@ class TrialShadowGraphAdapter:
                 status="available", episodes=(), details=("shadow_groups_not_eligible",)
             )
         project = brain_id.removeprefix("/project/") if brain_id.startswith("/project/") else ""
+        # Empty query policy: no text filter (tokens=[] keeps every eligible
+        # node), but a non-empty query must match and rank before LIMIT.
+        tokens = re.findall(r"\w+", str(query or "").lower())
+        if isinstance(entity_types, str):
+            types = [entity_types] if entity_types else []
+        else:
+            types = [str(t) for t in (entity_types or ()) if str(t)]
         driver = GraphDatabase.driver(self._uri, auth=(self._user, self._password))
         try:
             with driver.session() as session:
@@ -50,15 +58,23 @@ class TrialShadowGraphAdapter:
                     "AND n.authority_memory_id IS NOT NULL AND n.authority_memory_id <> '' "
                     "AND n.authority_content_hash IS NOT NULL AND n.authority_content_hash <> '' "
                     "AND ($project = '' OR n.project = $project) "
+                    "AND (size($entity_types) = 0 OR n.entity_type IN $entity_types) "
+                    "WITH n, reduce(score = 0, t IN $tokens | score + CASE WHEN "
+                    "toLower(coalesce(n.entity_name, '')) CONTAINS t "
+                    "OR toLower(coalesce(n.entity_type, '')) CONTAINS t "
+                    "OR toLower(coalesce(n.source_id, '')) CONTAINS t "
+                    "THEN 1 ELSE 0 END) AS score "
+                    "WHERE size($tokens) = 0 OR score > 0 "
                     "RETURN n.uid AS uid, n.group_id AS group_id, "
                     "n.source_id AS source_id, n.entity_name AS entity_name, "
                     "n.entity_type AS entity_type, n.project AS project, "
                     "n.source_hash AS source_hash, n.source_revision AS source_revision, "
                     "n.authority_memory_id AS authority_memory_id, "
                     "n.authority_content_hash AS authority_content_hash, "
-                    "n.chunk_key AS chunk_key, n.receipt AS receipt "
-                    "ORDER BY n.uid LIMIT $limit",
-                    groups=list(groups), project=project, limit=max(1, min(int(limit), 100)),
+                    "n.chunk_key AS chunk_key, n.receipt AS receipt, score AS score "
+                    "ORDER BY score DESC, n.uid ASC LIMIT $limit",
+                    groups=list(groups), project=project, tokens=tokens,
+                    entity_types=types, limit=max(1, min(int(limit), 100)),
                 ))
         finally:
             driver.close()

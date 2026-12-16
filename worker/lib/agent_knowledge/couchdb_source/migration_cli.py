@@ -640,7 +640,7 @@ def run_migration(
 
     for provider in providers:
         root = roots.get(provider)
-        prov = {"root": str(root or ""), "found": 0, "imported": 0, "ambiguous": 0, "mismatch": 0, "errors": 0}
+        prov = {"root_hash": build_source_locator_hash(str(root or "")), "found": 0, "imported": 0, "ambiguous": 0, "mismatch": 0, "errors": 0}
         if provider == "hermes":
             # Hermes is manifest-gated: no out-of-list session is enumerated,
             # and the sqlite database is only opened read-only.
@@ -1307,7 +1307,8 @@ def main(argv: list[str] | None = None) -> int:
     if "hermes" in requested_providers and not args.hermes_admission_manifest:
         print(json.dumps({"status": "error", "error_class": "hermes_admission_manifest_required", "dry_run": bool(args.dry_run), "mutation_performed": False, "network_used": False}, sort_keys=True))
         return 2
-    if "hermes" in requested_providers and not args.dry_run and not args.strict_put_if_absent:
+    effective_providers = args.provider or list(MIGRATION_PROVIDERS)
+    if "hermes" in effective_providers and args.hermes_admission_manifest and not args.dry_run and not args.strict_put_if_absent:
         print(json.dumps({"status": "error", "error_class": "hermes_requires_strict_put_if_absent", "dry_run": False, "mutation_performed": False, "network_used": False}, sort_keys=True))
         return 2
 
@@ -2057,7 +2058,7 @@ def main(argv: list[str] | None = None) -> int:
                     effective_argv=effective_argv,
                     target_manifest_sha256=target_manifest.manifest_sha256,
                     batch_id=args.batch_id,
-                    couchdb_instance_start_time=str(db_identity.get("instance_start_time") or ""),
+                    couchdb_db_instance_id=str(db_identity.get("db_instance_id") or ""),
                     requested_sessions=len(selected_entries),
                     requested_writes_per_sec=args.max_writes_per_sec,
                 )
@@ -2079,7 +2080,7 @@ def main(argv: list[str] | None = None) -> int:
                             expected_db_fingerprint={
                                 "db_name": str(db_identity.get("db_name") or ""),
                                 "url_fingerprint": str(db_identity.get("url_fingerprint") or ""),
-                                "instance_start_time": str(db_identity.get("instance_start_time") or ""),
+                                "db_instance_id": str(db_identity.get("db_instance_id") or ""),
                             },
                             expected_batch_id=approved_batch_id,
                         )
@@ -2270,7 +2271,7 @@ def _live_v2_approval_error(
     effective_argv: list[str],
     target_manifest_sha256: str,
     batch_id: str,
-    couchdb_instance_start_time: str | None = None,
+    couchdb_db_instance_id: str | None = None,
     requested_sessions: int | None = None,
     requested_max_docs: int | None = None,
     requested_writes_per_sec: float | None = None,
@@ -2300,7 +2301,7 @@ def _live_v2_approval_error(
             couchdb_db=db,
             target_manifest_sha256=target_manifest_sha256,
             batch_id=batch_id,
-            couchdb_instance_start_time=couchdb_instance_start_time,
+            couchdb_db_instance_id=couchdb_db_instance_id,
             requested_sessions=requested_sessions,
             requested_max_docs=requested_max_docs,
             requested_writes_per_sec=requested_writes_per_sec,

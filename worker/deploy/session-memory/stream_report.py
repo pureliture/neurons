@@ -45,6 +45,17 @@ PROGRESS_ENUMS = {
 }
 _SESSION_HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ERROR_CLASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$")
+# build_cli only surfaces this reason on a pending row when the projector
+# durably stored the chunks and deferred embedding to the consumer
+# (materialize_and_project EmbeddingChunksPending path with
+# durable_deferred_enqueue=True). Every other pending reason — notably
+# embedding_chunks_pending_unverified (cache lock contention / budget, no
+# work done) and materialization_loss (projector never ran) — enqueued
+# nothing and is not progress.
+_VERIFIED_PENDING_REASON = "embedding_chunks_pending"
+# Mirrors pipeline_progress.emit_progress validation for progress reason_code.
+_REASON_CODE = re.compile(r"^[a-z0-9_]{1,48}$")
+MAX_ERROR_CLASS_KEYS = 32
 _WHITESPACE = b" \t\r\f\v"
 
 
@@ -169,6 +180,9 @@ def forward_progress(raw: bytes) -> None:
         value = event.get(key)
         if isinstance(value, str) and value in allowed:
             safe[key] = value
+    reason_code = event.get("reason_code")
+    if isinstance(reason_code, str) and _REASON_CODE.fullmatch(reason_code):
+        safe["reason_code"] = reason_code
     print(json.dumps(safe, sort_keys=True, separators=(",", ":")), flush=True)
 
 
@@ -225,26 +239,80 @@ def write_outcomes(path: str, outcomes: list[dict]) -> None:
 
 
 def count_pending_outcomes(report: dict) -> int:
-    """Count strictly-validated ``pending`` outcome rows in a parsed report.
+    """Count verified deferred-enqueue ``pending`` outcome rows in a report.
 
-    ``pending`` means the session's segments were durably enqueued for deferred
-    embedding, so it is real progress even though nothing was projected locally.
-    Rows are validated with the same allowlist rules as ``extract_outcomes`` so a
-    malformed or redacted row can never mask a genuine no-progress cycle.
+    A pending row is progress only when it carries the verified-enqueue
+    reason (``embedding_chunks_pending``): the chunks were durably stored and
+    embedding is deferred to the consumer. Incomplete-materialization pending
+    rows (e.g. ``materialization_loss``, projector never ran) enqueued
+    nothing and must not count. Rows are validated with the same allowlist
+    rules as ``extract_outcomes`` so a malformed or redacted row can never
+    mask a genuine no-progress cycle.
+
+    Every row is iterated (no ``MAX_OUTCOME_ROWS`` cap, mirroring
+    ``_error_class_counts``): the report is already parsed and byte-bounded
+    at scan time, and the outcomes-file cap must not hide a verified enqueue
+    sitting past the cap. The cap still bounds ``extract_outcomes``.
     """
     rows = report.get("sessions")
     if not isinstance(rows, list):
         return 0
     count = 0
-    for row in rows[:MAX_OUTCOME_ROWS]:
+    for row in rows:
         if not isinstance(row, dict):
             continue
         session_id_hash = row.get("session_id_hash")
         if not isinstance(session_id_hash, str) or not _SESSION_HASH.fullmatch(session_id_hash):
             continue
-        if row.get("status") == "pending":
+        if row.get("status") == "pending" and row.get("error_class") == _VERIFIED_PENDING_REASON:
             count += 1
     return count
+
+
+def _error_class_counts(report: dict, failed: int) -> dict[str, int]:
+    """Aggregate validated per-session failure classes; never session ids.
+
+    Rows are validated with the same allowlist rules as ``extract_outcomes``.
+    An empty class on a failed row counts as ``unspecified`` and a malformed
+    one as ``unknown`` so a failed cycle never looks classless. When no valid
+    failed rows survive validation (e.g. a redacted report), the failed
+    counter itself is reported as ``unspecified``.
+
+    Every row is iterated, unlike ``extract_outcomes`` whose
+    ``MAX_OUTCOME_ROWS`` cap bounds the outcomes file: the parsed report is
+    already in memory and bounded by ``MAX_REPORT_BYTES`` at scan time, and
+    the counts dict stays key-capped, so full iteration allocates nothing
+    per row. Validated rows that fall short of the ``failed`` counter
+    (invalid/redacted rows) are reconciled into ``unspecified`` so the
+    counts never silently under-report the failed total.
+    """
+    counts: dict[str, int] = {}
+    counted = 0
+    rows = report.get("sessions")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict) or row.get("status") != "failed":
+                continue
+            session_id_hash = row.get("session_id_hash")
+            if not isinstance(session_id_hash, str) or not _SESSION_HASH.fullmatch(session_id_hash):
+                continue
+            counted += 1
+            error_class = row.get("error_class")
+            if isinstance(error_class, str) and _ERROR_CLASS.fullmatch(error_class):
+                key = error_class
+            elif error_class:
+                key = "unknown"
+            else:
+                key = "unspecified"
+            if key not in counts and len(counts) >= MAX_ERROR_CLASS_KEYS:
+                key = "other"
+            counts[key] = counts.get(key, 0) + 1
+    if counted == 0:
+        return {"unspecified": failed}
+    remainder = failed - counted
+    if remainder > 0:
+        counts["unspecified"] = counts.get("unspecified", 0) + remainder
+    return counts
 
 
 def summarize(raw: bytes | None) -> dict:
@@ -277,7 +345,7 @@ def summarize(raw: bytes | None) -> dict:
         status = "no_progress"
     else:
         status = "ok"
-    return {
+    summary = {
         "schema_version": SCHEMA_VERSION,
         "status": status,
         "selected": selected,
@@ -286,6 +354,10 @@ def summarize(raw: bytes | None) -> dict:
         "skipped": skipped,
         "terminal_skipped": terminal_skipped,
     }
+    if failed > 0:
+        summary["error_class_counts"] = _error_class_counts(report, failed)
+        summary["pending"] = pending
+    return summary
 
 
 def main() -> int:
@@ -306,7 +378,22 @@ def main() -> int:
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
     if "error" in summary:
         return 3
-    return 1 if summary["status"] == "no_progress" else 0
+    if summary["status"] == "no_progress":
+        return 1
+    # completed_with_failures is a successful cycle only when it made durable
+    # progress (projected, terminally skipped, or verified deferred-enqueued
+    # pending; see count_pending_outcomes). A cycle
+    # whose every selected session failed made no progress and must still
+    # fail, so a systemic/projector outage cannot masquerade as Job success;
+    # the per-session failures stay retryable via the selection checkpoint.
+    if (
+        summary["status"] == "completed_with_failures"
+        and summary.get("projected", 0) == 0
+        and summary.get("terminal_skipped", 0) == 0
+        and summary.get("pending", 0) == 0
+    ):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

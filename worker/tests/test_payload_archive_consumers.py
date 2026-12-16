@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.llm_brain_core.pi_compact import correction_cli
+from agent_knowledge.rag_ingress.payload_compaction import compact as compact_payloads
 from agent_knowledge.rag_ingress.state_db import (
     CommandResultSpec,
     DeliveryJobSpec,
@@ -303,3 +305,38 @@ def test_correction_snapshots_fail_closed_when_archive_unavailable(tmp_path: Pat
 
     assert snapshots == ()
     assert gaps == ("pi_delivery_payload_invalid",)
+
+def test_correction_snapshots_include_pi_rows_skipped_by_compaction(tmp_path: Path) -> None:
+    private = _private_dir(tmp_path)
+    state_db = RAGIngressStateDB(private / "state.sqlite")
+    _record_payload(state_db, _payload("pi-compaction-key", wire=_wire()))
+    _record_payload(state_db, _payload("plain-compaction-key"))
+    old = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    with sqlite3.connect(str(state_db.path)) as connection:
+        connection.execute(
+            "UPDATE delivery_payloads SET recorded_at = ? WHERE idempotency_key IN (?, ?)",
+            (old, "pi-compaction-key", "plain-compaction-key"),
+        )
+
+    result = compact_payloads(db_path=state_db.path, retention_days=14)
+    assert result["compacted"] == 1
+
+    with state_db.connect() as connection:
+        pi_row = connection.execute(
+            "SELECT payload_json_zlib FROM delivery_payloads WHERE idempotency_key = ?",
+            ("pi-compaction-key",),
+        ).fetchone()
+        plain_row = connection.execute(
+            "SELECT payload_json_zlib FROM delivery_payloads WHERE idempotency_key = ?",
+            ("plain-compaction-key",),
+        ).fetchone()
+    assert pi_row is not None and pi_row["payload_json_zlib"] is None
+    assert plain_row is not None and plain_row["payload_json_zlib"] is not None
+
+    snapshots, gaps = correction_cli.iter_delivery_source_snapshots(
+        state_db, project=PROJECT
+    )
+
+    assert gaps == ()
+    assert len(snapshots) == 1
+    assert snapshots[0]["project"] == PROJECT

@@ -200,7 +200,7 @@ def validate_transcript_migration_approval(
     couchdb_db: str,
     target_manifest_sha256: str,
     batch_id: str,
-    couchdb_instance_start_time: str | None = None,
+    couchdb_db_instance_id: str | None = None,
     requested_sessions: int | None = None,
     requested_max_docs: int | None = None,
     requested_writes_per_sec: float | None = None,
@@ -263,14 +263,14 @@ def validate_transcript_migration_approval(
     approved_db = _require_non_empty_str(target.get("couchdb_db"), "target.couchdb_db")
     if approved_db != couchdb_db:
         raise ApprovalError("approval couchdb_db mismatch")
-    approved_instance_start = _require_non_empty_str(
-        target.get("couchdb_instance_start_time"), "target.couchdb_instance_start_time"
+    approved_db_instance_id = _require_non_empty_str(
+        target.get("couchdb_db_instance_id"), "target.couchdb_db_instance_id"
     )
     if (
-        couchdb_instance_start_time is not None
-        and approved_instance_start != couchdb_instance_start_time
+        couchdb_db_instance_id is not None
+        and approved_db_instance_id != couchdb_db_instance_id
     ):
-        raise ApprovalError("approval couchdb_instance_start_time mismatch")
+        raise ApprovalError("approval couchdb_db_instance_id mismatch")
     expected_manifest_sha = _require_sha256_token(
         target_manifest_sha256, "expected target_manifest_sha256"
     )

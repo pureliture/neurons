@@ -334,7 +334,7 @@ def test_build_pi_runtime_store_is_fail_closed_and_correction_scopes_project(mon
     assert callable(orig_build)
 
 
-def test_duplicate_fact_id_is_rejected_before_pg_save():
+def test_duplicate_fact_id_is_deduped_before_pg_save():
     pg, store, _client = pilot_runner._runtime()
 
     class _DuplicateFactClient(pilot_runner._FixtureClient):
@@ -348,17 +348,18 @@ def test_duplicate_fact_id_is_rejected_before_pg_save():
     )
     report = pilot_runner._run(snapshot, pg, store, _DuplicateFactClient())
 
-    assert report["status"] == "failed"
-    assert report["reason_code"] == "PiStoreError"
-    assert pg.outputs == {}
-    assert pg.operations == {}
-    assert pg.commit_calls == 0
-    assert pg.graph_actions == {}
-    diagnostic = report["error_diagnostics"]
-    assert diagnostic["error_class"] == "PiStoreError"
-    assert diagnostic["stage"] == "validate"
-    assert "/" not in diagnostic["top_frame"]
-    assert "\\" not in diagnostic["top_frame"]
+    # Repeated assertions of one semantic fact inside a window collapse to a
+    # single fact (evidence merged) instead of failing the whole window.
+    assert report["status"] == "ok"
+    assert report["counts"]["windows_promoted"] == 1
+    assert pg.commit_calls == 1
+    saved_facts = []
+    for output in pg.outputs.values():
+        result = output[0] if isinstance(output, tuple) else output
+        saved_facts.extend(getattr(result, "facts", []))
+    saved_ids = [fact.fact_id for fact in saved_facts]
+    assert len(saved_ids) == 2
+    assert len(set(saved_ids)) == len(saved_ids)
 
 
 def test_stage_inflight_action_recovers_without_model_call():
@@ -832,3 +833,107 @@ def test_completeness_verifier_separates_graph_promoted_pg_only_and_missing_on_p
     assert pilot_runner._SESSION not in serialized
     assert pg_only_session not in serialized
     assert missing_session not in serialized
+
+
+def test_pipeline_env_split_depth_8_reaches_leaf_and_fails_closed_without_writes(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact.extractor import PiRpcError
+
+    monkeypatch.setattr("agent_knowledge.llm_brain_core.pi_compact.extractor.time.sleep", lambda _s: None)
+    monkeypatch.setenv("PI_RPC_MAX_SPLIT_DEPTH", "8")
+
+    class _AlwaysTruncatedDepthClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.saw_single_record_prompt = False
+
+        def prompt(self, message: str) -> str:
+            self.calls += 1
+            _head, _sep, payload_text = message.partition("\n")
+            payload = json.loads(payload_text)
+            if len(payload["target_records"]) == 1:
+                self.saw_single_record_prompt = True
+            raise PiRpcError(
+                "pi rpc assistant response truncated",
+                reason_code=SafeReasonCode.PI_RPC_TRUNCATED.value,
+                detail_kind="pi_rpc_stop_reason_length",
+            )
+
+    pg, store, _ = pilot_runner._runtime()
+    snapshot = pilot_runner._snapshot(
+        tuple(pilot_runner._record(index) for index in range(65)),
+        revision="pilot-rev-depth-8",
+    )
+    client = _AlwaysTruncatedDepthClient()
+    report = pilot_runner._run(snapshot, pg, store, client)
+
+    assert report["status"] == "failed"
+    assert report["reason_code"] == SafeReasonCode.PI_RPC_TRUNCATED.value
+    diagnostics = report["error_diagnostics"]
+    assert diagnostics["detail_kind"] == "pi_rpc_stop_reason_length"
+    assert diagnostics["expected_count"] == 8
+    assert diagnostics["actual_count"] == 6
+    assert client.calls == 9
+    assert client.saw_single_record_prompt is True
+    assert pg.outputs == {}
+    assert pg.operations == {}
+    assert pg.commit_calls == 0
+    assert pg.graph_actions == {}
+
+
+def test_pipeline_schema_and_public_safety_detail_kinds_are_safe_and_write_nothing(monkeypatch):
+    monkeypatch.setattr("agent_knowledge.llm_brain_core.pi_compact.extractor.time.sleep", lambda _s: None)
+
+    def unsafe_payload() -> str:
+        return json.dumps(
+            {
+                "entities": [],
+                "facts": [
+                    {
+                        "fact_id": "unsafe-fact",
+                        "slot_key": "unsafe-slot",
+                        "subject_key": "unsafe-subject",
+                        "predicate": "contains",
+                        "object_value": "unsafe",
+                        "object_entity_key": None,
+                        "fact_text": "credential API_KEY: s3cr3t",
+                        "slot_cardinality": "single",
+                        "state_change": "asserted",
+                        "prior_value_hint": None,
+                        "evidence": [{"source_ordinal": 0, "exact_quote": "PI_EVIDENCE_0"}],
+                    }
+                ],
+            },
+            ensure_ascii=True,
+        )
+
+    class _StaticClient:
+        def __init__(self, response: str) -> None:
+            self.response = response
+            self.calls: list[str] = []
+
+        def prompt(self, message: str) -> str:
+            self.calls.append(message)
+            return self.response
+
+    cases = [
+        (_StaticClient('{"entities":[],"facts":"invalid"}'), "pi_rpc_schema_type_mismatch", 1),
+        (_StaticClient(unsafe_payload()), "pi_rpc_public_safety_rejected", 2),
+    ]
+
+    for client, expected_detail, expected_calls in cases:
+        pg, store, _ = pilot_runner._runtime()
+        snapshot = pilot_runner._snapshot(
+            (pilot_runner._record(0),),
+            revision=f"pilot-rev-{expected_detail}",
+        )
+        report = pilot_runner._run(snapshot, pg, store, client)
+        assert report["status"] == "failed"
+        assert report["reason_code"] == SafeReasonCode.PI_RPC_INVALID_OUTPUT.value
+        diagnostics = report["error_diagnostics"]
+        assert diagnostics["detail_kind"] == expected_detail
+        assert len(client.calls) == expected_calls
+        assert pg.outputs == {}
+        assert pg.operations == {}
+        assert pg.commit_calls == 0
+        assert pg.graph_actions == {}
+        assert "s3cr3t" not in repr(report)

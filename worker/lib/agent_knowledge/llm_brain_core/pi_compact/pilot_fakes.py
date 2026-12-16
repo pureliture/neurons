@@ -528,17 +528,12 @@ class _FakeDriver:
                     if support.get("project") == project and support.get("operation_id") == operation_id]
         if "RETURN f AS fact, o AS operation" in cypher:
             rows: list[dict[str, Any]] = []
+            session_filter = str(params.get("session_filter") or "")
             for (op_project, fact_id), fact in self.facts.items():
-                operation_id = str(fact.get("operation_id") or "")
                 if op_project != project:
                     continue
-                if self.operations.get((project, operation_id)) != "PROMOTED":
-                    continue
                 currentness = str(fact.get("currentness") or "")
-                if (
-                    not currentness
-                    and self.operations.get((project, operation_id)) == "PROMOTED"
-                ):
+                if not currentness:
                     currentness = "current"
                 if not params.get("include_historical") and currentness not in {"current", "conflict"}:
                     continue
@@ -549,27 +544,39 @@ class _FakeDriver:
                 terms = list(params.get("terms") or ())
                 if terms and not any(term in str(fact.get("search_text") or "").lower() for term in terms):
                     continue
-                supports = [
-                    dict(support)
+                # Support-based discovery: one row per supporting operation
+                # whose operation is promoted and whose support session is
+                # inside the requested session scope.
+                matching = [
+                    support
                     for support in self.supports.values()
                     if str(support.get("fact_id") or "") == fact_id
-                    and str(support.get("operation_id") or "") == operation_id
                     and support.get("active") is True
                     and support.get("disputed") is False
+                    and self.operations.get((project, str(support.get("operation_id") or ""))) == "PROMOTED"
+                    and (not session_filter or str(support.get("session_id_hash") or "") == session_filter)
                 ]
-                operation = self.operation_nodes.get((project, operation_id))
-                if operation is None:
-                    continue
-                rows.append(
-                    {
-                        "fact": dict(fact),
-                        "operation": dict(operation),
-                        "window_id": str(fact.get("window_id") or ""),
-                        "lease_epoch": self.epochs.get((project, operation_id), 0),
-                        "session_id_hash": operation["session_id_hash"],
-                        "support_ids": [s["support_id"] for s in supports],
-                    }
-                )
+                for operation_id in sorted({str(s.get("operation_id") or "") for s in matching}):
+                    operation = self.operation_nodes.get((project, operation_id))
+                    if operation is None:
+                        continue
+                    rows.append(
+                        {
+                            "fact": dict(fact),
+                            "operation": dict(operation),
+                            "window_id": str(operation.get("window_id") or ""),
+                            "lease_epoch": self.epochs.get((project, operation_id), 0),
+                            "session_id_hash": operation["session_id_hash"],
+                            "provider": operation.get("provider", ""),
+                            "source_hash": operation.get("source_hash", ""),
+                            "support_ids": [
+                                s["support_id"] for s in matching
+                                if str(s.get("operation_id") or "") == operation_id
+                            ],
+                        }
+                    )
+            rows.sort(key=lambda r: (str(r["fact"].get("fact_id") or ""), str(r["operation"].get("operation_id") or "")))
+            rows.sort(key=lambda r: str(r["fact"].get("asserted_at") or ""), reverse=True)
             return rows[: int(params.get("limit") or 50)]
         if "RETURN o.status AS status" in cypher:
             key = (project, str(params.get("operation_id") or ""))

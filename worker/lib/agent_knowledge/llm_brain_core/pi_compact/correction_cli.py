@@ -24,8 +24,9 @@ from ...postgres_store.pgvector_store import PgVectorStore
 from ...public_safe_util import SafeErrorClass, SafeReasonCode, build_safe_gap_diagnostic
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
+from ..neo4j_write_policy import require_neo4j_writes_enabled
 from . import contract, slicer
-from .extractor import PiRpcClient, PiRpcError, extract_window
+from .extractor import MAX_SPLIT_DEPTH_CAP, PiRpcClient, PiRpcError, extract_window
 from .models import (
     ExtractionWindow,
     GraphFactCandidate,
@@ -524,6 +525,9 @@ def canonical_window(
             int(_field(item, "source_ordinal")),
             int(_field(item, "redacted_utf8_start")),
             int(_field(item, "redacted_utf8_end")),
+            record_start_offset=(
+                int(rso) if (rso := _field(item, "record_start_offset")) is not None else None
+            ),
         )
         for item in (_field(window, "target_spans", ()) or ())
     )
@@ -615,6 +619,7 @@ def run_pi_window_pipeline(
     verify_supports: bool = False,
 ) -> dict[str, Any]:
     """Run the complete verified source -> durable -> promoted Pi sequence."""
+    require_neo4j_writes_enabled()
     counts = {
         "windows_sliced": 0,
         "windows_extracted": 0,
@@ -815,6 +820,40 @@ def run_pi_window_pipeline(
             report["gaps"] = sorted(set(gap for gap in gaps if gap))
             return report
 
+        if (
+            window_id_filter
+            and not filtered_window_handled
+            and all(str(_field(w, "window_id", "")) != window_id_filter for w in slice_windows)
+        ):
+            # A later snapshot can group the target unit with following
+            # units, displacing its window_id. Re-slice without unit
+            # grouping to restore the original window range; if the target
+            # is still absent the fail-closed check below still applies.
+            restored_result = slicer.slice_source_stream(
+                records=records,
+                attestation=_canonical_attestation(attestation),
+                project=project,
+                provider=provider,
+                session_id_hash=session_id_hash,
+                source_locator_hash=source_locator_hash,
+                redaction_version=redaction_version,
+                committed_cursor=(
+                    cursor_from_mapping(lease["committed_cursor"]) if cursor_policy == "advance" else None
+                ),
+                budget_bytes=int(budget_bytes),
+                context_known_entities=(),
+                group_adjacent_units=False,
+            )
+            restored_windows = tuple(_field(restored_result, "windows", ()) or ())
+            restored_gaps = tuple(
+                str(_field(gap, "reason", "")) for gap in (_field(restored_result, "gaps", ()) or ())
+            )
+            if not restored_gaps and any(
+                str(_field(w, "window_id", "")) == window_id_filter for w in restored_windows
+            ):
+                slice_windows = restored_windows
+                counts["windows_sliced"] = len(slice_windows)
+
         for slice_window in slice_windows:
             window = canonical_window(
                 slice_window,
@@ -875,6 +914,21 @@ def run_pi_window_pipeline(
             if not extracted_now:
                 result, observed_revision = saved
                 window = replace(window, observed_source_revision=observed_revision)
+                if _needs_fact_retry(window, result):
+                    # A stale durable empty extraction (saved before the
+                    # candidate-token check existed) would otherwise fail
+                    # permanently: save_fenced_pi_extraction is
+                    # ON CONFLICT DO NOTHING, so the row must be invalidated
+                    # under the fence before re-extraction can persist.
+                    # Invalidation is refused once an operation/graph
+                    # receipt exists; then the fail-closed check below
+                    # still raises instead of reporting success.
+                    invalidate = getattr(pg, "invalidate_fenced_pi_extraction", None)
+                    if invalidate is not None and invalidate(
+                        lease, window.window_id, operation_id
+                    ):
+                        extracted_now = True
+                        result = None
             if extracted_now:
                 if cursor_policy == "advance":
                     pg.renew_fenced_pi_lease(lease, ttl_seconds)
@@ -889,7 +943,7 @@ def run_pi_window_pipeline(
                 }
                 env_split_depth = _non_negative_int_env(os.environ, "PI_RPC_MAX_SPLIT_DEPTH")
                 if env_split_depth is not None:
-                    extract_kwargs["max_split_depth"] = min(env_split_depth, 6)
+                    extract_kwargs["max_split_depth"] = min(env_split_depth, MAX_SPLIT_DEPTH_CAP)
                 result = extract_window(window, **extract_kwargs)
                 counts["model_calls"] += 1
                 pg.renew_fenced_pi_lease(lease, ttl_seconds)
@@ -1027,6 +1081,7 @@ def build_pi_runtime(
     read_allowlist: Iterable[str] | None = None,
 ) -> tuple[Any, Any, Any]:
     """Construct real runtime collaborators; configuration is never reported."""
+    require_neo4j_writes_enabled(environ)
     env = os.environ if environ is None else environ
     if pg is None:
         dsn = str(pg_dsn or "").strip() or _pick_env(env, _DSN_ENV_NAMES)

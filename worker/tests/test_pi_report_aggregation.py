@@ -437,6 +437,65 @@ def test_retry_later_never_counts_as_healthy_and_pg_only_is_separated_from_graph
     assert "role_structure_missing" in mixed["pi"]["gaps"]
 
 
+
+def test_aggregate_sums_couchdb_http_blocks_and_ignores_invalid_values() -> None:
+    report = aggregate_pi_run_report(
+        [
+            {
+                "status": "ok",
+                "counts": {},
+                "couchdb_http": {
+                    "requests": 3,
+                    "response_bytes": 300,
+                    "wait_ms": 7,
+                    "by_op": {
+                        "POST /{db}/_find": {
+                            "requests": 3,
+                            "response_bytes": 300,
+                            "wait_ms": 7,
+                        }
+                    },
+                },
+            },
+            {
+                "status": "ok",
+                "counts": {},
+                "couchdb_http": {
+                    "requests": -1,
+                    "response_bytes": True,
+                    "wait_ms": "9",
+                    "by_op": {
+                        "GET /{db}/{doc}": {
+                            "requests": 2,
+                            "response_bytes": 40,
+                            "wait_ms": 1,
+                        },
+                        "POST /{db}/_find": "invalid-bucket",
+                    },
+                },
+            },
+            {"status": "ok", "counts": {}},
+        ]
+    ).to_dict(**META)
+    assert report["metrics"]["couchdb_http"] == {
+        "requests": 3,
+        "response_bytes": 300,
+        "wait_ms": 7,
+        "by_op": {
+            "POST /{db}/_find": {"requests": 3, "response_bytes": 300, "wait_ms": 7},
+            "GET /{db}/{doc}": {"requests": 2, "response_bytes": 40, "wait_ms": 1},
+        },
+    }
+    assert report["metrics"]["elapsed_total_ms"] == 12
+
+
+def test_aggregate_omits_couchdb_http_metric_without_blocks() -> None:
+    report = aggregate_pi_run_report(
+        [{"status": "ok", "counts": {}}]
+    ).to_dict(**META)
+    assert "couchdb_http" not in report["metrics"]
+
+
 def test_gap_diagnostics_key_is_omitted_when_absent() -> None:
     report = aggregate_pi_run_report([
         {"status": "ok", "counts": {}, "gaps": []},
@@ -614,3 +673,96 @@ def test_retry_later_never_counts_as_healthy_and_pg_only_is_separated_from_graph
     }
     assert "feed_ordinal_retry_later" in mixed["pi"]["gaps"]
     assert "role_structure_missing" in mixed["pi"]["gaps"]
+
+
+def test_multiple_parse_failures_aggregate_without_changing_status_gaps_or_cursor(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        FeedCursor,
+        FeedExclusion,
+        FeedSelection,
+    )
+
+    session_hash = "sha256:" + "d" * 64
+    cursor = FeedCursor.from_scan_position("neurons", session_hash)
+    selection = FeedSelection(
+        candidates=(),
+        exclusions=(
+            FeedExclusion(
+                session_id_hash=session_hash,
+                project="neurons",
+                reason_code="role_structure_missing",
+                detail_kind="feed_role_marker_missing",
+            ),
+        ),
+        next_cursor=cursor,
+        truncated=True,
+        scanned_sessions=10,
+        excluded_sessions_total=10,
+        exclusion_reason_counts=(
+            ("conversation_chunks_unparseable", 7),
+            ("role_structure_missing", 3),
+        ),
+        exclusion_detail_counts=(
+            ("conversation_chunks_unparseable", "feed_zero_dialogue_records", 7),
+            ("role_structure_missing", "feed_exclusion_unclassified", 2),
+            ("role_structure_missing", "feed_role_marker_missing", 1),
+        ),
+        scan_barrier=True,
+        scan_barrier_reason_code="role_structure_missing",
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None, dry_run_select=True
+    )
+
+    # Verdict/cursor/gap semantics are exactly the pre-detail ones.
+    assert report["status"] == "failed"
+    assert report["reason_code"] == "role_structure_missing"
+    assert report["selection"]["scan_barrier"] is True
+    assert report["selection"]["next_cursor"] == cursor.token()
+    assert report["selection"]["exclusion_reasons"] == {
+        "conversation_chunks_unparseable": 7,
+        "role_structure_missing": 3,
+    }
+    assert report["selection"]["exclusion_detail_counts"] == {
+        "conversation_chunks_unparseable": {"feed_zero_dialogue_records": 7},
+        "role_structure_missing": {
+            "feed_exclusion_unclassified": 2,
+            "feed_role_marker_missing": 1,
+        },
+    }
+    # Detail totals reconcile with reason totals for target reasons.
+    for reason, total in report["selection"]["exclusion_reasons"].items():
+        assert (
+            sum(report["selection"]["exclusion_detail_counts"][reason].values())
+            == total
+        )
+
+    # Aggregation of the resulting per-session outcomes is likewise
+    # unchanged: gaps carry reason codes, never detail labels.
+    sessions: list[dict[str, Any]] = [
+        {"status": "ok", "counts": {"windows_promoted": 1}, "gaps": []},
+        {
+            "status": "failed",
+            "reason_code": "role_structure_missing",
+            "counts": {},
+            "gaps": ["feed_role_marker_missing"],
+        },
+        {
+            "status": "retry_later",
+            "reason_code": "feed_ordinal_retry_later",
+            "counts": {},
+            "gaps": [],
+        },
+    ]
+    aggregated = aggregate_pi_run_report(sessions).to_dict(**META)
+    assert aggregated == _expected_report(sessions)
+    assert aggregated["status"] == "partial"
+    assert "role_structure_missing" in aggregated["pi"]["gaps"]
+    assert "feed_ordinal_retry_later" in aggregated["pi"]["gaps"]

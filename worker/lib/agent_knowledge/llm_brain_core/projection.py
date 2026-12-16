@@ -4,7 +4,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from ._util import extract_safe_error_diagnostics
-from .graph import GraphMemoryAdapter
+from .graph import GraphProjectionWriteAdapter
 from .ledger_adapter import EXTRACTION_LEVEL_ENTITY, EXTRACTION_LEVEL_EPISODIC
 from .models import OntologyEpisode, SessionMemoryArtifact, SourceRefRecord
 from .ontology import build_ontology_episode_batch_report
@@ -53,7 +53,7 @@ class GraphProjectionWorker:
 
     def __init__(
         self,
-        graph_adapter: GraphMemoryAdapter,
+        graph_adapter: GraphProjectionWriteAdapter,
         *,
         projection_state_store: Any = None,
     ) -> None:

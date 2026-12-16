@@ -7,7 +7,7 @@ The projection CLI delegates to it so no aggregation remains in the CLI.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import re
@@ -84,6 +84,7 @@ class PiRunReport:
     graph_promoted: int = 0
     gap_diagnostics: tuple[dict[str, Any], ...] = ()
     skipped_operations: tuple[dict[str, Any], ...] = ()
+    couchdb_http: dict[str, Any] = field(default_factory=dict)
 
     @property
     def status(self) -> str:
@@ -114,6 +115,9 @@ class PiRunReport:
     ) -> dict[str, Any]:
         """Render the same public report shape as the projection CLI."""
         total = len(self.sessions)
+        metrics: dict[str, Any] = {"elapsed_total_ms": elapsed_ms}
+        if self.couchdb_http:
+            metrics["couchdb_http"] = dict(self.couchdb_http)
         data = {
             "schema_version": schema_version,
             "projection_schema_version": projection_schema_version,
@@ -158,7 +162,7 @@ class PiRunReport:
                 "failure_rate": (self.failures / total) if total else 0.0,
                 "stopped_after_max_projects": False,
             },
-            "metrics": {"elapsed_total_ms": elapsed_ms},
+            "metrics": metrics,
             "by_provider": {},
             "project_count": 1 if project else 0,
             "pi": {
@@ -252,6 +256,42 @@ def _gap_diagnostic_key(
     )
 
 
+def _couchdb_http_count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
+def _aggregate_couchdb_http(
+    sessions: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Sum per-session ``couchdb_http`` blocks; ``{}`` when none were emitted."""
+
+    totals: dict[str, Any] = {
+        "requests": 0,
+        "response_bytes": 0,
+        "wait_ms": 0,
+        "by_op": {},
+    }
+    seen = False
+    for item in sessions:
+        block = item.get("couchdb_http") if isinstance(item, Mapping) else None
+        if not isinstance(block, Mapping):
+            continue
+        seen = True
+        for key in ("requests", "response_bytes", "wait_ms"):
+            totals[key] += _couchdb_http_count(block.get(key))
+        ops = block.get("by_op")
+        if isinstance(ops, Mapping):
+            for op, bucket in ops.items():
+                if not isinstance(bucket, Mapping):
+                    continue
+                merged = totals["by_op"].setdefault(
+                    str(op), {"requests": 0, "response_bytes": 0, "wait_ms": 0}
+                )
+                for key in ("requests", "response_bytes", "wait_ms"):
+                    merged[key] += _couchdb_http_count(bucket.get(key))
+    return totals if seen else {}
+
+
 def aggregate_pi_run_report(
     sessions: Sequence[Mapping[str, Any]],
 ) -> PiRunReport:
@@ -329,4 +369,5 @@ def aggregate_pi_run_report(
         graph_promoted=graph_promoted,
         gap_diagnostics=tuple(diagnostics),
         skipped_operations=tuple(skipped_operations),
+        couchdb_http=_aggregate_couchdb_http(sessions),
     )

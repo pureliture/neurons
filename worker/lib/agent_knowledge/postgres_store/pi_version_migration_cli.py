@@ -1,7 +1,9 @@
 """Operator CLI for the non-destructive legacy -> versioned Pi migration.
 
 Dry-run is the default: without ``--execute`` or ``--rollback`` the command
-only validates both stores and prints the inventory fingerprints. Writes are
+only validates both stores and prints the inventory fingerprints; ``--dry-run``
+runs the audit-gated dry-run and ``--audit`` prints the counts/reason-code
+audit report. Writes are
 guarded to loopback DSN/URI endpoints so the command can only target local or
 disposable instances; production migration is run through a loopback tunnel or
 a server-local invocation, never by relaxing this guard from the CLI. Output
@@ -92,10 +94,15 @@ def _parser() -> argparse.ArgumentParser:
     credentials.add_argument("--neo4j-password-env", default="LLM_BRAIN_NEO4J_PASSWORD",
                              help="Environment variable containing the Neo4j password.")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--execute", action="store_true", help="Run the full migration pipeline.")
+    mode.add_argument("--audit", action="store_true",
+                      help="Read-only per-project legacy audit (counts, verifiability, reason codes).")
+    mode.add_argument("--execute", action="store_true",
+                      help="Run the audit-gated migration pipeline; blocked projects are skipped with reason codes.")
     mode.add_argument("--rollback", action="store_true", help="Remove versioned copies under fingerprint gates.")
     mode.add_argument("--audit-ddl", action="store_true", help="Read-only duplicate/NULL audit for Pi identity constraints.")
     mode.add_argument("--apply-ddl", action="store_true", help="Apply fenced composite Pi identity constraints and verify ONLINE.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Explicit dry-run via the audit-gated path (also the default when no mode flag is given).")
     return parser
 
 
@@ -113,14 +120,21 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "refused", "reason": str(exc)}, sort_keys=True), file=sys.stderr)
         return 2
 
+    if args.execute and args.dry_run:
+        print(json.dumps({"status": "refused", "reason": "--execute and --dry-run are mutually exclusive"}, sort_keys=True), file=sys.stderr)
+        return 2
+
     from ..llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
     from .pgvector_store import PgVectorStore
+    from .pi_legacy_project_migration import (
+        audit_pi_legacy_project,
+        migrate_pi_legacy_project,
+        rollback_pi_legacy_project,
+    )
     from .pi_version_migration import (
         PiMigrationError,
         apply_pi_identity_constraints,
         inventory_pi_migration,
-        migrate_pi_project,
-        rollback_pi_migration,
     )
 
     pg = PgVectorStore(dsn=dsn)
@@ -136,10 +150,18 @@ def main(argv: list[str] | None = None) -> int:
                 report: dict[str, Any] = apply_pi_identity_constraints(graph, pg=pg, execute=False)
             elif args.apply_ddl:
                 report = apply_pi_identity_constraints(graph, pg=pg, execute=True)
+            elif args.audit:
+                report = audit_pi_legacy_project(pg, graph, project)
             elif args.rollback:
-                report = rollback_pi_migration(graph=graph, pg=pg, project=project)
+                report = rollback_pi_legacy_project(pg, graph, project)
             elif args.execute:
-                report = migrate_pi_project(pg, graph, project)
+                report = migrate_pi_legacy_project(pg, graph, project, dry_run=False)
+                if report.get("status") == "skipped":
+                    ensure_public_safe(report, "pi_version_migration_cli")
+                    print(json.dumps(report, sort_keys=True, default=str))
+                    return 1
+            elif args.dry_run:
+                report = migrate_pi_legacy_project(pg, graph, project, dry_run=True)
             else:
                 report = inventory_pi_migration(pg, graph, project)
                 report.pop("operation_provenance", None)

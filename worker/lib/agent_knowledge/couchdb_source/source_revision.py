@@ -87,6 +87,18 @@ def currentness_compact_bytes() -> int:
     override = os.environ.get("NEURON_SOURCE_CURRENTNESS_MAX_COMPACT_BYTES")
     return max(1, int(override or SOURCE_CURRENTNESS_MAX_COMPACT_BYTES))
 
+
+# Global cap for one bulk legacy scan: per-session budgets bound a single
+# session, but components_by_session would otherwise retain every session's
+# components until all three phases finish. Sessions past the cap are omitted
+# so callers fall back to the per-session resolver.
+LEGACY_SCAN_MAX_TOTAL_COMPACT_BYTES = 64 * 1024 * 1024
+
+
+def legacy_scan_max_total_compact_bytes() -> int:
+    override = os.environ.get("NEURON_LEGACY_SCAN_MAX_TOTAL_COMPACT_BYTES")
+    return max(1, int(override or LEGACY_SCAN_MAX_TOTAL_COMPACT_BYTES))
+
 SOURCE_CURRENTNESS_MAX_ROWS = 8_192
 
 SOURCE_CURRENTNESS_MAX_MANIFEST_BYTES = 10 * 1024 * 1024
@@ -279,10 +291,16 @@ class SourceResolutionMemo:
         return dropped
 
     def observe_fence(self, session_id_hash: str, fence: str) -> bool:
-        """Drop legacy entries whose update-seq fence moved; empty fence is inert."""
+        """Drop legacy entries not proven current by the update-seq fence.
 
-        if not fence:
-            return False
+        An unreadable fence (empty) drops every legacy entry (``fence`` and
+        ``none`` kinds): without a readable watermark a legacy snapshot can
+        never be proven current, matching the fail-closed path in
+        :meth:`observe_write`. A readable fence drops ``none`` entries and
+        entries whose fence moved. Pointer entries and matching-fence
+        entries are preserved.
+        """
+
         key = str(session_id_hash)
         expected = str(fence)
         dropped = False
@@ -291,7 +309,9 @@ class SourceResolutionMemo:
             if entry is None:
                 continue
             kind, value = entry[0]
-            if kind == "fence" and value != expected:
+            if kind == "pointer":
+                continue
+            if not expected or kind == "none" or value != expected:
                 entries.pop(key, None)
                 dropped = True
         return dropped
@@ -1699,10 +1719,20 @@ def resolve_active_source_revision(
     pointer = store.get(dm.active_source_revision_pointer_doc_id(session_id_hash))
     if memo is not None and not refresh:
         memo.observe_pointer(session_id_hash, pointer)
+        if pointer is None:
+            memo.observe_fence(
+                session_id_hash,
+                SourceResolutionMemo._source_change_fence(store),
+            )
         cached = memo.get(session_id_hash)
         if cached is not None:
             return cached
     if pointer is None:
+        fence = (
+            SourceResolutionMemo._source_change_fence(store)
+            if memo is not None
+            else ""
+        )
         documents = _load_legacy_documents(
             store=store,
             session_id_hash=session_id_hash,
@@ -1719,10 +1749,10 @@ def resolve_active_source_revision(
             # copy of every body would only double the request's peak heap.
             copy_documents=False,
         )
-        if memo is not None:
-            fence = SourceResolutionMemo._source_change_fence(store)
-            if not fence or SourceResolutionMemo._source_change_fence(store) == fence:
-                memo.remember(resolved, pointer=None, fence=fence)
+        if memo is not None and (
+            SourceResolutionMemo._source_change_fence(store) == fence
+        ):
+            memo.remember(resolved, pointer=None, fence=fence)
         return resolved
 
     parsed_pointer = _parse_pointer(pointer, session_id_hash=session_id_hash)
@@ -1761,6 +1791,7 @@ def resolve_active_source_revision(
             prefetched.update(
                 fetch_many(member_ids[start : start + MEMBER_PREFETCH_DOC_IDS])
             )
+            _check_budget(len(members), len(prefetched))
         get_document: Callable[[str], dict | None] = prefetched.get
     else:
         get_document = store.get
@@ -1779,6 +1810,7 @@ def resolve_active_source_revision(
         )
         # Verified member fetch/hash-check completed: real work, no ids/content.
         _emit_progress(progress_callback, index, len(members))
+    _check_budget(len(members), len(members))
     if _resolved_source_hash(documents) != parsed_pointer["source_hash"]:
         raise SourceRevisionResolutionError("active source revision hash changed")
     resolved = _resolved(
@@ -2166,8 +2198,8 @@ def _is_bodyless_tool_evidence_bundle(
     """True only when a tool_evidence_bundle is proven to carry no body.
 
     Streamed descriptors set ``__source_document_hash`` for every full document
-    and set ``__body_hash`` whenever a ``body`` key is present, so absence of
-    ``__body_hash`` proves no body exists. Non-streamed callers must pass
+    and set ``__body_hash`` for a present non-empty/non-null ``body``, so
+    absence of ``__body_hash`` proves no body exists. Non-streamed callers must pass
     ``full_document=True`` from a full-document read; projected metadata rows
     remain fail-closed.
     """
@@ -2565,7 +2597,12 @@ def _doc_type_index(store: CouchDBSourceStore) -> list[str] | str:
     if status != 200:
         return ""
     for index in payload.get("indexes") or []:
-        if index.get("name") == "by_type" and index.get("def", {}).get("fields") == [{"doc_type": "asc"}]:
+        if not isinstance(index, dict) or index.get("partial_filter_selector"):
+            continue
+        definition = index.get("def")
+        if not isinstance(definition, dict) or definition.get("partial_filter_selector"):
+            continue
+        if index.get("name") == "by_type" and definition.get("fields") == [{"doc_type": "asc"}]:
             ddoc = str(index.get("ddoc") or "").removeprefix("design/")
             if ddoc:
                 return [ddoc, "by_type"]
@@ -2616,6 +2653,37 @@ def iter_legacy_source_hashes(
     session_id_hashes: set[str] | None = None,
     max_sessions: int = 0,
 ) -> dict[str, str]:
+    """Fence-guarded legacy hash scan.
+
+    The scan reads fence (update sequence) before and after collection. A
+    move means a concurrent write may have produced a torn mix of chunk and
+    bundle versions, so the collection is retried; if it keeps moving, an
+    empty result is returned and callers fall back to the per-session
+    resolver instead of trusting a mixed snapshot. An unreadable fence
+    keeps the previous unfenced behavior.
+    """
+    for _attempt in range(SOURCE_CURRENTNESS_MAX_RETRIES + 1):
+        fence = SourceResolutionMemo._source_change_fence(store)
+        hashes = _iter_legacy_source_hashes_once(
+            store,
+            page_size=page_size,
+            selector=selector,
+            session_id_hashes=session_id_hashes,
+            max_sessions=max_sessions,
+        )
+        if not fence or SourceResolutionMemo._source_change_fence(store) == fence:
+            return hashes
+    return {}
+
+
+def _iter_legacy_source_hashes_once(
+    store: CouchDBSourceStore,
+    *,
+    page_size: int = LEGACY_SOURCE_SCAN_PAGE_SIZE,
+    selector: dict | None = None,
+    session_id_hashes: set[str] | None = None,
+    max_sessions: int = 0,
+) -> dict[str, str]:
     """Compute legacy currentness hashes with bounded, indexed reads.
 
     One indexed transcript_session pass discovers the session universe; the
@@ -2627,6 +2695,8 @@ def iter_legacy_source_hashes(
     components_by_session: dict[str, list[dict[str, str]]] = {}
     budgets: dict[str, dict[str, int]] = {}
     invalid: set[str] = set()
+    total_compact_bytes = 0
+    max_total_compact_bytes = legacy_scan_max_total_compact_bytes()
     bodyless_bundle_candidates: dict[str, str] = {}
     base_selector = dict(selector or {})
     if session_id_hashes is not None:
@@ -2641,8 +2711,13 @@ def iter_legacy_source_hashes(
         scan_kwargs.update(use_index=use_index, allow_fallback=False)
 
     def _collect(document: dict, doc_type: str) -> None:
+        nonlocal total_compact_bytes
         session_id_hash = str(document.get("session_id_hash") or "")
         if not session_id_hash or session_id_hash in invalid:
+            return
+        if total_compact_bytes >= max_total_compact_bytes:
+            invalid.add(session_id_hash)
+            components_by_session.pop(session_id_hash, None)
             return
         if _is_immutable_source_copy(document):
             return
@@ -2663,10 +2738,16 @@ def iter_legacy_source_hashes(
             bodyless_bundle_candidates[doc_id] = session_id_hash
             return
         budget = budgets.setdefault(session_id_hash, {"rows": 0, "compact_bytes": 0})
+        compact_before = budget["compact_bytes"]
         try:
             _consume_currentness_row(budget)
             component = _currentness_component(document, budget=budget)
         except SourceRevisionResolutionError:
+            invalid.add(session_id_hash)
+            components_by_session.pop(session_id_hash, None)
+            return
+        total_compact_bytes += budget["compact_bytes"] - compact_before
+        if total_compact_bytes > max_total_compact_bytes:
             invalid.add(session_id_hash)
             components_by_session.pop(session_id_hash, None)
             return
@@ -2795,12 +2876,18 @@ def iter_legacy_source_hashes(
                     components_by_session.pop(expected_sid, None)
                     continue
                 budget = budgets.setdefault(expected_sid, {"rows": 0, "compact_bytes": 0})
+                compact_before = budget["compact_bytes"]
                 try:
                     _consume_currentness_row(budget)
                     component = _currentness_component(
                         document, budget=budget, full_document=True
                     )
                 except SourceRevisionResolutionError:
+                    invalid.add(expected_sid)
+                    components_by_session.pop(expected_sid, None)
+                    continue
+                total_compact_bytes += budget["compact_bytes"] - compact_before
+                if total_compact_bytes > max_total_compact_bytes:
                     invalid.add(expected_sid)
                     components_by_session.pop(expected_sid, None)
                     continue
@@ -2833,69 +2920,95 @@ def iter_active_source_hashes(
     are validated here (including manifest hash), so a missing or tampered
     control record cannot mark a session current. Sessions without a verified
     active revision are absent and fall back to the full resolver.
+
+    ``invalid`` collects every session the bulk scan could not verify:
+    unparseable pointers, pointers whose designated manifest is missing or
+    fails validation, and orphan manifests with no pointer. Callers must
+    route those sessions to the full resolver instead of the legacy fast
+    path. A ``couchdb_response_too_large`` transport error aborts the scan
+    the same way instead of failing the whole selection.
     """
+
+    def _is_response_too_large(exc: Exception) -> bool:
+        return getattr(exc, "code", "") == "couchdb_response_too_large"
+
     invalid: set[str] = set()
     pointers: dict[str, dict] = {}
-    for pointer in store.iter_by_type(
-        dm.SourceDocType.ACTIVE_SOURCE_REVISION,
-        fields=[
-            "_id",
-            "doc_type",
-            "session_id_hash",
-            "active_revision",
-            "manifest_id",
-            "manifest_hash",
-            "source_hash",
-        ],
-        page_size=page_size,
-    ):
-        session_id_hash = str(pointer.get("session_id_hash") or "")
-        if not session_id_hash:
-            continue
-        try:
-            pointers[session_id_hash] = _parse_pointer(
-                pointer, session_id_hash=session_id_hash
-            )
-        except SourceRevisionResolutionError:
-            invalid.add(session_id_hash)
-            continue
-    if not pointers:
+    try:
+        for pointer in store.iter_by_type(
+            dm.SourceDocType.ACTIVE_SOURCE_REVISION,
+            fields=[
+                "_id",
+                "doc_type",
+                "session_id_hash",
+                "active_revision",
+                "manifest_id",
+                "manifest_hash",
+                "source_hash",
+            ],
+            page_size=page_size,
+        ):
+            session_id_hash = str(pointer.get("session_id_hash") or "")
+            if not session_id_hash:
+                continue
+            try:
+                pointers[session_id_hash] = _parse_pointer(
+                    pointer, session_id_hash=session_id_hash
+                )
+            except SourceRevisionResolutionError:
+                invalid.add(session_id_hash)
+                continue
+    except Exception as exc:
+        if not _is_response_too_large(exc):
+            raise
+        invalid.update(pointers)
         return {}, invalid
 
     hashes: dict[str, str] = {}
-    for manifest in store.iter_by_type(
-        dm.SourceDocType.SOURCE_REVISION_MANIFEST,
-        fields=[
-            "_id",
-            "doc_type",
-            "session_id_hash",
-            "source_revision",
-            "source_hash",
-            "manifest_hash",
-            "members",
-            "provenance",
-        ],
-        page_size=page_size,
-    ):
-        session_id_hash = str(manifest.get("session_id_hash") or "")
-        parsed = pointers.get(session_id_hash)
-        if parsed is None:
-            continue
-        if str(manifest.get("_id") or "") != parsed["manifest_id"]:
-            invalid.add(session_id_hash)
-            continue
-        try:
-            _parse_manifest(
-                manifest,
-                session_id_hash=session_id_hash,
-                active_revision=parsed["active_revision"],
-                expected_manifest_hash=parsed["manifest_hash"],
-                expected_source_hash=parsed["source_hash"],
-            )
-        except SourceRevisionResolutionError:
-            invalid.add(session_id_hash)
-            continue
-        hashes[session_id_hash] = str(parsed["source_hash"])
+    orphan_sessions: set[str] = set()
+    try:
+        for manifest in store.iter_by_type(
+            dm.SourceDocType.SOURCE_REVISION_MANIFEST,
+            fields=[
+                "_id",
+                "doc_type",
+                "session_id_hash",
+                "source_revision",
+                "source_hash",
+                "manifest_hash",
+                "members",
+                "provenance",
+            ],
+            page_size=page_size,
+        ):
+            session_id_hash = str(manifest.get("session_id_hash") or "")
+            if not session_id_hash:
+                continue
+            parsed = pointers.get(session_id_hash)
+            if parsed is None:
+                orphan_sessions.add(session_id_hash)
+                continue
+            if str(manifest.get("_id") or "") != parsed["manifest_id"]:
+                # Past immutable revision manifest: the pointer designates
+                # the current one, so this alone does not invalidate.
+                continue
+            try:
+                _parse_manifest(
+                    manifest,
+                    session_id_hash=session_id_hash,
+                    active_revision=parsed["active_revision"],
+                    expected_manifest_hash=parsed["manifest_hash"],
+                    expected_source_hash=parsed["source_hash"],
+                )
+            except SourceRevisionResolutionError:
+                invalid.add(session_id_hash)
+                continue
+            hashes[session_id_hash] = str(parsed["source_hash"])
+    except Exception as exc:
+        if not _is_response_too_large(exc):
+            raise
+    invalid.update(sid for sid in pointers if sid not in hashes)
+    invalid.update(orphan_sessions - set(hashes))
     return hashes, invalid
 
 

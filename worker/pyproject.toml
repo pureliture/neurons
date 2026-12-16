@@ -50,6 +50,7 @@ dev = [
 
 [project.scripts]
 neuron-knowledge = "agent_knowledge.cli:main"
+graph-ab-evaluation = "agent_knowledge.evaluation.cli:main"
 neuron-local-embedding = "agent_knowledge.local_embedding.cli:main"
 product-marker-activation = "agent_knowledge.product_marker_activation_cli:main"
 rag-ingress-queue = "agent_knowledge.rag_ingress.server_runtime:main"

@@ -35,6 +35,7 @@ from .._util import (
     require_opaque_id,
     require_sha256,
 )
+from ..neo4j_write_policy import require_neo4j_writes_enabled
 from ..runtime_graph import normalize_pi_read_allowlist
 
 from .models import (
@@ -103,6 +104,8 @@ class StoredSupportRef(EvidenceRef):
     """Canonical evidence locator plus the derived id used by PG gates."""
 
     support_id: str
+    window_id: str = ""
+    operation_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -666,21 +669,19 @@ SET o.status='PROMOTED'
 """
 
 _QUERY_CANDIDATES = """
-MATCH (o:PiOperation {project:$project, version_key:$version_key, status:'PROMOTED'})
-WHERE ($session_filter = '' OR o.session_id_hash = $session_filter)
-MATCH (f:PiFact {project:$project, version_key:$version_key, operation_id:o.operation_id})
+MATCH (candidate:PiSupport {project:$project, version_key:$version_key, active:true, disputed:false})
+WHERE candidate.fact_id <> ''
+MATCH (o:PiOperation {project:$project, version_key:$version_key, operation_id:candidate.operation_id, status:'PROMOTED'})
+WHERE ($session_filter = '' OR candidate.session_id_hash = $session_filter)
+MATCH (f:PiFact {project:$project, version_key:$version_key, fact_id:candidate.fact_id})
 WHERE ($include_historical OR f.currentness IN ['current','conflict'])
   AND ($as_of IS NULL OR (f.asserted_at <> '' AND f.asserted_at <= $as_of))
   AND ($terms_empty OR any(term IN $terms WHERE f.search_text CONTAINS term))
-WITH f, o
-OPTIONAL MATCH (f)<-[:SUPPORTS]-(candidate:PiSupport)
-WHERE candidate.active=true AND candidate.disputed=false
-  AND candidate.operation_id=o.operation_id
 WITH f, o, collect(candidate.support_id) AS support_ids
 RETURN f AS fact, o AS operation, o.window_id AS window_id, o.lease_epoch AS lease_epoch,
        o.session_id_hash AS session_id_hash, o.provider AS provider,
        o.source_hash AS source_hash, support_ids
-ORDER BY f.asserted_at DESC, f.fact_id
+ORDER BY f.asserted_at DESC, f.fact_id, o.operation_id
 LIMIT $limit
 """
 
@@ -1004,6 +1005,28 @@ class PiNeo4jStore:
             return {**snapshot, "fingerprint": hash_payload(snapshot)}
         with self._session() as session:
             return session.execute_read(read_inventory)
+
+    def legacy_pi_node_counts(self, project: str) -> dict[str, dict[str, int]]:
+        """라벨별 노드 수와 version_key 보유/미보유 수를 읽기 전용으로 센다."""
+
+        project = require_non_empty(project, "project")
+        labels = ("PiOperation", "PiFact", "PiEntity", "PiSupport", "PiSession", "PiEvent")
+        counts: dict[str, dict[str, int]] = {}
+        with self._session() as session:
+            for label in labels:
+                row = session.run(
+                    f"MATCH (n:{label} {{project:$project}}) "
+                    "RETURN count(n) AS total, count(n.version_key) AS with_version_key",
+                    project=project,
+                ).single()
+                total = int(row.get("total") or 0) if row is not None else 0
+                with_version = int(row.get("with_version_key") or 0) if row is not None else 0
+                counts[label] = {
+                    "total": total,
+                    "with_version_key": with_version,
+                    "without_version_key": total - with_version,
+                }
+        return counts
 
     def legacy_graph_provenance_inventory(self, pg: Any, project: str) -> dict[str, Any]:
         """PG receipt와 legacy graph의 provenance를 비교한다. writer fence 증거는 아니다."""
@@ -1507,6 +1530,7 @@ class PiNeo4jStore:
 
     def revoke_action_witness(self, ticket: PiGraphAction) -> str:
         """Seal an uncommitted action witness as revoked; never revoke applied work."""
+        require_neo4j_writes_enabled()
         if not isinstance(ticket, PiGraphAction):
             raise PiStoreError("pi graph action ticket unavailable")
 
@@ -1526,6 +1550,7 @@ class PiNeo4jStore:
         self, pg: Any, project: str, version_key: str, generation: int, session_id_hash: str,
     ) -> bool:
         """Settle any expired inflight action; report whether the scope is writable."""
+        require_neo4j_writes_enabled()
         pending = pg.pending_pi_graph_action(project, version_key, generation, session_id_hash)
         if pending is None:
             return True
@@ -1677,11 +1702,20 @@ class PiNeo4jStore:
                         and _fact_content_matches(existing_fact, facts_by_id[fact_id], payload)
                     )
                     if can_merge:
-                        if pg is not None:
-                            PiNeo4jStore._validated_supports(
-                                tx, owner_scope, live_owning_ids, pg=pg, allow_unpromoted=True,
-                            )
-                        merged_fact_ids.add(fact_id)
+                        # A fact that is no longer current/conflict (e.g.
+                        # history after A -> B -> A) must not be silently
+                        # support-merged: merged facts skip staging, so
+                        # promotion never recomputes their source-time
+                        # currentness. Leave it in new_facts instead; the
+                        # identity MERGE re-stages it under this operation
+                        # with the new asserted_at, and promotion decides
+                        # currentness against the slot's current facts.
+                        if str(_field(existing_fact, "currentness") or "") in ("current", "conflict"):
+                            if pg is not None:
+                                PiNeo4jStore._validated_supports(
+                                    tx, owner_scope, live_owning_ids, pg=pg, allow_unpromoted=True,
+                                )
+                            merged_fact_ids.add(fact_id)
                     else:
                         raise PiFactOwnershipConflictError("pi fact already belongs to another operation")
         for row in supports:
@@ -1722,6 +1756,7 @@ class PiNeo4jStore:
     def stage_operation(self, lease: Any, window: Any, result: Any, *, pg: Any = None,
                         ticket: Any = None) -> None:
         """Gate first; a rejected output opens no session and writes nothing."""
+        require_neo4j_writes_enabled()
         payload = self._prepare(lease, window, result)
         if pg is None:
             raise PiStoreError("pi graph stage receipt authority unavailable")
@@ -1918,6 +1953,7 @@ class PiNeo4jStore:
         pg: PiPgAuthority,
         ticket: Any = None,
     ) -> None:
+        require_neo4j_writes_enabled()
         payload = {
             "project": require_non_empty(str(project or ""), "project"),
             "window_id": require_opaque_id(window_id, "window_id"),
@@ -1959,6 +1995,8 @@ class PiNeo4jStore:
                     observed_at=observed,
                     timestamp_quality=support_quality,
                     support_id=canonical_support_id(_field(item, "support_id")),
+                    window_id=str(_field(item, "window_id") or ""),
+                    operation_id=str(_field(item, "operation_id") or ""),
                 )
             )
         quality = str(_field(node, "timestamp_quality") or "missing")
@@ -1967,7 +2005,11 @@ class PiNeo4jStore:
             asserted = None
         return PiFactCandidate(
             fact_id=str(_field(node, "fact_id") or ""),
-            operation_id=str(_field(node, "operation_id") or ""),
+            operation_id=str(
+                _field(_field(row, "operation"), "operation_id")
+                or _field(node, "operation_id")
+                or ""
+            ),
             window_id=str(_field(row, "window_id") or ""),
             subject_key=str(_field(node, "subject_key") or ""),
             predicate=str(_field(node, "predicate") or ""),
@@ -1995,7 +2037,12 @@ class PiNeo4jStore:
         guard = tx.run(_FACT_SCOPE_GUARD, payload).single()
         if guard is None or _field(guard, "invalid", None) is None or _field(guard, "invalid"):
             raise PiStoreError("pi fact version provenance unavailable")
-        candidates = []
+        # Rows are grouped per (fact, supporting operation). Merge rows of
+        # one fact back into a single candidate, combining the live
+        # supports of every supporting operation that matches the session
+        # scope; prefer the fact-owning operation as provenance when present.
+        merged_rows: dict[str, dict[str, Any]] = {}
+        ordered_fact_ids: list[str] = []
         for raw in tx.run(_QUERY_CANDIDATES, payload):
             row = dict(raw)
             _require_scope(row.get("fact"), payload)
@@ -2006,12 +2053,37 @@ class PiNeo4jStore:
             supports = PiNeo4jStore._validated_supports(tx, scoped, row.get("support_ids", ()))
             if any(_field(s, "fact_id") != _field(row["fact"], "fact_id") or _field(s, "entity_key") for s in supports):
                 raise PiStoreError("pi fact support target mismatch")
-            if any(_field(s, "operation_id") != _field(row["fact"], "operation_id") for s in supports):
-                raise PiStoreError("pi fact operation mismatch")
-            row["supports"] = [s for s in supports if _field(s, "active") and not _field(s, "disputed")]
+            live = [s for s in supports if _field(s, "active") and not _field(s, "disputed")]
             row["generation"] = payload["generation"]
-            candidates.append(PiNeo4jStore._candidate_from_row(row))
-        return candidates
+            fact_id = str(_field(row["fact"], "fact_id") or "")
+            existing = merged_rows.get(fact_id)
+            if existing is None:
+                row["supports"] = list(live)
+                merged_rows[fact_id] = row
+                ordered_fact_ids.append(fact_id)
+                continue
+            seen = {
+                canonical_support_id(_field(s, "support_id"))
+                for s in existing["supports"]
+            }
+            for support in live:
+                sid = canonical_support_id(_field(support, "support_id"))
+                if sid not in seen:
+                    existing["supports"].append(support)
+                    seen.add(sid)
+            owner_operation_id = str(_field(row["fact"], "operation_id") or "")
+            row_operation_id = str(_field(row.get("operation"), "operation_id") or "")
+            existing_operation_id = str(
+                _field(existing.get("operation"), "operation_id") or ""
+            )
+            if row_operation_id == owner_operation_id and existing_operation_id != owner_operation_id:
+                for key in ("operation", "window_id", "lease_epoch", "session_id_hash", "provider", "source_hash"):
+                    if key in row:
+                        existing[key] = row[key]
+        return [
+            PiNeo4jStore._candidate_from_row(merged_rows[fact_id])
+            for fact_id in ordered_fact_ids
+        ]
 
     def query_fact_candidates(
         self,
@@ -2192,6 +2264,7 @@ class PiNeo4jStore:
         self, project: str, support_ids: Sequence[str], correction_id: str, *,
         version_key: str, generation: int, pg: PiPgAuthority,
     ) -> None:
+        require_neo4j_writes_enabled()
         ids = tuple(dict.fromkeys(
             canonical_support_id(item) for item in support_ids if str(item)
         ))
@@ -2296,6 +2369,7 @@ class PiNeo4jStore:
         version_key: str, generation: int, lease: Mapping[str, Any],
     ) -> int:
         """Replay committed receipts from durable output; never call a model."""
+        require_neo4j_writes_enabled()
         project = require_non_empty(str(project or ""), "project")
         session_id_hash = require_sha256(session_id_hash, "session_id_hash")
         _version_scope(version_key, generation)
@@ -2415,6 +2489,7 @@ class PiNeo4jStore:
         pg: Any = None, ticket: Any = None,
     ) -> None:
         """Stage one session timeline; promoted state is unchanged until promote."""
+        require_neo4j_writes_enabled()
         if not isinstance(timeline, SessionTimeline):
             raise ValueError("timeline must be a SessionTimeline")
         scope = _version_scope(version_key, generation)
@@ -2488,6 +2563,7 @@ class PiNeo4jStore:
         self, project: str, session_id_hash: str, *,
         version_key: str, generation: int, pg: PiPgAuthority, ticket: Any = None,
     ) -> None:
+        require_neo4j_writes_enabled()
         payload = {
             "project": require_non_empty(str(project or ""), "project"),
             **_version_scope(version_key, generation),

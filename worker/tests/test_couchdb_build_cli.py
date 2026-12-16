@@ -2129,6 +2129,9 @@ class TestExplicitSessionSelection:
         assert len(projector.calls) == 1
         assert [row["session_id_hash"] for row in report["sessions"]] == [sid1, missing]
         assert [row["status"] for row in report["sessions"]] == ["projected", "pending"]
+        # Missing source never reaches the projector: incomplete
+        # materialization, not a verified enqueue (PR #675 thread 1).
+        assert report["sessions"][1]["error_class"] == "materialization_loss"
         assert report["skipped"] == 1
         assert "explicit_target_preflight" not in report
         assert "execution_atomicity" not in report
@@ -2211,7 +2214,9 @@ def test_embedding_chunks_pending_records_pending_projection_state(tmp_path) -> 
 
     class PendingProjector:
         def project(self, **_kwargs):
-            raise EmbeddingChunksPending()
+            # Simulate the durable-enqueue raise site (outbox inserts already
+            # committed in PgSessionMemoryProjector's deferred branch).
+            raise EmbeddingChunksPending(durable_deferred_enqueue=True)
 
     rc, report = _run(argv, store, projector=PendingProjector())
 
@@ -2220,6 +2225,9 @@ def test_embedding_chunks_pending_records_pending_projection_state(tmp_path) -> 
     assert report["projected"] == 0
     assert report["failed"] == 0
     assert report["sessions"][0]["status"] == "pending"
+    # Verified-enqueue marker surfaced on the row so stream_report can count
+    # this pending outcome as durable progress (PR #675 thread 1).
+    assert report["sessions"][0]["error_class"] == "embedding_chunks_pending"
     state = store.get(dm.projection_state_doc_id(sid))
     assert state is not None
     receipt = state["backend_receipts"]["postgres_pgvector"]
@@ -2227,3 +2235,76 @@ def test_embedding_chunks_pending_records_pending_projection_state(tmp_path) -> 
     assert receipt["failure_reason"] == "embedding_chunks_pending"
     assert receipt.get("projected_source_hash") in ("", None)
     assert receipt.get("session_memory_knowledge_id") in ("", None)
+
+
+def test_unverified_embedding_pending_is_not_verified_progress(tmp_path) -> None:
+    """Lock-contention/budget deferral enqueued nothing (PR #675 round 2).
+
+    A bare EmbeddingChunksPending (e.g. BoundedPgEmbedding cache flock
+    contention) still records the same retryable PENDING projection state,
+    but the surfaced row reason must be the unverified variant so
+    stream_report never counts it as durable progress.
+    """
+    from agent_knowledge.rag_ingress.pg_embedding_chunks import EmbeddingChunksPending
+
+    assert EmbeddingChunksPending().durable_deferred_enqueue is False
+
+    store = InMemoryCouchDBSourceStore()
+    sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="lock-pending")
+    approval_path = tmp_path / "approval.json"
+    argv = ["--approval", str(approval_path)]
+    approval_path.write_text(json.dumps({
+        "schema_version": "agent_knowledge_live_approval.v1",
+        "operation": "couchdb_session_memory_build",
+        "operator_approval": {"approved": True},
+        "redaction_required": True,
+        "rollback_or_abort_criteria": ["abort on error"],
+        "timeout_seconds": 60,
+        "command": {"argv": argv},
+    }), encoding="utf-8")
+
+    class LockContendedProjector:
+        def project(self, **_kwargs):
+            raise EmbeddingChunksPending()
+
+    rc, report = _run(argv, store, projector=LockContendedProjector())
+
+    assert rc == 0
+    assert report["sessions"][0]["status"] == "pending"
+    assert report["sessions"][0]["error_class"] == "embedding_chunks_pending_unverified"
+    state = store.get(dm.projection_state_doc_id(sid))
+    assert state is not None
+    receipt = state["backend_receipts"]["postgres_pgvector"]
+    assert receipt["projection_status"] == dm.ProjectionStatus.PENDING
+    # Committed state reason stays compatible for retry; only the surfaced
+    # row reason distinguishes verified enqueue from unverified deferral.
+    assert receipt["failure_reason"] == "embedding_chunks_pending"
+
+
+def test_projector_failure_result_carries_error_class(tmp_path) -> None:
+    store = InMemoryCouchDBSourceStore()
+    sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="projector-boom")
+    approval_path = tmp_path / "approval.json"
+    argv = ["--approval", str(approval_path)]
+    approval_path.write_text(json.dumps({
+        "schema_version": "agent_knowledge_live_approval.v1",
+        "operation": "couchdb_session_memory_build",
+        "operator_approval": {"approved": True},
+        "redaction_required": True,
+        "rollback_or_abort_criteria": ["abort on error"],
+        "timeout_seconds": 60,
+        "command": {"argv": argv},
+    }), encoding="utf-8")
+
+    class BoomProjector:
+        def project(self, **_kwargs):
+            raise RuntimeError("synthetic projector boom")
+
+    rc, report = _run(argv, store, projector=BoomProjector())
+
+    assert rc == 1
+    assert report["selected"] == 1
+    assert report["failed"] == 1
+    assert report["sessions"] == [
+        {"session_id_hash": sid, "status": "failed", "error_class": "runtimeerror"}
+    ]

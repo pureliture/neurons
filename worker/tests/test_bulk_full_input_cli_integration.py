@@ -252,6 +252,24 @@ def test_non_card_session_grounding_fact_passes_real_authority_join():
     assert len(cards) == 1
 
 
+def test_policy_change_reprocesses_and_writer_session_key_matches_state_key(cli_env, capsys):
+    _seed(cli_env.store, ["body-one"])
+    rc, report = _run(cli_env, capsys)
+    assert rc == 0, json.dumps(report, sort_keys=True)
+    state_after_first = FullInputState(cli_env.runtime)
+    state_keys = set(state_after_first._data)
+    writer_keys = {write["session_key"] for write in cli_env.writer.writes}
+    assert writer_keys == state_keys
+
+    calls_before = len(cli_env.extractor.calls)
+    env_v2 = SimpleNamespace(args=[
+        "full-input.v2" if arg == POLICY else arg for arg in cli_env.args
+    ])
+    rc2, report2 = _run(env_v2, capsys)
+    assert rc2 == 0, json.dumps(report2, sort_keys=True)
+    assert len(cli_env.extractor.calls) > calls_before
+
+
 def test_source_document_validation_detects_missing_evidence_declaration():
     manifest = {"tool_evidence_bundle_count": 2}
     with pytest.raises(ValueError):

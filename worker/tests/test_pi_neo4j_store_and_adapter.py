@@ -372,6 +372,7 @@ class _CollisionDriver(_FakeDriver):
             "version_key": _VERSION_KEY,
             "operation_id": _OLD_OPERATION,
             "status": "PROMOTED",
+            "currentness": "current",
             **(fact or {}),
         }
         stored_support = {
@@ -523,6 +524,86 @@ def test_cross_session_identical_window_fact_merges_only_support() -> None:
     support_writes = [params for cypher, params in driver.calls if "MERGE (s)-[:SUPPORTS]->(f)" in cypher]
     assert len(support_writes) == 1
     assert [row["fact_id"] for row in support_writes[0]["fact_supports"]] == ["pi_fact:abc"]
+
+
+@pytest.mark.parametrize("currentness", ["history", "duplicate", ""])
+def test_cross_session_noncurrent_fact_restages_instead_of_silent_merge(currentness: str) -> None:
+    driver = _CollisionDriver(fact={"currentness": currentness})
+    lease, window = _cross_session_lease_window()
+    ticket = _ticket(session_id_hash=_OTHER_SESSION)
+    pg = _MergeVerifyPg()
+
+    PiNeo4jStore(driver=driver).stage_operation(
+        lease, window, _cross_session_result(operation_kind="window"),
+        pg=pg, ticket=ticket,
+    )
+
+    assert pg.verify_calls == []
+    fact_writes = [params for cypher, params in driver.calls if "MERGE (f:PiFact" in cypher]
+    assert len(fact_writes) == 1
+    assert [row["fact_id"] for row in fact_writes[0]["facts"]] == ["pi_fact:abc"]
+
+
+def test_query_fact_candidates_scope_by_support_session_not_fact_owner() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.pilot_fakes import _FakeDriver as _PilotDriver
+
+    project = _PROJECT
+    session_a = _SESSION
+    session_b = _OTHER_SESSION
+    op_a = _OLD_OPERATION
+    op_b = _OP_ID
+    win_a = _OLD_WINDOW
+    win_b = _WINDOW
+    support_a = _SUPPORT
+    support_b = "sha256:" + "2" * 64
+    driver = _PilotDriver()
+    for op_id, session_id, win_id in ((op_a, session_a, win_a), (op_b, session_b, win_b)):
+        driver.operations[(project, op_id)] = "PROMOTED"
+        driver.epochs[(project, op_id)] = _LEASE_EPOCH
+        driver.operation_nodes[(project, op_id)] = {
+            "project": project, "operation_id": op_id, "window_id": win_id,
+            "lease_epoch": _LEASE_EPOCH, "version_key": _VERSION_KEY,
+            "generation": _GENERATION, "session_id_hash": session_id,
+            "extractor_version": "pi-1", "prompt_version": "prompt-1",
+            "operation_kind": "window", "correction_id": None,
+            "source_hash": "sha256:" + "c" * 64, "source_locator_hash": "sha256:" + "d" * 64,
+            "provider": "synthetic", "payload_hash": "sha256:" + "e" * 64, "status": "PROMOTED",
+        }
+    driver.facts[(project, "pi_fact:abc")] = {
+        **_fact().__dict__, "project": project, "version_key": _VERSION_KEY,
+        "operation_id": op_a, "status": "PROMOTED", "currentness": "current",
+        "search_text": "decision recorded",
+    }
+    for support_id, op_id, session_id, win_id in (
+        (support_a, op_a, session_a, win_a),
+        (support_b, op_b, session_b, win_b),
+    ):
+        driver.supports[support_id] = {
+            "support_id": support_id, "project": project, "version_key": _VERSION_KEY,
+            "operation_id": op_id, "session_id_hash": session_id, "window_id": win_id,
+            "fact_id": "pi_fact:abc", "entity_key": "", "active": True, "disputed": False,
+            "source_ordinal": 3, "redacted_utf8_start": 10, "redacted_utf8_end": 22,
+            "quote_sha256": _QUOTE_SHA, "observed_at": _AT_09,
+            "timestamp_quality": "exact_turn_ts",
+        }
+    store = PiNeo4jStore(driver=driver, read_allowlist=(project,))
+
+    found_b = store.query_fact_candidates(
+        project, "decision", session_id_hash=session_b,
+        version_key=_VERSION_KEY, generation=_GENERATION,
+    )
+    assert len(found_b) == 1
+    assert found_b[0].fact_id == "pi_fact:abc"
+    assert found_b[0].session_id_hash == session_b
+    assert {ref.support_id for ref in found_b[0].evidence_refs} == {support_b}
+    assert {(ref.window_id, ref.operation_id) for ref in found_b[0].evidence_refs} == {(win_b, op_b)}
+
+    driver.supports[support_a]["active"] = False
+    found_any = store.query_fact_candidates(
+        project, "decision", version_key=_VERSION_KEY, generation=_GENERATION,
+    )
+    assert len(found_any) == 1
+    assert {ref.support_id for ref in found_any[0].evidence_refs} == {support_b}
 
 
 def test_cross_session_mixed_batch_merges_existing_and_stages_only_new_fact() -> None:
@@ -857,7 +938,7 @@ def test_query_only_reads_promoted_facts_with_final_evidence_shape() -> None:
     assert found[0].evidence_refs[0].support_id == _SUPPORT
     assert set(found[0].evidence_refs[0].__dict__) == {
         "support_id", "source_ordinal", "redacted_utf8_start", "redacted_utf8_end",
-        "quote_sha256", "observed_at", "timestamp_quality",
+        "quote_sha256", "observed_at", "timestamp_quality", "window_id", "operation_id",
     }
 
 
