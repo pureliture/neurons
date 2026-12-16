@@ -3660,3 +3660,129 @@ def test_pi_resolve_plan_only_distinguishes_unparseable_frontmatter_chunks(
         str(targets_file),
     ):
         assert sensitive not in out
+
+
+def _detail_selection():
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        FeedCursor,
+        FeedExclusion,
+        FeedSelection,
+    )
+
+    session_hash = "sha256:" + "c" * 64
+    cursor = FeedCursor.from_scan_position("neurons", session_hash)
+    return FeedSelection(
+        candidates=(),
+        exclusions=(
+            FeedExclusion(
+                session_id_hash=session_hash,
+                project="neurons",
+                reason_code="role_structure_missing",
+                detail_kind="feed_role_marker_missing",
+            ),
+        ),
+        next_cursor=cursor,
+        truncated=True,
+        scanned_sessions=1012,
+        excluded_sessions_total=1012,
+        exclusion_reason_counts=(
+            ("conversation_chunks_unparseable", 7),
+            ("role_structure_missing", 1005),
+        ),
+        # Totals cover every processed session, far beyond the single
+        # reported exclusion entry above (report-cap simulation).
+        exclusion_detail_counts=(
+            ("conversation_chunks_unparseable", "feed_zero_dialogue_records", 7),
+            ("role_structure_missing", "feed_role_marker_missing", 1000),
+            ("role_structure_missing", "feed_turn_header_missing", 5),
+        ),
+        scan_barrier=True,
+        scan_barrier_reason_code="role_structure_missing",
+    )
+
+
+def test_pi_couchdb_dry_and_execute_report_exclusion_detail_counts_uncapped(monkeypatch):
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+
+    selection = _detail_selection()
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    expected_details = {
+        "conversation_chunks_unparseable": {"feed_zero_dialogue_records": 7},
+        "role_structure_missing": {
+            "feed_role_marker_missing": 1000,
+            "feed_turn_header_missing": 5,
+        },
+    }
+    expected_reasons = {
+        "conversation_chunks_unparseable": 7,
+        "role_structure_missing": 1005,
+    }
+
+    dry = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None, dry_run_select=True
+    )
+    assert dry["status"] == "failed"
+    assert dry["dry_run"] is True
+    assert dry["selection"]["exclusion_detail_counts"] == expected_details
+    assert dry["selection"]["exclusion_reasons"] == expected_reasons
+    assert dry["selection"]["excluded_sessions"] == 1012
+    assert dry["selection"]["exclusion_entries_reported"] == 1
+    assert dry["selection"]["exclusions_truncated"] is True
+    assert dry["selection"]["scan_barrier_reason_code"] == "role_structure_missing"
+    assert dry["selection"]["next_cursor"] == selection.next_cursor.token()
+    # Existing JSON contract keys preserved alongside the new field.
+    for key in (
+        "scanned_sessions",
+        "eligible_sessions",
+        "exclusion_classifications",
+        "retry_later_sessions",
+        "selection_digest",
+    ):
+        assert key in dry["selection"]
+    assert dry["selection"]["exclusion_classifications"]["role_structure_missing"][
+        "classification"
+    ] == "repairable"
+
+    executed = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(), pg=None, store=None, client=None
+    )
+    assert executed["selection"]["exclusion_detail_counts"] == expected_details
+    assert executed["selection"]["exclusion_reasons"] == expected_reasons
+    assert executed["selection"]["excluded_sessions"] == 1012
+    assert executed["selection"]["exclusion_entries_reported"] == 1
+    assert executed["selection"]["exclusions_truncated"] is True
+    assert executed["reason_code"] == "role_structure_missing"
+    assert executed["scheduler"]["next_cursor"] == selection.next_cursor.token()
+
+
+def test_pi_couchdb_dry_run_real_store_reports_parse_detail(tmp_path, monkeypatch, capsys):
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _seed_session(store, raw_id="pi-detail-dry-run")
+    chunk_doc = next(
+        doc
+        for doc in store._docs.values()
+        if doc.get("doc_type") == dm.SourceDocType.CONVERSATION_CHUNK
+        and doc.get("session_id_hash") == session_hash
+    )
+    # Legacy body without its session header: same verdict as before, now
+    # subdivided. Recompute the content hash so hash verification passes.
+    chunk_doc["body"] = "user asked about ontology projection; assistant answered"
+    chunk_doc["content_hash"] = dm.sha256_hash(chunk_doc["body"])
+    monkeypatch.setattr(
+        couchdb_projection_cli,
+        "_build_source_store",
+        lambda **_kwargs: store,
+    )
+
+    argv = ["--ledger", str(tmp_path / "ledger.sqlite3"), "--pi-couchdb", "--dry-run-select"]
+    assert couchdb_projection_cli.main(argv) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["selection"]["scan_barrier_reason_code"] == "role_structure_missing"
+    assert report["selection"]["exclusion_reasons"] == {"role_structure_missing": 1}
+    assert report["selection"]["exclusion_detail_counts"] == {
+        "role_structure_missing": {"feed_legacy_session_mismatch": 1}
+    }

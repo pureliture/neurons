@@ -442,3 +442,44 @@ def test_backfill_unsupported_chunk_shape_falls_back_to_materialized(tmp_path):
     assert store.spooled_calls == 1
     assert store.materialized_calls == 1
     assert fetched[0]["body"] == body
+
+
+def _both_parse_error(body: str, doc=None):
+    document = doc or _doc()
+    with pytest.raises(CouchFeedError) as streamed_exc:
+        _streamed(body, document)
+    with pytest.raises(CouchFeedError) as materialized_exc:
+        _parse_chunk({**document, "body": body})
+    assert streamed_exc.value.reason_code == materialized_exc.value.reason_code
+    assert streamed_exc.value.detail_kind == materialized_exc.value.detail_kind
+    return streamed_exc.value
+
+
+def test_streaming_and_materialized_detail_kind_session_mismatch():
+    body = _front(
+        "user: one\nassistant: two\n",
+        session_id_hash="sha256:" + "b" * 64,
+    )
+    err = _both_parse_error(body)
+    assert err.reason_code == EXCLUSION_CHUNKS_UNPARSEABLE
+    assert err.detail_kind == "feed_chunk_session_mismatch"
+
+
+def test_streaming_and_materialized_detail_kind_front_matter_invalid():
+    body = _front("user: one\nassistant: two\n", result_type="something_else")
+    err = _both_parse_error(body)
+    assert err.reason_code == EXCLUSION_CHUNKS_UNPARSEABLE
+    assert err.detail_kind == "feed_front_matter_invalid"
+
+
+def test_streaming_and_materialized_detail_kind_format_unknown():
+    body = _front("just some prose\nwith no structure\n")
+    err = _both_parse_error(body)
+    assert err.reason_code == EXCLUSION_CHUNKS_UNPARSEABLE
+    assert err.detail_kind == "feed_chunk_format_unknown"
+
+
+def test_streaming_and_materialized_zero_dialogue_records_equal():
+    body = _front("system: nondialogue only\n")
+    assert _streamed(body) == ()
+    assert _parse_chunk({**_doc(), "body": body}) == ()

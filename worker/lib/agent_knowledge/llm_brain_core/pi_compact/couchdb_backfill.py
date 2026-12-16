@@ -35,6 +35,7 @@ from .couchdb_feed import (
     couchdb_http_stats_enabled,
     is_ordinal_anomaly_error,
     iter_eligible_session_candidates,
+    safe_exclusion_detail_kind,
 )
 from .correction_cli import (
     DEFAULT_BUDGET_BYTES,
@@ -75,6 +76,33 @@ def _attach_couchdb_http(
     block = getattr(candidate, "couchdb_http", None)
     if enabled and isinstance(block, Mapping):
         report["couchdb_http"] = dict(block)
+
+
+def _exclusion_detail_counts(selection: FeedSelection) -> dict[str, dict[str, int]]:
+    """Closed nested ``reason -> detail_kind -> count`` report (no raw values).
+
+    Uses the FeedSelection-wide totals (all processed sessions, not the
+    capped display list) when present; hand-built selections without them
+    derive from their reported exclusions. Unknown detail labels collapse
+    to the explicit fallback via ``safe_exclusion_detail_kind``.
+    """
+
+    raw: Counter[tuple[str, str]] = Counter()
+    stored = getattr(selection, "exclusion_detail_counts", None)
+    if stored is not None:
+        for reason, detail, count in stored:
+            effective = safe_exclusion_detail_kind(str(reason), str(detail))
+            if effective and isinstance(count, int) and count > 0:
+                raw[(str(reason), effective)] += count
+    else:
+        for item in selection.exclusions:
+            effective = safe_exclusion_detail_kind(item.reason_code, item.detail_kind)
+            if effective:
+                raw[(item.reason_code, effective)] += 1
+    nested: dict[str, dict[str, int]] = {}
+    for (reason, detail), count in sorted(raw.items()):
+        nested.setdefault(reason, {})[detail] = count
+    return nested
 
 
 def _cursor_migration_payload(selection: FeedSelection) -> dict[str, Any]:
@@ -474,6 +502,7 @@ def run_couchdb_pi_backfill(
         # same selection.retry_later again would double-count them.
         dead_letter.record(retry_later_items)
     retry_later_reasons = _retry_later_reason_counts(selection)
+    exclusion_detail_counts = _exclusion_detail_counts(selection)
     ordinal_retry_recoveries = int(getattr(selection, "ordinal_retry_recoveries", 0) or 0)
     cursor_migration = _cursor_migration_payload(selection)
     if dry_run_select:
@@ -513,6 +542,7 @@ def run_couchdb_pi_backfill(
                 "exclusion_entries_reported": exclusion_entries_reported,
                 "exclusions_truncated": exclusions_truncated,
                 "exclusion_reasons": dict(sorted(exclusions.items())),
+                "exclusion_detail_counts": exclusion_detail_counts,
                 "exclusion_classifications": dict(_EXCLUSION_CLASSIFICATION_REPORT),
                 "retry_later_sessions": len(retry_later_items),
                 "retry_later_reasons": retry_later_reasons,
@@ -767,6 +797,7 @@ def run_couchdb_pi_backfill(
         "exclusion_entries_reported": exclusion_entries_reported,
         "exclusions_truncated": exclusions_truncated,
         "exclusion_reasons": dict(sorted(exclusions.items())),
+        "exclusion_detail_counts": exclusion_detail_counts,
         "exclusion_classifications": dict(_EXCLUSION_CLASSIFICATION_REPORT),
         "retry_later_sessions": len(retry_later_items),
         "retry_later_reasons": retry_later_reasons,

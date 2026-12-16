@@ -9060,3 +9060,194 @@ def test_backfill_emits_couchdb_http_metrics_only_when_gate_enabled(monkeypatch)
     )
     assert "couchdb_http" not in disabled["metrics"]
     assert "couchdb_http_enumeration" not in disabled["metrics"]
+
+
+# --- exclusion detail_kind diagnostics (verdicts unchanged) -----------------
+
+def _chunk_parse_error(body: str, **overrides):
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchFeedError,
+        _parse_chunk,
+    )
+
+    doc: dict = {
+        "session_id_hash": _hash("detail-fixture"),
+        "turn_start_index": 1,
+        "turn_end_index": 2,
+        "body": body,
+    }
+    doc.update(overrides)
+    with pytest.raises(CouchFeedError) as excinfo:
+        _parse_chunk(doc)
+    return excinfo.value
+
+
+def test_detail_kind_legacy_header_missing() -> None:
+    session_hash = _hash("detail-fixture")
+    err = _chunk_parse_error(f"session_id_hash: {session_hash}\n\nuser: hi\n\nassistant: yo")
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_turn_header_missing"
+
+
+def test_detail_kind_legacy_session_hash_mismatch() -> None:
+    err = _chunk_parse_error(
+        f"session_id_hash: {_hash('other-session')}\nturn_start_index: 1\n\nuser: hi"
+    )
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_legacy_session_mismatch"
+
+
+def test_detail_kind_role_marker_missing() -> None:
+    session_hash = _hash("detail-fixture")
+    err = _chunk_parse_error(
+        f"session_id_hash: {session_hash}\nturn_start_index: 1\n\nprose without a role"
+    )
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_role_marker_missing"
+
+
+def test_detail_kind_turn_range_mismatch() -> None:
+    session_hash = _hash("detail-fixture")
+    err = _chunk_parse_error(
+        f"session_id_hash: {session_hash}\nturn_start_index: 1\n\nuser: hi\n\nassistant: yo",
+        turn_end_index=5,
+    )
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_turn_range_mismatch"
+
+
+def test_detail_kind_body_missing_and_split_part_invalid() -> None:
+    session_hash = _hash("detail-fixture")
+    err = _chunk_parse_error("")
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_body_missing"
+    err = _chunk_parse_error(
+        f"session_id_hash: {session_hash}\nturn_start_index: 1\n"
+        "turn_part_index: 5\nturn_part_count: 2\n\nuser: hi"
+    )
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_split_part_invalid"
+
+
+def test_detail_kind_no_dialogue_branches() -> None:
+    session_hash = _hash("detail-fixture")
+    prefix = f"session_id_hash: {session_hash}\nturn_start_index: 1"
+    err = _chunk_parse_error(f"{prefix}\nuser: hi without blank-line boundary")
+    assert err.reason_code == EXCLUSION_NO_DIALOGUE_TURNS
+    assert err.detail_kind == "feed_dialogue_boundary_missing"
+    err = _chunk_parse_error(f"{prefix}\n\nsystem: only system content here")
+    assert err.reason_code == EXCLUSION_NO_DIALOGUE_TURNS
+    assert err.detail_kind == "feed_system_only"
+    err = _chunk_parse_error(f"{prefix}\n\n")
+    assert err.reason_code == EXCLUSION_NO_DIALOGUE_TURNS
+    assert err.detail_kind == "feed_dialogue_empty"
+
+
+def test_detail_kind_front_matter_hash_mismatch_and_invalid() -> None:
+    session_hash = _hash("detail-fixture")
+    body = (
+        "---\n"
+        f"session_id_hash: {_hash('other-session')}\n"
+        "turn_start_index: 1\nturn_end_index: 2\n---\nuser: hi\nassistant: yo\n"
+    )
+    err = _chunk_parse_error(body, session_id_hash=session_hash)
+    assert err.reason_code == "conversation_chunks_unparseable"
+    assert err.detail_kind == "feed_chunk_session_mismatch"
+    body = (
+        "---\n"
+        f"session_id_hash: {session_hash}\n"
+        "result_type: something_else\n---\nuser: hi\n"
+    )
+    err = _chunk_parse_error(body)
+    assert err.reason_code == "conversation_chunks_unparseable"
+    assert err.detail_kind == "feed_front_matter_invalid"
+
+
+def test_detail_kind_zero_dialogue_and_split_incomplete() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchFeedError,
+        _parse_session_chunks,
+    )
+
+    session_hash = _hash("detail-fixture")
+    zero_doc = {
+        "session_id_hash": session_hash,
+        "turn_start_index": 1,
+        "turn_end_index": 1,
+        "body": (
+            "---\n"
+            f"session_id_hash: {session_hash}\n"
+            "turn_start_index: 1\nturn_end_index: 1\n---\nsystem: nondialogue\n"
+        ),
+    }
+    with pytest.raises(CouchFeedError) as excinfo:
+        _parse_session_chunks([zero_doc])
+    assert excinfo.value.reason_code == "conversation_chunks_unparseable"
+    assert excinfo.value.detail_kind == "feed_zero_dialogue_records"
+
+    split_doc = {
+        "session_id_hash": session_hash,
+        "turn_start_index": 1,
+        "turn_end_index": 1,
+        "body": (
+            f"session_id_hash: {session_hash}\nturn_start_index: 1\n"
+            "turn_part_index: 2\nturn_part_count: 3\n\ncontinuation text"
+        ),
+    }
+    with pytest.raises(CouchFeedError) as excinfo:
+        _parse_session_chunks([split_doc])
+    assert excinfo.value.reason_code == "conversation_chunks_unparseable"
+    assert excinfo.value.detail_kind == "feed_split_incomplete"
+
+
+def test_detail_kind_selection_carries_safe_detail_and_barrier() -> None:
+    session_hash = _hash("codex:detail-selection")
+    body = (
+        f"session_id_hash: {session_hash}\nturn_start_index: 1\n\n"
+        "prose without a role marker"
+    )
+    store = _store_with_raw_body(body, label="detail-selection", turn_end_index=1)
+
+    selection = iter_eligible_session_candidates(store, limit=10)
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_ROLE_STRUCTURE_MISSING
+    ]
+    assert [item.detail_kind for item in selection.exclusions] == [
+        "feed_role_marker_missing"
+    ]
+    assert selection.exclusion_detail_counts == (
+        (EXCLUSION_ROLE_STRUCTURE_MISSING, "feed_role_marker_missing", 1),
+    )
+    assert dict(selection.exclusion_reason_counts or ()) == {
+        EXCLUSION_ROLE_STRUCTURE_MISSING: 1
+    }
+    # Non-terminal parse verdict still holds the scan (no cursor advance).
+    assert selection.scan_barrier is True
+    assert selection.scan_barrier_reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert selection.next_cursor.token() == ""
+
+
+def test_detail_kind_unknown_falls_back_to_unclassified() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        FeedExclusion,
+        safe_exclusion_detail_kind,
+    )
+
+    assert (
+        safe_exclusion_detail_kind(
+            EXCLUSION_ROLE_STRUCTURE_MISSING, "raw-user-text-secret"
+        )
+        == "feed_exclusion_unclassified"
+    )
+    exclusion = FeedExclusion(
+        session_id_hash=_hash("detail-fixture"),
+        project="neurons",
+        reason_code=EXCLUSION_ROLE_STRUCTURE_MISSING,
+        detail_kind="user: raw secret text",
+    )
+    assert exclusion.detail_kind == "feed_exclusion_unclassified"
+    assert "raw secret" not in repr(exclusion)
+    # Non-target reasons carry no detail label at all.
+    assert safe_exclusion_detail_kind(EXCLUSION_STATUS, "feed_role_marker_missing") == ""
