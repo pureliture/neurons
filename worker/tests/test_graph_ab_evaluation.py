@@ -9,12 +9,20 @@ from __future__ import annotations
 
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 
-from agent_knowledge.evaluation.cli import build_model_judge_from_env
+from agent_knowledge.evaluation.cli import (
+    _legacy_hits,
+    _parse_configs,
+    build_legacy_adapter_from_env,
+    build_model_judge_from_env,
+)
 from agent_knowledge.evaluation.cli import main as cli_main
 from agent_knowledge.evaluation.core import (
+    LEGACY_TREATMENT_CONFIG,
+    SUPPORTED_CONFIGS,
     EvaluationError,
     QueryInput,
     assert_aggregate_only,
@@ -377,4 +385,212 @@ def test_cli_dry_run_with_judge_model_is_plan_only(tmp_path):
     assert rc == 0
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["judge"] == "model"
+    assert "alpha topic" not in out.read_text(encoding="utf-8")
+
+
+def _legacy_episode(memory_id: str, summary: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        episode_id=f"episode:{memory_id}",
+        event_id="event-1",
+        content_hash="hash",
+        payload={"authority_memory_id": memory_id, "summary": summary},
+    )
+
+
+def test_legacy_config_is_supported_and_parseable():
+    assert LEGACY_TREATMENT_CONFIG == "pg_plus_legacy_graph"
+    assert LEGACY_TREATMENT_CONFIG in SUPPORTED_CONFIGS
+    assert _parse_configs("pg_only,pg_plus_graph,pg_plus_legacy_graph") == (
+        "pg_only", "pg_plus_graph", "pg_plus_legacy_graph",
+    )
+
+
+def test_legacy_adapter_builder_forces_deterministic_backend_and_never_pi():
+    captured: dict = {}
+
+    class FakeAdapter:
+        pass
+
+    def fake_builder(*, environ, enable_flag):
+        captured["environ"] = dict(environ)
+        captured["enable_flag"] = enable_flag
+        return FakeAdapter()
+
+    adapter = build_legacy_adapter_from_env(
+        {
+            "LLM_BRAIN_PI_GRAPH_ENABLED": "true",
+            "LLM_BRAIN_GRAPH_BACKEND": "something-else",
+            "LLM_BRAIN_NEO4J_URI": "bolt://example.invalid",
+        },
+        build_fn=fake_builder,
+    )
+    assert isinstance(adapter, FakeAdapter)
+    assert captured["environ"]["LLM_BRAIN_PI_GRAPH_ENABLED"] == "false"
+    assert captured["environ"]["LLM_BRAIN_GRAPH_BACKEND"] == "deterministic_neo4j"
+    assert captured["environ"]["LLM_BRAIN_NEO4J_URI"] == "bolt://example.invalid"
+    assert captured["enable_flag"] is True
+
+
+def test_legacy_hits_use_only_legacy_adapter_without_pi():
+    class FakeService:
+        def __init__(self):
+            self.calls = []
+
+        def brain_query(self, *, brain_id, query, limit):
+            self.calls.append((brain_id, query, limit))
+            return {"results": [_hit("pg-1", 0.9)]}  # no session_graph lane
+
+    class FakeLegacyAdapter:
+        def __init__(self):
+            self.calls = []
+
+        def search_context(self, *, brain_id, query, limit):
+            self.calls.append((brain_id, query, limit))
+            return SimpleNamespace(
+                status="available",
+                episodes=(_legacy_episode("mem-legacy", SECRET_BODY),),
+            )
+
+    service, adapter = FakeService(), FakeLegacyAdapter()
+    hits = _legacy_hits(service, adapter, query="q", brain_id="/project/demo", limit_k=3)
+    assert [h["memory_id"] for h in hits] == ["pg-1", "mem-legacy"]
+    assert service.calls == [("/project/demo", "q", 3)]
+    assert adapter.calls == [("/project/demo", "q", 3)]
+    assert hits[1]["summary"] == SECRET_BODY  # in-process judge text only
+
+
+def test_legacy_config_wiring_binds_no_pi_adapter(monkeypatch):
+    import agent_knowledge.evaluation.cli as cli
+    import agent_knowledge.knowledge_search_service as kss
+    import agent_knowledge.ledger as ledger_mod
+    import agent_knowledge.llm_brain_core.runtime_graph as rg
+    import agent_knowledge.llm_brain_core.shadow_search_adapter as ssa
+
+    class FakeLedger:
+        @classmethod
+        def open_read_only(cls, path):
+            return cls()
+
+    monkeypatch.setattr(ledger_mod, "Ledger", FakeLedger)
+    monkeypatch.setattr(kss, "build_index_client", lambda: None)
+
+    bound: list = []
+
+    class FakeService:
+        def __init__(self, **kwargs):
+            bound.append(kwargs.get("graph_adapter"))
+
+        def brain_query(self, *, brain_id, query, limit):
+            return {"results": [_hit("pg-1", 0.9)]}
+
+    monkeypatch.setattr(kss, "KnowledgeSearchService", FakeService)
+
+    pi_adapter = object()
+
+    def fake_pi_builder(**kwargs):
+        return pi_adapter
+
+    monkeypatch.setattr(rg, "build_graph_adapter_from_env", fake_pi_builder)
+    monkeypatch.setattr(ssa, "build_shadow_search_adapter_from_env", lambda legacy, pg, env: legacy)
+    monkeypatch.setattr(
+        cli, "build_legacy_adapter_from_env",
+        lambda env: SimpleNamespace(
+            search_context=lambda *, brain_id, query, limit: SimpleNamespace(
+                status="available",
+                episodes=(_legacy_episode("mem-legacy", "legacy text"),),
+            )
+        ),
+    )
+
+    fns, lanes = cli.build_search_fns_from_env(
+        configs=("pg_only", "pg_plus_graph", "pg_plus_legacy_graph"),
+        ledger_path="unused",
+        environ={},
+    )
+    # pg_only and the legacy lane bind no graph adapter; Pi binds only its own.
+    assert bound == [None, pi_adapter, None]
+    assert lanes["pg_plus_legacy_graph"] == {
+        "pg_recall": False, "graph": False, "legacy_graph": True,
+    }
+    assert lanes["pg_plus_graph"]["graph"] is True
+    hits = fns["pg_plus_legacy_graph"]("q", "/project/demo", 3)
+    assert [h["memory_id"] for h in hits] == ["pg-1", "mem-legacy"]
+
+
+def test_three_config_comparisons_and_unique_hit_relevance():
+    pg = _FakeStore({"q": [_hit("a", 0.9), _hit("b", 0.5)]})
+    pi = _FakeStore({"q": [_hit("a", 0.9), _hit("pi-only", 0.7)]})
+    legacy = _FakeStore({"q": [_hit("a", 0.9), _hit("legacy-only", 0.6)]})
+    scores = {"a": 0, "b": 1, "pi-only": 3, "legacy-only": 2}
+
+    def graded(query, hits):
+        return [scores[h["memory_id"]] for h in hits]
+
+    report = run_evaluation(
+        _queries("q"),
+        {
+            "pg_only": pg.search,
+            "pg_plus_graph": pi.search,
+            "pg_plus_legacy_graph": legacy.search,
+        },
+        limit_k=5,
+        graded_judge=graded,
+        treatments=("pg_plus_graph", "pg_plus_legacy_graph"),
+    )
+    assert set(report["configs"]) == {
+        "pg_only", "pg_plus_graph", "pg_plus_legacy_graph",
+    }
+    assert report["comparison"] is None
+    assert set(report["comparisons"]) == {"pg_plus_graph", "pg_plus_legacy_graph"}
+    pi_cmp = report["comparisons"]["pg_plus_graph"]
+    legacy_cmp = report["comparisons"]["pg_plus_legacy_graph"]
+    assert pi_cmp["treatment_unique_judged_count"] == 1
+    assert pi_cmp["treatment_unique_relevant_count"] == 1
+    assert pi_cmp["treatment_unique_relevant_rate"] == 1.0
+    assert legacy_cmp["treatment_unique_judged_count"] == 1
+    assert legacy_cmp["treatment_unique_relevant_count"] == 1
+    assert legacy_cmp["treatment_unique_relevant_rate"] == 1.0
+    assert legacy_cmp["treatment_unique_mean_score"] == pytest.approx(2.0)
+    assert legacy_cmp["overlap_at_k_mean"] == pytest.approx(1 / 5)
+    assert legacy_cmp["base_recall_at_k_mean"] == pytest.approx(0.5)
+    assert report["configs"]["pg_plus_legacy_graph"]["judged_relevance"]["mean"] == (
+        pytest.approx(1.0)
+    )
+
+
+def test_three_config_report_never_contains_bodies_or_identifiers():
+    pg = _FakeStore({"q": [_hit("a", 0.5), _hit("b", 0.25)]})
+    pi = _FakeStore({"q": [_hit("a", 0.5), _hit("pi-only", 0.4)]})
+    legacy = _FakeStore({"q": [_hit("a", 0.5), _hit("legacy-only", 0.3)]})
+    report = run_evaluation(
+        _queries("q"),
+        {
+            "pg_only": pg.search,
+            "pg_plus_graph": pi.search,
+            "pg_plus_legacy_graph": legacy.search,
+        },
+        limit_k=5,
+        treatments=("pg_plus_graph", "pg_plus_legacy_graph"),
+    )
+    serialized = json.dumps(report, ensure_ascii=False)
+    for secret in (SECRET_BODY, SECRET_HASH, "pi-only", "legacy-only", "mem-secret-id"):
+        assert secret not in serialized
+    assert '"summary"' not in serialized
+    assert not re.search(r"[0-9a-f]{64}", serialized, re.IGNORECASE)
+    assert_aggregate_only(report)
+
+
+def test_cli_dry_run_with_three_configs_is_plan_only(tmp_path):
+    queries = tmp_path / "q.json"
+    queries.write_text(json.dumps(["alpha topic"]), encoding="utf-8")
+    out = tmp_path / "report.json"
+    rc = cli_main([
+        "--queries", str(queries), "--out", str(out), "--project", "demo",
+        "--configs", "pg_only,pg_plus_graph,pg_plus_legacy_graph",
+    ])
+    assert rc == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["configs_requested"] == [
+        "pg_only", "pg_plus_graph", "pg_plus_legacy_graph",
+    ]
     assert "alpha topic" not in out.read_text(encoding="utf-8")

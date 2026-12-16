@@ -8,6 +8,7 @@ of hit identity fields; only aggregate numbers are emitted.
 from .core import (
     DEFAULT_BASE_CONFIG,
     DEFAULT_TREATMENT_CONFIG,
+    LEGACY_TREATMENT_CONFIG,
     JUDGE_SCORE_MAX,
     RELEVANT_SCORE_MIN,
     SUPPORTED_CONFIGS,
@@ -27,6 +28,7 @@ from .core import (
 __all__ = [
     "DEFAULT_BASE_CONFIG",
     "DEFAULT_TREATMENT_CONFIG",
+    "LEGACY_TREATMENT_CONFIG",
     "JUDGE_SCORE_MAX",
     "RELEVANT_SCORE_MIN",
     "SUPPORTED_CONFIGS",
