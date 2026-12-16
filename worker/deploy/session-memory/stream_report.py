@@ -45,6 +45,14 @@ PROGRESS_ENUMS = {
 }
 _SESSION_HASH = re.compile(r"^sha256:[0-9a-f]{64}$")
 _ERROR_CLASS = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$")
+# build_cli only surfaces this reason on a pending row when the projector
+# durably stored the chunks and deferred embedding to the consumer
+# (materialize_and_project EmbeddingChunksPending path with
+# durable_deferred_enqueue=True). Every other pending reason — notably
+# embedding_chunks_pending_unverified (cache lock contention / budget, no
+# work done) and materialization_loss (projector never ran) — enqueued
+# nothing and is not progress.
+_VERIFIED_PENDING_REASON = "embedding_chunks_pending"
 # Mirrors pipeline_progress.emit_progress validation for progress reason_code.
 _REASON_CODE = re.compile(r"^[a-z0-9_]{1,48}$")
 MAX_ERROR_CLASS_KEYS = 32
@@ -231,24 +239,32 @@ def write_outcomes(path: str, outcomes: list[dict]) -> None:
 
 
 def count_pending_outcomes(report: dict) -> int:
-    """Count strictly-validated ``pending`` outcome rows in a parsed report.
+    """Count verified deferred-enqueue ``pending`` outcome rows in a report.
 
-    ``pending`` means the session's segments were durably enqueued for deferred
-    embedding, so it is real progress even though nothing was projected locally.
-    Rows are validated with the same allowlist rules as ``extract_outcomes`` so a
-    malformed or redacted row can never mask a genuine no-progress cycle.
+    A pending row is progress only when it carries the verified-enqueue
+    reason (``embedding_chunks_pending``): the chunks were durably stored and
+    embedding is deferred to the consumer. Incomplete-materialization pending
+    rows (e.g. ``materialization_loss``, projector never ran) enqueued
+    nothing and must not count. Rows are validated with the same allowlist
+    rules as ``extract_outcomes`` so a malformed or redacted row can never
+    mask a genuine no-progress cycle.
+
+    Every row is iterated (no ``MAX_OUTCOME_ROWS`` cap, mirroring
+    ``_error_class_counts``): the report is already parsed and byte-bounded
+    at scan time, and the outcomes-file cap must not hide a verified enqueue
+    sitting past the cap. The cap still bounds ``extract_outcomes``.
     """
     rows = report.get("sessions")
     if not isinstance(rows, list):
         return 0
     count = 0
-    for row in rows[:MAX_OUTCOME_ROWS]:
+    for row in rows:
         if not isinstance(row, dict):
             continue
         session_id_hash = row.get("session_id_hash")
         if not isinstance(session_id_hash, str) or not _SESSION_HASH.fullmatch(session_id_hash):
             continue
-        if row.get("status") == "pending":
+        if row.get("status") == "pending" and row.get("error_class") == _VERIFIED_PENDING_REASON:
             count += 1
     return count
 
@@ -340,6 +356,7 @@ def summarize(raw: bytes | None) -> dict:
     }
     if failed > 0:
         summary["error_class_counts"] = _error_class_counts(report, failed)
+        summary["pending"] = pending
     return summary
 
 
@@ -361,7 +378,22 @@ def main() -> int:
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")))
     if "error" in summary:
         return 3
-    return 1 if summary["status"] == "no_progress" else 0
+    if summary["status"] == "no_progress":
+        return 1
+    # completed_with_failures is a successful cycle only when it made durable
+    # progress (projected, terminally skipped, or verified deferred-enqueued
+    # pending; see count_pending_outcomes). A cycle
+    # whose every selected session failed made no progress and must still
+    # fail, so a systemic/projector outage cannot masquerade as Job success;
+    # the per-session failures stay retryable via the selection checkpoint.
+    if (
+        summary["status"] == "completed_with_failures"
+        and summary.get("projected", 0) == 0
+        and summary.get("terminal_skipped", 0) == 0
+        and summary.get("pending", 0) == 0
+    ):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

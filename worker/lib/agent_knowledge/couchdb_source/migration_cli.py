@@ -2058,7 +2058,7 @@ def main(argv: list[str] | None = None) -> int:
                     effective_argv=effective_argv,
                     target_manifest_sha256=target_manifest.manifest_sha256,
                     batch_id=args.batch_id,
-                    couchdb_instance_start_time=str(db_identity.get("instance_start_time") or ""),
+                    couchdb_db_instance_id=str(db_identity.get("db_instance_id") or ""),
                     requested_sessions=len(selected_entries),
                     requested_writes_per_sec=args.max_writes_per_sec,
                 )
@@ -2080,7 +2080,7 @@ def main(argv: list[str] | None = None) -> int:
                             expected_db_fingerprint={
                                 "db_name": str(db_identity.get("db_name") or ""),
                                 "url_fingerprint": str(db_identity.get("url_fingerprint") or ""),
-                                "instance_start_time": str(db_identity.get("instance_start_time") or ""),
+                                "db_instance_id": str(db_identity.get("db_instance_id") or ""),
                             },
                             expected_batch_id=approved_batch_id,
                         )
@@ -2271,7 +2271,7 @@ def _live_v2_approval_error(
     effective_argv: list[str],
     target_manifest_sha256: str,
     batch_id: str,
-    couchdb_instance_start_time: str | None = None,
+    couchdb_db_instance_id: str | None = None,
     requested_sessions: int | None = None,
     requested_max_docs: int | None = None,
     requested_writes_per_sec: float | None = None,
@@ -2301,7 +2301,7 @@ def _live_v2_approval_error(
             couchdb_db=db,
             target_manifest_sha256=target_manifest_sha256,
             batch_id=batch_id,
-            couchdb_instance_start_time=couchdb_instance_start_time,
+            couchdb_db_instance_id=couchdb_db_instance_id,
             requested_sessions=requested_sessions,
             requested_max_docs=requested_max_docs,
             requested_writes_per_sec=requested_writes_per_sec,

@@ -382,6 +382,32 @@ class PiExtractionSaveError(RuntimeError):
         self.actual_count = actual_count
 
 
+_PI_VERSION_SNAPSHOT_COLUMNS = (
+    "active_version_key",
+    "write_version_key",
+    "generation",
+    "transition_state",
+    "registry_epoch",
+)
+
+
+class PiVersionSnapshotError(RuntimeError):
+    """Fail-closed project version snapshot read error with safe count/kind detail."""
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        detail_kind: str = "",
+        expected_count: int | None = None,
+        actual_count: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.detail_kind = detail_kind
+        self.expected_count = expected_count
+        self.actual_count = actual_count
+
+
 def _classify_missing_timeline_receipt(diag_row: Any) -> tuple[str, int, int]:
     """Map aggregate receipt counts to a closed public-safe detail tuple."""
     if diag_row is None:
@@ -535,6 +561,70 @@ class PiCheckpointStore:
                 ensure_public_safe(snapshot, "pi_legacy_provenance_inventory")
                 return {**snapshot, "fingerprint": hash_payload(snapshot)}
 
+    def legacy_pi_counts(self, project: str) -> dict[str, int]:
+        """프로젝트별 레거시 PG 행 수를 읽기 전용으로 센다 (값은 반환하지 않는다)."""
+
+        project = _pi_require_text(project, "project")
+        tables = ("pi_session_leases", "pi_extraction_outputs", "pi_window_operations", "pi_fact_supports")
+        counts: dict[str, int] = {table: 0 for table in tables}
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                for table in tables:
+                    cur.execute("SELECT to_regclass(%s)", (table,))
+                    found = cur.fetchone()
+                    if found is None or _row_value(found, "to_regclass", 0) is None:
+                        continue
+                    cur.execute(f"SELECT count(*) AS n FROM {table} WHERE project=%s", (project,))
+                    counts[table] = int(_row_value(cur.fetchone(), "n", 0) or 0)
+                counts["active_leases"] = 0
+                if counts["pi_session_leases"]:
+                    cur.execute(
+                        """SELECT count(*) AS n FROM pi_session_leases
+                             WHERE project=%s AND lease_until > clock_timestamp()""",
+                        (project,),
+                    )
+                    counts["active_leases"] = int(_row_value(cur.fetchone(), "n", 0) or 0)
+        return counts
+
+    def pi_versioned_counts(self, project: str) -> dict[str, Any]:
+        """버전드 레인 행 수와 레지스트리 상태(해시만)를 읽기 전용으로 센다."""
+
+        project = _pi_require_text(project, "project")
+        tables = (
+            "pi_version_extraction_outputs", "pi_version_window_operations",
+            "pi_version_fact_supports", "pi_version_session_leases",
+            "pi_version_graph_actions", "pi_version_disputes",
+        )
+        counts: dict[str, int] = {table: 0 for table in tables}
+        registry: dict[str, Any] = {
+            "registered": False, "active_version_key": "", "write_version_key": "",
+            "generation": 0, "transition_state": "",
+        }
+        with self._scope(write=False) as db:
+            with db.cursor() as cur:
+                cur.execute(
+                    """SELECT active_version_key, write_version_key, generation, transition_state
+                         FROM pi_project_version_registry WHERE project=%s""",
+                    (project,),
+                )
+                row = cur.fetchone()
+                if row is not None:
+                    registry = {
+                        "registered": True,
+                        "active_version_key": str(_row_value(row, "active_version_key", 0) or ""),
+                        "write_version_key": str(_row_value(row, "write_version_key", 1) or ""),
+                        "generation": int(_row_value(row, "generation", 2) or 0),
+                        "transition_state": str(_row_value(row, "transition_state", 3) or ""),
+                    }
+                for table in tables:
+                    cur.execute("SELECT to_regclass(%s)", (table,))
+                    found = cur.fetchone()
+                    if found is None or _row_value(found, "to_regclass", 0) is None:
+                        continue
+                    cur.execute(f"SELECT count(*) AS n FROM {table} WHERE project=%s", (project,))
+                    counts[table] = int(_row_value(cur.fetchone(), "n", 0) or 0)
+        return {"registry": registry, "tables": counts}
+
     def _read_pi_version_snapshot(self, project: str, *, allow_draining: bool) -> PiVersionSnapshot:
         project = _pi_require_text(project, "project")
         with self._scope(write=False) as db:
@@ -545,17 +635,78 @@ class PiCheckpointStore:
                     (project,),
                 )
                 row = cur.fetchone()
-        state = _row_value(row, "transition_state", 3) if row is not None else None
-        if row is None or state != "stable" and not (allow_draining and state == "draining"):
-            raise RuntimeError("PI project version registry unavailable")
-        active = require_sha256(_row_value(row, "active_version_key", 0), "active_version_key")
-        write = require_sha256(_row_value(row, "write_version_key", 1), "write_version_key")
+        if row is None:
+            raise PiVersionSnapshotError(
+                "PI project version registry unavailable",
+                detail_kind="pi_version_snapshot_row_missing",
+                expected_count=1,
+                actual_count=0,
+            )
+        if isinstance(row, Mapping):
+            present = sum(1 for column in _PI_VERSION_SNAPSHOT_COLUMNS if column in row)
+            if present != len(_PI_VERSION_SNAPSHOT_COLUMNS):
+                raise PiVersionSnapshotError(
+                    "PI project version registry row is invalid",
+                    detail_kind="pi_version_snapshot_row_invalid",
+                    expected_count=len(_PI_VERSION_SNAPSHOT_COLUMNS),
+                    actual_count=present,
+                )
+        elif isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
+            if len(row) < len(_PI_VERSION_SNAPSHOT_COLUMNS):
+                raise PiVersionSnapshotError(
+                    "PI project version registry row is invalid",
+                    detail_kind="pi_version_snapshot_row_invalid",
+                    expected_count=len(_PI_VERSION_SNAPSHOT_COLUMNS),
+                    actual_count=len(row),
+                )
+        else:
+            raise PiVersionSnapshotError(
+                "PI project version registry row is invalid",
+                detail_kind="pi_version_snapshot_row_invalid",
+                expected_count=len(_PI_VERSION_SNAPSHOT_COLUMNS),
+                actual_count=0,
+            )
+        state = _row_value(row, "transition_state", 3)
+        if state == "draining" and not allow_draining:
+            raise PiVersionSnapshotError(
+                "PI project version registry unavailable",
+                detail_kind="pi_version_snapshot_state_draining",
+                expected_count=1,
+                actual_count=1,
+            )
+        if state != "stable" and not (allow_draining and state == "draining"):
+            raise PiVersionSnapshotError(
+                "PI project version registry unavailable",
+                detail_kind="pi_version_snapshot_state_invalid",
+                expected_count=1,
+                actual_count=1,
+            )
+        try:
+            active = require_sha256(_row_value(row, "active_version_key", 0), "active_version_key")
+            write = require_sha256(_row_value(row, "write_version_key", 1), "write_version_key")
+        except ValueError as exc:
+            raise PiVersionSnapshotError(
+                "PI project version key is invalid",
+                detail_kind="pi_version_snapshot_version_key_invalid",
+                expected_count=1,
+                actual_count=1,
+            ) from exc
         generation = _row_value(row, "generation", 2)
         if type(generation) is not int or generation < 1:
-            raise RuntimeError("PI project version generation is invalid")
+            raise PiVersionSnapshotError(
+                "PI project version generation is invalid",
+                detail_kind="pi_version_snapshot_generation_invalid",
+                expected_count=1,
+                actual_count=1,
+            )
         epoch = _row_value(row, "registry_epoch", 4)
         if type(epoch) is not int or epoch < 1:
-            raise RuntimeError("PI project version registry epoch is invalid")
+            raise PiVersionSnapshotError(
+                "PI project version registry epoch is invalid",
+                detail_kind="pi_version_snapshot_epoch_invalid",
+                expected_count=1,
+                actual_count=1,
+            )
         return PiVersionSnapshot(project, active, write, generation, epoch, str(state))
 
     def read_pi_version_snapshot(self, project: str) -> PiVersionSnapshot:
@@ -645,6 +796,33 @@ class PiCheckpointStore:
                     if cur.rowcount != 1:
                         raise RuntimeError("PI fenced durable output cannot be rebound")
                 return rebuilt, stored_metadata["observed_source_revision"]
+
+    def invalidate_fenced_pi_extraction(
+        self, lease: Mapping[str, Any], window_id: str, operation_id: str,
+    ) -> bool:
+        """Delete one uncommitted fenced output so the caller can re-extract.
+
+        Refused (False) when a window operation or graph action receipt
+        already references the row: committed work is never rewritten here.
+        The caller only invokes this for a saved output its own validation
+        rejected (e.g. an empty extraction over candidate tokens).
+        """
+        window_id = require_sha256(window_id, "window_id")
+        operation_id = require_sha256(operation_id, "operation_id")
+        with self._scope(write=True) as db:
+            with db.cursor() as cur:
+                project, version, session, generation, epoch = self._lock_fenced_pi_lease(cur, lease)
+                cur.execute("""DELETE FROM pi_version_extraction_outputs x
+                                WHERE x.project=%s AND x.version_key=%s AND x.session_id_hash=%s
+                                  AND x.generation=%s AND x.lease_epoch<=%s AND x.window_id=%s AND x.operation_id=%s
+                                  AND NOT EXISTS (SELECT 1 FROM pi_version_window_operations o
+                                                   WHERE o.project=x.project AND o.version_key=x.version_key
+                                                     AND o.window_id=x.window_id AND o.operation_id=x.operation_id)
+                                  AND NOT EXISTS (SELECT 1 FROM pi_version_graph_actions a
+                                                   WHERE a.project=x.project AND a.version_key=x.version_key
+                                                     AND a.window_id=x.window_id AND a.operation_id=x.operation_id)""",
+                            (project, version, session, generation, epoch, window_id, operation_id))
+                return cur.rowcount == 1
 
     def load_fenced_unpromoted_pi_operations(self, lease: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
         """Load verified same-generation receipts under the current lease fence."""

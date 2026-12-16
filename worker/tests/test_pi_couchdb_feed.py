@@ -18,6 +18,7 @@ from agent_knowledge.couchdb_source.document_model import (
 )
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+    EXCLUSION_CLASSIFICATIONS,
     EXCLUSION_EXPLICIT,
     EXCLUSION_HASH_INVALID,
     EXCLUSION_NO_DIALOGUE_TURNS,
@@ -1207,7 +1208,7 @@ def test_transient_validation_exclusion_is_fail_closed_barrier() -> None:
     excluded_store, _ = _store_with_session(
         project=project,
         label=excluded_label,
-        turns=[("assistant", "assistant only")],
+        include_tool_evidence=False,
     )
     valid_store, _ = _store_with_session(
         project=project,
@@ -1216,10 +1217,14 @@ def test_transient_validation_exclusion_is_fail_closed_barrier() -> None:
     _copy_store_documents(store, excluded_store)
     _copy_store_documents(store, valid_store)
 
-    first = iter_eligible_session_candidates(store, limit=10, scan_limit=2)
+    first = iter_eligible_session_candidates(
+        store, limit=10, scan_limit=2, require_tool_evidence=True
+    )
 
     assert first.candidates == ()
-    assert [item.reason_code for item in first.exclusions] == [EXCLUSION_NO_USER_TURN]
+    assert [item.reason_code for item in first.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
     assert first.scanned_sessions == 2
     assert first.truncated is True
     assert first.next_cursor.token() == ""
@@ -1229,9 +1234,12 @@ def test_transient_validation_exclusion_is_fail_closed_barrier() -> None:
         limit=10,
         scan_limit=2,
         cursor=first.next_cursor.token(),
+        require_tool_evidence=True,
     )
     assert second.candidates == ()
-    assert [item.reason_code for item in second.exclusions] == [EXCLUSION_NO_USER_TURN]
+    assert [item.reason_code for item in second.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
 
 def test_terminal_metadata_after_candidate_does_not_extend_truncated_window() -> None:
     project = "same-project"
@@ -1316,7 +1324,7 @@ def test_allowlist_transient_validation_exclusion_is_fail_closed_barrier() -> No
     excluded_store, excluded_hash = _store_with_session(
         project=project,
         label=excluded_label,
-        turns=[("assistant", "assistant only")],
+        include_tool_evidence=False,
     )
     valid_store, valid_hash = _store_with_session(
         project=project,
@@ -1331,9 +1339,12 @@ def test_allowlist_transient_validation_exclusion_is_fail_closed_barrier() -> No
         limit=10,
         scan_limit=2,
         allowlist_session_hashes=allowlist,
+        require_tool_evidence=True,
     )
     assert first.candidates == ()
-    assert [item.reason_code for item in first.exclusions] == [EXCLUSION_NO_USER_TURN]
+    assert [item.reason_code for item in first.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
     assert first.next_cursor.token() == ""
 
     second = iter_eligible_session_candidates(
@@ -1342,9 +1353,111 @@ def test_allowlist_transient_validation_exclusion_is_fail_closed_barrier() -> No
         scan_limit=2,
         cursor=first.next_cursor.token(),
         allowlist_session_hashes=allowlist,
+        require_tool_evidence=True,
     )
     assert second.candidates == ()
-    assert [item.reason_code for item in second.exclusions] == [EXCLUSION_NO_USER_TURN]
+    assert [item.reason_code for item in second.exclusions] == [
+        EXCLUSION_TOOL_EVIDENCE_MISSING
+    ]
+
+
+def test_no_user_turn_is_terminal_exclusion_advancing_cursor_and_not_retried() -> None:
+    project = "same-project"
+    excluded_label, valid_label = _hash_ordered_labels(
+        ["no-user-excluded", "no-user-valid"]
+    )
+    store = InMemoryCouchDBSourceStore()
+    excluded_store, excluded_hash = _store_with_session(
+        project=project,
+        label=excluded_label,
+        turns=[("assistant", "assistant only")],
+    )
+    valid_store, valid_hash = _store_with_session(
+        project=project,
+        label=valid_label,
+    )
+    _copy_store_documents(store, excluded_store)
+    _copy_store_documents(store, valid_store)
+
+    first = iter_eligible_session_candidates(store, limit=10)
+
+    assert EXCLUSION_CLASSIFICATIONS[EXCLUSION_NO_USER_TURN][0] == "terminal"
+    assert [item.session_id_hash for item in first.candidates] == [valid_hash]
+    assert [(item.session_id_hash, item.reason_code) for item in first.exclusions] == [
+        (excluded_hash, EXCLUSION_NO_USER_TURN)
+    ]
+    assert dict(first.exclusion_reason_counts or ()) == {EXCLUSION_NO_USER_TURN: 1}
+    assert first.excluded_sessions_total == 1
+    assert first.retry_later == ()
+    assert first.scan_barrier is False
+    assert first.scan_barrier_reason_code == ""
+    assert first.truncated is False
+    assert first.next_cursor.session_id_hash == valid_hash
+
+    second = iter_eligible_session_candidates(
+        store, limit=10, cursor=first.next_cursor.token()
+    )
+    assert second.candidates == ()
+    assert second.exclusions == ()
+    assert dict(second.exclusion_reason_counts or ()) == {}
+
+    allowlisted = iter_eligible_session_candidates(
+        store, limit=10, allowlist_session_hashes=[excluded_hash]
+    )
+    assert allowlisted.candidates == ()
+    assert [item.reason_code for item in allowlisted.exclusions] == [
+        EXCLUSION_NO_USER_TURN
+    ]
+    assert allowlisted.scan_barrier is False
+    assert allowlisted.retry_later == ()
+    assert allowlisted.next_cursor.session_id_hash == excluded_hash
+
+
+def test_backfill_dry_run_reports_no_user_turn_as_terminal_exclusion_not_retry() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_backfill import (
+        run_couchdb_pi_backfill,
+    )
+
+    store, _session_hash = _store_with_session(
+        label="no-user-backfill-report",
+        turns=[("assistant", "assistant only")],
+    )
+    report = run_couchdb_pi_backfill(
+        source_store=store,
+        pg=None,
+        store=None,
+        client=None,
+        limit=10,
+        dry_run_select=True,
+    )
+    selection = report["selection"]
+    assert report["status"] == "no_work"
+    assert report.get("reason_code") == "no_eligible_work"
+    assert selection["exclusion_reasons"] == {EXCLUSION_NO_USER_TURN: 1}
+    assert selection["excluded_sessions"] == 1
+    assert (
+        selection["exclusion_classifications"][EXCLUSION_NO_USER_TURN][
+            "classification"
+        ]
+        == "terminal"
+    )
+    assert selection["scan_barrier"] is False
+    assert selection["scan_barrier_reason_code"] == ""
+    assert selection["retry_later_sessions"] == 0
+    assert selection["retry_later_reasons"] == {}
+    assert selection["next_cursor"] != ""
+
+    resumed = run_couchdb_pi_backfill(
+        source_store=store,
+        pg=None,
+        store=None,
+        client=None,
+        limit=10,
+        cursor=selection["next_cursor"],
+        dry_run_select=True,
+    )
+    assert resumed["selection"]["exclusion_reasons"] == {}
+    assert resumed["selection"]["excluded_sessions"] == 0
 
 def test_exclusion_report_cap_preserves_total_counts_and_cursor_progress() -> None:
     store = InMemoryCouchDBSourceStore()
@@ -2293,7 +2406,7 @@ def test_pi_scan_index_scan_cap_peek_bounded_past_terminal_flood() -> None:
     assert dict(resumed.exclusion_reason_counts)[EXCLUSION_STATUS] == 10
 
 
-def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_details() -> None:
+def test_mixed_v1_and_v2_contiguous_chunks_parse_and_regressed_candidate_fails_closed() -> None:
     from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
         CouchSessionCandidate,
         ParsedTurn,
@@ -2363,16 +2476,13 @@ def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_
     selection = iter_eligible_session_candidates(
         regressed_store, allowlist_session_hashes=[regressed_hash], limit=10
     )
-    assert selection.candidates == ()
-    assert selection.truncated is True
-    assert len(selection.retry_later) == 1
-    regressed_item = selection.retry_later[0]
-    assert regressed_item.session_id_hash == regressed_hash
-    assert regressed_item.reason_code == "role_structure_missing"
-    assert regressed_item.detail_kind == "feed_snapshot_ordinal_regressed"
-    assert regressed_item.expected_count == 4
-    assert regressed_item.actual_count == 2
-    assert regressed_item.retry_attempts == 2
+    # Contiguous v1(1..2) -> v2(3..4) data is valid: v2 ordinals continue
+    # after the v1 turns instead of restarting at 1 and regressing.
+    assert selection.retry_later == ()
+    assert selection.truncated is False
+    assert len(selection.candidates) == 1
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [1, 2, 3, 4]
+    assert selection.ordinal_retry_recoveries == 0
 
     regressed_candidate = CouchSessionCandidate(
         project="neurons",
@@ -2422,14 +2532,9 @@ def test_mixed_v1_and_v2_chunks_reproduce_snapshot_ordinal_regression_with_safe_
     dup_selection = iter_eligible_session_candidates(
         dup_store, allowlist_session_hashes=[dup_hash], limit=10
     )
-    assert dup_selection.candidates == ()
-    assert len(dup_selection.retry_later) == 1
-    dup_item = dup_selection.retry_later[0]
-    assert dup_item.reason_code == "role_structure_missing"
-    assert dup_item.detail_kind == "feed_snapshot_ordinal_duplicate"
-    assert dup_item.expected_count == 3
-    assert dup_item.actual_count == 1
-    assert dup_item.retry_attempts == 2
+    assert dup_selection.retry_later == ()
+    assert len(dup_selection.candidates) == 1
+    assert [turn.ordinal for turn in dup_selection.candidates[0].turns] == [1, 2, 3]
 
     dup_candidate = CouchSessionCandidate(
         project="neurons",
@@ -2960,7 +3065,9 @@ def test_ordinal_duplicate_retries_from_last_confirmed_bookmark_and_recovers() -
     )
 
     assert db_info_calls == 0
-    assert chunk_page_bookmarks == ["", "bm-1", "bm-1", "bm-1"]
+    # Unified legacy resolve re-reads fresh descriptor pages per attempt
+    # (no resume-from-bookmark), so each attempt walks "" -> "bm-1" again.
+    assert chunk_page_bookmarks == ["", "bm-1", "", "bm-1", "", "bm-1"]
     assert selection.ordinal_retry_recoveries == 1
     assert selection.retry_later == ()
     assert len(selection.candidates) == 1
@@ -2970,35 +3077,6 @@ def test_ordinal_duplicate_retries_from_last_confirmed_bookmark_and_recovers() -
 
 
 def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_retry_later() -> None:
-    def _v2_body(start: int, count: int) -> str:
-        records = "\n".join(
-            json.dumps(
-                {
-                    "type": "response_item",
-                    "timestamp": "2026-01-01T00:01:00Z",
-                    "payload": {
-                        "type": "message",
-                        "role": "user" if idx % 2 == 0 else "assistant",
-                        "content": [{"type": "input_text", "text": f"v2-{idx}"}],
-                    },
-                }
-            )
-            for idx in range(count)
-        )
-        return (
-            "---\n"
-            "schema_version: agent_knowledge_document.v2\n"
-            "result_type: conversation_chunk\n"
-            f"turn_start_index: {start}\n"
-            f"turn_end_index: {start + count - 1}\n"
-            "part_index: 1\n"
-            "part_count: 1\n"
-            "---\n"
-            "# Conversation Chunk\n"
-            "## Transcript\n"
-            f"{records}\n"
-        )
-
     def _make_session_docs(label: str, *, mode: str):
         sid = _hash(f"codex:{label}")
         sdoc = build_transcript_session_document(
@@ -3026,7 +3104,8 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
                 )
             ]
             return sid, sdoc, [chunks]
-        if mode == "dup_424_1":
+        if mode == "dup_overlap":
+            # Genuinely overlapping chunks: second chunk repeats ordinal 1.
             p0 = [
                 build_conversation_chunk_document(
                     chunk=TranscriptChunk.from_text(
@@ -3047,14 +3126,18 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
                         session_id_hash=sid,
                         provider="codex",
                         project="neurons",
-                        turn_start_index=2,
-                        turn_end_index=424,
-                        text=_v2_body(2, 423),
+                        turn_start_index=1,
+                        turn_end_index=2,
+                        text=_chunk_body(
+                            sid, 1, [("user", "dup-u1"), ("assistant", "dup-a2")]
+                        ),
                     )
                 )
             ]
             return sid, sdoc, [p0, p1]
-        if mode == "reg_350_11":
+        if mode == "reg_overlap":
+            # Genuinely regressed chunks: second chunk restarts at ordinal 5
+            # after the first chunk already emitted ordinals 1..11.
             v1_turns = [
                 ("user" if idx % 2 == 0 else "assistant", f"t-{idx + 1}")
                 for idx in range(11)
@@ -3079,9 +3162,13 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
                         session_id_hash=sid,
                         provider="codex",
                         project="neurons",
-                        turn_start_index=12,
-                        turn_end_index=350,
-                        text=_v2_body(12, 339),
+                        turn_start_index=5,
+                        turn_end_index=7,
+                        text=_chunk_body(
+                            sid,
+                            5,
+                            [("user", "r5"), ("assistant", "r6"), ("user", "r7")],
+                        ),
                     )
                 )
             ]
@@ -3101,8 +3188,8 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
 
     specs = [
         _make_session_docs(ok_before_label, mode="ok"),
-        _make_session_docs(dup_label, mode="dup_424_1"),
-        _make_session_docs(reg_label, mode="reg_350_11"),
+        _make_session_docs(dup_label, mode="dup_overlap"),
+        _make_session_docs(reg_label, mode="reg_overlap"),
         _make_session_docs(ok_after_label, mode="ok"),
     ]
     sid_by_label = {label: sid for label, (sid, _sdoc, _pages) in zip(
@@ -3183,21 +3270,21 @@ def test_ordinal_duplicate_and_regressed_exhaust_bounded_retries_and_quarantine_
     assert [c.session_id_hash for c in selection.candidates] == [ok_before_sid, ok_after_sid]
     assert selection.truncated is True
     assert selection.next_cursor == FeedCursor.from_scan_position("neurons", ok_before_sid)
-    assert paged_store.chunk_bookmark_calls[dup_sid] == ["", "bm-1", "bm-1", "bm-1"]
-    assert paged_store.chunk_bookmark_calls[reg_sid] == ["", "bm-1", "bm-1", "bm-1"]
+    assert paged_store.chunk_bookmark_calls[dup_sid] == ["", "bm-1", "", "bm-1", "", "bm-1"]
+    assert paged_store.chunk_bookmark_calls[reg_sid] == ["", "bm-1", "", "bm-1", "", "bm-1"]
 
     by_sid = {item.session_id_hash: item for item in selection.retry_later}
     assert set(by_sid) == {dup_sid, reg_sid}
     assert by_sid[dup_sid].detail_kind == "feed_snapshot_ordinal_duplicate"
-    assert by_sid[dup_sid].expected_count == 424
+    assert by_sid[dup_sid].expected_count == 3
     assert by_sid[dup_sid].actual_count == 1
     assert by_sid[dup_sid].retry_attempts == 2
-    assert by_sid[dup_sid].last_confirmed_bookmark_present is True
+    assert by_sid[dup_sid].last_confirmed_bookmark_present is False
     assert by_sid[reg_sid].detail_kind == "feed_snapshot_ordinal_regressed"
-    assert by_sid[reg_sid].expected_count == 350
+    assert by_sid[reg_sid].expected_count == 14
     assert by_sid[reg_sid].actual_count == 11
     assert by_sid[reg_sid].retry_attempts == 2
-    assert by_sid[reg_sid].last_confirmed_bookmark_present is True
+    assert by_sid[reg_sid].last_confirmed_bookmark_present is False
 
     with pytest.raises(ValueError, match="ordinal_retry_limit"):
         iter_eligible_session_candidates(paged_store, ordinal_retry_limit=-1)
@@ -3670,7 +3757,7 @@ def test_completeness_verifier_detects_missing_pg_only_retry_later_and_count_onl
 
 
 def _dead_letter_bad_store() -> tuple[InMemoryCouchDBSourceStore, str]:
-    """Session whose v1+v2 chunks regress ordinals (bounded-retry quarantine)."""
+    """Session whose overlapping chunks regress ordinals (bounded-retry quarantine)."""
 
     store = InMemoryCouchDBSourceStore()
     session_hash = _hash("codex:mixed-v1-v2")
@@ -3700,29 +3787,18 @@ def _dead_letter_bad_store() -> tuple[InMemoryCouchDBSourceStore, str]:
             )
         )
     )
-    v2_body = (
-        "---\n"
-        "schema_version: agent_knowledge_document.v2\n"
-        "result_type: conversation_chunk\n"
-        "turn_start_index: 3\n"
-        "turn_end_index: 4\n"
-        "part_index: 1\n"
-        "part_count: 1\n"
-        "---\n"
-        "# Conversation Chunk\n"
-        "## Transcript\n"
-        '{"type":"response_item","timestamp":"2026-01-01T00:01:00Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"again"}]}}\n'
-    )
+    # Second chunk genuinely overlaps the first (ordinal 1 again), so the
+    # parsed ordinals regress [1, 2, 1] on every attempt.
     store.put(
         build_conversation_chunk_document(
             chunk=TranscriptChunk.from_text(
-                chunk_id="chunk_2_v2",
+                chunk_id="chunk_2_overlap",
                 session_id_hash=session_hash,
                 provider="codex",
                 project="neurons",
-                turn_start_index=3,
-                turn_end_index=4,
-                text=v2_body,
+                turn_start_index=1,
+                turn_end_index=1,
+                text=_chunk_body(session_hash, 1, [("user", "again")]),
             )
         )
     )
@@ -3837,6 +3913,48 @@ def test_dead_letter_attempt_cap_exhausts_and_blocks_further_reprocess() -> None
     assert blocked.exhausted_session_hashes == (bad_hash,)
     assert ledger.get(bad_hash).attempt_count == 2
     assert ledger.unresolved_session_hashes() == (bad_hash,)
+
+
+def test_dead_letter_never_records_or_reprocesses_terminal_exclusion_reasons() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import FeedRetryLater
+    from agent_knowledge.llm_brain_core.pi_compact.dead_letter import (
+        DEAD_LETTER_OUTCOME_EXCLUDED,
+        DeadLetterLedger,
+    )
+
+    session_hash = _hash("codex:terminal-ledger")
+    ledger = DeadLetterLedger(max_attempts=5, clock=lambda: "2026-12-14T00:00:00Z")
+    terminal_item = FeedRetryLater(
+        session_id_hash=session_hash,
+        project="neurons",
+        provider="codex",
+        reason_code=EXCLUSION_NO_USER_TURN,
+        detail_kind="",
+        retry_attempts=0,
+    )
+    assert ledger.record([terminal_item]) == ()
+    assert ledger.unresolved_entries() == ()
+
+    retry_item = FeedRetryLater(
+        session_id_hash=session_hash,
+        project="neurons",
+        provider="codex",
+        reason_code="feed_snapshot_ordinal_regressed",
+        detail_kind="feed_snapshot_ordinal_regressed",
+        retry_attempts=2,
+    )
+    (entry,) = ledger.record([retry_item])
+    assert ledger.eligible_entries() == (entry,)
+
+    ledger.record_attempt(
+        session_hash,
+        outcome=DEAD_LETTER_OUTCOME_EXCLUDED,
+        reason_code=EXCLUSION_NO_USER_TURN,
+    )
+    # Terminal exclusion: never selected for reprocess again, but the entry
+    # stays visible (fail-closed) in the unresolved set.
+    assert ledger.eligible_entries() == ()
+    assert ledger.unresolved_session_hashes() == (session_hash,)
 
 
 def test_completeness_reconciles_dead_letter_ledger_and_mismatch() -> None:
@@ -4985,6 +5103,188 @@ def test_alldocs_ordinal_anomaly_quarantines_retry_later_and_holds_doc_cursor(mo
     assert selection.truncated is True
     assert selection.next_cursor.doc_id == valid_doc_id
     assert selection.next_cursor.doc_id < bad_doc_id
+
+def test_mixed_v1_then_v2_contiguous_chunks_parse_in_alldocs_mode() -> None:
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash("codex:ald-mixed-v1-v2")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash("/private/ald-mixed.jsonl"),
+            )
+        )
+    )
+    store.put(
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="chunk_1_v1",
+            turn_start=1,
+            turn_end=2,
+            turns=[("user", "u1"), ("assistant", "a2")],
+        )
+    )
+    v2_records = "\n".join(
+        json.dumps(
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:01:00Z",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            }
+        )
+        for role, text in (("user", "u3"), ("assistant", "a4"))
+    )
+    v2_body = (
+        "---\n"
+        "schema_version: agent_knowledge_document.v2\n"
+        "result_type: conversation_chunk\n"
+        "turn_start_index: 3\n"
+        "turn_end_index: 4\n"
+        "part_index: 1\n"
+        "part_count: 1\n"
+        "---\n"
+        "# Conversation Chunk\n"
+        "## Transcript\n"
+        f"{v2_records}\n"
+    )
+    store.put(
+        build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_2_v2",
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                turn_start_index=3,
+                turn_end_index=4,
+                text=v2_body,
+            )
+        )
+    )
+
+    selection = iter_eligible_session_candidates(
+        store,
+        allowlist_session_hashes=[session_hash],
+        limit=10,
+        pi_alldocs_enum=True,
+    )
+
+    assert selection.retry_later == ()
+    assert len(selection.candidates) == 1
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [1, 2, 3, 4]
+
+
+def _torn_alldocs_store(*, always_stale: bool):
+    """Alldocs store whose chunk_2 first fetch returns a stale overlapping revision."""
+
+    base = InMemoryCouchDBSourceStore()
+    session_hash = _hash("codex:ald-torn-read")
+    session_hex = session_hash.split(":", 1)[1]
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash("/private/ald-torn.jsonl"),
+            )
+        )
+    )
+    base.put(
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="chunk_1",
+            turn_start=1,
+            turn_end=2,
+            turns=[("user", "u1"), ("assistant", "a2")],
+        )
+    )
+    base.put(
+        _build_chunk_doc(
+            session_hash=session_hash,
+            chunk_id="chunk_2",
+            turn_start=3,
+            turn_end=4,
+            turns=[("user", "u3"), ("assistant", "a4")],
+        )
+    )
+    chunk2_id = f"conversation_chunk:{session_hex}:chunk_2"
+    stale_body = _chunk_body(
+        session_hash, 1, [("user", "stale-u1"), ("assistant", "stale-a2")]
+    )
+
+    class _TornStore(_AllDocsTrackingStore):
+        def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+            super().__init__(inner)
+            self.chunk2_fetches = 0
+
+        def get(self, doc_id: str):
+            doc = self._inner.get(doc_id)
+            if doc_id == chunk2_id:
+                self.chunk2_fetches += 1
+                if always_stale or self.chunk2_fetches == 1:
+                    stale = dict(doc)
+                    stale["body"] = stale_body
+                    stale["turn_start_index"] = 1
+                    stale["turn_end_index"] = 2
+                    stale["content_hash"] = sha256_hash(stale_body)
+                    return stale
+            return doc
+
+        def get_many(self, doc_ids, **_kwargs):
+            return {doc_id: self.get(doc_id) for doc_id in doc_ids}
+
+    return _TornStore(base), session_hash
+
+
+def test_alldocs_torn_read_ordinal_anomaly_retries_and_recovers() -> None:
+    store, session_hash = _torn_alldocs_store(always_stale=False)
+
+    selection = iter_eligible_session_candidates(
+        store,
+        allowlist_session_hashes=[session_hash],
+        limit=10,
+        pi_alldocs_enum=True,
+        ordinal_retry_limit=2,
+    )
+
+    assert selection.retry_later == ()
+    assert len(selection.candidates) == 1
+    assert [turn.ordinal for turn in selection.candidates[0].turns] == [1, 2, 3, 4]
+    assert selection.ordinal_retry_recoveries == 1
+    assert store.chunk2_fetches == 2
+
+
+def test_alldocs_ordinal_anomaly_exhausts_bounded_retries_and_quarantines_retry_later() -> None:
+    store, session_hash = _torn_alldocs_store(always_stale=True)
+
+    selection = iter_eligible_session_candidates(
+        store,
+        allowlist_session_hashes=[session_hash],
+        limit=10,
+        pi_alldocs_enum=True,
+        ordinal_retry_limit=2,
+    )
+
+    assert selection.candidates == ()
+    assert len(selection.retry_later) == 1
+    item = selection.retry_later[0]
+    assert item.session_id_hash == session_hash
+    assert item.detail_kind == "feed_snapshot_ordinal_regressed"
+    assert item.expected_count == 4
+    assert item.actual_count == 2
+    assert item.retry_attempts == 2
+    # Bounded: one fetch per attempt (initial + 2 retries), never skipped.
+    assert store.chunk2_fetches == 3
 
 
 def test_alldocs_backfill_passthrough_dry_run_uses_doc_id_cursor() -> None:
@@ -6871,3 +7171,2083 @@ def test_resolve_pi_plan_targets_pinned_active_revision_project_overrides_legacy
     )
     assert resolution.targets == ()
     assert dict(resolution.skip_reason_counts) == {PLAN_SKIP_SCOPE_MISMATCH: 1}
+
+
+def _front_matter_test_body(
+    session_hash: str,
+    content: str,
+    *,
+    start: int = 1,
+    end: int = 2,
+    schema: bool = True,
+    result_type: str = "conversation_chunk",
+    part_index: int = 1,
+    part_count: int = 1,
+    front_session_hash: str | None = None,
+) -> str:
+    lines = ["---"]
+    if schema:
+        lines.append("schema_version: agent_knowledge_document.v2")
+    if result_type:
+        lines.append(f"result_type: {result_type}")
+    lines.extend(
+        [
+            f"session_id_hash: {front_session_hash if front_session_hash is not None else session_hash}",
+            f"turn_start_index: {start}",
+            f"turn_end_index: {end}",
+            f"part_index: {part_index}",
+            f"part_count: {part_count}",
+            "provenance:",
+            "  capture_request_id: synthetic-test-request",
+            "  session_id_hash: sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "retrieval_hints:",
+            "  questions: []",
+            "  tags:",
+            "    - synthetic",
+            "retention:",
+            "  policy: test_retention",
+            "---",
+            content,
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _body_chunk_test_doc(
+    *,
+    session_hash: str,
+    chunk_id: str,
+    body: str,
+    turn_start: int = 1,
+    turn_end: int = 2,
+    part_index: int = 1,
+    part_count: int = 1,
+) -> dict:
+    return build_conversation_chunk_document(
+        chunk=TranscriptChunk(
+            chunk_id=chunk_id,
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            turn_start_index=turn_start,
+            turn_end_index=turn_end,
+            redacted_text=body,
+            content_hash=sha256_hash(body),
+            part_index=part_index,
+            part_count=part_count,
+            observed_at_start="2026-01-01T00:00:00Z",
+            observed_at_end="2026-01-01T00:10:00Z",
+        )
+    )
+
+
+def _store_with_body_chunks(
+    *,
+    label: str,
+    chunks: list[tuple[str, int, int]],
+) -> tuple[InMemoryCouchDBSourceStore, str]:
+    store = InMemoryCouchDBSourceStore()
+    session_hash = _hash(f"codex:{label}")
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:10:00Z",
+            )
+        )
+    )
+    for index, (body, turn_start, turn_end) in enumerate(chunks, start=1):
+        store.put(
+            _body_chunk_test_doc(
+                session_hash=session_hash,
+                chunk_id=f"chunk_{index}",
+                body=body,
+                turn_start=turn_start,
+                turn_end=turn_end,
+            )
+        )
+    return store, session_hash
+
+
+def test_empty_front_matter_preserves_legacy_chunk_parsing() -> None:
+    session_hash = _hash("codex:empty-frontmatter")
+    legacy = _chunk_body(session_hash, 1, [("user", "hello"), ("assistant", "hi")])
+    legacy_store = _store_with_raw_body(legacy, label="empty-frontmatter", turn_end_index=2)
+    empty_hash = _hash("codex:literal-empty-frontmatter")
+    empty_legacy = _chunk_body(empty_hash, 1, [("user", "hello"), ("assistant", "hi")])
+    empty_store = _store_with_raw_body(
+        f"---\n---\n{empty_legacy}",
+        label="literal-empty-frontmatter",
+        turn_end_index=2,
+    )
+
+    legacy_selection = iter_eligible_session_candidates(
+        legacy_store, limit=1, require_tool_evidence=False
+    )
+    empty_selection = iter_eligible_session_candidates(
+        empty_store, limit=1, require_tool_evidence=False
+    )
+
+    assert legacy_selection.exclusions == ()
+    assert empty_selection.exclusions == ()
+    assert [
+        (turn.ordinal, turn.role, turn.redacted_text)
+        for turn in empty_selection.candidates[0].turns
+    ] == [
+        (turn.ordinal, turn.role, turn.redacted_text)
+        for turn in legacy_selection.candidates[0].turns
+    ]
+
+
+def test_rich_yaml_front_matter_transcript_role_lines_are_parsed() -> None:
+    label = "rich-role-lines"
+    session_hash = _hash(f"codex:{label}")
+    content = (
+        "# Conversation Chunk\n\n"
+        "## Context\n\n"
+        "- provider: codex\n"
+        f"- session_id_hash: {session_hash}\n\n"
+        "## Transcript\n"
+        "User: first question\n"
+        "assistant: first answer\n"
+        "system: hidden context\n"
+        "tool: hidden tool output\n"
+        "USER: second question\n"
+        "Assistant:\n"
+        "multiline answer\n"
+        "continued answer line\n"
+    )
+    body = _front_matter_test_body(session_hash, content, start=7, end=10)
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 7, 10)])
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+
+    assert selection.exclusions == ()
+    turns = selection.candidates[0].turns
+    assert [turn.role for turn in turns] == ["user", "assistant", "user", "assistant"]
+    assert [turn.ordinal for turn in turns] == [1, 2, 3, 4]
+    assert turns[0].redacted_text == "first question"
+    assert turns[-1].redacted_text == "multiline answer\ncontinued answer line"
+    assert all("hidden" not in turn.redacted_text for turn in turns)
+
+
+def test_rich_front_matter_direct_role_lines_and_generic_front_matter_parse() -> None:
+    label = "rich-direct-roles"
+    session_hash = _hash(f"codex:{label}")
+    direct = _front_matter_test_body(
+        session_hash,
+        (
+            "# Conversation Chunk\n\n"
+            "## Context\n\n"
+            "- provider: codex\n"
+            f"- session_id_hash: {session_hash}\n\n"
+            "user: direct hello\n"
+            "assistant: direct answer\n"
+        ),
+    )
+    direct_store, _ = _store_with_body_chunks(label=label, chunks=[(direct, 1, 2)])
+
+    direct_selection = iter_eligible_session_candidates(
+        direct_store, limit=1, require_tool_evidence=False
+    )
+
+    assert direct_selection.exclusions == ()
+    assert [
+        (turn.ordinal, turn.role, turn.redacted_text)
+        for turn in direct_selection.candidates[0].turns
+    ] == [(1, "user", "direct hello"), (2, "assistant", "direct answer")]
+
+    generic_label = "generic-frontmatter"
+    generic_hash = _hash(f"codex:{generic_label}")
+    generic = _front_matter_test_body(
+        generic_hash,
+        "user: generic hello\nassistant: generic answer\n",
+        start=7,
+        end=8,
+        schema=False,
+    )
+    generic_store, _ = _store_with_body_chunks(
+        label=generic_label,
+        chunks=[(generic, 7, 8)],
+    )
+
+    generic_selection = iter_eligible_session_candidates(
+        generic_store, limit=1, require_tool_evidence=False
+    )
+
+    assert generic_selection.exclusions == ()
+    assert [turn.ordinal for turn in generic_selection.candidates[0].turns] == [7, 8]
+
+
+def test_packed_chunk_text_and_turn_heading_formats_exclude_tool_events() -> None:
+    from agent_knowledge.session_memory.transcript_model import TranscriptToolEvent, TranscriptTurn
+    from agent_knowledge.session_memory.transcript_packer import pack_conversation_chunk_document
+
+    for label, use_chunk_text in (
+        ("packed-chunk-text", True),
+        ("packed-turn-headings", False),
+    ):
+        session_hash = _hash(f"codex:{label}")
+        session = TranscriptSession(
+            session_id_hash=session_hash,
+            provider="codex",
+            project="neurons",
+            started_at="2026-01-01T00:00:00Z",
+            ended_at="2026-01-01T00:10:00Z",
+            source_locator_hash=_hash(f"/private/{label}.jsonl"),
+        )
+        turns = [
+            TranscriptTurn(
+                turn_id_hash=_hash(f"{label}:turn1"),
+                session_id_hash=session_hash,
+                turn_index=1,
+                role="user",
+                observed_at="2026-01-01T00:00:00Z",
+                redacted_text="packed hello",
+            ),
+            TranscriptTurn(
+                turn_id_hash=_hash(f"{label}:turn2"),
+                session_id_hash=session_hash,
+                turn_index=2,
+                role="assistant",
+                observed_at="2026-01-01T00:01:00Z",
+                redacted_text="packed answer",
+            ),
+        ]
+        tool_event = TranscriptToolEvent(
+            tool_event_id_hash=_hash(f"{label}:tool"),
+            turn_id_hash=turns[0].turn_id_hash,
+            event_index=1,
+            tool_name="exec",
+            event_type="call",
+            redacted_summary="TOOL_EVENT_SHOULD_NOT_APPEAR",
+        )
+        packed = pack_conversation_chunk_document(
+            session=session,
+            turns=turns,
+            tool_events=[tool_event],
+            chunk_id=f"chunk-{label}",
+            chunk_redacted_text=(
+                _chunk_body(session_hash, 1, [("user", "packed hello"), ("assistant", "packed answer")])
+                if use_chunk_text
+                else ""
+            ),
+        )
+        store, _ = _store_with_body_chunks(label=label, chunks=[(packed.body, 1, 2)])
+
+        selection = iter_eligible_session_candidates(
+            store, limit=1, require_tool_evidence=False
+        )
+
+        assert selection.exclusions == ()
+        parsed_turns = selection.candidates[0].turns
+        assert [turn.role for turn in parsed_turns] == ["user", "assistant"]
+        assert [turn.redacted_text for turn in parsed_turns] == [
+            "packed hello",
+            "packed answer",
+        ]
+        assert "TOOL_EVENT_SHOULD_NOT_APPEAR" not in "\n".join(
+            turn.redacted_text for turn in parsed_turns
+        )
+
+
+def test_chunk_text_blank_separated_legacy_headers_parse_and_mismatch_fails_closed() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+    )
+
+    def build_selection(*, label: str, inner_session_hash: str):
+        session_hash = _hash(f"codex:{label}")
+        inner = (
+            f"session_id_hash: {inner_session_hash}\n\n"
+            "turn_start_index: 1\n\n"
+            "user: canonical chunk hello\n\n"
+            "assistant: canonical chunk answer"
+        )
+        body = _front_matter_test_body(
+            session_hash,
+            f"## Turns\n\n### Chunk Text\n{inner}\n",
+        )
+        store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 2)])
+        return iter_eligible_session_candidates(
+            store, limit=1, require_tool_evidence=False
+        )
+
+    valid_selection = build_selection(
+        label="chunk-text-canonical-spacing",
+        inner_session_hash=_hash("codex:chunk-text-canonical-spacing"),
+    )
+    assert valid_selection.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text)
+        for turn in valid_selection.candidates[0].turns
+    ] == [
+        ("user", "canonical chunk hello"),
+        ("assistant", "canonical chunk answer"),
+    ]
+
+    bad_selection = build_selection(
+        label="chunk-text-canonical-spacing-mismatch",
+        inner_session_hash=_hash("codex:chunk-text-inner-wrong-hash"),
+    )
+    assert bad_selection.candidates == ()
+    assert [item.reason_code for item in bad_selection.exclusions] == [
+        EXCLUSION_CHUNKS_UNPARSEABLE
+    ]
+
+
+def test_multi_chunk_rich_front_matter_builds_snapshot_and_timeline() -> None:
+    label = "rich-multi-chunk"
+    session_hash = _hash(f"codex:{label}")
+    first = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nuser: chunk one question\nassistant: chunk one answer\n",
+        start=1,
+        end=2,
+    )
+    second = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nuser: chunk two question\nassistant: chunk two answer\n",
+        start=3,
+        end=4,
+    )
+    store, _ = _store_with_body_chunks(
+        label=label,
+        chunks=[(first, 1, 2), (second, 3, 4)],
+    )
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+
+    assert selection.exclusions == ()
+    candidate = selection.candidates[0]
+    ordinals = [turn.ordinal for turn in candidate.turns]
+    assert ordinals == sorted(ordinals)
+    assert len(ordinals) == len(set(ordinals)) == 4
+    snapshot = build_source_snapshot(candidate)
+    attestation, records = load_source_snapshot(snapshot)
+    assert attestation.stream_complete is True
+    assert len(records) == 4
+    timeline = build_session_timeline(candidate, snapshot)
+    assert {event.role for event in timeline.events} >= {"prompt", "response"}
+
+
+def test_front_matter_prose_is_unparseable_not_missing_in_scan_and_plan() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+        resolve_pi_plan_targets,
+    )
+
+    label = "frontmatter-prose"
+    session_hash = _hash(f"codex:{label}")
+    body = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nthis is plain prose without roles\nmore non-dialogue prose\n",
+    )
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 2)])
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+    resolution = resolve_pi_plan_targets(store, [session_hash])
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_CHUNKS_UNPARSEABLE
+    ]
+    assert resolution.targets == ()
+    assert dict(resolution.skip_reason_counts) == {EXCLUSION_CHUNKS_UNPARSEABLE: 1}
+    assert resolution.missing_chunks_count == 0
+    assert resolution.public_summary()["filtered_no_chunks"] == 0
+
+def test_front_matter_heading_colon_and_leading_prose_parse() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+    )
+
+    label = "turn-heading-colon"
+    session_hash = _hash(f"codex:{label}")
+    body = _front_matter_test_body(
+        session_hash,
+        "### Turn 1 user: heading hello\n### Turn 2 assistant:\nheading answer\n",
+    )
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 2)])
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+    assert selection.exclusions == ()
+    assert [
+        (turn.ordinal, turn.role, turn.redacted_text)
+        for turn in selection.candidates[0].turns
+    ] == [
+        (1, "user", "heading hello"),
+        (2, "assistant", "heading answer"),
+    ]
+
+    prose_label = "leading-prose"
+    prose_hash = _hash(f"codex:{prose_label}")
+    prose_body = _front_matter_test_body(
+        prose_hash,
+        "## Transcript\nConversation transcript below\n"
+        "user: prose hello\nassistant: prose answer\n",
+    )
+    prose_store, _ = _store_with_body_chunks(
+        label=prose_label, chunks=[(prose_body, 1, 2)]
+    )
+    prose_selection = iter_eligible_session_candidates(
+        prose_store, limit=1, require_tool_evidence=False
+    )
+    assert prose_selection.exclusions == ()
+    assert [
+        (turn.ordinal, turn.role, turn.redacted_text)
+        for turn in prose_selection.candidates[0].turns
+    ] == [
+        (1, "user", "prose hello"),
+        (2, "assistant", "prose answer"),
+    ]
+
+    # A dropped preamble that the declared range cannot account for must
+    # stay fail-closed instead of shifting ordinals.
+    mismatch_label = "leading-prose-mismatch"
+    mismatch_hash = _hash(f"codex:{mismatch_label}")
+    mismatch_body = _front_matter_test_body(
+        mismatch_hash,
+        "## Transcript\nConversation transcript below\n"
+        "user: prose hello\nassistant: prose answer\n",
+        start=1,
+        end=3,
+    )
+    mismatch_store, _ = _store_with_body_chunks(
+        label=mismatch_label, chunks=[(mismatch_body, 1, 2)]
+    )
+    mismatch_selection = iter_eligible_session_candidates(
+        mismatch_store, limit=1, require_tool_evidence=False
+    )
+    assert mismatch_selection.candidates == ()
+    assert [item.reason_code for item in mismatch_selection.exclusions] == [
+        EXCLUSION_CHUNKS_UNPARSEABLE
+    ]
+
+
+def test_tool_only_jsonl_chunk_is_unparseable_not_missing_in_scan_and_plan() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+        resolve_pi_plan_targets,
+    )
+
+    label = "tool-only-jsonl"
+    session_hash = _hash(f"codex:{label}")
+    body = _front_matter_test_body(
+        session_hash,
+        (
+            "## Transcript\n"
+            '{"type":"response_item","timestamp":"2026-01-01T00:00:10Z","payload":{"type":"custom_tool_call","name":"exec","call_id":"x1","input":"pytest -q"}}\n'
+            '{"type":"response_item","timestamp":"2026-01-01T00:00:11Z","payload":{"type":"custom_tool_call_output","call_id":"x1","output":"1 passed"}}\n'
+        ),
+    )
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 1)])
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+    resolution = resolve_pi_plan_targets(store, [session_hash])
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_CHUNKS_UNPARSEABLE
+    ]
+    assert resolution.targets == ()
+    assert dict(resolution.skip_reason_counts) == {EXCLUSION_CHUNKS_UNPARSEABLE: 1}
+    assert resolution.missing_chunks_count == 0
+
+
+def test_tool_only_first_chunk_combines_with_dialogue_chunk_in_scan_and_plan() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import resolve_pi_plan_targets
+
+    label = "tool-plus-dialogue"
+    session_hash = _hash(f"codex:{label}")
+    tool_only = _front_matter_test_body(
+        session_hash,
+        (
+            "## Transcript\n"
+            '{"type":"response_item","timestamp":"2026-01-01T00:00:10Z","payload":{"type":"function_call","name":"exec","call_id":"x1","arguments":"{}"}}\n'
+        ),
+        start=1,
+        end=1,
+    )
+    dialogue = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nuser: after tool\nassistant: answer after tool\n",
+        start=2,
+        end=3,
+    )
+    store, _ = _store_with_body_chunks(
+        label=label,
+        chunks=[(tool_only, 1, 1), (dialogue, 2, 3)],
+    )
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+    resolution = resolve_pi_plan_targets(store, [session_hash])
+
+    assert selection.exclusions == ()
+    assert [turn.role for turn in selection.candidates[0].turns] == ["user", "assistant"]
+    assert len(resolution.targets) == 1
+    assert resolution.skips == ()
+
+
+def test_embedded_legacy_chunk_text_session_hash_mismatch_fails_closed() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+    )
+
+    label = "embedded-legacy-hash-mismatch"
+    session_hash = _hash(f"codex:{label}")
+    wrong_hash = _hash("codex:embedded-wrong-hash")
+    inner = (
+        f"session_id_hash: {wrong_hash}\n"
+        "turn_start_index: 1\n\n"
+        "user: embedded hello\n\n"
+        "assistant: embedded answer"
+    )
+    body = _front_matter_test_body(
+        session_hash,
+        f"## Turns\n\n### Chunk Text\n{inner}\n",
+    )
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 2)])
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_CHUNKS_UNPARSEABLE
+    ]
+
+
+def test_front_matter_session_hash_mismatch_fails_closed_unparseable() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+        resolve_pi_plan_targets,
+    )
+
+    label = "frontmatter-hash-mismatch"
+    session_hash = _hash(f"codex:{label}")
+    wrong_hash = _hash("codex:frontmatter-wrong-hash")
+    body = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nuser: hello\nassistant: hi\n",
+        front_session_hash=wrong_hash,
+    )
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 2)])
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+    resolution = resolve_pi_plan_targets(store, [session_hash])
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_CHUNKS_UNPARSEABLE
+    ]
+    assert dict(resolution.skip_reason_counts) == {EXCLUSION_CHUNKS_UNPARSEABLE: 1}
+
+
+class _PrefilterPageStore:
+    list_all_docs_range = None
+
+    def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+        self._inner = inner
+
+    def find_session_page(self, *, session_id_hash, doc_type, bookmark="", page_size=16):
+        del bookmark, page_size
+        return self._inner.find_by_session(
+            session_id_hash=session_id_hash,
+            doc_type=doc_type,
+        ), ""
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class _PrefilterFindBySessionStore:
+    list_all_docs_range = None
+
+    def __init__(self, inner: InMemoryCouchDBSourceStore) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _seed_prefilter_consistency_store() -> tuple[InMemoryCouchDBSourceStore, str, str, str]:
+    base = InMemoryCouchDBSourceStore()
+    valid_hash = _hash("codex:prefilter-valid-rich")
+    valid_body = _front_matter_test_body(
+        valid_hash,
+        "## Transcript\nuser: prefilter hello\nassistant: prefilter answer\n",
+    )
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=valid_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                source_locator_hash=_hash("/private/prefilter-valid.jsonl"),
+            )
+        )
+    )
+    base.put(
+        _body_chunk_test_doc(
+            session_hash=valid_hash,
+            chunk_id="prefilter_valid_chunk",
+            body=valid_body,
+        )
+    )
+
+    bad_hash = _hash("codex:prefilter-unparseable")
+    bad_body = _front_matter_test_body(
+        bad_hash,
+        "## Transcript\nplain prose without any dialogue role\n",
+    )
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=bad_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                source_locator_hash=_hash("/private/prefilter-bad.jsonl"),
+            )
+        )
+    )
+    base.put(
+        _body_chunk_test_doc(
+            session_hash=bad_hash,
+            chunk_id="prefilter_bad_chunk",
+            body=bad_body,
+        )
+    )
+
+    missing_hash = _hash("codex:prefilter-chunkless")
+    base.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=missing_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                source_locator_hash=_hash("/private/prefilter-missing.jsonl"),
+            )
+        )
+    )
+    return base, valid_hash, bad_hash, missing_hash
+
+
+def _pin_prefilter_session(
+    store: InMemoryCouchDBSourceStore,
+    *,
+    session_hash: str,
+    include_chunk: bool,
+) -> None:
+    from agent_knowledge.couchdb_source.document_model import active_source_revision_pointer_doc_id
+
+    session_hex = session_hash.split(":", 1)[1]
+    canonical_session_id = f"transcript_session:{session_hex}"
+    active_session = dict(store._docs[canonical_session_id])
+    active_session["_id"] = f"transcript_session:snapshot:{session_hex}"
+    store.put(active_session)
+    members = [
+        {
+            "source_document_id": active_session["_id"],
+            "source_doc_type": SourceDocType.TRANSCRIPT_SESSION,
+        }
+    ]
+    if include_chunk:
+        canonical_chunk = next(
+            doc
+            for doc in store._docs.values()
+            if doc.get("doc_type") == SourceDocType.CONVERSATION_CHUNK
+            and doc.get("session_id_hash") == session_hash
+            and not str(doc.get("_id") or "").startswith("conversation_chunk:snapshot:")
+        )
+        active_chunk = dict(canonical_chunk)
+        active_chunk["_id"] = f"conversation_chunk:snapshot:{session_hex}:{canonical_chunk['chunk_id']}"
+        store.put(active_chunk)
+        members.append(
+            {
+                "source_document_id": active_chunk["_id"],
+                "source_doc_type": SourceDocType.CONVERSATION_CHUNK,
+            }
+        )
+    manifest_id = f"source_revision_manifest:{session_hex}:prefilter-rev"
+    store.put(
+        {
+            "_id": manifest_id,
+            "doc_type": SourceDocType.SOURCE_REVISION_MANIFEST,
+            "session_id_hash": session_hash,
+            "members": members,
+        }
+    )
+    store.put(
+        {
+            "_id": active_source_revision_pointer_doc_id(session_hash),
+            "doc_type": SourceDocType.ACTIVE_SOURCE_REVISION,
+            "session_id_hash": session_hash,
+            "manifest_id": manifest_id,
+        }
+    )
+
+
+def test_plan_prefilter_parseability_is_consistent_across_all_chunk_lookup_paths() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+        EXCLUSION_NO_CHUNKS,
+        resolve_pi_plan_targets,
+    )
+
+    for mode in ("pinned", "alldocs", "find_session_page", "find_by_session"):
+        base, valid_hash, bad_hash, missing_hash = _seed_prefilter_consistency_store()
+        if mode == "pinned":
+            _pin_prefilter_session(base, session_hash=valid_hash, include_chunk=True)
+            _pin_prefilter_session(base, session_hash=bad_hash, include_chunk=True)
+            _pin_prefilter_session(base, session_hash=missing_hash, include_chunk=False)
+            store = base
+        elif mode == "alldocs":
+            store = _NoFindAllDocsStore(base)
+        elif mode == "find_session_page":
+            store = _PrefilterPageStore(base)
+        else:
+            store = _PrefilterFindBySessionStore(base)
+
+        resolution = resolve_pi_plan_targets(
+            store,
+            [valid_hash, bad_hash, missing_hash],
+            use_alldocs=True if mode == "alldocs" else None,
+        )
+
+        assert [target.session_id_hash for target in resolution.targets] == [valid_hash], mode
+        assert dict(resolution.skip_reason_counts) == {
+            EXCLUSION_CHUNKS_UNPARSEABLE: 1,
+            EXCLUSION_NO_CHUNKS: 1,
+        }, mode
+        assert resolution.missing_chunks_count == 1, mode
+        assert resolution.public_summary()["filtered_no_chunks"] == 1, mode
+
+
+def test_crlf_front_matter_role_lines_strip_tool_events() -> None:
+    label = "crlf-frontmatter"
+    session_hash = _hash(f"codex:{label}")
+    body = _front_matter_test_body(
+        session_hash,
+        (
+            "## Transcript\n"
+            "user: crlf real question\n"
+            "assistant: crlf real answer\n"
+            "## Tool Events\n"
+            "user: tool event text must not become a turn\n"
+        ),
+    ).replace("\n", "\r\n")
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 2)])
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+
+    assert selection.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text)
+        for turn in selection.candidates[0].turns
+    ] == [
+        ("user", "crlf real question"),
+        ("assistant", "crlf real answer"),
+    ]
+
+
+def test_front_matter_split_turn_parts_merge_continuation_text() -> None:
+    label = "frontmatter-split-parts"
+    session_hash = _hash(f"codex:{label}")
+    store = InMemoryCouchDBSourceStore()
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:10:00Z",
+            )
+        )
+    )
+    first = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nuser: split start\n",
+        start=1,
+        end=1,
+        part_index=1,
+        part_count=2,
+    )
+    second = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nsplit continuation\n",
+        start=1,
+        end=1,
+        part_index=2,
+        part_count=2,
+    )
+    store.put(
+        _body_chunk_test_doc(
+            session_hash=session_hash,
+            chunk_id="split_part_1",
+            body=first,
+            turn_start=1,
+            turn_end=1,
+            part_index=1,
+            part_count=2,
+        )
+    )
+    store.put(
+        _body_chunk_test_doc(
+            session_hash=session_hash,
+            chunk_id="split_part_2",
+            body=second,
+            turn_start=1,
+            turn_end=1,
+            part_index=2,
+            part_count=2,
+        )
+    )
+
+    selection = iter_eligible_session_candidates(
+        store, limit=1, require_tool_evidence=False
+    )
+
+    assert selection.exclusions == ()
+    assert [
+        (turn.ordinal, turn.role, turn.redacted_text, turn.part_index, turn.part_count)
+        for turn in selection.candidates[0].turns
+    ] == [(1, "user", "split startsplit continuation", 1, 1)]
+
+
+def test_claude_code_jsonl_front_matter_parses_dialogue_and_skips_non_dialogue() -> None:
+    label = "claude-jsonl-dialogue"
+    session_hash = _hash(f"codex:{label}")
+    records = [
+        {"type": "system", "subtype": "init", "sessionId": "synthetic", "timestamp": "2026-01-01T00:00:00Z"},
+        {"type": "progress", "subtype": "hook", "timestamp": "2026-01-01T00:00:01Z"},
+        {
+            "type": "user",
+            "timestamp": "2026-01-01T00:00:02Z",
+            "message": {"role": "user", "content": "claude question"},
+        },
+        {
+            "type": "assistant",
+            "timestamp": "2026-01-01T00:00:03Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hidden"},
+                    {"type": "text", "text": "claude answer"},
+                    {"type": "tool_use", "name": "exec", "input": {}},
+                    {"type": "tool_result", "content": "hidden"},
+                ],
+            },
+        },
+    ]
+    body = _front_matter_test_body(
+        session_hash,
+        "## Transcript\n" + "\n".join(json.dumps(record, separators=(",", ":")) for record in records),
+    )
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 2)])
+
+    selection = iter_eligible_session_candidates(store, limit=1, require_tool_evidence=False)
+
+    assert selection.exclusions == ()
+    assert [(turn.role, turn.redacted_text) for turn in selection.candidates[0].turns] == [
+        ("user", "claude question"),
+        ("assistant", "claude answer"),
+    ]
+    assert all("hidden" not in turn.redacted_text for turn in selection.candidates[0].turns)
+
+
+def test_omp_gemini_and_direct_jsonl_front_matter_variants_parse() -> None:
+    cases = {
+        "omp-jsonl": (
+            [
+                {"type": "session", "id": "synthetic", "timestamp": "2026-01-01T00:00:00Z"},
+                {"type": "message", "timestamp": "2026-01-01T00:00:01Z", "message": {"role": "user", "content": "omp question"}},
+                {"type": "message", "message": {"role": "assistant", "timestamp": "2026-01-01T00:00:02Z", "content": [{"type": "thinking", "text": "hidden"}, {"type": "text", "text": "omp answer"}]}},
+            ],
+            [("user", "omp question"), ("assistant", "omp answer")],
+        ),
+        "gemini-jsonl": (
+            [
+                {"type": "user", "timestamp": "2026-01-01T00:00:01Z", "content": "gemini question"},
+                {"type": "gemini", "lastUpdated": "2026-01-01T00:00:02Z", "content": [{"type": "text", "text": "gemini answer"}, {"type": "tool_use", "text": "hidden"}]},
+                {"type": "model", "content": [{"type": "output_text", "text": "model answer"}]},
+            ],
+            [("user", "gemini question"), ("assistant", "gemini answer"), ("assistant", "model answer")],
+        ),
+        "direct-jsonl": (
+            [
+                {"role": "system", "content": "hidden"},
+                {"role": "user", "content": "direct question", "timestamp": "2026-01-01T00:00:01Z"},
+                {"role": "model", "content": [{"text": "direct answer"}], "created_at": "2026-01-01T00:00:02Z"},
+            ],
+            [("user", "direct question"), ("assistant", "direct answer")],
+        ),
+    }
+    for label, (records, expected) in cases.items():
+        session_hash = _hash(f"codex:{label}")
+        body = _front_matter_test_body(
+            session_hash,
+            "## Transcript\n" + "\n".join(json.dumps(record, separators=(",", ":")) for record in records),
+        )
+        store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, len(expected))])
+
+        selection = iter_eligible_session_candidates(store, limit=1, require_tool_evidence=False)
+
+        assert selection.exclusions == ()
+        assert [(turn.role, turn.redacted_text) for turn in selection.candidates[0].turns] == expected
+        assert all("hidden" not in turn.redacted_text for turn in selection.candidates[0].turns)
+
+
+def test_grok_updates_jsonl_coalesces_chunks_and_codex_string_content_parse() -> None:
+    grok_label = "grok-updates-jsonl"
+    grok_hash = _hash(f"codex:{grok_label}")
+    grok_records = [
+        {"timestamp": "2026-01-01T00:00:01Z", "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"text": "grok first "}}}},
+        {"timestamp": "2026-01-01T00:00:02Z", "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"text": "question"}}}},
+        {"timestamp": "2026-01-01T00:00:03Z", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "hidden"}}}},
+        {"timestamp": "2026-01-01T00:00:04Z", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "grok answer"}}}},
+        {"timestamp": "2026-01-01T00:00:05Z", "params": {"update": {"sessionUpdate": "turn_completed"}}},
+    ]
+    grok_body = _front_matter_test_body(
+        grok_hash,
+        "## Transcript\n" + "\n".join(json.dumps(record, separators=(",", ":")) for record in grok_records),
+    )
+    grok_store, _ = _store_with_body_chunks(label=grok_label, chunks=[(grok_body, 1, 2)])
+
+    grok_selection = iter_eligible_session_candidates(grok_store, limit=1, require_tool_evidence=False)
+
+    assert grok_selection.exclusions == ()
+    assert [(turn.role, turn.redacted_text) for turn in grok_selection.candidates[0].turns] == [
+        ("user", "grok first question"),
+        ("assistant", "grok answer"),
+    ]
+
+    codex_label = "codex-response-string-content"
+    codex_hash = _hash(f"codex:{codex_label}")
+    codex_records = [
+        {"type": "session_meta", "timestamp": "2026-01-01T00:00:00Z", "payload": {"id": "synthetic"}},
+        {"type": "response_item", "timestamp": "2026-01-01T00:00:01Z", "payload": {"type": "message", "role": "user", "content": "codex question"}},
+        {"type": "event_msg", "timestamp": "2026-01-01T00:00:01Z", "payload": {"type": "message", "role": "user", "content": "duplicate must not emit"}},
+        {"type": "response_item", "timestamp": "2026-01-01T00:00:02Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "codex answer"}]}},
+    ]
+    codex_body = _front_matter_test_body(
+        codex_hash,
+        "\n".join(json.dumps(record, separators=(",", ":")) for record in codex_records),
+    )
+    codex_store, _ = _store_with_body_chunks(label=codex_label, chunks=[(codex_body, 1, 2)])
+
+    codex_selection = iter_eligible_session_candidates(codex_store, limit=1, require_tool_evidence=False)
+
+    assert codex_selection.exclusions == ()
+    assert [(turn.role, turn.redacted_text) for turn in codex_selection.candidates[0].turns] == [
+        ("user", "codex question"),
+        ("assistant", "codex answer"),
+    ]
+
+
+def test_claude_tool_only_jsonl_stays_unparseable_not_missing() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+        resolve_pi_plan_targets,
+    )
+
+    label = "claude-tool-only-jsonl"
+    session_hash = _hash(f"codex:{label}")
+    records = [
+        {"type": "progress", "subtype": "tool", "timestamp": "2026-01-01T00:00:00Z"},
+        {"type": "assistant", "timestamp": "2026-01-01T00:00:01Z", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "exec"}]}},
+    ]
+    body = _front_matter_test_body(
+        session_hash,
+        "## Transcript\n" + "\n".join(json.dumps(record, separators=(",", ":")) for record in records),
+    )
+    store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, 1)])
+
+    selection = iter_eligible_session_candidates(store, limit=1, require_tool_evidence=False)
+    resolution = resolve_pi_plan_targets(store, [session_hash])
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [EXCLUSION_CHUNKS_UNPARSEABLE]
+    assert resolution.targets == ()
+    assert dict(resolution.skip_reason_counts) == {EXCLUSION_CHUNKS_UNPARSEABLE: 1}
+    assert resolution.missing_chunks_count == 0
+
+
+def test_opencode_synthetic_tool_lines_and_markdown_role_variants_parse() -> None:
+    opencode_label = "opencode-synthetic-lines"
+    opencode_hash = _hash(f"codex:{opencode_label}")
+    opencode_body = _front_matter_test_body(
+        opencode_hash,
+        (
+            "## Transcript\n"
+            "synthetic: hidden synthetic context\n"
+            "user: opencode question\n"
+            "assistant [tool:bash] pytest -q\n"
+            "assistant: opencode answer\n"
+        ),
+    )
+    opencode_store, _ = _store_with_body_chunks(label=opencode_label, chunks=[(opencode_body, 1, 2)])
+
+    opencode_selection = iter_eligible_session_candidates(opencode_store, limit=1, require_tool_evidence=False)
+
+    assert opencode_selection.exclusions == ()
+    assert [(turn.role, turn.redacted_text) for turn in opencode_selection.candidates[0].turns] == [
+        ("user", "opencode question"),
+        ("assistant", "opencode answer"),
+    ]
+
+    markdown_label = "markdown-role-lines"
+    markdown_hash = _hash(f"codex:{markdown_label}")
+    markdown_body = _front_matter_test_body(
+        markdown_hash,
+        (
+            "## Transcript\n"
+            "**User:** bold inside question\n"
+            "**Assistant**: bold outside answer\n"
+            "### User\n"
+            "heading question\n"
+            "### Assistant\n"
+            "heading answer\n"
+        ),
+        end=4,
+    )
+    markdown_store, _ = _store_with_body_chunks(label=markdown_label, chunks=[(markdown_body, 1, 4)])
+
+    markdown_selection = iter_eligible_session_candidates(markdown_store, limit=1, require_tool_evidence=False)
+
+    assert markdown_selection.exclusions == ()
+    assert [(turn.role, turn.redacted_text) for turn in markdown_selection.candidates[0].turns] == [
+        ("user", "bold inside question"),
+        ("assistant", "bold outside answer"),
+        ("user", "heading question"),
+        ("assistant", "heading answer"),
+    ]
+
+
+def test_hermes_zero_dialogue_first_chunk_and_all_zero_dialogue_classification() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+        resolve_pi_plan_targets,
+    )
+
+    label = "hermes-system-first-multichunk"
+    session_hash = _hash(f"codex:{label}")
+    store = InMemoryCouchDBSourceStore()
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="hermes",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash(f"/private/{label}.sqlite"),
+            )
+        )
+    )
+    system_only = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nsystem: hidden system prompt\ntool: hidden tool state\n",
+        start=1,
+        end=1,
+        part_index=1,
+        part_count=2,
+    )
+    dialogue = _front_matter_test_body(
+        session_hash,
+        "## Transcript\ncontinued hidden preamble\nuser: hermes question\nassistant: hermes answer\n",
+        start=2,
+        end=3,
+        part_index=2,
+        part_count=2,
+    )
+    store.put(_body_chunk_test_doc(session_hash=session_hash, chunk_id="hermes_part_1", body=system_only, turn_start=1, turn_end=1, part_index=1, part_count=2))
+    store.put(_body_chunk_test_doc(session_hash=session_hash, chunk_id="hermes_part_2", body=dialogue, turn_start=2, turn_end=3, part_index=2, part_count=2))
+
+    selection = iter_eligible_session_candidates(store, limit=1, require_tool_evidence=False)
+    resolution = resolve_pi_plan_targets(store, [session_hash])
+
+    assert selection.exclusions == ()
+    assert [(turn.ordinal, turn.role, turn.redacted_text) for turn in selection.candidates[0].turns] == [
+        (1, "user", "hermes question"),
+        (2, "assistant", "hermes answer"),
+    ]
+    assert len(resolution.targets) == 1
+    assert resolution.skips == ()
+
+    zero_label = "hermes-zero-dialogue-only"
+    zero_hash = _hash(f"codex:{zero_label}")
+    zero_body = _front_matter_test_body(
+        zero_hash,
+        "## Transcript\nsystem: hidden system prompt\ntool: hidden tool state\n",
+        start=1,
+        end=1,
+    )
+    zero_store, _ = _store_with_body_chunks(label=zero_label, chunks=[(zero_body, 1, 1)])
+
+    zero_selection = iter_eligible_session_candidates(zero_store, limit=1, require_tool_evidence=False)
+    zero_resolution = resolve_pi_plan_targets(zero_store, [zero_hash])
+
+    assert zero_selection.candidates == ()
+    assert [item.reason_code for item in zero_selection.exclusions] == [EXCLUSION_CHUNKS_UNPARSEABLE]
+    assert zero_resolution.targets == ()
+    assert dict(zero_resolution.skip_reason_counts) == {EXCLUSION_CHUNKS_UNPARSEABLE: 1}
+    assert zero_resolution.missing_chunks_count == 0
+
+
+def test_multipart_v2_continuation_merges_before_following_turns_and_reorders_input() -> None:
+    label = "multipart-v2-continuation"
+    session_hash = _hash(f"codex:{label}")
+    store = InMemoryCouchDBSourceStore()
+    store.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project="neurons",
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_locator_hash=_hash(f"/private/{label}.jsonl"),
+            )
+        )
+    )
+    first = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nuser: first question\nassistant: answer begins\n",
+        start=1,
+        end=4,
+        part_index=1,
+        part_count=2,
+    )
+    second = _front_matter_test_body(
+        session_hash,
+        "## Transcript\nanswer continuation tail\n- continued item\nuser: next question\nassistant: next answer\n",
+        start=1,
+        end=4,
+        part_index=2,
+        part_count=2,
+    )
+    # Insert part 2 first and omit duplicate top-level ordering metadata:
+    # reconstruction must use front-matter part ordering, not insertion order.
+    second_doc = _body_chunk_test_doc(session_hash=session_hash, chunk_id="multipart_part_2", body=second, turn_start=1, turn_end=4, part_index=2, part_count=2)
+    first_doc = _body_chunk_test_doc(session_hash=session_hash, chunk_id="multipart_part_1", body=first, turn_start=1, turn_end=4, part_index=1, part_count=2)
+    for doc in (second_doc, first_doc):
+        doc.pop("turn_start_index", None)
+        doc.pop("part_index", None)
+    store.put(second_doc)
+    store.put(first_doc)
+
+    selection = iter_eligible_session_candidates(store, limit=1, require_tool_evidence=False)
+
+    assert selection.exclusions == ()
+    assert [(turn.ordinal, turn.role, turn.redacted_text) for turn in selection.candidates[0].turns] == [
+        (1, "user", "first question"),
+        (2, "assistant", "answer begins\nanswer continuation tail\n- continued item"),
+        (3, "user", "next question"),
+        (4, "assistant", "next answer"),
+    ]
+
+
+def test_backfill_gap_diagnostic_for_version_snapshot_error_is_public_safe() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_backfill import run_couchdb_pi_backfill
+    from agent_knowledge.postgres_store.pgvector_store import PgVectorStore
+
+    class _Cursor:
+        rows = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, *_args):
+            return None
+
+        def fetchone(self):
+            return None
+
+    class _Connection:
+        def __init__(self):
+            self.closed = False
+
+        def cursor(self):
+            return _Cursor()
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+        def close(self):
+            self.closed = True
+
+    class _GraphStore:
+        def reconcile_session_action(self, *_args):
+            return True
+
+    source_store, _ = _store_with_session(label="snapshot-gap-backfill")
+    pg = PgVectorStore(dsn="offline-test-only")
+    pg._open_connection = lambda: _Connection()  # type: ignore[method-assign]
+
+    report = run_couchdb_pi_backfill(
+        source_store=source_store,
+        pg=pg,
+        store=_GraphStore(),
+        client=None,
+        limit=1,
+    )
+
+    diagnostics = report["pi"]["gap_diagnostics"]
+    assert len(diagnostics) == 1
+    diagnostic = diagnostics[0]
+    assert diagnostic["error_class"] == "PiVersionSnapshotError"
+    assert diagnostic["reason_code"] == "PiVersionSnapshotError"
+    assert diagnostic["top_frame"] == "pi_checkpoint_store.py:_read_pi_version_snapshot"
+    assert diagnostic["detail_kind"] == "pi_version_snapshot_row_missing"
+    assert diagnostic["expected_count"] == 1
+    assert diagnostic["actual_count"] == 0
+    assert diagnostic["stage"] == "reconcile"
+    rendered = repr(report)
+    assert "pi-checkpoint-test" not in rendered
+    assert "snapshot-gap-backfill" not in rendered
+    assert "sha256:" not in repr(diagnostic)
+
+
+def test_backfill_gap_diagnostic_for_draining_version_snapshot_is_public_safe() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_backfill import run_couchdb_pi_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.models import stable_pi_version_key
+    from agent_knowledge.postgres_store.pgvector_store import PgVectorStore
+
+    version = stable_pi_version_key("pi-window.v1", "pi-graph.v1")
+    draining_row = {
+        "active_version_key": version,
+        "write_version_key": version,
+        "generation": 1,
+        "transition_state": "draining",
+        "registry_epoch": 1,
+    }
+
+    class _Cursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def execute(self, *_args):
+            return None
+
+        def fetchone(self):
+            return draining_row
+
+    class _Connection:
+        def cursor(self):
+            return _Cursor()
+
+        def commit(self):
+            return None
+
+        def rollback(self):
+            return None
+
+        def close(self):
+            return None
+
+    class _GraphStore:
+        def reconcile_session_action(self, *_args):
+            return True
+
+    source_store, _ = _store_with_session(label="snapshot-draining-backfill")
+    pg = PgVectorStore(dsn="offline-test-only")
+    pg._open_connection = lambda: _Connection()  # type: ignore[method-assign]
+
+    report = run_couchdb_pi_backfill(
+        source_store=source_store,
+        pg=pg,
+        store=_GraphStore(),
+        client=None,
+        limit=1,
+    )
+
+    diagnostics = report["pi"]["gap_diagnostics"]
+    assert len(diagnostics) == 1
+    diagnostic = diagnostics[0]
+    assert diagnostic["error_class"] == "PiVersionSnapshotError"
+    assert diagnostic["reason_code"] == "PiVersionSnapshotError"
+    assert diagnostic["top_frame"] == "pi_checkpoint_store.py:_read_pi_version_snapshot"
+    assert diagnostic["detail_kind"] == "pi_version_snapshot_state_draining"
+    assert diagnostic["expected_count"] == 1
+    assert diagnostic["actual_count"] == 1
+    assert diagnostic["stage"] == "reconcile"
+    assert version not in repr(diagnostic)
+    assert "snapshot-draining-backfill" not in repr(report)
+
+
+def test_codex_event_msg_only_and_developer_role_and_extended_content_variants_parse() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+    )
+
+    def select_records(label: str, records: list[dict], *, end: int):
+        session_hash = _hash(f"codex:{label}")
+        body = _front_matter_test_body(
+            session_hash,
+            "## Transcript\n"
+            + "\n".join(json.dumps(record, separators=(",", ":")) for record in records),
+            end=end,
+        )
+        store, _ = _store_with_body_chunks(label=label, chunks=[(body, 1, end)])
+        return iter_eligible_session_candidates(
+            store, limit=1, require_tool_evidence=False
+        )
+
+    event_only = select_records(
+        "codex-event-msg-only",
+        [
+            {
+                "type": "event_msg",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "payload": {"type": "user_message", "message": "event question"},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-01-01T00:00:02Z",
+                "payload": {"type": "agent_message", "message": "event answer"},
+            },
+        ],
+        end=2,
+    )
+    assert event_only.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in event_only.candidates[0].turns
+    ] == [("user", "event question"), ("assistant", "event answer")]
+
+    developer_mixed = select_records(
+        "codex-developer-mixed",
+        [
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "payload": {"type": "message", "role": "developer", "content": "hidden"},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:00:01Z",
+                "payload": {"type": "message", "role": "human", "content": "human question"},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:00:02Z",
+                "payload": {"type": "message", "role": "model", "content": "model answer"},
+            },
+        ],
+        end=2,
+    )
+    assert developer_mixed.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in developer_mixed.candidates[0].turns
+    ] == [("user", "human question"), ("assistant", "model answer")]
+    assert all("hidden" not in turn.redacted_text for turn in developer_mixed.candidates[0].turns)
+
+    developer_only = select_records(
+        "codex-developer-only",
+        [
+            {
+                "type": "response_item",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "payload": {"type": "message", "role": "developer", "content": "hidden"},
+            },
+            {"type": "developer", "content": "hidden top-level instructions"},
+        ],
+        end=1,
+    )
+    assert developer_only.candidates == ()
+    assert [item.reason_code for item in developer_only.exclusions] == [
+        EXCLUSION_CHUNKS_UNPARSEABLE
+    ]
+
+    extended = select_records(
+        "extended-content-shapes",
+        [
+            {"role": "user", "content": {"text": {"value": "openai question"}}},
+            {"role": "assistant", "content": {"text": {"value": "openai answer"}}},
+            {"type": "user", "parts": [{"text": "gemini parts question"}]},
+            {"type": "model", "parts": [{"text": "gemini parts answer"}]},
+            {"source": "USER", "type": "USER_INPUT", "content": "antigravity question"},
+            {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "antigravity answer"},
+        ],
+        end=6,
+    )
+    assert extended.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in extended.candidates[0].turns
+    ] == [
+        ("user", "openai question"),
+        ("assistant", "openai answer"),
+        ("user", "gemini parts question"),
+        ("assistant", "gemini parts answer"),
+        ("user", "antigravity question"),
+        ("assistant", "antigravity answer"),
+    ]
+
+    fenced_label = "fenced-jsonl-content"
+    fenced_hash = _hash(f"codex:{fenced_label}")
+    fenced_records = "\n".join(
+        [
+            json.dumps({"role": "user", "content": "fenced question"}, separators=(",", ":")),
+            json.dumps({"role": "assistant", "content": "fenced answer"}, separators=(",", ":")),
+        ]
+    )
+    fenced_body = _front_matter_test_body(
+        fenced_hash,
+        "## Transcript\n```jsonl\n" + fenced_records + "\n```\n",
+        end=2,
+    )
+    fenced_store, _ = _store_with_body_chunks(
+        label=fenced_label, chunks=[(fenced_body, 1, 2)]
+    )
+    fenced_selection = iter_eligible_session_candidates(
+        fenced_store, limit=1, require_tool_evidence=False
+    )
+    assert fenced_selection.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in fenced_selection.candidates[0].turns
+    ] == [("user", "fenced question"), ("assistant", "fenced answer")]
+
+    quoted_label = "markdown-quoted-json-not-jsonl"
+    quoted_hash = _hash(f"codex:{quoted_label}")
+    quoted_body = _front_matter_test_body(
+        quoted_hash,
+        (
+            "## Transcript\n"
+            "---\n"
+            "user: markdown question\n"
+            "  {\"type\":\"session_meta\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n"
+            "assistant: markdown answer\n"
+        ),
+        end=2,
+    )
+    quoted_store, _ = _store_with_body_chunks(
+        label=quoted_label, chunks=[(quoted_body, 1, 2)]
+    )
+    quoted_selection = iter_eligible_session_candidates(
+        quoted_store, limit=1, require_tool_evidence=False
+    )
+    assert quoted_selection.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text)
+        for turn in quoted_selection.candidates[0].turns
+    ] == [
+        (
+            "user",
+            'markdown question\n  {"type":"session_meta","timestamp":"2026-01-01T00:00:00Z"}',
+        ),
+        ("assistant", "markdown answer"),
+    ]
+
+    heading_label = "heading-level-variants"
+    heading_hash = _hash(f"codex:{heading_label}")
+    heading_body = _front_matter_test_body(
+        heading_hash,
+        (
+            "## Transcript\n"
+            "## User\n"
+            "level two question\n"
+            "#### Assistant\n"
+            "level four answer\n"
+        ),
+        end=2,
+    )
+    heading_store, _ = _store_with_body_chunks(
+        label=heading_label, chunks=[(heading_body, 1, 2)]
+    )
+    heading_selection = iter_eligible_session_candidates(
+        heading_store, limit=1, require_tool_evidence=False
+    )
+    assert heading_selection.exclusions == ()
+    assert [
+        (turn.role, turn.redacted_text) for turn in heading_selection.candidates[0].turns
+    ] == [("user", "level two question"), ("assistant", "level four answer")]
+
+    legacy_hash = _hash("codex:legacy-developer-prefix")
+    legacy_body = (
+        f"session_id_hash: {legacy_hash}\n"
+        "turn_start_index: 1\n\n"
+        "developer: hidden instructions\n\n"
+        "user: legacy question\n\n"
+        "assistant: legacy answer"
+    )
+    legacy_selection = iter_eligible_session_candidates(
+        _store_with_raw_body(
+            legacy_body, label="legacy-developer-prefix", turn_end_index=3
+        ),
+        limit=1,
+        require_tool_evidence=False,
+    )
+    assert legacy_selection.exclusions == ()
+    assert [
+        (turn.ordinal, turn.role, turn.redacted_text)
+        for turn in legacy_selection.candidates[0].turns
+    ] == [
+        (2, "user", "legacy question"),
+        (3, "assistant", "legacy answer"),
+    ]
+
+
+def _seed_two_legacy_sessions() -> tuple[InMemoryCouchDBSourceStore, dict[str, tuple[str, str]]]:
+    inner = InMemoryCouchDBSourceStore()
+    hashes: dict[str, tuple[str, str]] = {}
+    for label in ("bulk-good", "bulk-huge"):
+        session_hash = _hash(f"codex:{label}")
+        inner.put(
+            build_transcript_session_document(
+                session=TranscriptSession(
+                    session_id_hash=session_hash,
+                    provider="codex",
+                    project="neurons",
+                    started_at="2026-01-01T00:00:00Z",
+                    ended_at="2026-01-01T00:10:00Z",
+                    source_locator_hash=_hash(f"/private/{label}.jsonl"),
+                )
+            )
+        )
+        body = _front_matter_test_body(
+            session_hash,
+            f"## Transcript\nuser: hello {label}\nassistant: answer {label}\n",
+        )
+        chunk_doc = _body_chunk_test_doc(
+            session_hash=session_hash, chunk_id=f"chunk_{label}", body=body
+        )
+        inner.put(chunk_doc)
+        hashes[label] = (session_hash, str(chunk_doc["_id"]))
+    return inner, hashes
+
+
+def _legacy_bulk_store(inner, *, huge_ids=(), spool_fail_ids=()):
+    from agent_knowledge.couchdb_source.couchdb_http_store import (
+        CouchDBResponseTooLarge,
+    )
+
+    class _Store:
+        def __init__(self) -> None:
+            self._inner = inner
+            self.get_many_caps: list[Any] = []
+            self.spooled_ids: list[str] = []
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def get_many(self, doc_ids, *, max_response_bytes=None):
+            self.get_many_caps.append(max_response_bytes)
+            if any(doc_id in huge_ids for doc_id in doc_ids):
+                raise CouchDBResponseTooLarge("simulated page byte cap")
+            return {doc_id: self._inner.get(doc_id) for doc_id in doc_ids}
+
+        def get_document_spooled(self, doc_id, *, max_response_bytes):
+            self.spooled_ids.append(doc_id)
+            if doc_id in spool_fail_ids:
+                raise CouchDBResponseTooLarge("simulated spool byte cap")
+            return self._inner.get(doc_id)
+
+    return _Store()
+
+
+def test_legacy_resolve_splits_oversized_batch_and_spools_single_member() -> None:
+    inner, hashes = _seed_two_legacy_sessions()
+    huge_sid, huge_chunk_id = hashes["bulk-huge"]
+    store = _legacy_bulk_store(inner, huge_ids={huge_chunk_id})
+
+    selection = iter_eligible_session_candidates(store, limit=10)
+
+    assert {c.session_id_hash for c in selection.candidates} == {
+        hashes["bulk-good"][0],
+        huge_sid,
+    }
+    assert selection.retry_later == ()
+    # Buffered fetches always carried the 8 MiB cap; the single oversized
+    # member fell back to the spool seam exactly once.
+    assert store.get_many_caps
+    assert all(cap == 8 * 1024 * 1024 for cap in store.get_many_caps)
+    assert store.spooled_ids == [huge_chunk_id]
+    huge_candidate = next(
+        c for c in selection.candidates if c.session_id_hash == huge_sid
+    )
+    assert [turn.role for turn in huge_candidate.turns] == ["user", "assistant"]
+
+
+def test_legacy_resolve_member_too_large_quarantines_session_and_continues_run() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        EXCLUSION_MEMBER_TOO_LARGE,
+    )
+
+    inner, hashes = _seed_two_legacy_sessions()
+    good_sid, _good_chunk_id = hashes["bulk-good"]
+    huge_sid, huge_chunk_id = hashes["bulk-huge"]
+    store = _legacy_bulk_store(
+        inner, huge_ids={huge_chunk_id}, spool_fail_ids={huge_chunk_id}
+    )
+
+    selection = iter_eligible_session_candidates(store, limit=10)
+
+    assert [c.session_id_hash for c in selection.candidates] == [good_sid]
+    assert len(selection.retry_later) == 1
+    item = selection.retry_later[0]
+    assert item.session_id_hash == huge_sid
+    assert item.reason_code == EXCLUSION_MEMBER_TOO_LARGE
+    assert item.detail_kind == "feed_member_too_large"
+    assert selection.truncated is True
+
+
+def test_legacy_resolve_uses_projected_descriptor_scan() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        PI_LEGACY_DESCRIPTOR_FIELDS,
+    )
+
+    inner, hashes = _seed_two_legacy_sessions()
+    recorded: list[tuple[str, Any]] = []
+
+    class _RecordingStore:
+        def __getattr__(self, name):
+            return getattr(inner, name)
+
+        def iter_by_session(self, *, session_id_hash, doc_type, fields=None, **kwargs):
+            recorded.append((doc_type, list(fields) if fields else fields))
+            return inner.iter_by_session(
+                session_id_hash=session_id_hash,
+                doc_type=doc_type,
+                fields=fields,
+                **kwargs,
+            )
+
+    selection = iter_eligible_session_candidates(_RecordingStore(), limit=1)
+
+    assert len(selection.candidates) == 1
+    chunk_scans = [
+        fields
+        for doc_type, fields in recorded
+        if doc_type == SourceDocType.CONVERSATION_CHUNK
+    ]
+    assert chunk_scans
+    assert all(fields == list(PI_LEGACY_DESCRIPTOR_FIELDS) for fields in chunk_scans)
+    assert all("body" not in fields for fields in chunk_scans)
+
+
+class _StatsCountingStore:
+    """InMemory wrapper counting /_find calls into a stats accumulator."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+        self._stats: dict[str, Any] = {
+            "requests": 0,
+            "response_bytes": 0,
+            "wait_ms": 0,
+            "by_op": {},
+        }
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def _record(self, op: str) -> None:
+        bucket = self._stats["by_op"].setdefault(
+            op, {"requests": 0, "response_bytes": 0, "wait_ms": 0}
+        )
+        for target in (self._stats, bucket):
+            target["requests"] += 1
+            target["response_bytes"] += 10
+            target["wait_ms"] += 1
+
+    def http_stats_snapshot(self):
+        return json.loads(json.dumps(self._stats))
+
+    def http_stats_delta(self, since):
+        def _sub(now, then) -> int:
+            return max(0, int(now or 0) - int(then or 0))
+
+        by_op = {}
+        for op, bucket in self._stats["by_op"].items():
+            previous = (since.get("by_op") or {}).get(op) or {}
+            delta_bucket = {
+                key: _sub(bucket.get(key), previous.get(key))
+                for key in ("requests", "response_bytes", "wait_ms")
+            }
+            if delta_bucket["requests"] > 0:
+                by_op[op] = delta_bucket
+        return {
+            "requests": _sub(self._stats["requests"], since.get("requests")),
+            "response_bytes": _sub(
+                self._stats["response_bytes"], since.get("response_bytes")
+            ),
+            "wait_ms": _sub(self._stats["wait_ms"], since.get("wait_ms")),
+            "by_op": by_op,
+        }
+
+    def iter_by_type(self, doc_type, **kwargs):
+        self._record("POST /{db}/_find")
+        return self._inner.iter_by_type(doc_type, **kwargs)
+
+    def iter_by_session(self, **kwargs):
+        self._record("POST /{db}/_find")
+        return self._inner.iter_by_session(**kwargs)
+
+
+def test_selection_attaches_couchdb_http_deltas_per_session_and_enumeration() -> None:
+    store, session_hash = _store_with_session(label="stats-attr")
+    stats_store = _StatsCountingStore(store)
+
+    selection = iter_eligible_session_candidates(stats_store, limit=10)
+
+    assert len(selection.candidates) == 1
+    candidate = selection.candidates[0]
+    assert candidate.session_id_hash == session_hash
+    assert candidate.couchdb_http is not None
+    # Per-session resolve: three projected descriptor scans (one per type).
+    assert candidate.couchdb_http["requests"] >= 3
+    assert candidate.couchdb_http["by_op"]["POST /{db}/_find"]["requests"] >= 3
+    # Selection enumeration is attributed separately from resolve.
+    assert selection.couchdb_http_enumeration is not None
+    assert selection.couchdb_http_enumeration["requests"] >= 1
+
+
+def test_couchdb_http_stats_gate_follows_truthy_env_pattern() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        couchdb_http_stats_enabled,
+    )
+
+    for truthy in ("1", "true", "TRUE", "yes", "on"):
+        assert couchdb_http_stats_enabled(
+            {"LLM_BRAIN_COUCHDB_HTTP_STATS_ENABLED": truthy}
+        )
+    for falsy in ("0", "false", "", "off"):
+        assert not couchdb_http_stats_enabled(
+            {"LLM_BRAIN_COUCHDB_HTTP_STATS_ENABLED": falsy}
+        )
+    assert not couchdb_http_stats_enabled({})
+
+
+def test_backfill_emits_couchdb_http_metrics_only_when_gate_enabled(monkeypatch) -> None:
+    from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchSessionCandidate,
+        FeedCursor,
+        FeedRetryLater,
+        FeedSelection,
+        ParsedTurn,
+    )
+
+    sid = _hash("codex:http-stats")
+    retry_sid = _hash("codex:http-stats-retry")
+    block = {
+        "requests": 3,
+        "response_bytes": 300,
+        "wait_ms": 7,
+        "by_op": {
+            "POST /{db}/_find": {"requests": 3, "response_bytes": 300, "wait_ms": 7}
+        },
+    }
+    candidate = CouchSessionCandidate(
+        project="neurons",
+        provider="codex",
+        session_id_hash=sid,
+        source_hash=_hash(f"src:{sid}"),
+        source_locator_hash=_hash(f"loc:{sid}"),
+        session_doc_id=f"doc:{sid}",
+        observed_at_start="2026-01-01T00:00:00Z",
+        observed_at_end="2026-01-01T00:05:00Z",
+        turns=(
+            ParsedTurn(1, "user", "hello", None, "missing", 1, 1, "c1", _hash("t1")),
+            ParsedTurn(2, "assistant", "hi", None, "missing", 1, 1, "c1", _hash("t2")),
+        ),
+        couchdb_http=block,
+    )
+    retry_item = FeedRetryLater(
+        session_id_hash=retry_sid,
+        project="neurons",
+        provider="codex",
+        reason_code="source_member_too_large",
+        detail_kind="feed_member_too_large",
+        couchdb_http={
+            "requests": 2,
+            "response_bytes": 100,
+            "wait_ms": 3,
+            "by_op": {},
+        },
+    )
+    selection = FeedSelection(
+        candidates=(candidate,),
+        exclusions=(),
+        next_cursor=FeedCursor.from_scan_position("neurons", sid),
+        truncated=True,
+        scanned_sessions=2,
+        cursor_advance_count=1,
+        retry_later=(retry_item,),
+        couchdb_http_enumeration={
+            "requests": 1,
+            "response_bytes": 50,
+            "wait_ms": 2,
+            "by_op": {},
+        },
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "iter_eligible_session_candidates",
+        lambda *args, **kwargs: selection,
+    )
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {
+            "status": "ok",
+            "counts": {"windows_promoted": 1, "windows_blocked": 0},
+            "skipped_operations": [],
+        },
+    )
+
+    enabled = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=object(),
+        store=object(),
+        client=object(),
+        project="neurons",
+        environ={"LLM_BRAIN_COUCHDB_HTTP_STATS_ENABLED": "1"},
+    )
+    assert enabled["metrics"]["couchdb_http"]["requests"] == 5
+    assert enabled["metrics"]["couchdb_http"]["response_bytes"] == 400
+    assert enabled["metrics"]["couchdb_http"]["by_op"]["POST /{db}/_find"][
+        "requests"
+    ] == 3
+    assert enabled["metrics"]["couchdb_http_enumeration"]["requests"] == 1
+    assert isinstance(enabled["metrics"]["elapsed_total_ms"], int)
+    assert enabled["metrics"]["elapsed_total_ms"] >= 0
+
+    disabled = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=object(),
+        pg=object(),
+        store=object(),
+        client=object(),
+        project="neurons",
+        environ={},
+    )
+    assert "couchdb_http" not in disabled["metrics"]
+    assert "couchdb_http_enumeration" not in disabled["metrics"]
+
+
+# --- exclusion detail_kind diagnostics (verdicts unchanged) -----------------
+
+def _chunk_parse_error(body: str, **overrides):
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchFeedError,
+        _parse_chunk,
+    )
+
+    doc: dict = {
+        "session_id_hash": _hash("detail-fixture"),
+        "turn_start_index": 1,
+        "turn_end_index": 2,
+        "body": body,
+    }
+    doc.update(overrides)
+    with pytest.raises(CouchFeedError) as excinfo:
+        _parse_chunk(doc)
+    return excinfo.value
+
+
+def test_detail_kind_legacy_header_missing() -> None:
+    session_hash = _hash("detail-fixture")
+    err = _chunk_parse_error(f"session_id_hash: {session_hash}\n\nuser: hi\n\nassistant: yo")
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_turn_header_missing"
+
+
+def test_detail_kind_legacy_session_hash_mismatch() -> None:
+    err = _chunk_parse_error(
+        f"session_id_hash: {_hash('other-session')}\nturn_start_index: 1\n\nuser: hi"
+    )
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_legacy_session_mismatch"
+
+
+def test_detail_kind_role_marker_missing() -> None:
+    session_hash = _hash("detail-fixture")
+    err = _chunk_parse_error(
+        f"session_id_hash: {session_hash}\nturn_start_index: 1\n\nprose without a role"
+    )
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_role_marker_missing"
+
+
+def test_detail_kind_turn_range_mismatch() -> None:
+    session_hash = _hash("detail-fixture")
+    err = _chunk_parse_error(
+        f"session_id_hash: {session_hash}\nturn_start_index: 1\n\nuser: hi\n\nassistant: yo",
+        turn_end_index=5,
+    )
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_turn_range_mismatch"
+
+
+def test_detail_kind_body_missing_and_split_part_invalid() -> None:
+    session_hash = _hash("detail-fixture")
+    err = _chunk_parse_error("")
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_body_missing"
+    err = _chunk_parse_error(
+        f"session_id_hash: {session_hash}\nturn_start_index: 1\n"
+        "turn_part_index: 5\nturn_part_count: 2\n\nuser: hi"
+    )
+    assert err.reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert err.detail_kind == "feed_split_part_invalid"
+
+
+def test_detail_kind_no_dialogue_branches() -> None:
+    session_hash = _hash("detail-fixture")
+    prefix = f"session_id_hash: {session_hash}\nturn_start_index: 1"
+    err = _chunk_parse_error(f"{prefix}\nuser: hi without blank-line boundary")
+    assert err.reason_code == EXCLUSION_NO_DIALOGUE_TURNS
+    assert err.detail_kind == "feed_dialogue_boundary_missing"
+    err = _chunk_parse_error(f"{prefix}\n\nsystem: only system content here")
+    assert err.reason_code == EXCLUSION_NO_DIALOGUE_TURNS
+    assert err.detail_kind == "feed_system_only"
+    err = _chunk_parse_error(f"{prefix}\n\n")
+    assert err.reason_code == EXCLUSION_NO_DIALOGUE_TURNS
+    assert err.detail_kind == "feed_dialogue_empty"
+
+
+def test_detail_kind_front_matter_hash_mismatch_and_invalid() -> None:
+    session_hash = _hash("detail-fixture")
+    body = (
+        "---\n"
+        f"session_id_hash: {_hash('other-session')}\n"
+        "turn_start_index: 1\nturn_end_index: 2\n---\nuser: hi\nassistant: yo\n"
+    )
+    err = _chunk_parse_error(body, session_id_hash=session_hash)
+    assert err.reason_code == "conversation_chunks_unparseable"
+    assert err.detail_kind == "feed_chunk_session_mismatch"
+    body = (
+        "---\n"
+        f"session_id_hash: {session_hash}\n"
+        "result_type: something_else\n---\nuser: hi\n"
+    )
+    err = _chunk_parse_error(body)
+    assert err.reason_code == "conversation_chunks_unparseable"
+    assert err.detail_kind == "feed_front_matter_invalid"
+
+
+def test_detail_kind_zero_dialogue_and_split_incomplete() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        CouchFeedError,
+        _parse_session_chunks,
+    )
+
+    session_hash = _hash("detail-fixture")
+    zero_doc = {
+        "session_id_hash": session_hash,
+        "turn_start_index": 1,
+        "turn_end_index": 1,
+        "body": (
+            "---\n"
+            f"session_id_hash: {session_hash}\n"
+            "turn_start_index: 1\nturn_end_index: 1\n---\nsystem: nondialogue\n"
+        ),
+    }
+    with pytest.raises(CouchFeedError) as excinfo:
+        _parse_session_chunks([zero_doc])
+    assert excinfo.value.reason_code == "conversation_chunks_unparseable"
+    assert excinfo.value.detail_kind == "feed_zero_dialogue_records"
+
+    split_doc = {
+        "session_id_hash": session_hash,
+        "turn_start_index": 1,
+        "turn_end_index": 1,
+        "body": (
+            f"session_id_hash: {session_hash}\nturn_start_index: 1\n"
+            "turn_part_index: 2\nturn_part_count: 3\n\ncontinuation text"
+        ),
+    }
+    with pytest.raises(CouchFeedError) as excinfo:
+        _parse_session_chunks([split_doc])
+    assert excinfo.value.reason_code == "conversation_chunks_unparseable"
+    assert excinfo.value.detail_kind == "feed_split_incomplete"
+
+
+def test_detail_kind_selection_carries_safe_detail_and_barrier() -> None:
+    session_hash = _hash("codex:detail-selection")
+    body = (
+        f"session_id_hash: {session_hash}\nturn_start_index: 1\n\n"
+        "prose without a role marker"
+    )
+    store = _store_with_raw_body(body, label="detail-selection", turn_end_index=1)
+
+    selection = iter_eligible_session_candidates(store, limit=10)
+
+    assert selection.candidates == ()
+    assert [item.reason_code for item in selection.exclusions] == [
+        EXCLUSION_ROLE_STRUCTURE_MISSING
+    ]
+    assert [item.detail_kind for item in selection.exclusions] == [
+        "feed_role_marker_missing"
+    ]
+    assert selection.exclusion_detail_counts == (
+        (EXCLUSION_ROLE_STRUCTURE_MISSING, "feed_role_marker_missing", 1),
+    )
+    assert dict(selection.exclusion_reason_counts or ()) == {
+        EXCLUSION_ROLE_STRUCTURE_MISSING: 1
+    }
+    # Non-terminal parse verdict still holds the scan (no cursor advance).
+    assert selection.scan_barrier is True
+    assert selection.scan_barrier_reason_code == EXCLUSION_ROLE_STRUCTURE_MISSING
+    assert selection.next_cursor.token() == ""
+
+
+def test_detail_kind_unknown_falls_back_to_unclassified() -> None:
+    from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
+        FeedExclusion,
+        safe_exclusion_detail_kind,
+    )
+
+    assert (
+        safe_exclusion_detail_kind(
+            EXCLUSION_ROLE_STRUCTURE_MISSING, "raw-user-text-secret"
+        )
+        == "feed_exclusion_unclassified"
+    )
+    exclusion = FeedExclusion(
+        session_id_hash=_hash("detail-fixture"),
+        project="neurons",
+        reason_code=EXCLUSION_ROLE_STRUCTURE_MISSING,
+        detail_kind="user: raw secret text",
+    )
+    assert exclusion.detail_kind == "feed_exclusion_unclassified"
+    assert "raw secret" not in repr(exclusion)
+    # Non-target reasons carry no detail label at all.
+    assert safe_exclusion_detail_kind(EXCLUSION_STATUS, "feed_role_marker_missing") == ""

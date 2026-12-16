@@ -10,6 +10,7 @@ from neo4j import GraphDatabase
 
 from .bulk_full_input import is_shadow_group
 from .bulk_semantic import BulkSemanticWriteReport
+from .neo4j_write_policy import require_neo4j_writes_enabled
 
 _LABEL = "TrialShadowEntity"
 _REL = "TRIAL_SHADOW_REL"
@@ -67,6 +68,7 @@ class Neo4jShadowWriter:
     def write_batch(
         self, inputs: list[Any], extraction: Any, *, allow_empty_sessions: bool = False
     ) -> BulkSemanticWriteReport:
+        require_neo4j_writes_enabled()
         by_key = extraction.by_session_key()
         entities = relations = 0
         chunk_receipts: dict[str, str] = {}
@@ -216,6 +218,7 @@ class Neo4jShadowWriter:
         return int(row["c"])
 
     def set_legacy_marker(self, *, uid: str, marker: str) -> None:
+        require_neo4j_writes_enabled()
         with self._driver.session() as session:
             session.run(
                 f"MERGE (n:{_LEGACY} {{uid: $uid}}) SET n.marker = $marker",
@@ -230,11 +233,13 @@ class Neo4jShadowWriter:
         return str(row["m"]) if row else ""
 
     def delete_synthetic(self, *, chunk_key: str) -> None:
+        require_neo4j_writes_enabled()
         with self._driver.session() as session:
             session.run(f"MATCH (n:{_LABEL} {{chunk_key: $k}}) DETACH DELETE n", k=chunk_key)
             session.run(f"MATCH ()-[r:{_REL} {{chunk_key: $k}}]->() DELETE r", k=chunk_key)
 
     def delete_legacy_marker(self, *, uid: str) -> None:
+        require_neo4j_writes_enabled()
         with self._driver.session() as session:
             session.run(f"MATCH (n:{_LEGACY} {{uid: $uid}}) DELETE n", uid=uid)
 

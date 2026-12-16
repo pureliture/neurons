@@ -48,7 +48,21 @@ class LocalEmbeddingTerminalFailure(Exception):
 
 
 class EmbeddingChunksPending(Exception):
-    """A bounded cycle completed useful work; resume from the vector cache."""
+    """Deferred embedding: resume later instead of projecting now.
+
+    ``durable_deferred_enqueue`` is True only when the raise happens after
+    the session chunks were durably enqueued (local outbox inserts already
+    committed, deferred-embedding branch in PgSessionMemoryProjector) — that
+    is real progress a downstream consumer can finish. The default False
+    covers lock contention (BoundedPgEmbedding cache flock), cycle/session
+    budget exhaustion, and any other not-yet-enqueued deferral: nothing was
+    durably queued for this session, so it must never be counted as
+    progress downstream (fail-closed).
+    """
+
+    def __init__(self, *, durable_deferred_enqueue: bool = False) -> None:
+        super().__init__("embedding_chunks_pending")
+        self.durable_deferred_enqueue = bool(durable_deferred_enqueue)
 
 
 def assert_pg_text_safe(*values: str) -> None:

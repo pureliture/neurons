@@ -260,6 +260,7 @@ def test_safe_diagnostics_preserve_couch_feed_reasons_and_allowlisted_details():
         ("role_structure_missing", "feed_snapshot_ordinal_regressed"),
         ("no_dialogue_turns", "feed_snapshot_turns_empty"),
         ("conversation_chunks_missing", "feed_snapshot_turns_empty"),
+        ("conversation_chunks_unparseable", "feed_snapshot_turns_empty"),
         ("feed_ordinal_retry_later", "feed_snapshot_ordinal_duplicate"),
     )
     assert (
@@ -503,3 +504,110 @@ def test_pg_extraction_save_error_and_plan_skip_reasons_are_public_safe():
     rejected_diag = ps.build_safe_gap_diagnostic(rejected, stage="pg_save")
     assert rejected_diag["error_class"] == "PiExtractionSaveError"
     assert "detail_kind" not in rejected_diag
+
+
+def test_safe_gap_diagnostic_allows_version_snapshot_error_and_detail_kinds():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.postgres_store.pi_checkpoint_store import PiVersionSnapshotError
+
+    assert ps.SafeErrorClass.PI_VERSION_SNAPSHOT_ERROR.value == "PiVersionSnapshotError"
+    detail_kinds = (
+        "pi_version_snapshot_row_missing",
+        "pi_version_snapshot_state_draining",
+        "pi_version_snapshot_state_invalid",
+        "pi_version_snapshot_row_invalid",
+        "pi_version_snapshot_version_key_invalid",
+        "pi_version_snapshot_generation_invalid",
+        "pi_version_snapshot_epoch_invalid",
+    )
+    for kind in detail_kinds:
+        exc = PiVersionSnapshotError(
+            "raw project and sha256:" + "a" * 64,
+            detail_kind=kind,
+            expected_count=5,
+            actual_count=1,
+        )
+        diagnostic = ps.build_safe_gap_diagnostic(exc, stage="reconcile")
+        assert diagnostic["error_class"] == "PiVersionSnapshotError"
+        assert diagnostic["reason_code"] == "PiVersionSnapshotError"
+        assert diagnostic["detail_kind"] == kind
+        assert diagnostic["expected_count"] == 5
+        assert diagnostic["actual_count"] == 1
+        assert diagnostic["stage"] == "reconcile"
+        assert "raw project" not in repr(diagnostic)
+        assert "sha256:" not in repr(diagnostic)
+
+    rejected = PiVersionSnapshotError(
+        "raw detail", detail_kind="sha256:" + "f" * 64, expected_count=5, actual_count=0
+    )
+    rejected_diag = ps.build_safe_gap_diagnostic(rejected, stage="reconcile")
+    assert rejected_diag["error_class"] == "PiVersionSnapshotError"
+    assert "detail_kind" not in rejected_diag
+    assert "expected_count" not in rejected_diag
+    assert "actual_count" not in rejected_diag
+
+
+def test_pi_schema_evidence_and_public_safety_detail_kinds_are_allowlisted():
+    from agent_knowledge import public_safe_util as ps
+    from agent_knowledge.llm_brain_core.pi_compact.extractor import PiRpcError
+
+    for detail_kind in (
+        "pi_rpc_schema_type_mismatch",
+        "pi_rpc_schema_unexpected_field",
+        "pi_rpc_schema_missing_field",
+        "pi_rpc_schema_length_invalid",
+        "pi_rpc_public_safety_rejected",
+        "pi_rpc_evidence_missing",
+        "pi_rpc_evidence_ordinal_invalid",
+        "pi_rpc_evidence_base_indeterminate",
+        "pi_rpc_evidence_quote_ambiguous",
+    ):
+        exc = PiRpcError("synthetic", detail_kind=detail_kind, expected_count=1, actual_count=0)
+        direct = ps.extract_safe_error_diagnostics(exc)
+        gap = ps.build_safe_gap_diagnostic(exc, stage="extract")
+        assert direct["detail_kind"] == detail_kind
+        assert gap["detail_kind"] == detail_kind
+        assert gap["expected_count"] == 1
+        assert gap["actual_count"] == 0
+
+
+def test_feed_exclusion_detail_kinds_are_allowlisted_and_closed():
+    from agent_knowledge import public_safe_util as ps
+
+    allowed = (
+        "feed_body_missing",
+        "feed_legacy_session_mismatch",
+        "feed_turn_header_missing",
+        "feed_role_marker_missing",
+        "feed_turn_range_mismatch",
+        "feed_split_part_invalid",
+        "feed_front_matter_invalid",
+        "feed_chunk_session_mismatch",
+        "feed_chunk_format_unknown",
+        "feed_zero_dialogue_records",
+        "feed_split_incomplete",
+        "feed_dialogue_boundary_missing",
+        "feed_system_only",
+        "feed_dialogue_empty",
+        "feed_exclusion_unclassified",
+    )
+    for detail_kind in allowed:
+        exc = ValueError("synthetic")
+        exc.detail_kind = detail_kind  # type: ignore[attr-defined]
+        direct = ps.extract_safe_error_diagnostics(exc)
+        assert direct["detail_kind"] == detail_kind
+
+    for bogus in (
+        "user: raw private text",
+        "sha256:" + "a" * 64,
+        "feed_role_marker_missing; DROP",
+        "/private/path/to/transcript.jsonl",
+    ):
+        exc = ValueError(bogus)
+        exc.detail_kind = bogus  # type: ignore[attr-defined]
+        direct = ps.extract_safe_error_diagnostics(exc)
+        gap = ps.build_safe_gap_diagnostic(exc, stage="load_source")
+        assert "detail_kind" not in direct
+        assert "detail_kind" not in gap
+        assert bogus not in str(direct)
+        assert bogus not in str(gap)

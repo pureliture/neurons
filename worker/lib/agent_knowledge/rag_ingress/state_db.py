@@ -1363,7 +1363,6 @@ class RAGIngressStateDB:
         if row is None:
             return None
         storage_kind = str(row.get("storage_kind") or "sqlite_inline")
-        payload_json = str(row.get("payload_json") or "")
         if storage_kind == "archive_zstd":
             if self._payload_archive is None:
                 return None
@@ -1372,13 +1371,15 @@ class RAGIngressStateDB:
                 payload_json = self._payload_archive.read_text(payload_ref)
             except (PayloadArchiveError, ValueError, OSError):
                 return None
+            try:
+                payload = json.loads(payload_json)
+            except json.JSONDecodeError:
+                return None
+            return payload if isinstance(payload, dict) else None
         elif storage_kind != "sqlite_inline":
             return None
-        try:
-            payload = json.loads(payload_json)
-        except json.JSONDecodeError:
-            return None
-        return payload if isinstance(payload, dict) else None
+        from .payload_compaction import decode_payload_row
+        return decode_payload_row(row)
 
     def get_effective_delivery_payload(self, idempotency_key: str) -> dict | None:
         original = self.get_delivery_payload(idempotency_key)
@@ -1507,7 +1508,10 @@ class RAGIngressStateDB:
             retained = connection.execute("SELECT * FROM delivery_payloads WHERE idempotency_key = ?", (job["idempotency_key"],)).fetchone()
             if retained is None:
                 raise StateDBError("source_correction_payload_missing")
-            original = json.loads(retained["payload_json"])
+            from .payload_compaction import decode_payload_row
+            original = decode_payload_row(retained)
+            if original is None:
+                raise StateDBError("source_correction_payload_decode_failed")
             identity = "sha256:" + hashlib.sha256(_json_dumps(original).encode()).hexdigest()
             if identity != expected_payload_identity:
                 raise StateDBError("source_correction_payload_identity_mismatch")

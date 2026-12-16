@@ -114,10 +114,6 @@ def stable_event_id(
     return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _bounded(value: Any, *, limit: int = _MAX_SUMMARY_CHARS) -> str:
-    return public_safe_text(str(value if value is not None else ""), max_chars=limit)
-
-
 _WORK_TEXT_LIMIT = 2048
 # Quoted paths may contain spaces, so a quoted alternative must consume the
 # whole quoted path before the unquoted one stops at the first space and
@@ -128,6 +124,19 @@ _WORK_WINDOWS_PATH_RE = re.compile(
     r'"[A-Za-z]:\\[^"\n]*"'
     r"|[A-Za-z]:\\[^\s\"'`]+"
     r"|'[A-Za-z]:\\[^'\n]*'"
+    # Bare drive prefix (``C:\`` followed by whitespace/end) carries no path
+    # tail for the alternatives above, but the gate still rejects it.
+    r"|[A-Za-z]:\\"
+)
+_WORK_UNC_PATH_RE = re.compile(r"\\\\[A-Za-z0-9_.-]+[^\s\"'`]*")
+# ``public_safe_text`` redaction only replaces ``~/`` / ``/private/`` /
+# ``/Volumes/`` when a non-space tail follows; the bare prefix survives.
+_WORK_BARE_PRIVATE_PREFIX_RE = re.compile(r"~/|/private/|/Volumes/")
+# Gate-mirror secret assignment: the redactor requires a value token after
+# ``[:=]``, so a valued-less ``SECRET =`` / ``password=`` survives it.
+_WORK_SECRET_ASSIGNMENT_RE = re.compile(
+    r"\b[A-Za-z0-9_]*(?:TOKEN|SECRET|API_KEY|PASSWORD|PASSWD)\b[\"']?\s*[:=][^\s\"']*",
+    re.IGNORECASE,
 )
 _WORK_RAW_TRANSCRIPT_RE = re.compile(r"\braw[ _-]transcript\b", re.IGNORECASE)
 
@@ -135,13 +144,18 @@ _WORK_RAW_TRANSCRIPT_RE = re.compile(r"\braw[ _-]transcript\b", re.IGNORECASE)
 def _work_text(value: Any, *, limit: int = _WORK_TEXT_LIMIT) -> str:
     """Redact work-event text before it is hashed or stored.
 
-    The public-safe gate rejects Windows drive paths and the literal
-    ``raw transcript`` phrase, but ``public_safe_text`` does not remove them.
-    Work events must be sanitized before ``content_hash`` is computed so the
+    ``public_safe_text`` does not remove every token the public-safe gate
+    rejects (Windows drive paths, UNC paths, bare ``~/`` / ``/private/`` /
+    ``/Volumes/`` prefixes, the literal ``raw transcript`` phrase, and
+    valued-less secret assignments), so mask those residuals here.  Work
+    events must be sanitized before ``content_hash`` is computed so the
     stored text and its hash stay consistent.
     """
     text = public_safe_text(str(value if value is not None else ""), max_chars=limit)
     text = _WORK_WINDOWS_PATH_RE.sub("[redacted_path]", text)
+    text = _WORK_UNC_PATH_RE.sub("[redacted_path]", text)
+    text = _WORK_BARE_PRIVATE_PREFIX_RE.sub("[redacted_path]", text)
+    text = _WORK_SECRET_ASSIGNMENT_RE.sub("<redacted_secret>", text)
     return _WORK_RAW_TRANSCRIPT_RE.sub("redacted transcript", text)
 
 
@@ -152,9 +166,12 @@ def _source_work_events(
     for item in candidate.source_work_events:
         command = _work_text(item.command)
         summary = _work_text(item.summary)
+        call_ref = _work_text(item.call_ref, limit=512)
+        tool_name = _work_text(item.tool_name, limit=128)
+        outcome = _work_text(item.outcome, limit=64)
         content_hash = "sha256:" + hashlib.sha256(
             "\x1f".join(
-                (item.call_ref, item.tool_name, command, item.outcome, summary)
+                (call_ref, tool_name, command, outcome, summary)
             ).encode("utf-8")
         ).hexdigest()
         events.append(
@@ -175,13 +192,13 @@ def _source_work_events(
                 timestamp_quality="exact_turn_ts" if item.observed_at else "missing",
                 content_hash=content_hash,
                 work_kind="tool_call",
-                call_ref=item.call_ref,
-                tool_name=item.tool_name,
-                outcome=item.outcome,
+                call_ref=call_ref,
+                tool_name=tool_name,
+                outcome=outcome,
                 command_summary=command,
                 summary=summary,
                 search_text=_work_text(
-                    " ".join((item.tool_name, command, item.outcome, summary)),
+                    " ".join((tool_name, command, outcome, summary)),
                     limit=4096,
                 ),
             )
@@ -219,19 +236,19 @@ def _tool_events(
             continue
         for match in matches:
             index = int(match.group("index"))
-            category = _bounded(match.group("category"), limit=64)
-            outcome = _bounded(match.group("outcome"), limit=64)
-            tool_name = _bounded(match.group("tool"), limit=128)
-            command = _bounded(match.group("command"), limit=512)
+            category = _work_text(match.group("category"), limit=64)
+            outcome = _work_text(match.group("outcome"), limit=64)
+            tool_name = _work_text(match.group("tool"), limit=128)
+            command = _work_text(match.group("command"), limit=512)
             observed_at = (match.group("observed_at") or "").strip() or None
             quality = "exact_turn_ts" if observed_at else "missing"
-            result = _bounded(match.group("result"), limit=_MAX_SUMMARY_CHARS)
+            result = _work_text(match.group("result"), limit=_MAX_SUMMARY_CHARS)
             content_hash = "sha256:" + hashlib.sha256(
                 "\x1f".join(
                     (str(index), category, outcome, tool_name, command, result)
                 ).encode("utf-8")
             ).hexdigest()
-            search_text = _bounded(
+            search_text = _work_text(
                 " ".join((category, outcome, tool_name, command, result)),
                 limit=4096,
             )

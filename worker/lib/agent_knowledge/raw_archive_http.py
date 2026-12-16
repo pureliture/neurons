@@ -359,83 +359,101 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
         total = 0
         digest = hashlib.sha256()
         tmp_path: Path | None = None
+        # 응답은 임시 파일 정리 뒤에 보낸다. 정리 전에 응답을 보내면 클라이언트가
+        # 응답을 받는 시점에 스풀 파일이 남아 있어, 뒤이은 같은 source 수신이
+        # O_EXCL로 막히거나 검사 시점에 잔류 파일이 보이는 레이스가 생긴다.
+        response: tuple[str, int, Any, Any] | None = None
         try:
             self.connection.settimeout(server.read_timeout)
             tmp_path = server.temp_dir / f"{_TEMP_PREFIX}{stem}.bin"
             try:
                 fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             except FileExistsError:
-                self._fail(409, "receive_in_progress")
                 tmp_path = None
-                return
-            with os.fdopen(fd, "wb") as tmp:
-                remaining = declared
-                while remaining > 0:
-                    chunk = self.rfile.read(min(_CHUNK_BYTES, remaining))
-                    if not chunk:
-                        # 선언 길이보다 먼저 끊김 — 클라이언트 중단/절단.
-                        self._fail(400, "truncated_body")
-                        return
-                    remaining -= len(chunk)
-                    total += len(chunk)
-                    digest.update(chunk)
-                    tmp.write(chunk)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            if not hmac.compare_digest(digest.hexdigest(), expected_sha):
-                self._fail(400, "hash_mismatch")
-                return
-
-            try:
-                result = ingest_raw_archive_file(
-                    key=IntentKey(
-                        machine_id=machine_id,
-                        provider=provider,
-                        source_id=eff_source_id,
-                        content_sha256=expected_sha,
-                    ),
-                    path=tmp_path,
-                    size_bytes=total,
-                    objects=server.objects,
-                    store=server.store,
-                    observed_at=observed_at,
-                )
-            except IntentInProgress as exc:
-                self._fail(409, "intent_in_progress", retry_after=exc.retry_after_seconds)
-                return
-            except Exception:  # noqa: BLE001 - psycopg 등 RawArchiveError 밖의 저장 실패 포함
-                # 예외 메시지에는 임시 경로·DSN이 들어갈 수 있어 로그에 남기지 않는다.
-                # S3 PUT 성공 후 PG 실패면 pending intent가 남아 재시도·reconcile로 복구한다.
-                logger.info(
-                    "raw archive ingest failed provider=%s size=%d", provider, total
-                )
-                self._fail(503, "storage_unavailable")
-                return
-
-            logger.info(
-                "raw archive stored provider=%s size=%d created=%s",
-                provider,
-                total,
-                result.status_code == 201,
-            )
-            self._write_json(
-                result.status_code,
-                {
-                    "status": "stored",
-                    "content_sha256": expected_sha,
-                    "size_bytes": total,
-                    "object_created": result.object_created,
-                    "snapshot_created": result.snapshot_created,
-                    "revision": result.revision,
-                    "intent_status": result.intent_status,
-                },
-            )
+                response = ("fail", 409, "receive_in_progress", None)
+            else:
+                truncated = False
+                with os.fdopen(fd, "wb") as tmp:
+                    remaining = declared
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(_CHUNK_BYTES, remaining))
+                        if not chunk:
+                            # 선언 길이보다 먼저 끊김 — 클라이언트 중단/절단.
+                            truncated = True
+                            break
+                        remaining -= len(chunk)
+                        total += len(chunk)
+                        digest.update(chunk)
+                        tmp.write(chunk)
+                    if not truncated:
+                        tmp.flush()
+                        os.fsync(tmp.fileno())
+                if truncated:
+                    response = ("fail", 400, "truncated_body", None)
+                elif not hmac.compare_digest(digest.hexdigest(), expected_sha):
+                    response = ("fail", 400, "hash_mismatch", None)
+                else:
+                    try:
+                        result = ingest_raw_archive_file(
+                            key=IntentKey(
+                                machine_id=machine_id,
+                                provider=provider,
+                                source_id=eff_source_id,
+                                content_sha256=expected_sha,
+                            ),
+                            path=tmp_path,
+                            size_bytes=total,
+                            objects=server.objects,
+                            store=server.store,
+                            observed_at=observed_at,
+                        )
+                    except IntentInProgress as exc:
+                        response = (
+                            "fail",
+                            409,
+                            "intent_in_progress",
+                            exc.retry_after_seconds,
+                        )
+                    except Exception:  # noqa: BLE001 - psycopg 등 RawArchiveError 밖의 저장 실패 포함
+                        # 예외 메시지에는 임시 경로·DSN이 들어갈 수 있어 로그에 남기지 않는다.
+                        # S3 PUT 성공 후 PG 실패면 pending intent가 남아 재시도·reconcile로 복구한다.
+                        logger.info(
+                            "raw archive ingest failed provider=%s size=%d", provider, total
+                        )
+                        response = ("fail", 503, "storage_unavailable", None)
+                    else:
+                        logger.info(
+                            "raw archive stored provider=%s size=%d created=%s",
+                            provider,
+                            total,
+                            result.status_code == 201,
+                        )
+                        response = (
+                            "success",
+                            result.status_code,
+                            {
+                                "status": "stored",
+                                "content_sha256": expected_sha,
+                                "size_bytes": total,
+                                "object_created": result.object_created,
+                                "snapshot_created": result.snapshot_created,
+                                "revision": result.revision,
+                                "intent_status": result.intent_status,
+                            },
+                            None,
+                        )
         finally:
             if tmp_path is not None:
                 try:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+        if response is not None:
+            if response[0] == "success":
+                self._write_json(response[1], response[2])
+            else:
+                self._fail(response[1], response[2], retry_after=response[3])
 
     def _declared_length(self) -> int | None:
         raw = self.headers.get("Content-Length")

@@ -405,7 +405,9 @@ def test_filter_progress_does_not_become_the_report(tmp_path) -> None:
         b'{"failed":2,"projected":0,"selected":2,"skipped":0}\n'
     )
     result = _run_filter(payload)
-    assert result.returncode == 0
+    # Progressless completed_with_failures (projected=0, no terminal/pending
+    # progress) exits 1 so a systemic outage cannot masquerade as success.
+    assert result.returncode == 1
     lines = [line for line in result.stdout.decode().splitlines() if line]
     summary = json.loads(lines[-1])
     assert summary["status"] == "completed_with_failures"

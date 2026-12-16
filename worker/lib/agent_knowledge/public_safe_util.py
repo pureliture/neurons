@@ -342,6 +342,7 @@ class SafeReasonCode(StrEnum):
     ROLE_STRUCTURE_MISSING = "role_structure_missing"
     NO_DIALOGUE_TURNS = "no_dialogue_turns"
     CONVERSATION_CHUNKS_MISSING = "conversation_chunks_missing"
+    CONVERSATION_CHUNKS_UNPARSEABLE = "conversation_chunks_unparseable"
     FEED_ORDINAL_RETRY_LATER = "feed_ordinal_retry_later"
     PLAN_HASH_INVALID = "plan_hash_invalid"
     SESSION_DOC_MISSING = "session_doc_missing"
@@ -587,6 +588,7 @@ class SafeErrorClass(StrEnum):
     PI_STALE_EPOCH_ERROR = "PiStaleEpochError"
     PI_STORE_ERROR = "PiStoreError"
     PI_TIMELINE_RECEIPT_ERROR = "PiTimelineReceiptError"
+    PI_VERSION_SNAPSHOT_ERROR = "PiVersionSnapshotError"
     POLICY_VIOLATION = "PolicyViolation"
     POSTGRES_EXACT_MUTATION_MARKER_ERROR = "PostgresExactMutationMarkerError"
     PRODUCT_MARKER_ACTIVATION_CLI_ERROR = "ProductMarkerActivationCliError"
@@ -644,6 +646,13 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "timeline_receipt_epoch_ahead",
         "timeline_receipt_output_join_mismatch",
         "timeline_receipt_version_scope_mismatch",
+        "pi_version_snapshot_row_missing",
+        "pi_version_snapshot_state_draining",
+        "pi_version_snapshot_state_invalid",
+        "pi_version_snapshot_row_invalid",
+        "pi_version_snapshot_version_key_invalid",
+        "pi_version_snapshot_generation_invalid",
+        "pi_version_snapshot_epoch_invalid",
         "pg_save_output_version_mismatch",
         "pg_save_registry_unavailable",
         "pg_save_lease_missing_or_expired",
@@ -685,7 +694,31 @@ _SAFE_DETAIL_KINDS: frozenset[str] = frozenset(
         "feed_snapshot_turns_empty",
         "feed_snapshot_ordinal_duplicate",
         "feed_snapshot_ordinal_regressed",
+        "feed_body_missing",
+        "feed_legacy_session_mismatch",
+        "feed_turn_header_missing",
+        "feed_role_marker_missing",
+        "feed_turn_range_mismatch",
+        "feed_split_part_invalid",
+        "feed_front_matter_invalid",
+        "feed_chunk_session_mismatch",
+        "feed_chunk_format_unknown",
+        "feed_zero_dialogue_records",
+        "feed_split_incomplete",
+        "feed_dialogue_boundary_missing",
+        "feed_system_only",
+        "feed_dialogue_empty",
+        "feed_exclusion_unclassified",
         "pi_rpc_stop_reason_length",
+        "pi_rpc_schema_type_mismatch",
+        "pi_rpc_schema_unexpected_field",
+        "pi_rpc_schema_missing_field",
+        "pi_rpc_schema_length_invalid",
+        "pi_rpc_public_safety_rejected",
+        "pi_rpc_evidence_missing",
+        "pi_rpc_evidence_ordinal_invalid",
+        "pi_rpc_evidence_base_indeterminate",
+        "pi_rpc_evidence_quote_ambiguous",
         "pi_rpc_missing_message_end",
         "pi_rpc_output_cap_exceeded",
         "pi_rpc_stream_cap_exceeded",

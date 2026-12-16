@@ -59,10 +59,10 @@ ROOT_MODULE_AREA_MANIFEST: dict[str, frozenset[str]] = {
         "sync_shadow",
     }),
     "graph_projection": frozenset({
-        "deterministic_neo4j_graph",
         "graph",
         "graph_scope",
         "hybrid_graph",
+        "neo4j_write_policy",
         "projection",
         "runtime_graph",
     }),

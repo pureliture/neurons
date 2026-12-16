@@ -786,3 +786,171 @@ def test_find_fenced_timeline_receipt_lease_lock_failure_reports_lock_frame() ->
 
     assert len(connection.calls) == 2
     assert extract_safe_top_frame(excinfo.value) == "pi_checkpoint_store.py:_lock_fenced_pi_lease"
+
+
+def test_version_snapshot_missing_row_has_structured_safe_diagnostic() -> None:
+    from agent_knowledge.postgres_store.pi_checkpoint_store import PiVersionSnapshotError
+    from agent_knowledge.public_safe_util import build_safe_gap_diagnostic
+
+    with pytest.raises(PiVersionSnapshotError, match="registry unavailable") as excinfo:
+        _store(_TraceConnection([([], None)])).read_pi_version_snapshot(PROJECT)
+
+    exc = excinfo.value
+    assert isinstance(exc, RuntimeError)
+    assert exc.detail_kind == "pi_version_snapshot_row_missing"
+    assert exc.expected_count == 1
+    assert exc.actual_count == 0
+    diagnostic = build_safe_gap_diagnostic(
+        exc, reason_code="PiVersionSnapshotError", stage="reconcile"
+    )
+    assert diagnostic == {
+        "reason_code": "PiVersionSnapshotError",
+        "error_class": "PiVersionSnapshotError",
+        "top_frame": "pi_checkpoint_store.py:_read_pi_version_snapshot",
+        "detail_kind": "pi_version_snapshot_row_missing",
+        "expected_count": 1,
+        "actual_count": 0,
+        "stage": "reconcile",
+    }
+    assert PROJECT not in repr(diagnostic)
+
+
+def test_version_snapshot_draining_is_structured_and_recovery_read_succeeds() -> None:
+    version = stable_pi_version_key("extractor", "prompt")
+    row = {
+        "active_version_key": version,
+        "write_version_key": version,
+        "generation": 3,
+        "transition_state": "draining",
+        "registry_epoch": 2,
+    }
+
+    with pytest.raises(RuntimeError, match="registry unavailable") as excinfo:
+        _store(_TraceConnection([([row], None)])).read_pi_version_snapshot(PROJECT)
+
+    assert type(excinfo.value).__name__ == "PiVersionSnapshotError"
+    assert excinfo.value.detail_kind == "pi_version_snapshot_state_draining"
+    assert excinfo.value.expected_count == 1
+    assert excinfo.value.actual_count == 1
+
+    snapshot = _store(_TraceConnection([([row], None)])).read_pi_version_recovery_snapshot(PROJECT)
+    assert snapshot.transition_state == "draining"
+    assert snapshot.generation == 3
+    assert snapshot.registry_epoch == 2
+
+
+@pytest.mark.parametrize("state", ("migrating", None))
+def test_version_snapshot_invalid_transition_state_is_structured(state: object) -> None:
+    version = stable_pi_version_key("extractor", "prompt")
+    row = {
+        "active_version_key": version,
+        "write_version_key": version,
+        "generation": 1,
+        "transition_state": state,
+        "registry_epoch": 1,
+    }
+
+    for reader in ("read_pi_version_snapshot", "read_pi_version_recovery_snapshot"):
+        with pytest.raises(RuntimeError, match="registry unavailable") as excinfo:
+            getattr(_store(_TraceConnection([([row], None)])), reader)(PROJECT)
+        assert type(excinfo.value).__name__ == "PiVersionSnapshotError"
+        assert excinfo.value.detail_kind == "pi_version_snapshot_state_invalid"
+        assert excinfo.value.expected_count == 1
+        assert excinfo.value.actual_count == 1
+
+
+@pytest.mark.parametrize(
+    ("row", "actual_count"),
+    (
+        (("sha256:" + "1" * 64, "sha256:" + "2" * 64), 2),
+        ({"active_version_key": "sha256:" + "1" * 64, "write_version_key": "sha256:" + "2" * 64, "generation": 1}, 3),
+        (object(), 0),
+    ),
+)
+def test_version_snapshot_malformed_row_shape_is_structured(row: object, actual_count: int) -> None:
+    with pytest.raises(RuntimeError, match="registry row is invalid") as excinfo:
+        _store(_TraceConnection([([row], None)])).read_pi_version_snapshot(PROJECT)
+
+    assert type(excinfo.value).__name__ == "PiVersionSnapshotError"
+    assert excinfo.value.detail_kind == "pi_version_snapshot_row_invalid"
+    assert excinfo.value.expected_count == 5
+    assert excinfo.value.actual_count == actual_count
+
+
+@pytest.mark.parametrize("key_index", (0, 1))
+def test_version_snapshot_invalid_version_keys_are_structured(key_index: int) -> None:
+    version = stable_pi_version_key("extractor", "prompt")
+    values = [version, version]
+    values[key_index] = "not-a-version-key"
+    row = (values[0], values[1], 1, "stable", 1)
+
+    with pytest.raises(RuntimeError, match="version key is invalid") as excinfo:
+        _store(_TraceConnection([([row], None)])).read_pi_version_snapshot(PROJECT)
+
+    assert type(excinfo.value).__name__ == "PiVersionSnapshotError"
+    assert excinfo.value.detail_kind == "pi_version_snapshot_version_key_invalid"
+    assert excinfo.value.expected_count == 1
+    assert excinfo.value.actual_count == 1
+
+
+@pytest.mark.parametrize("generation", (0, -1, "1", True))
+def test_version_snapshot_invalid_generation_is_structured(generation: object) -> None:
+    version = stable_pi_version_key("extractor", "prompt")
+    row = (version, version, generation, "stable", 1)
+
+    with pytest.raises(RuntimeError, match="generation is invalid") as excinfo:
+        _store(_TraceConnection([([row], None)])).read_pi_version_snapshot(PROJECT)
+
+    assert type(excinfo.value).__name__ == "PiVersionSnapshotError"
+    assert excinfo.value.detail_kind == "pi_version_snapshot_generation_invalid"
+    assert excinfo.value.expected_count == 1
+    assert excinfo.value.actual_count == 1
+
+
+@pytest.mark.parametrize("epoch", (0, -2, "1", False))
+def test_version_snapshot_invalid_registry_epoch_is_structured(epoch: object) -> None:
+    version = stable_pi_version_key("extractor", "prompt")
+    row = (version, version, 1, "stable", epoch)
+
+    with pytest.raises(RuntimeError, match="registry epoch is invalid") as excinfo:
+        _store(_TraceConnection([([row], None)])).read_pi_version_snapshot(PROJECT)
+
+    assert type(excinfo.value).__name__ == "PiVersionSnapshotError"
+    assert excinfo.value.detail_kind == "pi_version_snapshot_epoch_invalid"
+    assert excinfo.value.expected_count == 1
+    assert excinfo.value.actual_count == 1
+
+
+def test_version_snapshot_accepts_valid_tuple_and_dict_rows_and_redacts_diagnostic() -> None:
+    from agent_knowledge.public_safe_util import build_safe_gap_diagnostic
+
+    version = stable_pi_version_key("extractor", "prompt")
+    tuple_row = (version, version, 7, "stable", 3)
+    tuple_snapshot = _store(_TraceConnection([([tuple_row], None)])).read_pi_version_snapshot(PROJECT)
+    assert tuple_snapshot.project == PROJECT
+    assert tuple_snapshot.active_version_key == version
+    assert tuple_snapshot.write_version_key == version
+    assert tuple_snapshot.generation == 7
+    assert tuple_snapshot.registry_epoch == 3
+
+    dict_row = {
+        "active_version_key": version,
+        "write_version_key": version,
+        "generation": 8,
+        "transition_state": "stable",
+        "registry_epoch": 4,
+    }
+    dict_snapshot = _store(_TraceConnection([([dict_row], None)])).read_pi_version_snapshot(PROJECT)
+    assert dict_snapshot.generation == 8
+    assert dict_snapshot.registry_epoch == 4
+
+    bad_row = (version, version, 0, "stable", 4)
+    with pytest.raises(RuntimeError) as excinfo:
+        _store(_TraceConnection([([bad_row], None)])).read_pi_version_snapshot(PROJECT)
+    diagnostic = build_safe_gap_diagnostic(
+        excinfo.value, reason_code="PiVersionSnapshotError", stage="reconcile"
+    )
+    assert diagnostic["detail_kind"] == "pi_version_snapshot_generation_invalid"
+    assert PROJECT not in repr(diagnostic)
+    assert version not in repr(diagnostic)
+    assert str(excinfo.value) not in repr(diagnostic)

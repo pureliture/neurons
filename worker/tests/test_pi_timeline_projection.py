@@ -922,6 +922,58 @@ def test_source_work_sanitizes_before_content_hash() -> None:
         content_hash=expected,
     )
 
+def test_tool_and_source_work_events_mask_stage_gate_tokens() -> None:
+    """Every work-event text field must survive the stage public-safe gate.
+
+    Regression: ``_tool_events`` only applied ``public_safe_text`` and
+    ``_source_work_events`` left ``call_ref``/``tool_name``/``outcome`` raw,
+    so bare drive prefixes, UNC paths, bare ``~/`` / ``/private/`` /
+    ``/Volumes/`` prefixes, ``raw transcript``, and valued-less secret
+    assignments reached ``stage_session_timeline`` and failed the whole
+    session with ``pi_timeline_projection_failed``.
+    """
+    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import _event_row
+
+    nasty = (
+        "run C:\\ now copy \\\\server\\share\\file.txt go ~/ in /private/ "
+        "and /Volumes/ past the raw transcript SECRET = password="
+    )
+    bundle_body = (
+        "### 1 shell/ok\n"
+        "- tool: exec\n"
+        f"- command: {nasty}\n"
+        f"- result: {nasty}\n"
+    )
+    events, gaps = _tool_events(
+        project=_PROJECT,
+        provider="codex",
+        session_id_hash=_SESSION,
+        bundles=[{"session_id_hash": _SESSION, "body": bundle_body}],
+    )
+    assert gaps == []
+    assert len(events) == 1
+    ensure_public_safe([_event_row(event) for event in events], "pi_timeline_events")
+
+    item = SimpleNamespace(
+        call_ref="run C:\\ now",
+        tool_name="exec \\\\server\\share",
+        command="echo ok",
+        outcome="password=",
+        summary=f"{nasty}",
+        observed_at="2026-01-01T00:00:00Z",
+        ordinal=3,
+    )
+    candidate = SimpleNamespace(
+        project=_PROJECT,
+        session_id_hash=_SESSION,
+        source_work_events=[item],
+    )
+    source_events = _source_work_events(candidate, "codex")
+    assert len(source_events) == 1
+    ensure_public_safe(
+        [_event_row(event) for event in source_events], "pi_timeline_events"
+    )
+
 
 
 def test_dry_run_selection_digest_is_stable_and_selection_sensitive(monkeypatch) -> None:
@@ -1006,7 +1058,7 @@ def test_scheduler_cursor_advance_includes_terminal_exclusions(monkeypatch) -> N
     assert report["selection"]["exclusions_truncated"] is False
     classifications = report["selection"]["exclusion_classifications"]
     assert set(classifications) == set(EXCLUSION_CLASSIFICATIONS)
-    assert classifications[EXCLUSION_NO_USER_TURN]["classification"] == "transient"
+    assert classifications[EXCLUSION_NO_USER_TURN]["classification"] == "terminal"
     assert classifications[EXCLUSION_ROLE_STRUCTURE_MISSING]["classification"] == "repairable"
     assert classifications[EXCLUSION_ROLE_STRUCTURE_MISSING]["justification"]
 

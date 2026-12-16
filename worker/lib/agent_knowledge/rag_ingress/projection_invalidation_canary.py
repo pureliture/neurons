@@ -59,7 +59,9 @@ from ..llm_brain_core.ledger_adapter import (
     LedgerGraphProjectionStateStore,
 )
 from ..llm_brain_core.runtime import session_source_revision_from_couchdb_source
-from ..llm_brain_core.runtime_graph import build_graph_adapter_from_env
+from ..llm_brain_core.runtime_graph import (
+    build_graph_projection_adapter_from_env as build_graph_adapter_from_env,
+)
 from ..session_memory.native_memory_sync_approval import (
     ApprovalError,
     validate_memory_enqueue_approval,
