@@ -8,6 +8,8 @@ from agent_knowledge.llm_brain_core.models import OntologyEpisode
 from agent_knowledge.llm_brain_core.runtime_graph import (
     GRAPH_BACKEND_UNAVAILABLE_MESSAGE,
     GRAPH_BACKEND_UNAVAILABLE_REASON,
+    GRAPH_BACKEND_UNSUPPORTED_MESSAGE,
+    GRAPH_BACKEND_UNSUPPORTED_REASON,
     build_graph_adapter_from_env,
     graph_env_enabled,
 )
@@ -78,49 +80,6 @@ def test_graph_best_effort_reports_unavailable_instead_of_fabricating_success():
     assert result.details == (GRAPH_BACKEND_UNAVAILABLE_REASON,)
 
 
-def test_deterministic_backend_is_opt_in_and_does_not_activate_by_backend_name_alone(monkeypatch):
-    created = []
-
-    class FakeDeterministicAdapter:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-            created.append(kwargs)
-
-        def probe_connectivity(self):
-            return None
-
-        def close(self):
-            return None
-
-    monkeypatch.setattr(
-        "agent_knowledge.llm_brain_core.deterministic_neo4j_graph.DeterministicNeo4jGraphMemoryAdapter",
-        FakeDeterministicAdapter,
-    )
-    env = {
-        "LLM_BRAIN_GRAPH_BACKEND": "deterministic_neo4j",
-        "LLM_BRAIN_NEO4J_URI": "bolt://example.invalid:7687",
-    }
-
-    assert isinstance(build_graph_adapter_from_env(env, required=False), NullGraphMemoryAdapter)
-    adapter = build_graph_adapter_from_env(env, enable_flag=True, required_flag=False)
-    assert isinstance(adapter, FakeDeterministicAdapter)
-    assert created
-
-
-def test_deterministic_backend_missing_config_is_explicit_unavailable_or_required_failure():
-    env = {"LLM_BRAIN_GRAPH_BACKEND": "deterministic_neo4j"}
-
-    adapter = build_graph_adapter_from_env(env, enable_flag=True, required_flag=False)
-    assert isinstance(adapter, UnavailableGraphMemoryAdapter)
-    result = adapter.search_context(brain_id="/project/neurons", query="anything")
-    assert result.status == "error"
-    assert result.details == ("deterministic_graph_config_missing",)
-
-    with pytest.raises(RuntimeError) as exc_info:
-        build_graph_adapter_from_env(env, enable_flag=True, required_flag=True)
-    assert "deterministic Neo4j graph backend" in str(exc_info.value)
-
-
 def test_unknown_graph_backend_is_explicitly_unsupported():
     env = {"LLM_BRAIN_GRAPH_BACKEND": "unsupported-backend"}
 
@@ -133,6 +92,19 @@ def test_unknown_graph_backend_is_explicitly_unsupported():
         build_graph_adapter_from_env(env, enable_flag=True, required_flag=True)
 
 
+def test_retired_deterministic_backend_cannot_build_a_graph_adapter():
+    env = {"LLM_BRAIN_GRAPH_BACKEND": "deterministic_neo4j"}
+
+    assert isinstance(build_graph_adapter_from_env(env), NullGraphMemoryAdapter)
+    adapter = build_graph_adapter_from_env(env, enable_flag=True)
+    assert isinstance(adapter, UnavailableGraphMemoryAdapter)
+    result = adapter.search_context(brain_id="/project/neurons", query="anything")
+    assert result.details == (GRAPH_BACKEND_UNSUPPORTED_REASON,)
+
+    with pytest.raises(RuntimeError, match=GRAPH_BACKEND_UNSUPPORTED_MESSAGE):
+        build_graph_adapter_from_env(env, enable_flag=True, required_flag=True)
+
+
 def test_pi_graph_lane_still_takes_precedence_over_generic_backend(monkeypatch):
     sentinel = object()
     monkeypatch.setattr(
@@ -141,7 +113,7 @@ def test_pi_graph_lane_still_takes_precedence_over_generic_backend(monkeypatch):
     )
     env = {
         "LLM_BRAIN_PI_GRAPH_ENABLED": "true",
-        "LLM_BRAIN_GRAPH_BACKEND": "deterministic_neo4j",
+        "LLM_BRAIN_GRAPH_BACKEND": "other-backend",
     }
 
     assert build_graph_adapter_from_env(env, enable_flag=True) is sentinel
