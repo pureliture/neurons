@@ -569,3 +569,45 @@ def test_pi_schema_evidence_and_public_safety_detail_kinds_are_allowlisted():
         assert gap["detail_kind"] == detail_kind
         assert gap["expected_count"] == 1
         assert gap["actual_count"] == 0
+
+
+def test_feed_exclusion_detail_kinds_are_allowlisted_and_closed():
+    from agent_knowledge import public_safe_util as ps
+
+    allowed = (
+        "feed_body_missing",
+        "feed_legacy_session_mismatch",
+        "feed_turn_header_missing",
+        "feed_role_marker_missing",
+        "feed_turn_range_mismatch",
+        "feed_split_part_invalid",
+        "feed_front_matter_invalid",
+        "feed_chunk_session_mismatch",
+        "feed_chunk_format_unknown",
+        "feed_zero_dialogue_records",
+        "feed_split_incomplete",
+        "feed_dialogue_boundary_missing",
+        "feed_system_only",
+        "feed_dialogue_empty",
+        "feed_exclusion_unclassified",
+    )
+    for detail_kind in allowed:
+        exc = ValueError("synthetic")
+        exc.detail_kind = detail_kind  # type: ignore[attr-defined]
+        direct = ps.extract_safe_error_diagnostics(exc)
+        assert direct["detail_kind"] == detail_kind
+
+    for bogus in (
+        "user: raw private text",
+        "sha256:" + "a" * 64,
+        "feed_role_marker_missing; DROP",
+        "/private/path/to/transcript.jsonl",
+    ):
+        exc = ValueError(bogus)
+        exc.detail_kind = bogus  # type: ignore[attr-defined]
+        direct = ps.extract_safe_error_diagnostics(exc)
+        gap = ps.build_safe_gap_diagnostic(exc, stage="load_source")
+        assert "detail_kind" not in direct
+        assert "detail_kind" not in gap
+        assert bogus not in str(direct)
+        assert bogus not in str(gap)

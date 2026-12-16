@@ -270,6 +270,65 @@ _REPAIRABLE_EXCLUSION_REASONS = frozenset(
     if classification == "repairable"
 )
 
+# Closed detail_kind taxonomy for parse-failure exclusions. Values are
+# branch labels only: never raw text, identifiers, or exception messages.
+# ``reason_code``/classification above remain the sole verdict; detail_kind
+# only subdivides why that verdict fired so code vs data defects separate.
+FEED_EXCLUSION_UNCLASSIFIED = "feed_exclusion_unclassified"
+FEED_EXCLUSION_DETAIL_KINDS_BY_REASON: dict[str, frozenset[str]] = {
+    EXCLUSION_ROLE_STRUCTURE_MISSING: frozenset(
+        {
+            "feed_body_missing",
+            "feed_legacy_session_mismatch",
+            "feed_turn_header_missing",
+            "feed_role_marker_missing",
+            "feed_turn_range_mismatch",
+            "feed_split_part_invalid",
+            "feed_snapshot_turns_empty",
+        }
+    ),
+    EXCLUSION_CHUNKS_UNPARSEABLE: frozenset(
+        {
+            "feed_front_matter_invalid",
+            "feed_chunk_session_mismatch",
+            "feed_chunk_format_unknown",
+            "feed_zero_dialogue_records",
+            "feed_split_incomplete",
+        }
+    ),
+    EXCLUSION_NO_DIALOGUE_TURNS: frozenset(
+        {
+            "feed_dialogue_boundary_missing",
+            "feed_system_only",
+            "feed_dialogue_empty",
+        }
+    ),
+}
+FEED_EXCLUSION_DETAIL_KINDS = frozenset(
+    {
+        FEED_EXCLUSION_UNCLASSIFIED,
+        *(
+            detail
+            for details in FEED_EXCLUSION_DETAIL_KINDS_BY_REASON.values()
+            for detail in details
+        ),
+    }
+)
+
+
+def safe_exclusion_detail_kind(reason_code: str, detail_kind: object) -> str:
+    """Return the closed detail label for a target reason, else the fallback.
+
+    Non-target reasons carry no exclusion detail (``""``) so existing
+    verdicts/reporting for them stay byte-identical. Unknown/arbitrary
+    detail strings on target reasons collapse to the explicit fallback.
+    """
+
+    allowed = FEED_EXCLUSION_DETAIL_KINDS_BY_REASON.get(str(reason_code or ""))
+    if allowed is None:
+        return ""
+    return detail_kind if isinstance(detail_kind, str) and detail_kind in allowed else FEED_EXCLUSION_UNCLASSIFIED
+
 _HASH_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _ROLE_RE = re.compile(r"(?P<role>user|assistant): (?P<text>.*)\Z", re.DOTALL)
 _ROLE_LINE_RE = re.compile(r"(?m)^(?P<role>user|assistant): ")
@@ -481,6 +540,14 @@ class FeedExclusion:
     session_id_hash: str
     project: str
     reason_code: str
+    detail_kind: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "detail_kind",
+            safe_exclusion_detail_kind(self.reason_code, self.detail_kind),
+        )
 
 
 _CURSOR_TOKEN_VERSION = "pi-couchdb-feed-cursor.v2"
@@ -1111,6 +1178,14 @@ class PlanTargetSkip:
 
     reason_code: str
     identity_remapped: bool = False
+    detail_kind: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "detail_kind",
+            safe_exclusion_detail_kind(self.reason_code, self.detail_kind),
+        )
 
 
 @dataclass(frozen=True)
@@ -1156,6 +1231,10 @@ class FeedSelection:
     scan_truncated: bool = False
     excluded_sessions_total: int | None = None
     exclusion_reason_counts: tuple[tuple[str, int], ...] | None = None
+    # (reason_code, detail_kind, count) over every validation exclusion,
+    # independent of the capped ``exclusions`` display tuple. ``None`` on
+    # hand-built selections means derive from ``exclusions`` (compat).
+    exclusion_detail_counts: tuple[tuple[str, str, int], ...] | None = None
     cursor_advance_count: int | None = None
     cursor_migration_reason: str = ""
     scan_barrier: bool = False
@@ -1375,10 +1454,16 @@ def _parse_legacy_chunk_body(
     expected = str(document.get("session_id_hash") or "")
     session_match = _SESSION_LINE_RE.search(body)
     if session_match is None or session_match.group("hash") != expected:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_legacy_session_mismatch",
+        )
     turn_match = _TURN_HEADER_RE.search(body, session_match.end())
     if turn_match is None:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_turn_header_missing",
+        )
     start_ordinal = int(turn_match.group("index"))
     part_match = _PART_INDEX_RE.search(body, session_match.end()) or _ALT_PART_INDEX_RE.search(
         body, session_match.end()
@@ -1389,13 +1474,19 @@ def _parse_legacy_chunk_body(
     part_index = int(part_match.group("index")) if part_match else 1
     part_count = int(count_match.group("count")) if count_match else 1
     if part_index < 1 or part_count < part_index:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_split_part_invalid",
+        )
 
     # Consume the whole header block (turn_start_index, turn_part_*,
     # char_*, optional system metadata) up to the first blank line.
     header_end = body.find("\n\n", turn_match.end())
     if header_end < 0:
-        raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
+        raise CouchFeedError(
+            EXCLUSION_NO_DIALOGUE_TURNS,
+            detail_kind="feed_dialogue_boundary_missing",
+        )
     remainder = body[header_end + 2 :]
     # ``system_observed:`` is an explicit source label, not a role; skip the
     # block instead of guessing or treating its body as a turn.  Each skipped
@@ -1405,12 +1496,18 @@ def _parse_legacy_chunk_body(
     while re.match(r"^(?:system_observed|system|developer|tool):", remainder):
         boundary = _SYSTEM_BLOCK_BOUNDARY_RE.search(remainder)
         if boundary is None:
-            raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
+            raise CouchFeedError(
+                EXCLUSION_NO_DIALOGUE_TURNS,
+                detail_kind="feed_system_only",
+            )
         remainder = remainder[boundary.end() :]
         skipped_system_turns += 1
     dialogue_start_ordinal = start_ordinal + skipped_system_turns
     if not remainder.strip():
-        raise CouchFeedError(EXCLUSION_NO_DIALOGUE_TURNS)
+        raise CouchFeedError(
+            EXCLUSION_NO_DIALOGUE_TURNS,
+            detail_kind="feed_system_only" if skipped_system_turns else "feed_dialogue_empty",
+        )
     role_match = _ROLE_RE.match(remainder)
     if part_count > 1:
         # Split-turn parts after the first are continuation text and may omit
@@ -1420,7 +1517,10 @@ def _parse_legacy_chunk_body(
             role = role_match.group("role")
             text = role_match.group("text")
         elif part_index == 1:
-            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            raise CouchFeedError(
+                EXCLUSION_ROLE_STRUCTURE_MISSING,
+                detail_kind="feed_role_marker_missing",
+            )
         else:
             role = ""
             text = remainder
@@ -1435,7 +1535,10 @@ def _parse_legacy_chunk_body(
             ),
         )
     if role_match is None:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_role_marker_missing",
+        )
     role = role_match.group("role")
     text = role_match.group("text")
 
@@ -1445,7 +1548,10 @@ def _parse_legacy_chunk_body(
     if part_count == 1:
         matches = list(_ROLE_LINE_RE.finditer(remainder))
         if not matches or matches[0].start() != 0:
-            raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+            raise CouchFeedError(
+                EXCLUSION_ROLE_STRUCTURE_MISSING,
+                detail_kind="feed_role_marker_missing",
+            )
         parsed: list[ParsedTurn] = []
         for offset, match in enumerate(matches):
             text_end = (
@@ -1454,9 +1560,15 @@ def _parse_legacy_chunk_body(
                 else len(remainder)
             )
             if text_end < match.end():
-                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+                raise CouchFeedError(
+                    EXCLUSION_ROLE_STRUCTURE_MISSING,
+                    detail_kind="feed_role_marker_missing",
+                )
             if offset + 1 < len(matches) and remainder[text_end : matches[offset + 1].start()] != "\n\n":
-                raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+                raise CouchFeedError(
+                    EXCLUSION_ROLE_STRUCTURE_MISSING,
+                    detail_kind="feed_turn_range_mismatch",
+                )
             parsed.append(
                 _turn(
                     document,
@@ -1484,12 +1596,21 @@ def _parse_legacy_chunk_body(
                 try:
                     expected_turns = int(raw_end) - int(raw_start) + 1
                 except (TypeError, ValueError) as exc:
-                    raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING) from exc
+                    raise CouchFeedError(
+                        EXCLUSION_ROLE_STRUCTURE_MISSING,
+                        detail_kind="feed_turn_range_mismatch",
+                    ) from exc
                 if expected_turns < 1 or len(parsed) + skipped_system_turns != expected_turns:
-                    raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+                    raise CouchFeedError(
+                        EXCLUSION_ROLE_STRUCTURE_MISSING,
+                        detail_kind="feed_turn_range_mismatch",
+                    )
         return tuple(parsed)
 
-    raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+    raise CouchFeedError(
+        EXCLUSION_ROLE_STRUCTURE_MISSING,
+        detail_kind="feed_role_marker_missing",
+    )
 
 
 def _strip_tool_events_section(text: str) -> str:
@@ -1510,7 +1631,10 @@ def _front_matter_int(value: Any, *, default: int = 0) -> int:
     try:
         return int(str(value))
     except (TypeError, ValueError) as exc:
-        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE) from exc
+        raise CouchFeedError(
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            detail_kind="feed_front_matter_invalid",
+        ) from exc
 
 
 def _extract_jsonl_text_content(content: Any, *, claude_strict: bool = False) -> str:
@@ -2151,7 +2275,10 @@ def _parse_front_matter_role_lines(
         stripped = line.strip()
         key, value = _metadata_key_and_value(line)
         if key == "session_id_hash" and expected and value and value != expected:
-            raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+            raise CouchFeedError(
+                EXCLUSION_CHUNKS_UNPARSEABLE,
+                detail_kind="feed_chunk_session_mismatch",
+            )
         if multipart_continuation and (after_section_marker or leading_lines):
             if key:
                 continue
@@ -2242,7 +2369,10 @@ def _check_legacy_session_hash(
 ) -> None:
     expected = str(document.get("session_id_hash") or "")
     if expected and match.group("hash") != expected:
-        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        raise CouchFeedError(
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            detail_kind="feed_chunk_session_mismatch",
+        )
 
 
 def _parse_front_matter_turn_headings(
@@ -2280,11 +2410,17 @@ def _parse_front_matter_chunk(
     del body  # Validation and parsing are anchored to the front-matter remainder.
     result_type = str(front.get("result_type") or "")
     if result_type and result_type != "conversation_chunk":
-        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        raise CouchFeedError(
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            detail_kind="feed_front_matter_invalid",
+        )
     expected = str(document.get("session_id_hash") or "")
     front_session_hash = str(front.get("session_id_hash") or "")
     if front_session_hash and expected and front_session_hash != expected:
-        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        raise CouchFeedError(
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            detail_kind="feed_chunk_session_mismatch",
+        )
 
     start_raw = front.get("turn_start_index")
     if start_raw is None or str(start_raw) == "":
@@ -2309,7 +2445,10 @@ def _parse_front_matter_chunk(
         end_raw = document.get("turn_end_index")
     end_ordinal = _front_matter_int(end_raw, default=start_ordinal)
     if part_index < 1 or part_count < part_index:
-        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        raise CouchFeedError(
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            detail_kind="feed_front_matter_invalid",
+        )
 
     clean_remainder = _strip_tool_events_section(remainder)
     jsonl_turns, has_jsonl_records = _parse_front_matter_jsonl_turns(
@@ -2393,7 +2532,10 @@ def _parse_front_matter_chunk(
         return role_turns
     if has_role_structure:
         return ()
-    raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+    raise CouchFeedError(
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+        detail_kind="feed_chunk_format_unknown",
+    )
 
 
 def _parse_chunk(
@@ -2403,7 +2545,10 @@ def _parse_chunk(
 
     body = document.get("body")
     if not isinstance(body, str) or not body:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_body_missing",
+        )
     split = _split_front_matter(body)
     if split is None:
         return _parse_legacy_chunk_body(document, body, check_declared_turn_range=True)
@@ -2509,13 +2654,19 @@ def _stream_chunk_meta(
 ) -> tuple[int, int, int, int]:
     result_type = str(front.get("result_type") or "")
     if result_type and result_type != "conversation_chunk":
-        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        raise CouchFeedError(
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            detail_kind="feed_front_matter_invalid",
+        )
     if front.get("schema_version") == "agent_knowledge_document.v2":
         raise _StreamUnsupportedChunk("v2 bodies use the materialized path")
     expected = str(document.get("session_id_hash") or "")
     front_session_hash = str(front.get("session_id_hash") or "")
     if front_session_hash and expected and front_session_hash != expected:
-        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        raise CouchFeedError(
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            detail_kind="feed_chunk_session_mismatch",
+        )
     start_raw = front.get("turn_start_index")
     if start_raw is None or str(start_raw) == "":
         start_raw = document.get("turn_start_index")
@@ -2539,7 +2690,10 @@ def _stream_chunk_meta(
         end_raw = document.get("turn_end_index")
     end_ordinal = _front_matter_int(end_raw, default=start_ordinal)
     if part_index < 1 or part_count < part_index:
-        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        raise CouchFeedError(
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            detail_kind="feed_front_matter_invalid",
+        )
     return start_ordinal, part_index, part_count, end_ordinal
 
 
@@ -2791,7 +2945,10 @@ def _stream_scan_role_lines(
         stripped = line.strip()
         key, value = _metadata_key_and_value(line)
         if key == "session_id_hash" and expected and value and value != expected:
-            raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+            raise CouchFeedError(
+                EXCLUSION_CHUNKS_UNPARSEABLE,
+                detail_kind="feed_chunk_session_mismatch",
+            )
         if multipart_continuation and (after_section_marker or leading_lines):
             if key:
                 continue
@@ -3096,7 +3253,10 @@ def _iter_parse_chunk_stream(
         yield check_turn_size(turn)
     if emitted or role_state.has_role_structure:
         return
-    raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+    raise CouchFeedError(
+        EXCLUSION_CHUNKS_UNPARSEABLE,
+        detail_kind="feed_chunk_format_unknown",
+    )
 
 
 def _turn(
@@ -3110,7 +3270,10 @@ def _turn(
     observed_at: str | None = None,
 ) -> ParsedTurn:
     if not text:
-        raise CouchFeedError(EXCLUSION_ROLE_STRUCTURE_MISSING)
+        raise CouchFeedError(
+            EXCLUSION_ROLE_STRUCTURE_MISSING,
+            detail_kind="feed_body_missing",
+        )
     if observed_at is not None:
         quality = "exact_turn_ts"
     else:
@@ -3362,7 +3525,10 @@ def _parse_session_chunks(
     if not parsed:
         if allow_empty_turns:
             return (), (), tuple(source_work), False
-        raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+        raise CouchFeedError(
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            detail_kind="feed_zero_dialogue_records",
+        )
     if v2_mode and not any(turn.part_count > 1 for turn in parsed):
         turns: tuple[ParsedTurn, ...] = tuple(parsed)
         incomplete_ordinals: tuple[int, ...] = ()
@@ -3402,7 +3568,10 @@ def _parse_session_chunks(
                 seen_turn_keys.add(turn_key)
         turns, incomplete_ordinals = _merge_split_turns(parsed)
         if not turns and not allow_empty_turns:
-            raise CouchFeedError(EXCLUSION_CHUNKS_UNPARSEABLE)
+            raise CouchFeedError(
+                EXCLUSION_CHUNKS_UNPARSEABLE,
+                detail_kind="feed_split_incomplete",
+            )
     validate_turn_ordinals(turns)
     return turns, incomplete_ordinals, tuple(source_work), True
 
@@ -4774,15 +4943,16 @@ def _store_get_wrapped(store: Any, doc_id: str) -> Any:
 
 def _conversation_chunk_parseability(
     chunk_doc: Mapping[str, Any],
-) -> tuple[bool, str] | None:
+) -> tuple[bool, str, str] | None:
     """Return parseability for one chunk; ``None`` means valid zero-dialogue records."""
 
     try:
         parsed_turns = _parse_chunk(chunk_doc)
     except CouchFeedError as exc:
-        return False, exc.reason_code or EXCLUSION_CHUNKS_UNPARSEABLE
+        reason = exc.reason_code or EXCLUSION_CHUNKS_UNPARSEABLE
+        return False, reason, safe_exclusion_detail_kind(reason, exc.detail_kind)
     if parsed_turns:
-        return True, ""
+        return True, "", ""
     return None
 
 
@@ -4794,7 +4964,7 @@ def _session_has_conversation_chunks(
     doc_project: str = "",
     use_alldocs: bool | None = None,
     alldocs_page_size: int = PI_ALLDOCS_PAGE_SIZE,
-) -> tuple[bool, str, str]:
+) -> tuple[bool, str, str, str]:
     pointer = _store_get_wrapped(
         store, active_source_revision_pointer_doc_id(session_id_hash)
     )
@@ -4804,10 +4974,10 @@ def _session_has_conversation_chunks(
             or str(pointer.get("doc_type") or "") != SourceDocType.ACTIVE_SOURCE_REVISION
             or str(pointer.get("session_id_hash") or "") != session_id_hash
         ):
-            return False, EXCLUSION_SOURCE_UNRESOLVED, doc_project
+            return False, EXCLUSION_SOURCE_UNRESOLVED, doc_project, ""
         manifest_id = str(pointer.get("manifest_id") or "")
         if not manifest_id:
-            return False, EXCLUSION_SOURCE_UNRESOLVED, doc_project
+            return False, EXCLUSION_SOURCE_UNRESOLVED, doc_project, ""
         manifest = _store_get_wrapped(store, manifest_id)
         if (
             not isinstance(manifest, Mapping)
@@ -4815,7 +4985,7 @@ def _session_has_conversation_chunks(
             or str(manifest.get("session_id_hash") or "") != session_id_hash
             or not isinstance(manifest.get("members"), list)
         ):
-            return False, EXCLUSION_SOURCE_UNRESOLVED, doc_project
+            return False, EXCLUSION_SOURCE_UNRESOLVED, doc_project, ""
         effective_project = doc_project
         members = manifest["members"]
         if scope_project:
@@ -4837,7 +5007,7 @@ def _session_has_conversation_chunks(
                     ):
                         effective_project = str(active_session_doc.get("project") or "")
         if scope_project and effective_project != scope_project:
-            return False, PLAN_SKIP_SCOPE_MISMATCH, effective_project
+            return False, PLAN_SKIP_SCOPE_MISMATCH, effective_project, ""
         chunk_members = [
             member
             for member in members
@@ -4846,23 +5016,28 @@ def _session_has_conversation_chunks(
             == SourceDocType.CONVERSATION_CHUNK
         ]
         if not chunk_members:
-            return False, EXCLUSION_NO_CHUNKS, effective_project
+            return False, EXCLUSION_NO_CHUNKS, effective_project, ""
         for member in chunk_members:
             chunk_doc_id = str(member.get("source_document_id") or "")
             if not chunk_doc_id:
-                return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project
+                return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project, ""
             chunk_doc = _store_get_wrapped(store, chunk_doc_id)
             if not isinstance(chunk_doc, Mapping) or chunk_doc.get("_deleted") is True:
-                return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project
+                return False, EXCLUSION_SOURCE_UNRESOLVED, effective_project, ""
             parseability = _conversation_chunk_parseability(chunk_doc)
             if parseability is None:
                 continue
-            parseable, reason = parseability
-            return parseable, reason, effective_project
-        return False, EXCLUSION_CHUNKS_UNPARSEABLE, effective_project
+            parseable, reason, detail = parseability
+            return parseable, reason, effective_project, detail
+        return (
+            False,
+            EXCLUSION_CHUNKS_UNPARSEABLE,
+            effective_project,
+            "feed_zero_dialogue_records",
+        )
 
     if scope_project and doc_project != scope_project:
-        return False, PLAN_SKIP_SCOPE_MISMATCH, doc_project
+        return False, PLAN_SKIP_SCOPE_MISMATCH, doc_project, ""
 
     effective_alldocs = (
         callable(getattr(store, "list_all_docs_range", None))
@@ -4899,12 +5074,13 @@ def _session_has_conversation_chunks(
                 parseability = _conversation_chunk_parseability(chunk_doc)
                 if parseability is None:
                     continue
-                parseable, reason = parseability
-                return parseable, reason, doc_project
+                parseable, reason, detail = parseability
+                return parseable, reason, doc_project, detail
         return (
             False,
             EXCLUSION_CHUNKS_UNPARSEABLE if found_any_chunk else EXCLUSION_NO_CHUNKS,
             doc_project,
+            "feed_zero_dialogue_records" if found_any_chunk else "",
         )
 
     find_page = getattr(store, "find_session_page", None)
@@ -4940,8 +5116,8 @@ def _session_has_conversation_chunks(
                     parseability = _conversation_chunk_parseability(doc)
                     if parseability is None:
                         continue
-                    parseable, reason = parseability
-                    return parseable, reason, doc_project
+                    parseable, reason, detail = parseability
+                    return parseable, reason, doc_project, detail
             if not next_bookmark:
                 break
             if next_bookmark == bookmark or next_bookmark in seen_bookmarks:
@@ -4954,6 +5130,7 @@ def _session_has_conversation_chunks(
             False,
             EXCLUSION_CHUNKS_UNPARSEABLE if found_any_chunk else EXCLUSION_NO_CHUNKS,
             doc_project,
+            "feed_zero_dialogue_records" if found_any_chunk else "",
         )
 
     find_by_session = getattr(store, "find_by_session", None)
@@ -4984,12 +5161,13 @@ def _session_has_conversation_chunks(
                 parseability = _conversation_chunk_parseability(doc)
                 if parseability is None:
                     continue
-                parseable, reason = parseability
-                return parseable, reason, doc_project
+                parseable, reason, detail = parseability
+                return parseable, reason, doc_project, detail
         return (
             False,
             EXCLUSION_CHUNKS_UNPARSEABLE if found_any_chunk else EXCLUSION_NO_CHUNKS,
             doc_project,
+            "feed_zero_dialogue_records" if found_any_chunk else "",
         )
 
     raise CouchFeedError(
@@ -5046,8 +5224,16 @@ def resolve_pi_plan_targets(
     deduped_count = 0
     missing_chunks_count = 0
 
-    def record_skip(reason_code: str, *, remapped: bool = False) -> None:
-        skips.append(PlanTargetSkip(reason_code=reason_code, identity_remapped=remapped))
+    def record_skip(
+        reason_code: str, *, remapped: bool = False, detail_kind: str = ""
+    ) -> None:
+        skips.append(
+            PlanTargetSkip(
+                reason_code=reason_code,
+                identity_remapped=remapped,
+                detail_kind=detail_kind,
+            )
+        )
         skip_counts[reason_code] = skip_counts.get(reason_code, 0) + 1
 
     for raw in plan_hashes:
@@ -5089,7 +5275,7 @@ def resolve_pi_plan_targets(
             continue
         seen_resolved_hashes.add(resolved_hash)
         if check_chunks:
-            has_chunks, chunk_skip, effective_project = _session_has_conversation_chunks(
+            has_chunks, chunk_skip, effective_project, chunk_detail = _session_has_conversation_chunks(
                 store,
                 session_id_hash=resolved_hash,
                 scope_project=scope_project,
@@ -5100,7 +5286,11 @@ def resolve_pi_plan_targets(
             if not has_chunks:
                 if chunk_skip == EXCLUSION_NO_CHUNKS:
                     missing_chunks_count += 1
-                record_skip(chunk_skip or EXCLUSION_NO_CHUNKS, remapped=remapped)
+                record_skip(
+                    chunk_skip or EXCLUSION_NO_CHUNKS,
+                    remapped=remapped,
+                    detail_kind=chunk_detail,
+                )
                 continue
         else:
             if scope_project and doc_project != scope_project:
@@ -5332,6 +5522,7 @@ def iter_eligible_session_candidates(
                 scan_truncated=False,
                 excluded_sessions_total=0,
                 exclusion_reason_counts=(),
+                exclusion_detail_counts=(),
                 cursor_advance_count=0,
                 cursor_migration_reason=cursor_migration_reason,
                 plan_resolution=plan_resolution,
@@ -5405,6 +5596,7 @@ def iter_eligible_session_candidates(
     terminal_scan_documents: list[dict[str, str]] = []
     terminal_scan_counts: dict[str, int] = {}
     validation_exclusion_counts: dict[str, int] = {}
+    validation_detail_counts: dict[tuple[str, str], int] = {}
     terminal_scan_exclusions = 0
     validation_exclusions_total = 0
     cursor_positions_advanced = 0
@@ -5792,7 +5984,7 @@ def iter_eligible_session_candidates(
                     and current_key > scan_window_end
                 )
 
-            def exclude(reason: str) -> None:
+            def exclude(reason: str, detail_kind: str = "") -> None:
                 nonlocal last, validation_exclusions_total, cursor_positions_advanced, scan_barrier_key, scan_barrier_reason_code
                 nonlocal http_unattributed_delta, pending_http_delta
                 if pending_http_delta is not None:
@@ -5804,12 +5996,21 @@ def iter_eligible_session_candidates(
                 validation_exclusion_counts[reason] = (
                     validation_exclusion_counts.get(reason, 0) + 1
                 )
+                effective_detail = safe_exclusion_detail_kind(reason, detail_kind)
+                if effective_detail:
+                    # Counted before/among the capped display list so the
+                    # detail totals always cover every processed session.
+                    detail_key = (reason, effective_detail)
+                    validation_detail_counts[detail_key] = (
+                        validation_detail_counts.get(detail_key, 0) + 1
+                    )
                 if len(validation_exclusions) < _EXCLUSION_REPORT_LIMIT:
                     validation_exclusions.append(
                         FeedExclusion(
                             session_id_hash=current_key[1],
                             project=current_key[0],
                             reason_code=reason,
+                            detail_kind=effective_detail,
                         )
                     )
                 if reason in _TERMINAL_EXCLUSION_REASONS and can_advance_to_current():
@@ -5922,7 +6123,7 @@ def iter_eligible_session_candidates(
                     elif first_retry_later_key is None or current_key < first_retry_later_key:
                         first_retry_later_key = current_key
                     continue
-                exclude(exc.reason_code)
+                exclude(exc.reason_code, exc.detail_kind)
                 continue
             except (SourceRevisionResolutionError, ValueError, KeyError, TypeError):
                 pending_http_delta = _http_stats_delta(store, http_before)
@@ -5961,7 +6162,10 @@ def iter_eligible_session_candidates(
                 exclude(EXCLUSION_NO_CHUNKS)
                 continue
             if not turns:
-                exclude(EXCLUSION_ROLE_STRUCTURE_MISSING)
+                exclude(
+                    EXCLUSION_ROLE_STRUCTURE_MISSING,
+                    "feed_snapshot_turns_empty",
+                )
                 continue
             if not any(turn.role == "user" for turn in turns):
                 exclude(EXCLUSION_NO_USER_TURN)
@@ -6108,6 +6312,12 @@ def iter_eligible_session_candidates(
             excluded_sessions_total=terminal_scan_exclusions
             + validation_exclusions_total,
             exclusion_reason_counts=tuple(sorted(indexed_exclusion_counts.items())),
+            exclusion_detail_counts=tuple(
+                sorted(
+                    (reason, detail, count)
+                    for (reason, detail), count in validation_detail_counts.items()
+                )
+            ),
             cursor_advance_count=cursor_positions_advanced,
             cursor_migration_reason=cursor_migration_reason,
             scan_barrier=scan_barrier_key is not None,
@@ -6194,6 +6404,12 @@ def iter_eligible_session_candidates(
         scan_truncated=scan_truncated,
         excluded_sessions_total=terminal_watermark_count + validation_exclusions_total,
         exclusion_reason_counts=tuple(sorted(exclusion_counts.items())),
+        exclusion_detail_counts=tuple(
+            sorted(
+                (reason, detail, count)
+                for (reason, detail), count in validation_detail_counts.items()
+            )
+        ),
         cursor_advance_count=cursor_positions_advanced,
         cursor_migration_reason=cursor_migration_reason,
         scan_barrier=scan_barrier_key is not None,
@@ -6364,6 +6580,10 @@ __all__ = [
     "CouchFeedError",
     "EXCLUSION_CHUNKS_UNPARSEABLE",
     "EXCLUSION_CLASSIFICATIONS",
+    "FEED_EXCLUSION_UNCLASSIFIED",
+    "FEED_EXCLUSION_DETAIL_KINDS",
+    "FEED_EXCLUSION_DETAIL_KINDS_BY_REASON",
+    "safe_exclusion_detail_kind",
     "CouchSessionCandidate",
     "FeedCursor",
     "FeedExclusion",
