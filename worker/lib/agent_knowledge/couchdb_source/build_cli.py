@@ -288,6 +288,7 @@ def _select_sessions_needing_projection(
             "provider",
             "projection_status",
             "source_hash",
+            "active_content_hash",
             "failure_reason",
             "failure_source_hash",
             "projection_attempt",
@@ -485,11 +486,25 @@ def _select_sessions_needing_projection(
                 and _repair_projected_source_hash(
                     store, state, session_id_hash, current_source_hash,
                     allow_repair=allow_repair,
+                    embedding_profile=embedding_profile,
                 )
             ):
                 continue
             if blocked_source_hashes.get(session_id_hash) == current_source_hash:
                 continue
+            selected.append(session)
+        elif (
+            backend == "postgres_pgvector"
+            and blocked_source_hashes.get(session_id_hash) != current_source_hash
+            and _pg_ready_row_missing(
+                state_by_id.get(session_id_hash, {}),
+                session_id_hash=session_id_hash,
+                project=project,
+                provider=provider,
+                ready_content_lookup=ready_content_lookup,
+                store=store,
+            )
+        ):
             selected.append(session)
 
     # A corrective current-source import can legitimately have no canonical
@@ -567,11 +582,25 @@ def _select_sessions_needing_projection(
                 and _repair_projected_source_hash(
                     store, state, session_id_hash, resolved.source_hash,
                     allow_repair=allow_repair,
+                    embedding_profile=embedding_profile,
                 )
             ):
                 continue
             if blocked_source_hashes.get(session_id_hash) == resolved.source_hash:
                 continue
+            selected.append(session)
+        elif (
+            backend == "postgres_pgvector"
+            and blocked_source_hashes.get(session_id_hash) != resolved.source_hash
+            and _pg_ready_row_missing(
+                state_by_id.get(session_id_hash, {}),
+                session_id_hash=session_id_hash,
+                project=project,
+                provider=provider,
+                ready_content_lookup=ready_content_lookup,
+                store=store,
+            )
+        ):
             selected.append(session)
     if unresolved_skipped:
         print(
@@ -908,11 +937,31 @@ def _lane_receipts(state: dict) -> list[dict]:
 
 
 def _receipt_chunk_id(state: dict) -> str:
+    chunk_id = str(state.get("session_memory_knowledge_id") or "")
+    if chunk_id:
+        return chunk_id
     for receipt in _lane_receipts(state):
         chunk_id = str(receipt.get("session_memory_knowledge_id") or "")
         if chunk_id:
             return chunk_id
-    return str(state.get("session_memory_knowledge_id") or "")
+    return ""
+
+
+def _state_segment_probes(state: dict) -> tuple[str, list[str], list[str]]:
+    """Return the selected lane's representation hash and segment id/hash pairs."""
+    representation_hash = str(state.get("representation_content_hash") or "")
+    raw_ids = state.get("segment_ids")
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return representation_hash, [], []
+    raw_hashes = state.get("segment_content_hashes")
+    segment_hashes = (
+        [str(value) for value in raw_hashes] if isinstance(raw_hashes, list) else []
+    )
+    return (
+        representation_hash,
+        [str(value) for value in raw_ids],
+        segment_hashes,
+    )
 
 
 def _build_ready_content_lookup(lookup_store, embedding_profile: str):
@@ -928,7 +977,7 @@ def _build_ready_content_lookup(lookup_store, embedding_profile: str):
 
     lookup_profile = str(embedding_profile or DEFAULT_EMBEDDING_PROFILE_ID)
 
-    def ready_content_lookup(
+    def _probe_ready_content(
         *,
         session_id_hash: str,
         project: str,
@@ -982,6 +1031,34 @@ def _build_ready_content_lookup(lookup_store, embedding_profile: str):
         except Exception:
             return False
 
+    # One selection cycle can probe the same (session, hash, chunk) twice:
+    # pending resolution verifies it for repair, then the full walk probes
+    # the ready row again. Cache within this closure (one build run) so PG
+    # lookups stay bounded by the selection limit; PG rows are only created
+    # after selection, so a repeated probe cannot observe a newer row here.
+    probe_cache: dict[tuple[str, str, str, str, str], bool] = {}
+
+    def ready_content_lookup(
+        *,
+        session_id_hash: str,
+        project: str,
+        provider: str,
+        content_hash: str,
+        chunk_id: str = "",
+    ) -> bool:
+        key = (session_id_hash, project, provider, content_hash, chunk_id)
+        if key not in probe_cache:
+            probe_cache[key] = bool(
+                _probe_ready_content(
+                    session_id_hash=session_id_hash,
+                    project=project,
+                    provider=provider,
+                    content_hash=content_hash,
+                    chunk_id=chunk_id,
+                )
+            )
+        return probe_cache[key]
+
     return ready_content_lookup
 
 
@@ -1014,23 +1091,8 @@ def _ready_content_matches(
     except Exception:
         current_hash = ""
         fully_materialized = False
-    receipts = _lane_receipts(state)
     chunk_id = _receipt_chunk_id(state)
-    segment_ids: list[str] = []
-    segment_hashes: list[str] = []
-    representation_hash = str(state.get("representation_content_hash") or "")
-    for receipt in receipts:
-        if not representation_hash:
-            representation_hash = str(receipt.get("representation_content_hash") or "")
-        ids = receipt.get("segment_ids")
-        if isinstance(ids, list) and ids and not segment_ids:
-            segment_ids = [str(value) for value in ids]
-            segment_hashes = [
-                str(value) for value in (receipt.get("segment_content_hashes") or [])
-            ]
-    if not segment_ids and isinstance(state.get("segment_ids"), list):
-        segment_ids = [str(value) for value in state["segment_ids"]]
-        segment_hashes = [str(value) for value in (state.get("segment_content_hashes") or [])]
+    representation_hash, segment_ids, segment_hashes = _state_segment_probes(state)
     match = False
     hash_source = "current"
     if fully_materialized and current_hash:
@@ -1081,6 +1143,7 @@ def _repair_projected_source_hash(
     current_source_hash: str,
     *,
     allow_repair: bool = True,
+    embedding_profile: str = "",
 ) -> bool:
     """Repair a stale source-hash pointer after verifying identical content.
 
@@ -1105,16 +1168,39 @@ def _repair_projected_source_hash(
     repaired = copy.deepcopy(canonical)
     repaired["projected_source_hash"] = current_source_hash
     repaired["source_hash_repaired_at"] = datetime.now(timezone.utc).isoformat()
+    # The caller verified the PG ready row for the *current* materialized
+    # content (see _ready_content_matches); point the stored content hash at
+    # it too, or the next ready-row probe—which reads the stored hash—misses
+    # forever and the repaired session is re-selected every cycle.
+    current_content_hash = ""
+    try:
+        from .session_memory_materializer import materialize_session_memory
+
+        current = materialize_session_memory(
+            session_id_hash=session_id_hash, store=store
+        )
+        if bool(current.fully_materialized):
+            current_content_hash = str(current.content_hash or "")
+    except Exception:
+        current_content_hash = ""
+    if current_content_hash:
+        repaired["active_content_hash"] = current_content_hash
+    lane = _pg_receipt_lane(embedding_profile)
     receipts = repaired.get("backend_receipts")
     if isinstance(receipts, dict):
-        pg = receipts.get("postgres_pgvector")
-        if isinstance(pg, dict):
-            pg["projected_source_hash"] = current_source_hash
-        local = receipts.get("postgres_pgvector_local")
-        if isinstance(local, dict):
-            for receipt in local.values():
-                if isinstance(receipt, dict):
-                    receipt["projected_source_hash"] = current_source_hash
+        if lane == "postgres_pgvector":
+            receipt = receipts.get("postgres_pgvector")
+        else:
+            local = receipts.get("postgres_pgvector_local")
+            receipt = (
+                local.get(embedding_profile) if isinstance(local, dict) else None
+            )
+        if isinstance(receipt, dict):
+            receipt["projected_source_hash"] = current_source_hash
+            if current_content_hash:
+                for _key in ("active_content_hash", "representation_content_hash"):
+                    if _key in receipt:
+                        receipt[_key] = current_content_hash
     try:
         put_if_revision = getattr(store, "put_if_revision", None)
         expected_rev = str(canonical.get("_rev") or "")
@@ -1148,6 +1234,87 @@ def _recorded_source_hash(store, session_id_hash: str) -> str:
         pass
     state = store.get(projection_state_doc_id(session_id_hash)) or {}
     return str(state.get("source_hash") or "")
+
+def _pg_ready_row_missing(
+    merged_state: dict,
+    *,
+    session_id_hash: str,
+    project: str,
+    provider: str,
+    ready_content_lookup=None,
+    store=None,
+) -> bool:
+    """True when the PG ready row for a current receipt cannot be confirmed.
+
+    The probe key is the receipt's PG content hash (representation, else
+    active), never the source-revision hash. Segment receipts are
+    probed per segment id/content hash because local PG rows store each
+    segment's own source hash, not the representation hash. A stale receipt
+    chunk id retries by session identity with the same content hash/scope, so
+    a ready row for different content still misses. Without a lookup the
+    caller keeps its hash-only decision, so this returns False.
+
+    When the stored hash is absent (partial full-walk fields or a legacy
+    receipt carrying neither active nor representation hash), fall back to
+    the current materialized content hash, mirroring
+    ``_ready_content_matches``; if that also cannot be established, fail
+    closed (missing) instead of probing with an empty hash.
+    """
+    if ready_content_lookup is None:
+        return False
+    try:
+        content_hash = str(
+            merged_state.get("representation_content_hash")
+            or merged_state.get("active_content_hash")
+            or ""
+        )
+        if not content_hash and store is not None:
+            try:
+                from .session_memory_materializer import materialize_session_memory
+
+                current = materialize_session_memory(
+                    session_id_hash=session_id_hash, store=store
+                )
+                if bool(current.fully_materialized):
+                    content_hash = str(current.content_hash or "")
+            except Exception:
+                content_hash = ""
+        if not content_hash:
+            return True
+        probe_scope = {
+            "session_id_hash": session_id_hash,
+            "project": project or str(merged_state.get("project") or ""),
+            "provider": provider or str(merged_state.get("provider") or ""),
+            "content_hash": content_hash,
+        }
+        representation_hash, segment_ids, segment_hashes = _state_segment_probes(
+            merged_state
+        )
+        if segment_ids and len(segment_ids) == len(segment_hashes):
+            if not representation_hash or representation_hash != content_hash:
+                return True
+            return not all(
+                bool(
+                    ready_content_lookup(
+                        **{
+                            **probe_scope,
+                            "content_hash": segment_hash,
+                            "chunk_id": segment_id,
+                        }
+                    )
+                )
+                for segment_id, segment_hash in zip(segment_ids, segment_hashes)
+            )
+        receipt_chunk_id = _receipt_chunk_id(merged_state)
+        pg_missing = not bool(
+            ready_content_lookup(**probe_scope, chunk_id=receipt_chunk_id)
+        )
+        if pg_missing and receipt_chunk_id:
+            pg_missing = not bool(ready_content_lookup(**probe_scope, chunk_id=""))
+    except Exception:
+        return True
+    return pg_missing
+
 
 def _evaluate_session_change(
     store,
@@ -1271,6 +1438,7 @@ def _evaluate_session_change(
             and _repair_projected_source_hash(
                 store, state, session_id_hash, current_source_hash,
                 allow_repair=allow_repair,
+                embedding_profile=embedding_profile,
             )
         ):
             return False, None
@@ -1293,27 +1461,14 @@ def _evaluate_session_change(
     # already projected.
     # Ignore a stale CouchDB receipt chunk id here: the PG row may still exist
     # under the session identity even when the stored chunk id no longer resolves.
-    pg_missing = True
-    if ready_content_lookup is not None:
-        try:
-            probe_scope = {
-                "session_id_hash": session_id_hash,
-                "project": project or str(merged.get("project") or ""),
-                "provider": provider or str(merged.get("provider") or ""),
-                "content_hash": str(merged.get("active_content_hash") or merged.get("projected_source_hash") or ""),
-            }
-            receipt_chunk_id = _receipt_chunk_id(merged)
-            pg_missing = not bool(
-                ready_content_lookup(**probe_scope, chunk_id=receipt_chunk_id)
-            )
-            if pg_missing and receipt_chunk_id:
-                # Stale receipt chunk id (see above): retry by session
-                # identity with the same content hash/scope. A ready row for
-                # different content still misses, so this cannot mask a gap.
-                pg_missing = not bool(ready_content_lookup(**probe_scope, chunk_id=""))
-        except Exception:
-            pg_missing = True
-    if ready_content_lookup is not None and pg_missing:
+    if _pg_ready_row_missing(
+        merged,
+        session_id_hash=session_id_hash,
+        project=project,
+        provider=provider,
+        ready_content_lookup=ready_content_lookup,
+        store=store,
+    ):
         return True, canonical if canonical is not None else (
             resolved.sessions[0] if getattr(resolved, "sessions", None) else {"session_id_hash": session_id_hash}
         )

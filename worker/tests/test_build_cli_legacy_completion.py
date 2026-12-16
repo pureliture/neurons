@@ -71,6 +71,85 @@ def _ready_true(**_kwargs):
     return True
 
 
+def _projected_state(sid, *, source_hash, representation_content_hash):
+    state = dm.build_projection_state_document(
+        session_id_hash=sid, provider=PROVIDER, project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        projected_source_hash=source_hash,
+        active_content_hash=representation_content_hash,
+    )
+    # Legacy receipt shape under test: no active_content_hash anywhere, the
+    # receipt carries only representation_content_hash.
+    state["active_content_hash"] = ""
+    state["backend_receipts"] = {
+        "postgres_pgvector": {
+            "projection_status": dm.ProjectionStatus.PROJECTED,
+            "projected_source_hash": source_hash,
+            "representation_content_hash": representation_content_hash,
+            "session_memory_knowledge_id": "pg-ref",
+        }
+    }
+    return state
+
+
+def test_evaluate_probe_uses_representation_content_hash_not_source_hash():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, source_hash = _seed(store, "probe-representation-hash")
+    store.put(_projected_state(
+        sid, source_hash=source_hash, representation_content_hash=chunk_hash,
+    ))
+    seen = []
+
+    def lookup(**kwargs):
+        seen.append(kwargs)
+        return kwargs.get("content_hash") == chunk_hash
+
+    needs, _session = build_cli._evaluate_session_change(
+        store, sid, project=PROJECT, provider=PROVIDER,
+        ready_content_lookup=lookup,
+    )
+    assert needs is False
+    assert seen
+    assert seen[0]["content_hash"] == chunk_hash
+
+
+def test_full_walk_reselects_when_pg_ready_row_missing():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, source_hash = _seed(store, "full-walk-missing-ready")
+    store.put(_projected_state(
+        sid, source_hash=source_hash, representation_content_hash=chunk_hash,
+    ))
+    selected = build_cli._select_sessions_needing_projection(
+        store, limit=0, project=PROJECT, provider=PROVIDER,
+        backend="postgres_pgvector",
+        ready_content_lookup=lambda **_kwargs: False,
+    )
+    assert [row["session_id_hash"] for row in selected] == [sid]
+
+
+def test_full_walk_missing_ready_row_still_respects_blocked_source_hash():
+    store = InMemoryCouchDBSourceStore()
+    sid, chunk_hash, source_hash = _seed(store, "full-walk-blocked-ready")
+    state = _projected_state(
+        sid, source_hash=source_hash, representation_content_hash=chunk_hash,
+    )
+    state["projection_attempt"] = {
+        "postgres_pgvector": {
+            "status": dm.ProjectionStatus.FAILED,
+            "reason": "secret_egress_policy",
+            "source_hash": source_hash,
+            "policy_version": PG_INPUT_POLICY_VERSION,
+        }
+    }
+    store.put(state)
+    selected = build_cli._select_sessions_needing_projection(
+        store, limit=0, project=PROJECT, provider=PROVIDER,
+        backend="postgres_pgvector",
+        ready_content_lookup=lambda **_kwargs: False,
+    )
+    assert selected == []
+
+
 def test_legacy_receipt_from_older_source_hash_is_reselected():
     store = InMemoryCouchDBSourceStore()
     sid, chunk_hash, _src = _seed(store, "legacy-stale-content")
@@ -150,6 +229,219 @@ def test_blocked_current_source_hash_is_not_reselected_incrementally():
         store, sid, project=PROJECT, provider=PROVIDER,
     )
     assert needs is False
+
+
+def test_full_walk_segment_receipt_checks_each_segment_ready_row():
+    store = InMemoryCouchDBSourceStore()
+    sid, _chunk_hash, source_hash = _seed(store, "full-walk-segment-ready")
+    segment_ids = ["segment-a", "segment-b"]
+    segment_hashes = ["sha256:" + "a" * 64, "sha256:" + "b" * 64]
+    representation_hash = "sha256:" + "c" * 64
+    state = dm.build_projection_state_document(
+        session_id_hash=sid,
+        provider=PROVIDER,
+        project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        session_memory_knowledge_id=segment_ids[0],
+        active_content_hash=representation_hash,
+        source_hash=source_hash,
+        projected_source_hash=source_hash,
+    )
+    state["backend_receipts"] = {
+        "postgres_pgvector_local": {
+            LOCAL_EMBEDDING_PROFILE_ID: {
+                "receipt_version": 4,
+                "representation": "segment_v1",
+                "projection_status": dm.ProjectionStatus.PROJECTED,
+                "projected_source_hash": source_hash,
+                "active_content_hash": representation_hash,
+                "representation_content_hash": representation_hash,
+                "session_memory_knowledge_id": segment_ids[0],
+                "embedding_profile": LOCAL_EMBEDDING_PROFILE_ID,
+                "segment_ids": segment_ids,
+                "segment_content_hashes": segment_hashes,
+            }
+        }
+    }
+    store.put(state)
+    expected = list(zip(segment_ids, segment_hashes))
+    calls = []
+
+    def lookup(**kwargs):
+        pair = (kwargs["chunk_id"], kwargs["content_hash"])
+        calls.append(pair)
+        return pair in expected
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        project=PROJECT,
+        provider=PROVIDER,
+        backend="postgres_pgvector",
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+        representation="segment_v1",
+        ready_content_lookup=lookup,
+    )
+    assert selected == []
+    assert calls == expected
+
+
+def test_full_walk_probes_representation_hash_before_active_hash():
+    store = InMemoryCouchDBSourceStore()
+    sid, _chunk_hash, source_hash = _seed(store, "full-walk-representation-hash")
+    active_hash = "sha256:" + "a" * 64
+    representation_hash = "sha256:" + "b" * 64
+    state = dm.build_projection_state_document(
+        session_id_hash=sid,
+        provider=PROVIDER,
+        project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        session_memory_knowledge_id="masked-chunk",
+        active_content_hash=active_hash,
+        source_hash=source_hash,
+        projected_source_hash=source_hash,
+    )
+    state["backend_receipts"] = {
+        "postgres_pgvector": {
+            "projection_status": dm.ProjectionStatus.PROJECTED,
+            "projected_source_hash": source_hash,
+            "active_content_hash": active_hash,
+            "representation_content_hash": representation_hash,
+            "session_memory_knowledge_id": "masked-chunk",
+        }
+    }
+    store.put(state)
+    calls = []
+
+    def lookup(**kwargs):
+        calls.append((kwargs["chunk_id"], kwargs["content_hash"]))
+        return kwargs["chunk_id"] == "masked-chunk" and kwargs["content_hash"] == representation_hash
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        project=PROJECT,
+        provider=PROVIDER,
+        backend="postgres_pgvector",
+        representation="session_v1",
+        ready_content_lookup=lookup,
+    )
+    assert selected == []
+    assert calls == [("masked-chunk", representation_hash)]
+
+
+def test_full_walk_local_lane_uses_selected_receipt_chunk_id():
+    store = InMemoryCouchDBSourceStore()
+    sid, _chunk_hash, source_hash = _seed(store, "full-walk-local-session-receipt")
+    local_hash = "sha256:" + "e" * 64
+    remote_hash = "sha256:" + "f" * 64
+    state = dm.build_projection_state_document(
+        session_id_hash=sid,
+        provider=PROVIDER,
+        project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        session_memory_knowledge_id="local-chunk",
+        active_content_hash=local_hash,
+        source_hash=source_hash,
+        projected_source_hash=source_hash,
+    )
+    state["backend_receipts"] = {
+        "postgres_pgvector": {
+            "projection_status": dm.ProjectionStatus.PROJECTED,
+            "projected_source_hash": source_hash,
+            "active_content_hash": remote_hash,
+            "representation_content_hash": remote_hash,
+            "session_memory_knowledge_id": "remote-chunk",
+        },
+        "postgres_pgvector_local": {
+            LOCAL_EMBEDDING_PROFILE_ID: {
+                "projection_status": dm.ProjectionStatus.PROJECTED,
+                "projected_source_hash": source_hash,
+                "active_content_hash": local_hash,
+                "representation_content_hash": local_hash,
+                "session_memory_knowledge_id": "local-chunk",
+            }
+        },
+    }
+    store.put(state)
+    calls = []
+
+    def lookup(**kwargs):
+        calls.append((kwargs["chunk_id"], kwargs["content_hash"]))
+        return kwargs["chunk_id"] == "local-chunk" and kwargs["content_hash"] == local_hash
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        project=PROJECT,
+        provider=PROVIDER,
+        backend="postgres_pgvector",
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+        representation="session_v1",
+        ready_content_lookup=lookup,
+    )
+    assert selected == []
+    assert calls == [("local-chunk", local_hash)]
+
+
+def test_full_walk_remote_lane_ignores_local_segment_receipt():
+    store = InMemoryCouchDBSourceStore()
+    sid, _chunk_hash, source_hash = _seed(store, "full-walk-mixed-lane-receipt")
+    remote_hash = "sha256:" + "d" * 64
+    state = dm.build_projection_state_document(
+        session_id_hash=sid,
+        provider=PROVIDER,
+        project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        session_memory_knowledge_id="remote-chunk",
+        active_content_hash=remote_hash,
+        source_hash=source_hash,
+        projected_source_hash=source_hash,
+    )
+    state["backend_receipts"] = {
+        "postgres_pgvector": {
+            "projection_status": dm.ProjectionStatus.PROJECTED,
+            "projected_source_hash": source_hash,
+            "active_content_hash": remote_hash,
+            "representation_content_hash": remote_hash,
+            "session_memory_knowledge_id": "remote-chunk",
+        },
+        "postgres_pgvector_local": {
+            LOCAL_EMBEDDING_PROFILE_ID: {
+                "receipt_version": 4,
+                "representation": "segment_v1",
+                "projection_status": dm.ProjectionStatus.PROJECTED,
+                "projected_source_hash": source_hash,
+                "active_content_hash": "sha256:" + "e" * 64,
+                "representation_content_hash": "sha256:" + "e" * 64,
+                "session_memory_knowledge_id": "local-segment",
+                "embedding_profile": LOCAL_EMBEDDING_PROFILE_ID,
+                "segment_ids": ["local-segment", "local-segment-2"],
+                "segment_content_hashes": [
+                    "sha256:" + "f" * 64,
+                    "sha256:" + "0" * 64,
+                ],
+            }
+        },
+    }
+    store.put(state)
+    calls = []
+
+    def lookup(**kwargs):
+        calls.append((kwargs["chunk_id"], kwargs["content_hash"]))
+        return kwargs["chunk_id"] == "remote-chunk" and kwargs["content_hash"] == remote_hash
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        project=PROJECT,
+        provider=PROVIDER,
+        backend="postgres_pgvector",
+        representation="session_v1",
+        ready_content_lookup=lookup,
+    )
+    assert selected == []
+    assert calls == [("remote-chunk", remote_hash)]
 
 
 def test_exhausted_session_does_not_consume_full_walk_limit(tmp_path, monkeypatch):

@@ -162,6 +162,9 @@ def test_instrumented_ready_check_uses_current_hash_and_repairs(capsys) -> None:
     assert needs is False
     assert state is not None
     assert state["projected_source_hash"] == source_hash
+    # Repair also points the stored content hash at the verified current
+    # content, so later ready-row probes hit instead of re-selecting.
+    assert state["active_content_hash"] == expected
 
 
 def test_two_cycles_change_pending_fingerprint(tmp_path: Path, monkeypatch) -> None:
@@ -181,6 +184,28 @@ def test_two_cycles_change_pending_fingerprint(tmp_path: Path, monkeypatch) -> N
     assert second == []
     assert before != after_first
     assert before != after_second
+
+
+def test_ready_probe_falls_back_to_current_hash_when_stored_hash_absent() -> None:
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed(store, "drifted", status=dm.ProjectionStatus.PROJECTED)
+    source_hash = session_source_revision_from_couchdb_source(
+        session_id_hash=sid, source_store=store
+    )
+    state = store.get(dm.projection_state_doc_id(sid))
+    state["projected_source_hash"] = source_hash
+    state["active_content_hash"] = ""
+    store.put(state)
+
+    needs, _ = build_cli._evaluate_session_change(
+        store,
+        sid,
+        project=PROJECT,
+        provider=PROVIDER,
+        ready_content_lookup=_ready_lookup(_expected_ready_hash(store, sid)),
+    )
+
+    assert needs is False
 
 
 def test_changed_content_stays_pending(capsys) -> None:

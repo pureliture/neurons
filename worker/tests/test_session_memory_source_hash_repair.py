@@ -6,6 +6,7 @@ from agent_knowledge.couchdb_source import build_cli
 from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.llm_brain_core.runtime import session_source_revision_from_couchdb_source
+from agent_knowledge.model_connectors import LOCAL_EMBEDDING_PROFILE_ID
 from agent_knowledge.session_memory.transcript_model import TranscriptChunk, TranscriptSession
 
 PROJECT = "neurons"
@@ -131,6 +132,40 @@ def test_source_hash_drift_with_same_content_is_repaired_and_drained() -> None:
     assert repaired is not None
     assert repaired["projected_source_hash"] == expected
     assert repaired["backend_receipts"]["postgres_pgvector"]["projected_source_hash"] == expected
+
+
+def test_source_hash_repair_only_updates_verified_lane_receipt() -> None:
+    store = InMemoryCouchDBSourceStore()
+    sid = _seed(store, "repair-lane-scope", status=dm.ProjectionStatus.PROJECTED)
+    state = store.get(dm.projection_state_doc_id(sid))
+    local_hash = "sha256:" + "c" * 64
+    state["backend_receipts"]["postgres_pgvector_local"] = {
+        LOCAL_EMBEDDING_PROFILE_ID: {
+            "projection_status": dm.ProjectionStatus.PROJECTED,
+            "projected_source_hash": "sha256:" + "b" * 64,
+            "active_content_hash": local_hash,
+            "representation_content_hash": local_hash,
+            "segment_ids": ["local-segment"],
+            "segment_content_hashes": ["sha256:" + "d" * 64],
+        }
+    }
+    store.put(state)
+
+    needs, _ = build_cli._evaluate_session_change(
+        store,
+        sid,
+        project=PROJECT,
+        provider=PROVIDER,
+        ready_content_lookup=lambda **_: True,
+    )
+    repaired = store.get(dm.projection_state_doc_id(sid))
+
+    assert needs is False
+    assert repaired["backend_receipts"]["postgres_pgvector"]["projected_source_hash"] == _source_hash(store, sid)
+    local = repaired["backend_receipts"]["postgres_pgvector_local"][LOCAL_EMBEDDING_PROFILE_ID]
+    assert local["projected_source_hash"] == "sha256:" + "b" * 64
+    assert local["active_content_hash"] == local_hash
+    assert local["representation_content_hash"] == local_hash
 
 
 def test_changed_content_stays_pending() -> None:
