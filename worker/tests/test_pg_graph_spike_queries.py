@@ -156,6 +156,19 @@ def test_design_doc_covers_required_topics():
         "dry-run",
         "LBRAIN_TEST_PG_DSN",
         "graph_migrate_from_neo4j.py",
+        "graph_nodes_scope_unique",
+        "graph_edges_src_scope_fkey",
+        "graph_edges_dst_scope_fkey",
+        "NOT VALID",
+        "VALIDATE CONSTRAINT",
+        "CONCURRENTLY",
+        "GraphNodeIdentityConflictError",
+        "admin_count_nodes_by_label",
+        "remediate_unversioned_rows",
+        "PROMOTED",
+        "disputed",
+        "ordinal",
+        "observed_at",
     ):
         assert needle in doc, needle
 
@@ -170,7 +183,55 @@ def test_q1_q4_neighbor_joins_carry_scope():
 
 def test_q5_order_index_cast_is_regex_guarded():
     code = _strip_comments(_sections()[5])
-    assert code.count(r"~ '^-?\d+$'") == 2
+    # Q5 SELECT + Q5 ORDER BY + Q5-B SELECT each guard the integer cast.
+    assert code.count(r"~ '^-?\d+$'") == 3
+    assert "COALESCE(NULLIF(e.props->>'ordinal', ''), e.props->>'order_index')" in code
+    assert (
+        "COALESCE(NULLIF(e.props->>'observed_at', ''), NULLIF(e.props->>'occurred_at', ''))"
+        in code
+    )
+
+
+def test_q2_matches_neo4j_candidate_validity_semantics():
+    code = _strip_comments(_sections()[2])
+    for needle in (
+        "'PiOperation'",
+        "op.props->>'operation_id' = sup.props->>'operation_id'",
+        "fact.props->>'status' = 'PROMOTED'",
+        "op.props->>'status' = 'PROMOTED'",
+        "ses.props->>'status' = 'PROMOTED'",
+        "LOWER(sup.props->>'active') = 'true'",
+        "LOWER(sup.props->>'disputed') = 'false'",
+        "COALESCE(LOWER(sup.props->>'superseded'), 'false') <> 'true'",
+        "fact.props->>'currentness' AS fact_currentness",
+        "op.node_id AS operation_node_id",
+    ):
+        assert needle in code, needle
+
+
+def test_q5_and_q5b_promoted_timeline_semantics():
+    timeline = _sections()[5]
+    q5_code, q5b_code = (
+        _strip_comments(part) for part in timeline.split("-- 대안 Q5-B", 1)
+    )
+    for needle in (
+        "ordinal",
+        "observed_at",
+        "s.props->>'status' = 'PROMOTED'",
+        "e.props->>'status' = 'PROMOTED'",
+    ):
+        assert needle in q5_code, needle
+    for needle in (
+        "ordinal",
+        "observed_at",
+        "s.props->>'status' = 'PROMOTED'",
+        "e.props->>'status' = 'PROMOTED'",
+        "prev_ev.props->>'status' = 'PROMOTED'",
+        "nxt_ev.props->>'status' = 'PROMOTED'",
+    ):
+        assert needle in q5b_code, needle
+    assert q5b_code.count("s.props->>'status' = 'PROMOTED'") == 2
+    assert q5b_code.count("e.props->>'status' = 'PROMOTED'") == 2
 
 
 def test_q5b_session_membership_scoped_final_join_and_deterministic_order():
@@ -192,8 +253,8 @@ def test_q5b_session_membership_scoped_final_join_and_deterministic_order():
 
 
 def test_parameter_counts_per_section():
-    # Q5 section includes both Q5 (7 params) and Q5-B (18 params) = 25.
-    expected = {1: 14, 2: 9, 3: 8, 4: 14, 5: 25}
+    # Q5 section includes both Q5 (7 params) and Q5-B (22 params) = 29.
+    expected = {1: 14, 2: 11, 3: 8, 4: 14, 5: 29}
     sections = _sections()
     for number, count in expected.items():
         assert _strip_comments(sections[number]).count("%s") == count, number

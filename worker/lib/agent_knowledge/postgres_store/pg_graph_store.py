@@ -21,16 +21,25 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 import json
+import re
 import time
 from typing import Any, Iterator, Mapping, Sequence
 
 _PG_CONNECT_ATTEMPTS = 3
 _PG_CONNECT_BACKOFF_SECONDS = (0.1, 0.3)
 _DIRECTIONS = ("out", "in", "both")
+_VERSION_KEY_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 class GraphStoreError(RuntimeError):
     """Fail-closed PG graph store error; messages never carry raw values."""
+
+
+class GraphNodeIdentityConflictError(GraphStoreError):
+    """A node_id was reused under a different identity; no raw values leak."""
+
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        super().__init__("pg graph node identity conflict")
 
 
 def _props_text(props: Any) -> str:
@@ -39,29 +48,68 @@ def _props_text(props: Any) -> str:
     if props is None:
         return "{}"
     if isinstance(props, Mapping):
-        return json.dumps(dict(props), ensure_ascii=False)
+        try:
+            return json.dumps(dict(props), ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise GraphStoreError("pg graph store operation failed") from exc
     if isinstance(props, str):
         return props
     raise GraphStoreError("pg graph store operation failed")
 
 
-def _validate_scope(project: str | None, version_key: str | None, allow_unversioned: bool) -> None:
-    """Require an explicit (project, version_key) scope for scoped reads.
+def _require_non_empty_str(value: Any, field_name: str) -> str:
+    """Return ``value`` only when it is a non-blank string."""
 
-    ``project``/``version_key`` are required keyword arguments. Passing
-    ``None`` (no filter) or an empty ``version_key`` (unversioned rows) is
-    only allowed with ``allow_unversioned=True``; an empty ``project`` is
-    never a valid scope.
+    if not (isinstance(value, str) and value.strip() != ""):
+        raise ValueError(f"{field_name} must be a non-empty string")
+    return value
+
+
+def _validate_write_version_key(version_key: Any) -> str:
+    """Require the strict operational SHA-256 version_key form."""
+
+    if not (isinstance(version_key, str) and _VERSION_KEY_RE.match(version_key)):
+        raise ValueError("version_key must match sha256:<64hex>")
+    return version_key
+
+
+def _validate_scope(project: str | None, version_key: str | None, allow_unversioned: bool) -> None:
+    """Validate scoped-read inputs; project/version_key are always present.
+
+    ``allow_unversioned=True`` only widens the accepted version_key form to
+    include the migration-staging empty-string sentinel; it never permits a
+    missing/blank project or a ``None`` version_key.
     """
-    if project == "":
-        raise ValueError("project must be non-empty")
+
+    _require_non_empty_str(project, "project")
+    if version_key is None:
+        raise ValueError("version_key must not be None")
     if allow_unversioned:
+        if not (
+            isinstance(version_key, str)
+            and (version_key == "" or bool(_VERSION_KEY_RE.match(version_key)))
+        ):
+            raise ValueError("version_key must match sha256:<64hex> or be empty")
         return
-    if not project or not version_key:
-        raise ValueError(
-            "project and version_key are required; pass allow_unversioned=True "
-            "for an explicitly unscoped/unversioned query"
-        )
+    _validate_write_version_key(version_key)
+
+
+def _validate_admin_scope(project: str | None, version_key: str | None) -> None:
+    """Validate optional-scope admin reads; ``None`` means no filter.
+
+    Unscoped/partial-scope reads are deliberately separated from the scoped
+    graph APIs: a supplied project must still be non-blank and a supplied
+    version_key must be the strict SHA-256 form or the staging sentinel.
+    """
+
+    if project is not None:
+        _require_non_empty_str(project, "project")
+    if version_key is not None:
+        if not (
+            isinstance(version_key, str)
+            and (version_key == "" or bool(_VERSION_KEY_RE.match(version_key)))
+        ):
+            raise ValueError("version_key must match sha256:<64hex> or be empty")
 
 
 _UPSERT_NODE_SQL = """
@@ -71,6 +119,26 @@ ON CONFLICT (node_id) DO UPDATE SET
     content_hash = EXCLUDED.content_hash,
     props = EXCLUDED.props,
     updated_at = NOW()
+WHERE graph_nodes.label = EXCLUDED.label
+  AND graph_nodes.project = EXCLUDED.project
+  AND graph_nodes.version_key = EXCLUDED.version_key
+RETURNING node_id
+"""
+
+_UPSERT_NODES_BATCH_SQL = """
+INSERT INTO graph_nodes (node_id, label, project, version_key, content_hash, props)
+SELECT u.node_id, u.label, u.project, u.version_key, u.content_hash, u.props::jsonb
+FROM unnest(
+    %s::text[], %s::text[], %s::text[], %s::text[], %s::text[], %s::text[]
+) AS u(node_id, label, project, version_key, content_hash, props)
+ON CONFLICT (node_id) DO UPDATE SET
+    content_hash = EXCLUDED.content_hash,
+    props = EXCLUDED.props,
+    updated_at = NOW()
+WHERE graph_nodes.label = EXCLUDED.label
+  AND graph_nodes.project = EXCLUDED.project
+  AND graph_nodes.version_key = EXCLUDED.version_key
+RETURNING node_id
 """
 
 _UPSERT_EDGE_SQL = """
@@ -206,15 +274,24 @@ class PgGraphStore:
         """Insert or update one graph node on ``node_id`` conflict.
 
         On conflict only ``content_hash``/``props``/``updated_at`` change;
-        the isolation columns (``label``/``project``/``version_key``) of the
-        existing row are never overwritten by a later upsert.
+        the identity columns (``label``/``project``/``version_key``) of the
+        existing row are never overwritten. A reused ``node_id`` with a
+        different identity is rejected instead of silently re-pointed.
         """
 
+        node_id = _require_non_empty_str(node_id, "node_id")
+        label = _require_non_empty_str(label, "label")
+        project = _require_non_empty_str(project, "project")
+        version_key = _validate_write_version_key(version_key)
+        params = (node_id, label, project, version_key, content_hash, _props_text(props))
         try:
-            params = (node_id, label, project, version_key, content_hash, _props_text(props))
             with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
                 with db.cursor() as cur:
                     cur.execute(_UPSERT_NODE_SQL, params)
+                    if cur.fetchone() is None:
+                        raise GraphNodeIdentityConflictError("pg graph node identity conflict")
+        except GraphNodeIdentityConflictError:
+            raise
         except GraphStoreError:
             raise
         except Exception as exc:
@@ -238,8 +315,13 @@ class PgGraphStore:
         in the conflict key are never overwritten.
         """
 
+        src_id = _require_non_empty_str(src_id, "src_id")
+        dst_id = _require_non_empty_str(dst_id, "dst_id")
+        rel_type = _require_non_empty_str(rel_type, "rel_type")
+        project = _require_non_empty_str(project, "project")
+        version_key = _validate_write_version_key(version_key)
+        params = (src_id, dst_id, rel_type, project, version_key, _props_text(props))
         try:
-            params = (src_id, dst_id, rel_type, project, version_key, _props_text(props))
             with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
                 with db.cursor() as cur:
                     cur.execute(_UPSERT_EDGE_SQL, params)
@@ -254,26 +336,57 @@ class PgGraphStore:
         *,
         conn: Any | None = None,
     ) -> int:
-        """Bulk-upsert nodes via ``executemany``; empty input is a no-op."""
+        """Bulk-upsert nodes via one scoped unnest statement; empty is a no-op.
+
+        Rows sharing a ``node_id`` must carry the same identity; duplicate
+        rows with an identical identity are folded to the last row so the
+        ``ON CONFLICT`` clause never sees the same key twice.
+        """
 
         rows = list(rows or [])
         if not rows:
             return 0
-        try:
-            params = [
+        validated: list[tuple[str, str, str, str, str | None, str]] = []
+        for row in rows:
+            validated.append(
                 (
-                    row["node_id"],
-                    row["label"],
-                    row["project"],
-                    row["version_key"],
+                    _require_non_empty_str(row["node_id"], "node_id"),
+                    _require_non_empty_str(row["label"], "label"),
+                    _require_non_empty_str(row["project"], "project"),
+                    _validate_write_version_key(row["version_key"]),
                     row.get("content_hash"),
                     _props_text(row.get("props")),
                 )
-                for row in rows
-            ]
+            )
+
+        identity_by_node: dict[str, tuple[str, str, str]] = {}
+        for node_id, label, project, version_key, _content_hash, _props in validated:
+            identity = (label, project, version_key)
+            if node_id in identity_by_node and identity_by_node[node_id] != identity:
+                raise GraphNodeIdentityConflictError("pg graph node identity conflict")
+            identity_by_node[node_id] = identity
+
+        deduped: dict[str, tuple[str, str, str, str, str | None, str]] = {}
+        for item in validated:
+            deduped[item[0]] = item
+        node_ids = [item[0] for item in deduped.values()]
+        labels = [item[1] for item in deduped.values()]
+        projects = [item[2] for item in deduped.values()]
+        version_keys = [item[3] for item in deduped.values()]
+        content_hashes = [item[4] for item in deduped.values()]
+        props_texts = [item[5] for item in deduped.values()]
+        params = (node_ids, labels, projects, version_keys, content_hashes, props_texts)
+        try:
             with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
                 with db.cursor() as cur:
-                    cur.executemany(_UPSERT_NODE_SQL, params)
+                    cur.execute(_UPSERT_NODES_BATCH_SQL, params)
+                    returned = cur.fetchall() or []
+                    # Raise while the scope is still open so an owned connection
+                    # rolls back instead of committing a partial batch.
+                    if len(returned) != len(deduped):
+                        raise GraphNodeIdentityConflictError("pg graph node identity conflict")
+        except GraphNodeIdentityConflictError:
+            raise
         except GraphStoreError:
             raise
         except Exception as exc:
@@ -291,18 +404,19 @@ class PgGraphStore:
         rows = list(rows or [])
         if not rows:
             return 0
-        try:
-            params = [
+        params = []
+        for row in rows:
+            params.append(
                 (
-                    row["src_id"],
-                    row["dst_id"],
-                    row["rel_type"],
-                    row["project"],
-                    row["version_key"],
+                    _require_non_empty_str(row["src_id"], "src_id"),
+                    _require_non_empty_str(row["dst_id"], "dst_id"),
+                    _require_non_empty_str(row["rel_type"], "rel_type"),
+                    _require_non_empty_str(row["project"], "project"),
+                    _validate_write_version_key(row["version_key"]),
                     _props_text(row.get("props")),
                 )
-                for row in rows
-            ]
+            )
+        try:
             with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
                 with db.cursor() as cur:
                     cur.executemany(_UPSERT_EDGE_SQL, params)
@@ -314,7 +428,7 @@ class PgGraphStore:
 
     # -- reads ------------------------------------------------------------
 
-    def neighbors(
+    def _query_neighbors(
         self,
         node_id: str,
         *,
@@ -322,21 +436,16 @@ class PgGraphStore:
         version_key: str | None,
         rel_types: Sequence[str] | str | None = None,
         direction: str = "out",
-        allow_unversioned: bool = False,
+        anchor_label: str | None = None,
         conn: Any | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Return one-hop ``{"nodes": [...], "edges": [...]}`` around a node.
-
-        ``direction`` is ``'out'`` (edges from ``node_id``), ``'in'`` (edges
-        to ``node_id``), or ``'both'``. ``project`` / ``version_key`` are
-        required scope filters on the traversed edge; pass
-        ``allow_unversioned=True`` only for an explicitly unscoped or
-        unversioned (``version_key=''``/``None``) query.
-        """
+        """Build and execute the shared scope-equal one-hop neighbour query."""
 
         if direction not in _DIRECTIONS:
             raise ValueError("direction must be 'out', 'in', or 'both'")
-        _validate_scope(project, version_key, allow_unversioned)
+        _require_non_empty_str(node_id, "node_id")
+        if anchor_label is not None:
+            _require_non_empty_str(anchor_label, "anchor_label")
         if isinstance(rel_types, str):
             rel_type_list: list[str] | None = [rel_types]
         elif rel_types is None:
@@ -344,32 +453,38 @@ class PgGraphStore:
         else:
             rel_type_list = [str(item) for item in rel_types] or None
 
+        branches = ("out", "in") if direction == "both" else (direction,)
+        selects: list[str] = []
         params: list[Any] = []
-        clauses: list[str] = []
-        if direction == "out":
-            clauses.append("e.src_id = %s")
-            params.append(node_id)
-            neighbor_join = "n.node_id = e.dst_id"
-        elif direction == "in":
-            clauses.append("e.dst_id = %s")
-            params.append(node_id)
-            neighbor_join = "n.node_id = e.src_id"
-        else:
-            clauses.append("(e.src_id = %s OR e.dst_id = %s)")
-            params.extend([node_id, node_id])
-            neighbor_join = "n.node_id = CASE WHEN e.src_id = %s THEN e.dst_id ELSE e.src_id END"
-            params.append(node_id)
-        if rel_type_list is not None:
-            clauses.append("e.rel_type = ANY(%s)")
-            params.append(rel_type_list)
-        if project is not None:
-            clauses.append("e.project = %s")
-            params.append(project)
-        if version_key is not None:
-            clauses.append("e.version_key = %s")
-            params.append(version_key)
-
-        sql = f"""
+        for branch in branches:
+            anchor_col = "e.src_id" if branch == "out" else "e.dst_id"
+            neighbor_col = "e.dst_id" if branch == "out" else "e.src_id"
+            anchor_conditions = [
+                f"anchor.node_id = {anchor_col}",
+                "anchor.project = e.project",
+                "anchor.version_key = e.version_key",
+            ]
+            branch_params: list[Any] = []
+            if anchor_label is not None:
+                anchor_conditions.append("anchor.label = %s")
+                branch_params.append(anchor_label)
+            neighbor_conditions = (
+                f"n.node_id = {neighbor_col} AND n.project = e.project "
+                "AND n.version_key = e.version_key"
+            )
+            clauses = [f"{anchor_col} = %s"]
+            branch_params.append(node_id)
+            if rel_type_list is not None:
+                clauses.append("e.rel_type = ANY(%s)")
+                branch_params.append(rel_type_list)
+            if project is not None:
+                clauses.append("e.project = %s")
+                branch_params.append(project)
+            if version_key is not None:
+                clauses.append("e.version_key = %s")
+                branch_params.append(version_key)
+            selects.append(
+                f"""
 SELECT
     n.node_id AS neighbor_node_id,
     n.label AS neighbor_label,
@@ -387,9 +502,13 @@ SELECT
     e.props AS edge_props,
     e.updated_at AS edge_updated_at
 FROM graph_edges e
-JOIN graph_nodes n ON {neighbor_join}
+JOIN graph_nodes anchor ON {' AND '.join(anchor_conditions)}
+JOIN graph_nodes n ON {neighbor_conditions}
 WHERE {' AND '.join(clauses)}
 """
+            )
+            params.extend(branch_params)
+        sql = " UNION ALL ".join(selects)
         try:
             with self._scope(conn=conn, write=False) as db:
                 with db.cursor() as cur:
@@ -401,14 +520,15 @@ WHERE {' AND '.join(clauses)}
             raise GraphStoreError("pg graph store operation failed") from exc
 
         nodes: list[dict[str, Any]] = []
-        seen: set[str] = set()
+        seen_nodes: set[str] = set()
         edges: list[dict[str, Any]] = []
+        seen_edges: set[tuple[Any, ...]] = set()
         for row in rows:
             if not isinstance(row, Mapping):
                 raise GraphStoreError("pg graph store operation failed")
             neighbor_id = row.get("neighbor_node_id")
-            if neighbor_id is not None and neighbor_id not in seen:
-                seen.add(str(neighbor_id))
+            if neighbor_id is not None and str(neighbor_id) not in seen_nodes:
+                seen_nodes.add(str(neighbor_id))
                 nodes.append(
                     {
                         "node_id": row.get("neighbor_node_id"),
@@ -421,19 +541,64 @@ WHERE {' AND '.join(clauses)}
                     }
                 )
             if row.get("edge_edge_id") is not None or row.get("edge_src_id") is not None:
-                edges.append(
-                    {
-                        "edge_id": row.get("edge_edge_id"),
-                        "src_id": row.get("edge_src_id"),
-                        "dst_id": row.get("edge_dst_id"),
-                        "rel_type": row.get("edge_rel_type"),
-                        "project": row.get("edge_project"),
-                        "version_key": row.get("edge_version_key"),
-                        "props": row.get("edge_props"),
-                        "updated_at": row.get("edge_updated_at"),
-                    }
-                )
+                edge_id = row.get("edge_edge_id")
+                if edge_id is not None:
+                    edge_key: tuple[Any, ...] = ("edge_id", str(edge_id))
+                else:
+                    edge_key = (
+                        "natural",
+                        row.get("edge_src_id"),
+                        row.get("edge_rel_type"),
+                        row.get("edge_dst_id"),
+                        row.get("edge_project"),
+                        row.get("edge_version_key"),
+                    )
+                if edge_key not in seen_edges:
+                    seen_edges.add(edge_key)
+                    edges.append(
+                        {
+                            "edge_id": row.get("edge_edge_id"),
+                            "src_id": row.get("edge_src_id"),
+                            "dst_id": row.get("edge_dst_id"),
+                            "rel_type": row.get("edge_rel_type"),
+                            "project": row.get("edge_project"),
+                            "version_key": row.get("edge_version_key"),
+                            "props": row.get("edge_props"),
+                            "updated_at": row.get("edge_updated_at"),
+                        }
+                    )
         return {"nodes": nodes, "edges": edges}
+
+    def neighbors(
+        self,
+        node_id: str,
+        *,
+        project: str | None,
+        version_key: str | None,
+        rel_types: Sequence[str] | str | None = None,
+        direction: str = "out",
+        anchor_label: str | None = None,
+        allow_unversioned: bool = False,
+        conn: Any | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return one-hop ``{"nodes": [...], "edges": [...]}`` around a node.
+
+        ``direction`` is ``'out'``, ``'in'`` or ``'both'``. Both the anchor
+        and the neighbour join on ``(project, version_key)`` equality with
+        the edge. ``allow_unversioned=True`` only permits the staging
+        empty-string version_key; it never drops the project requirement.
+        """
+
+        _validate_scope(project, version_key, allow_unversioned)
+        return self._query_neighbors(
+            node_id,
+            project=project,
+            version_key=version_key,
+            rel_types=rel_types,
+            direction=direction,
+            anchor_label=anchor_label,
+            conn=conn,
+        )
 
     def session_neighbors(
         self,
@@ -445,7 +610,7 @@ WHERE {' AND '.join(clauses)}
         allow_unversioned: bool = False,
         conn: Any | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Return the one-hop neighbourhood of a session node (both ways)."""
+        """Return the one-hop neighbourhood of a same-scope PiSession node."""
 
         return self.neighbors(
             session_node_id,
@@ -453,27 +618,43 @@ WHERE {' AND '.join(clauses)}
             version_key=version_key,
             rel_types=rel_types,
             direction="both",
+            anchor_label="PiSession",
             allow_unversioned=allow_unversioned,
             conn=conn,
         )
 
-    def count_nodes_by_label(
+    def admin_neighbors(
         self,
+        node_id: str,
         *,
+        project: str | None = None,
+        version_key: str | None = None,
+        rel_types: Sequence[str] | str | None = None,
+        direction: str = "out",
+        anchor_label: str | None = None,
+        conn: Any | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Admin/unscoped neighbour read, separated from the scoped API."""
+
+        _validate_admin_scope(project, version_key)
+        return self._query_neighbors(
+            node_id,
+            project=project,
+            version_key=version_key,
+            rel_types=rel_types,
+            direction=direction,
+            anchor_label=anchor_label,
+            conn=conn,
+        )
+
+    def _count_nodes_by_label(
+        self,
         project: str | None,
         version_key: str | None,
-        allow_unversioned: bool = False,
-        conn: Any | None = None,
+        conn: Any | None,
     ) -> dict[str, int]:
-        """Return per-label node counts for one (project, version_key) scope.
+        """Execute the shared scoped count and map its rows fail-closed."""
 
-        Both scope arguments are required. ``allow_unversioned=True`` is the
-        only way to count unscoped (``None``) or unversioned (``''``) rows.
-        Row-shape and count conversion failures are fail-closed
-        ``GraphStoreError`` instances, never silently skipped rows.
-        """
-
-        _validate_scope(project, version_key, allow_unversioned)
         clauses: list[str] = []
         params: list[Any] = []
         if project is not None:
@@ -483,7 +664,10 @@ WHERE {' AND '.join(clauses)}
             clauses.append("version_key = %s")
             params.append(version_key)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT label, COUNT(*)::int AS count FROM graph_nodes {where} GROUP BY label ORDER BY label"
+        sql = (
+            f"SELECT label, COUNT(*)::int AS count FROM graph_nodes {where} "
+            "GROUP BY label ORDER BY label"
+        )
         try:
             with self._scope(conn=conn, write=False) as db:
                 with db.cursor() as cur:
@@ -502,3 +686,33 @@ WHERE {' AND '.join(clauses)}
         except Exception as exc:
             raise GraphStoreError("pg graph store operation failed") from exc
         return counts
+
+    def count_nodes_by_label(
+        self,
+        *,
+        project: str | None,
+        version_key: str | None,
+        allow_unversioned: bool = False,
+        conn: Any | None = None,
+    ) -> dict[str, int]:
+        """Return per-label node counts for one required (project, version_key) scope.
+
+        ``allow_unversioned=True`` permits only the staging empty-string
+        version_key; it never permits a missing/blank project or a ``None``
+        version_key. Use ``admin_count_nodes_by_label`` for unscoped reads.
+        """
+
+        _validate_scope(project, version_key, allow_unversioned)
+        return self._count_nodes_by_label(project, version_key, conn)
+
+    def admin_count_nodes_by_label(
+        self,
+        *,
+        project: str | None = None,
+        version_key: str | None = None,
+        conn: Any | None = None,
+    ) -> dict[str, int]:
+        """Admin/unscoped label counts, separated from the scoped API."""
+
+        _validate_admin_scope(project, version_key)
+        return self._count_nodes_by_label(project, version_key, conn)

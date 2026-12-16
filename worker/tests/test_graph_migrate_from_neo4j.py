@@ -12,14 +12,19 @@ import pytest
 
 from agent_knowledge.postgres_store.graph_migrate_from_neo4j import (
     NATURAL_KEY_FIELDS,
+    RemediationResult,
     _pick,
+    _resolve_natural_key,
+    compute_content_hash,
     compute_node_id,
     main,
     parse_labels,
+    remediate_unversioned_rows,
     run_migration,
 )
 
 VERSION = "sha256:" + "a" * 64
+OTHER_VERSION = "sha256:" + "b" * 64
 SENTINEL = "raw-sentinel-must-not-leak-9f3b"
 
 
@@ -51,11 +56,12 @@ class FakeSink:
     def count_nodes_by_label(
         self, project: Any = None, version_key: Any = None, allow_unversioned: bool = False
     ) -> dict[str, int]:
-        nodes = self.nodes
-        if project is not None:
-            nodes = [n for n in nodes if n.get("project") == project]
-        if version_key is not None:
-            nodes = [n for n in nodes if n.get("version_key") == version_key]
+        if project is None or version_key is None:
+            raise ValueError("count_nodes_by_label requires a scope")
+        if version_key == "" and not allow_unversioned:
+            raise ValueError("unversioned scope requires allow_unversioned")
+        nodes = [n for n in self.nodes if n.get("project") == project]
+        nodes = [n for n in nodes if n.get("version_key") == version_key]
         return dict(Counter(n["label"] for n in nodes))
 
 
@@ -69,12 +75,11 @@ class LossyCountSink(FakeSink):
     def count_nodes_by_label(
         self, project: Any = None, version_key: Any = None, allow_unversioned: bool = False
     ) -> dict[str, int]:
-        nodes = self.nodes
-        if project is not None:
-            nodes = [n for n in nodes if n.get("project") == project]
-        if version_key is not None:
-            nodes = [n for n in nodes if n.get("version_key") == version_key]
-        counts = Counter(n["label"] for n in nodes)
+        counts = Counter(
+            super().count_nodes_by_label(
+                project=project, version_key=version_key, allow_unversioned=allow_unversioned
+            )
+        )
         if counts.get("PiFact"):
             counts["PiFact"] -= 1
         return dict(counts)
@@ -254,8 +259,7 @@ def test_missing_project_and_invalid_version_key_dead_letter(tmp_path: Path):
 
 
 def test_unversioned_nodes_and_edges_loaded_with_empty_version_key(tmp_path: Path):
-    # PiSupport fences merged in Neo4j without version_key: '' is valid
-    # per graph_schema.sql CHECK (version_key = '' OR sha256:...).
+    # Default: '' is a migration-only staging artifact, never a silent load.
     nodes = _write(
         tmp_path,
         "unversioned.csv",
@@ -271,19 +275,13 @@ def test_unversioned_nodes_and_edges_loaded_with_empty_version_key(tmp_path: Pat
     )
     sink = FakeSink()
     report = run_migration(nodes, edges, sink)
-    assert report.status == "ok"
-    assert report.nodes_valid == 2
-    assert report.edges_valid == 1
-    assert report.dead_letters == ()
-    support = next(n for n in sink.nodes if n["label"] == "PiSupport")
-    assert support["version_key"] == ""
-    assert support["node_id"] == compute_node_id("PiSupport", "neurons", "", "sup-unver")
-    assert sink.edges[0]["version_key"] == ""
-    assert report.unversioned_nodes == 1
-    assert report.unversioned_edges == 1
-    payload = report.to_dict()
-    assert payload["unversioned_nodes"] == 1
-    assert payload["unversioned_edges"] == 1
+    assert report.status == "dead_letter"
+    assert report.nodes_valid == 1
+    assert report.edges_valid == 0
+    assert sink.edges == []
+    assert {d.reason_code for d in report.dead_letters} == {"missing_version_key"}
+    assert report.unversioned_nodes == 0
+    assert report.unversioned_edges == 0
 
 
 def test_invalid_version_key_edge_dead_letter(tmp_path: Path):
@@ -595,3 +593,518 @@ def test_empty_input_files_are_errors(tmp_path: Path):
     edges = _write(tmp_path, "empty_edges.csv", "start_id,end_id,type,project,version_key")
     with pytest.raises(ValueError):
         run_migration(_nodes_csv(tmp_path), edges, FakeSink())
+
+
+# --- P0-1 / P0-3 scope enforcement and unversioned modes -----------------------
+
+
+def test_unversioned_staging_allows_same_scope_and_rejects_cross_scope(tmp_path: Path):
+    nodes = _write(
+        tmp_path,
+        "stage_nodes.csv",
+        "labels,support_id,fact_id,project,version_key\n"
+        "PiSupport,sup-a,,neurons,\n"
+        "PiFact,,fact-a,neurons,\n"
+        "PiSupport,sup-b,,neurons,\n"
+        f"PiFact,,fact-b,neurons,{VERSION}\n",
+    )
+    same_scope = _write(
+        tmp_path,
+        "stage_same.csv",
+        "start_id,end_id,type,project,version_key\n"
+        "sup-a,fact-a,SUPPORTS,neurons,\n",
+    )
+    sink = FakeSink()
+    report = run_migration(nodes, same_scope, sink, allow_unversioned_staging=True)
+    assert report.status == "ok"
+    assert report.nodes_valid == 4
+    assert report.edges_valid == 1
+    assert report.dead_letters == ()
+    assert sink.edges[0]["version_key"] == ""
+    assert report.unversioned_nodes == 3
+    assert report.unversioned_edges == 1
+
+    cross_scope = _write(
+        tmp_path,
+        "stage_cross.csv",
+        "start_id,end_id,type,project,version_key\n"
+        "sup-b,fact-b,SUPPORTS,neurons,\n"
+        f"sup-b,fact-b,MIXED,neurons,{VERSION}\n",
+    )
+    sink2 = FakeSink()
+    report2 = run_migration(nodes, cross_scope, sink2, allow_unversioned_staging=True)
+    assert report2.edges_valid == 0
+    assert sink2.edges == []
+    assert [d.reason_code for d in report2.dead_letters] == ["scope_mismatch", "scope_mismatch"]
+
+
+def test_edge_scope_mismatch_is_enforced_end_to_end(tmp_path: Path):
+    nodes = _write(
+        tmp_path,
+        "scope_nodes.csv",
+        "labels,fact_id,canonical_key,project,version_key\n"
+        f"PiFact,fact-a,,neurons,{VERSION}\n"
+        f"PiEntity,,ent-a,neurons,{VERSION}\n"
+        f"PiFact,fact-b,,neurons,{OTHER_VERSION}\n"
+        f"PiEntity,,ent-b,other-project,{VERSION}\n",
+    )
+    cross = _write(
+        tmp_path,
+        "cross.csv",
+        "start_id,end_id,type\n"
+        "fact-a,ent-b,CROSS_PROJECT\n"
+        "fact-a,fact-b,CROSS_VERSION\n",
+    )
+    sink = FakeSink()
+    report = run_migration(nodes, cross, sink)
+    assert report.edges_valid == 0
+    assert sink.edges == []
+    assert [d.reason_code for d in report.dead_letters] == ["scope_mismatch", "scope_mismatch"]
+
+    explicit = _write(
+        tmp_path,
+        "explicit.csv",
+        "start_id,end_id,type,project,version_key\n"
+        f"fact-a,ent-a,WRONG_PROJECT,other-project,{VERSION}\n"
+        f"fact-a,ent-a,WRONG_VERSION,neurons,{OTHER_VERSION}\n"
+        f"fact-a,ent-a,OK,neurons,{VERSION}\n"
+        "fact-a,ent-a,EMPTY_VERSION,neurons,\n",
+    )
+    sink2 = FakeSink()
+    report2 = run_migration(nodes, explicit, sink2)
+    assert report2.edges_valid == 1
+    assert [e["rel_type"] for e in sink2.edges] == ["OK"]
+    assert [d.reason_code for d in report2.dead_letters] == ["scope_mismatch"] * 3
+
+
+def test_unversioned_remediation_rekeys_nodes_and_remaps_edges(tmp_path: Path):
+    old_id = compute_node_id("PiSupport", "neurons", "", "sup-r")
+    new_id = compute_node_id("PiSupport", "neurons", VERSION, "sup-r")
+    fact_id = compute_node_id("PiFact", "neurons", VERSION, "fact-r")
+    nodes = _write(
+        tmp_path,
+        "remediate_nodes.csv",
+        "labels,support_id,fact_id,project,version_key\n"
+        "PiSupport,sup-r,,neurons,\n"
+        f"PiFact,,fact-r,neurons,{VERSION}\n",
+    )
+    edges = _write(
+        tmp_path,
+        "remediate_edges.csv",
+        "start_id,end_id,type,project,version_key\n"
+        "sup-r,fact-r,SUPPORTS,neurons,\n"
+        f"{old_id},fact-r,REMAPS_OLD_ID,,\n"
+        f"sup-r,fact-r,EXPLICIT_TARGET,neurons,{VERSION}\n",
+    )
+    sink = FakeSink()
+    report = run_migration(nodes, edges, sink, unversioned_version_key=VERSION)
+    assert report.status == "ok"
+    assert report.dead_letters == ()
+    assert report.remediated_unversioned_nodes == 1
+    assert report.remediated_unversioned_edges == 2
+    assert report.unversioned_nodes == 0
+    assert report.unversioned_edges == 0
+    payload = report.to_dict()
+    assert payload["remediated_unversioned_nodes"] == 1
+    assert payload["remediated_unversioned_edges"] == 2
+    support = next(n for n in sink.nodes if n["label"] == "PiSupport")
+    assert support["node_id"] == new_id
+    assert support["version_key"] == VERSION
+    assert support["content_hash"] == compute_content_hash(
+        "PiSupport", "neurons", VERSION, "sup-r", support["props"]
+    )
+    assert len(sink.edges) == 3
+    assert {e["src_id"] for e in sink.edges} == {new_id}
+    assert {e["dst_id"] for e in sink.edges} == {fact_id}
+    assert {e["version_key"] for e in sink.edges} == {VERSION}
+
+
+def test_remediation_collision_keeps_old_node_id_alias_registered(tmp_path: Path):
+    old_id = compute_node_id("PiSupport", "neurons", "", "sup-d")
+    target_id = compute_node_id("PiSupport", "neurons", VERSION, "sup-d")
+    nodes = _write(
+        tmp_path,
+        "collision_nodes.csv",
+        "labels,support_id,fact_id,project,version_key\n"
+        f"PiSupport,sup-d,,neurons,{VERSION}\n"
+        "PiSupport,sup-d,,neurons,\n"
+        f"PiFact,,fact-d,neurons,{VERSION}\n",
+    )
+    edges = _write(
+        tmp_path,
+        "collision_edges.csv",
+        "start_id,end_id,type,project,version_key\n"
+        f"{old_id},fact-d,SUPPORTS,neurons,\n",
+    )
+    sink = FakeSink()
+    report = run_migration(nodes, edges, sink, unversioned_version_key=VERSION)
+    assert report.status == "ok"
+    assert report.duplicate_nodes == 1
+    assert report.remediated_unversioned_nodes == 0
+    assert report.edges_valid == 1
+    assert sink.edges[0]["src_id"] == target_id
+
+
+def test_unversioned_modes_are_mutually_exclusive_and_validate_before_io(tmp_path: Path):
+    missing = tmp_path / "does-not-exist.csv"
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        run_migration(
+            missing, None, FakeSink(), allow_unversioned_staging=True, unversioned_version_key=VERSION
+        )
+    with pytest.raises(ValueError, match="must match"):
+        run_migration(missing, None, FakeSink(), unversioned_version_key=SENTINEL)
+
+
+# --- standalone remediation ----------------------------------------------------
+
+
+def test_remediate_unversioned_rows_rekeys_nodes_and_remaps_edges():
+    old_id = compute_node_id("PiSupport", "neurons", "", "sup-s")
+    target_id = compute_node_id("PiSupport", "neurons", VERSION, "sup-s")
+    fact_id = compute_node_id("PiFact", "neurons", VERSION, "fact-s")
+    nodes = [
+        {
+            "node_id": old_id,
+            "label": "PiSupport",
+            "project": "neurons",
+            "version_key": "",
+            "props": {"support_id": "sup-s", "active": "true"},
+            "content_hash": "sha256:old",
+        },
+        {
+            "node_id": fact_id,
+            "label": "PiFact",
+            "project": "neurons",
+            "version_key": VERSION,
+            "props": {"fact_id": "fact-s"},
+            "content_hash": "sha256:fact",
+        },
+    ]
+    edges = [
+        {
+            "src_id": old_id,
+            "dst_id": fact_id,
+            "rel_type": "SUPPORTS",
+            "project": "neurons",
+            "version_key": "",
+            "props": {},
+        }
+    ]
+    result = remediate_unversioned_rows(nodes, edges, target_version_key=VERSION)
+    assert isinstance(result, RemediationResult)
+    assert result.dead_letters == ()
+    assert result.node_id_remap == {old_id: target_id}
+    assert result.remediated_nodes == 1
+    assert result.remediated_edges == 1
+    assert result.nodes[0]["node_id"] == target_id
+    assert result.nodes[0]["version_key"] == VERSION
+    assert result.nodes[0]["content_hash"] == compute_content_hash(
+        "PiSupport", "neurons", VERSION, "sup-s", {"support_id": "sup-s", "active": "true"}
+    )
+    assert result.nodes[1]["content_hash"] == "sha256:fact"
+    assert result.edges[0]["src_id"] == target_id
+    assert result.edges[0]["version_key"] == VERSION
+
+
+def test_remediate_unversioned_rows_dedupes_and_dead_letters():
+    old_id = compute_node_id("PiSupport", "neurons", "", "sup-dup")
+    fact_id = compute_node_id("PiFact", "neurons", VERSION, "fact-dup")
+    nodes = [
+        {
+            "node_id": old_id,
+            "label": "PiSupport",
+            "project": "neurons",
+            "version_key": "",
+            "props": {"support_id": "sup-dup"},
+        },
+        {
+            "node_id": old_id,
+            "label": "PiSupport",
+            "project": "neurons",
+            "version_key": "",
+            "props": {"support_id": "sup-dup"},
+        },
+        {
+            "label": "PiSupport",
+            "project": "other",
+            "version_key": "",
+            "props": {"support_id": "sup-other"},
+        },
+        {
+            "node_id": fact_id,
+            "label": "PiFact",
+            "project": "neurons",
+            "version_key": VERSION,
+            "props": {"fact_id": "fact-dup"},
+        },
+    ]
+    edges = [
+        {"src_id": old_id, "dst_id": fact_id, "rel_type": "SUPPORTS", "project": "neurons", "version_key": ""},
+        {"src_id": old_id, "dst_id": fact_id, "rel_type": "SUPPORTS", "project": "neurons", "version_key": ""},
+        {"src_id": old_id, "dst_id": fact_id, "rel_type": "CROSS", "project": "other", "version_key": VERSION},
+        {"src_id": "missing", "dst_id": fact_id, "rel_type": "DANGLING", "project": "neurons", "version_key": VERSION},
+        {"src_id": "missing", "dst_id": fact_id, "rel_type": "NO_VK", "project": "other", "version_key": ""},
+    ]
+    result = remediate_unversioned_rows(nodes, edges, version_key_by_project={"neurons": VERSION})
+    assert result.remediated_nodes == 1
+    assert result.duplicate_nodes == 1
+    assert len(result.nodes) == 2
+    assert result.remediated_edges == 1
+    assert result.duplicate_edges == 1
+    assert len(result.edges) == 1
+    assert {d.reason_code for d in result.dead_letters} == {
+        "missing_version_key",
+        "scope_mismatch",
+        "unresolved_edge_ref",
+    }
+
+
+def test_remediate_unversioned_rows_missing_natural_key():
+    result = remediate_unversioned_rows(
+        [{"label": "PiSupport", "project": "other", "version_key": "", "props": {}}],
+        [],
+        target_version_key=VERSION,
+        version_key_by_project={"neurons": VERSION},
+    )
+    assert result.nodes == ()
+    assert {d.reason_code for d in result.dead_letters} == {"missing_natural_key"}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"target_version_key": "not-a-version"},
+        {"version_key_by_project": {"neurons": SENTINEL}},
+    ],
+)
+def test_remediate_unversioned_rows_rejects_invalid_targets(kwargs: dict[str, Any]):
+    with pytest.raises(ValueError):
+        remediate_unversioned_rows([], [], **kwargs)
+
+
+def test_resolve_natural_key_tolerates_non_string_props():
+    assert _resolve_natural_key("PiFact", {"fact_id": 123}) == "123"
+    assert _resolve_natural_key("PiFact", {"fact_id": True}) == "True"
+    assert _resolve_natural_key("PiFact", {"fact_id": None}) == ""
+    assert _resolve_natural_key("PiFact", {"fact_id": ["a"]})
+
+
+# --- CLI flags / redaction -----------------------------------------------------
+
+
+def test_cli_unversioned_flags_and_redaction(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    nodes = _write(
+        tmp_path,
+        "cli_unversioned.csv",
+        "labels,support_id,project,version_key,note\n"
+        f"PiSupport,sup-cli,neurons,,{SENTINEL}\n",
+    )
+    rc = main(["--nodes", str(nodes), "--dry-run", "--allow-unversioned-staging"])
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    assert rc == 0
+    assert payload["unversioned_nodes"] == 1
+    assert SENTINEL not in out
+    assert "sup-cli" not in out
+
+    rc = main(
+        ["--nodes", str(nodes), "--dry-run", "--unversioned-version-key", VERSION]
+    )
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    assert rc == 0
+    assert payload["remediated_unversioned_nodes"] == 1
+    assert SENTINEL not in out
+    assert "sup-cli" not in out
+
+
+def test_cli_rejects_conflicting_unversioned_flags_redacted(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    nodes = _nodes_csv(tmp_path)
+    rc = main(
+        [
+            "--nodes", str(nodes), "--dry-run",
+            "--allow-unversioned-staging", "--unversioned-version-key", SENTINEL,
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert json.loads(out) == {"status": "error", "reason_code": "invalid_arguments"}
+    assert SENTINEL not in out
+
+    rc = main(["--nodes", str(nodes), "--dry-run", "--unversioned-version-key", SENTINEL])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert json.loads(out) == {"status": "error", "reason_code": "invalid_arguments"}
+    assert SENTINEL not in out
+
+
+# --- P0-4 semantic equivalence --------------------------------------------------
+
+
+def test_semantic_props_are_typed_and_content_hash_follows(tmp_path: Path):
+    nodes = _write(
+        tmp_path,
+        "semantic.csv",
+        "labels,event_id,operation_id,project,version_key,ordinal,observed_at,status,"
+        "active,disputed,conflict,superseded,generation,source_ordinal,lease_epoch,order_index\n"
+        f"PiEvent,evt-sem,op-sem,neurons,{VERSION},3,2026-01-01T00:00:00Z,PROMOTED,"
+        "TRUE,false,False,true,2,1,4,9\n"
+        f"PiFact,fact-neg,,neurons,{VERSION},-7,,STAGED,,,,,0,,,\n",
+    )
+    sink = FakeSink()
+    report = run_migration(nodes, None, sink)
+    assert report.status == "ok"
+    assert report.dead_letters == ()
+    event = next(n for n in sink.nodes if n["label"] == "PiEvent")
+    props = event["props"]
+    assert props["ordinal"] == 3 and isinstance(props["ordinal"], int)
+    assert props["observed_at"] == "2026-01-01T00:00:00Z"
+    assert props["status"] == "PROMOTED"
+    assert props["operation_id"] == "op-sem"
+    assert props["active"] is True
+    assert props["disputed"] is False
+    assert props["conflict"] is False
+    assert props["superseded"] is True
+    assert props["generation"] == 2
+    assert props["source_ordinal"] == 1
+    assert props["lease_epoch"] == 4
+    assert props["order_index"] == 9
+    assert event["content_hash"] == compute_content_hash(
+        "PiEvent", "neurons", VERSION, "evt-sem", props
+    )
+    fact = next(n for n in sink.nodes if n["label"] == "PiFact")
+    assert fact["props"]["ordinal"] == -7
+    assert fact["props"]["status"] == "STAGED"
+
+
+def test_pi_event_timeline_aliases_are_normalized(tmp_path: Path):
+    nodes = _write(
+        tmp_path,
+        "aliases.csv",
+        "labels,event_id,project,version_key,ordinal,observed_at,order_index,occurred_at,status\n"
+        f"PiEvent,evt-alias,neurons,{VERSION},,,9,2026-02-02T00:00:00Z,HISTORY\n",
+    )
+    sink = FakeSink()
+    report = run_migration(nodes, None, sink)
+    assert report.nodes_valid == 1
+    props = sink.nodes[0]["props"]
+    assert props["ordinal"] == 9
+    assert props["observed_at"] == "2026-02-02T00:00:00Z"
+    assert props["order_index"] == 9
+    assert props["occurred_at"] == "2026-02-02T00:00:00Z"
+    assert props["status"] == "HISTORY"
+
+
+def test_invalid_semantic_props_are_dead_lettered_without_raw_values(tmp_path: Path):
+    nodes = _write(
+        tmp_path,
+        "bad_semantic.csv",
+        "labels,event_id,fact_id,project,version_key,active,ordinal\n"
+        f"PiEvent,evt-bad,,neurons,{VERSION},{SENTINEL},\n"
+        f"PiFact,,fact-bad,neurons,{VERSION},,{SENTINEL}\n"
+        f"PiFact,,fact-ok,neurons,{VERSION},true,7\n",
+    )
+    sink = FakeSink()
+    report = run_migration(nodes, None, sink)
+    assert report.status == "dead_letter"
+    assert report.nodes_valid == 1
+    assert [d.reason_code for d in report.dead_letters] == [
+        "invalid_semantic_prop", "invalid_semantic_prop"
+    ]
+    blob = json.dumps(report.to_dict())
+    assert SENTINEL not in blob
+    assert "evt-bad" not in blob
+    assert "fact-bad" not in blob
+    assert sink.nodes[0]["props"]["ordinal"] == 7
+
+
+# --- edge-case regressions -----------------------------------------------------
+
+
+def test_remediate_target_key_rejects_unversioned_edge_between_other_scope_nodes():
+    src_id = compute_node_id("PiSupport", "neurons", OTHER_VERSION, "sup-other")
+    dst_id = compute_node_id("PiFact", "neurons", OTHER_VERSION, "fact-other")
+    nodes = [
+        {
+            "node_id": src_id,
+            "label": "PiSupport",
+            "project": "neurons",
+            "version_key": OTHER_VERSION,
+            "props": {"support_id": "sup-other"},
+        },
+        {
+            "node_id": dst_id,
+            "label": "PiFact",
+            "project": "neurons",
+            "version_key": OTHER_VERSION,
+            "props": {"fact_id": "fact-other"},
+        },
+    ]
+    edges = [
+        {
+            "src_id": src_id,
+            "dst_id": dst_id,
+            "rel_type": "SUPPORTS",
+            "project": "neurons",
+            "version_key": "",
+        }
+    ]
+    result = remediate_unversioned_rows(nodes, edges, target_version_key=VERSION)
+    assert result.edges == ()
+    assert result.remediated_edges == 0
+    assert [d.reason_code for d in result.dead_letters] == ["scope_mismatch"]
+
+
+def test_remediate_counts_edge_with_target_version_and_remapped_endpoint():
+    old_id = compute_node_id("PiSupport", "neurons", "", "sup-count")
+    new_id = compute_node_id("PiSupport", "neurons", VERSION, "sup-count")
+    fact_id = compute_node_id("PiFact", "neurons", VERSION, "fact-count")
+    nodes = [
+        {
+            "node_id": old_id,
+            "label": "PiSupport",
+            "project": "neurons",
+            "version_key": "",
+            "props": {"support_id": "sup-count"},
+        },
+        {
+            "node_id": fact_id,
+            "label": "PiFact",
+            "project": "neurons",
+            "version_key": VERSION,
+            "props": {"fact_id": "fact-count"},
+        },
+    ]
+    edges = [
+        {
+            "src_id": old_id,
+            "dst_id": fact_id,
+            "rel_type": "SUPPORTS",
+            "project": "neurons",
+            "version_key": VERSION,
+        }
+    ]
+    result = remediate_unversioned_rows(nodes, edges, target_version_key=VERSION)
+    assert result.dead_letters == ()
+    assert result.node_id_remap == {old_id: new_id}
+    assert result.edges[0]["src_id"] == new_id
+    assert result.edges[0]["version_key"] == VERSION
+    assert result.remediated_edges == 1
+
+
+def test_edge_csv_without_version_key_column_reports_unresolved_ref(tmp_path: Path):
+    edges = _write(
+        tmp_path,
+        "no_vk_column.csv",
+        "start,end,type\nunknown-node,fact-1,UNKNOWN\n",
+    )
+    sink = FakeSink()
+    report = run_migration(_nodes_csv(tmp_path), edges, sink)
+    assert report.edges_valid == 0
+    assert sink.edges == []
+    assert [d.reason_code for d in report.dead_letters] == ["unresolved_edge_ref"]
