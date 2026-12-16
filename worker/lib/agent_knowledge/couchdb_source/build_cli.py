@@ -942,6 +942,26 @@ def _receipt_chunk_id(state: dict) -> str:
     return str(state.get("session_memory_knowledge_id") or "")
 
 
+def _state_segment_probes(state: dict) -> tuple[str, list[str], list[str]]:
+    """Return the stored representation hash and segment id/hash pairs."""
+    representation_hash = str(state.get("representation_content_hash") or "")
+    segment_ids: list[str] = []
+    segment_hashes: list[str] = []
+    for receipt in _lane_receipts(state):
+        if not representation_hash:
+            representation_hash = str(receipt.get("representation_content_hash") or "")
+        ids = receipt.get("segment_ids")
+        if isinstance(ids, list) and ids and not segment_ids:
+            segment_ids = [str(value) for value in ids]
+            segment_hashes = [
+                str(value) for value in (receipt.get("segment_content_hashes") or [])
+            ]
+    if not segment_ids and isinstance(state.get("segment_ids"), list):
+        segment_ids = [str(value) for value in state["segment_ids"]]
+        segment_hashes = [str(value) for value in (state.get("segment_content_hashes") or [])]
+    return representation_hash, segment_ids, segment_hashes
+
+
 def _build_ready_content_lookup(lookup_store, embedding_profile: str):
     """PG readiness probe for ``ready_content_lookup`` callers.
 
@@ -1069,23 +1089,8 @@ def _ready_content_matches(
     except Exception:
         current_hash = ""
         fully_materialized = False
-    receipts = _lane_receipts(state)
     chunk_id = _receipt_chunk_id(state)
-    segment_ids: list[str] = []
-    segment_hashes: list[str] = []
-    representation_hash = str(state.get("representation_content_hash") or "")
-    for receipt in receipts:
-        if not representation_hash:
-            representation_hash = str(receipt.get("representation_content_hash") or "")
-        ids = receipt.get("segment_ids")
-        if isinstance(ids, list) and ids and not segment_ids:
-            segment_ids = [str(value) for value in ids]
-            segment_hashes = [
-                str(value) for value in (receipt.get("segment_content_hashes") or [])
-            ]
-    if not segment_ids and isinstance(state.get("segment_ids"), list):
-        segment_ids = [str(value) for value in state["segment_ids"]]
-        segment_hashes = [str(value) for value in (state.get("segment_content_hashes") or [])]
+    representation_hash, segment_ids, segment_hashes = _state_segment_probes(state)
     match = False
     hash_source = "current"
     if fully_materialized and current_hash:
@@ -1241,10 +1246,12 @@ def _pg_ready_row_missing(
     """True when the PG ready row for a current receipt cannot be confirmed.
 
     The probe key is the receipt's PG content hash (active, else
-    representation), never the source-revision hash. A stale receipt chunk id
-    retries by session identity with the same content hash/scope, so a ready
-    row for different content still misses. Without a lookup the caller keeps
-    its hash-only decision, so this returns False.
+    representation), never the source-revision hash. Segment receipts are
+    probed per segment id/content hash because local PG rows store each
+    segment's own source hash, not the representation hash. A stale receipt
+    chunk id retries by session identity with the same content hash/scope, so
+    a ready row for different content still misses. Without a lookup the
+    caller keeps its hash-only decision, so this returns False.
 
     When the stored hash is absent (partial full-walk fields or a legacy
     receipt carrying neither active nor representation hash), fall back to
@@ -1279,6 +1286,24 @@ def _pg_ready_row_missing(
             "provider": provider or str(merged_state.get("provider") or ""),
             "content_hash": content_hash,
         }
+        representation_hash, segment_ids, segment_hashes = _state_segment_probes(
+            merged_state
+        )
+        if segment_ids and len(segment_ids) == len(segment_hashes):
+            if not representation_hash or representation_hash != content_hash:
+                return True
+            return not all(
+                bool(
+                    ready_content_lookup(
+                        **{
+                            **probe_scope,
+                            "content_hash": segment_hash,
+                            "chunk_id": segment_id,
+                        }
+                    )
+                )
+                for segment_id, segment_hash in zip(segment_ids, segment_hashes)
+            )
         receipt_chunk_id = _receipt_chunk_id(merged_state)
         pg_missing = not bool(
             ready_content_lookup(**probe_scope, chunk_id=receipt_chunk_id)

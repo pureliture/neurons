@@ -231,6 +231,61 @@ def test_blocked_current_source_hash_is_not_reselected_incrementally():
     assert needs is False
 
 
+def test_full_walk_segment_receipt_checks_each_segment_ready_row():
+    store = InMemoryCouchDBSourceStore()
+    sid, _chunk_hash, source_hash = _seed(store, "full-walk-segment-ready")
+    segment_ids = ["segment-a", "segment-b"]
+    segment_hashes = ["sha256:" + "a" * 64, "sha256:" + "b" * 64]
+    representation_hash = "sha256:" + "c" * 64
+    state = dm.build_projection_state_document(
+        session_id_hash=sid,
+        provider=PROVIDER,
+        project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        session_memory_knowledge_id=segment_ids[0],
+        active_content_hash=representation_hash,
+        source_hash=source_hash,
+        projected_source_hash=source_hash,
+    )
+    state["backend_receipts"] = {
+        "postgres_pgvector_local": {
+            LOCAL_EMBEDDING_PROFILE_ID: {
+                "receipt_version": 4,
+                "representation": "segment_v1",
+                "projection_status": dm.ProjectionStatus.PROJECTED,
+                "projected_source_hash": source_hash,
+                "active_content_hash": representation_hash,
+                "representation_content_hash": representation_hash,
+                "session_memory_knowledge_id": segment_ids[0],
+                "embedding_profile": LOCAL_EMBEDDING_PROFILE_ID,
+                "segment_ids": segment_ids,
+                "segment_content_hashes": segment_hashes,
+            }
+        }
+    }
+    store.put(state)
+    expected = list(zip(segment_ids, segment_hashes))
+    calls = []
+
+    def lookup(**kwargs):
+        pair = (kwargs["chunk_id"], kwargs["content_hash"])
+        calls.append(pair)
+        return pair in expected
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        project=PROJECT,
+        provider=PROVIDER,
+        backend="postgres_pgvector",
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+        representation="segment_v1",
+        ready_content_lookup=lookup,
+    )
+    assert selected == []
+    assert calls == expected
+
+
 def test_exhausted_session_does_not_consume_full_walk_limit(tmp_path, monkeypatch):
     monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(tmp_path / "cp.json"))
     store = InMemoryCouchDBSourceStore()
