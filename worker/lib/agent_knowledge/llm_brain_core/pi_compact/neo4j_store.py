@@ -35,6 +35,7 @@ from .._util import (
     require_opaque_id,
     require_sha256,
 )
+from ..neo4j_write_policy import require_neo4j_writes_enabled
 from ..runtime_graph import normalize_pi_read_allowlist
 
 from .models import (
@@ -1529,6 +1530,7 @@ class PiNeo4jStore:
 
     def revoke_action_witness(self, ticket: PiGraphAction) -> str:
         """Seal an uncommitted action witness as revoked; never revoke applied work."""
+        require_neo4j_writes_enabled()
         if not isinstance(ticket, PiGraphAction):
             raise PiStoreError("pi graph action ticket unavailable")
 
@@ -1548,6 +1550,7 @@ class PiNeo4jStore:
         self, pg: Any, project: str, version_key: str, generation: int, session_id_hash: str,
     ) -> bool:
         """Settle any expired inflight action; report whether the scope is writable."""
+        require_neo4j_writes_enabled()
         pending = pg.pending_pi_graph_action(project, version_key, generation, session_id_hash)
         if pending is None:
             return True
@@ -1753,6 +1756,7 @@ class PiNeo4jStore:
     def stage_operation(self, lease: Any, window: Any, result: Any, *, pg: Any = None,
                         ticket: Any = None) -> None:
         """Gate first; a rejected output opens no session and writes nothing."""
+        require_neo4j_writes_enabled()
         payload = self._prepare(lease, window, result)
         if pg is None:
             raise PiStoreError("pi graph stage receipt authority unavailable")
@@ -1949,6 +1953,7 @@ class PiNeo4jStore:
         pg: PiPgAuthority,
         ticket: Any = None,
     ) -> None:
+        require_neo4j_writes_enabled()
         payload = {
             "project": require_non_empty(str(project or ""), "project"),
             "window_id": require_opaque_id(window_id, "window_id"),
@@ -2259,6 +2264,7 @@ class PiNeo4jStore:
         self, project: str, support_ids: Sequence[str], correction_id: str, *,
         version_key: str, generation: int, pg: PiPgAuthority,
     ) -> None:
+        require_neo4j_writes_enabled()
         ids = tuple(dict.fromkeys(
             canonical_support_id(item) for item in support_ids if str(item)
         ))
@@ -2363,6 +2369,7 @@ class PiNeo4jStore:
         version_key: str, generation: int, lease: Mapping[str, Any],
     ) -> int:
         """Replay committed receipts from durable output; never call a model."""
+        require_neo4j_writes_enabled()
         project = require_non_empty(str(project or ""), "project")
         session_id_hash = require_sha256(session_id_hash, "session_id_hash")
         _version_scope(version_key, generation)
@@ -2482,6 +2489,7 @@ class PiNeo4jStore:
         pg: Any = None, ticket: Any = None,
     ) -> None:
         """Stage one session timeline; promoted state is unchanged until promote."""
+        require_neo4j_writes_enabled()
         if not isinstance(timeline, SessionTimeline):
             raise ValueError("timeline must be a SessionTimeline")
         scope = _version_scope(version_key, generation)
@@ -2555,6 +2563,7 @@ class PiNeo4jStore:
         self, project: str, session_id_hash: str, *,
         version_key: str, generation: int, pg: PiPgAuthority, ticket: Any = None,
     ) -> None:
+        require_neo4j_writes_enabled()
         payload = {
             "project": require_non_empty(str(project or ""), "project"),
             **_version_scope(version_key, generation),

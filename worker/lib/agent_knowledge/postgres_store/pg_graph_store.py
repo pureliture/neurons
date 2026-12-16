@@ -1,19 +1,11 @@
-"""PostgreSQL graph storage spike for the Pi session-fact graph (W1).
+"""PostgreSQL graph storage for the Pi session-fact graph and ontology episodes.
 
-SPIKE ONLY: there is no operational PostgreSQL for this store yet, so its
-behaviour against a real database cannot be verified here. The unit tests
-drive a fake connection/cursor and assert only the emitted SQL and error
-wrapping. Do not wire this store into any production lane until a real
-PostgreSQL instance has run ``execute_ddl()`` plus a migration comparison
-against the Neo4j projection (PiEntity / PiFact / PiSupport / PiSession /
-PiEvent; SUPPORTS / EVIDENCES / HAS_EVENT / NEXT).
-
-Conventions mirror ``PgVectorStore``: ``dsn`` creates and owns one
-short-lived connection per operation, while ``connection`` is an explicitly
-injected, caller-owned psycopg connection whose transaction this store never
-commits or closes. There is deliberately no process-local persistence mode.
-All failures are fail-closed and wrapped in :class:`GraphStoreError` without
-the DSN, raw row text, or parameter values in the message.
+The W1/W2 batch and migration surfaces remain a spike. ``upsert_episode()``
+is the scoped OntologyEpisode projection write, separate from Pi's derived
+semantic graph: a DSN commits the root and all derived nodes/edges in one
+transaction, while an injected connection is caller-owned and never committed.
+Conventions mirror ``PgVectorStore``: no process-local mode, and failures are
+fail-closed without DSN, raw row text or parameter values in the message.
 """
 
 from __future__ import annotations
@@ -23,7 +15,14 @@ from pathlib import Path
 import json
 import re
 import time
-from typing import Any, Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
+
+from ..public_safe_util import hash_payload
+from .graph_migrate_from_neo4j import compute_node_id
+
+if TYPE_CHECKING:
+    from agent_knowledge.llm_brain_core.graph import UpsertEpisodeResult
+    from agent_knowledge.llm_brain_core.models import OntologyEpisode
 
 _PG_CONNECT_ATTEMPTS = 3
 _PG_CONNECT_BACKOFF_SECONDS = (0.1, 0.3)
@@ -147,6 +146,19 @@ VALUES (%s, %s, %s, %s, %s, %s::jsonb)
 ON CONFLICT (src_id, rel_type, dst_id, project, version_key) DO UPDATE SET
     props = EXCLUDED.props,
     updated_at = NOW()
+"""
+
+_INSERT_EPISODE_ROOT_SQL = """
+INSERT INTO graph_nodes (node_id, label, project, version_key, content_hash, props)
+VALUES (%s, %s, %s, %s, %s, %s::jsonb)
+ON CONFLICT (node_id) DO NOTHING
+RETURNING node_id
+"""
+
+_SELECT_EPISODE_ROOT_SQL = """
+SELECT content_hash FROM graph_nodes
+WHERE node_id = %s AND label = %s AND project = %s AND version_key = %s
+FOR SHARE
 """
 
 
@@ -425,6 +437,110 @@ class PgGraphStore:
         except Exception as exc:
             raise GraphStoreError("pg graph store operation failed") from exc
         return len(rows)
+
+    def upsert_episode(self, episode: OntologyEpisode) -> UpsertEpisodeResult:
+        """Write an ontology episode root and its derived graph projection."""
+
+        project = _require_non_empty_str(episode.payload.get("project"), "project")
+        brain_id = episode.payload.get("brain_id")
+        if brain_id and brain_id != f"/project/{project}":
+            raise ValueError("episode brain_id must match payload project")
+        if "version_key" in episode.payload:
+            version_key = _validate_write_version_key(episode.payload["version_key"])
+        else:
+            version_key = hash_payload(
+                ["ontology-episode-v1", episode.ontology_version, episode.extractor_version]
+            )
+
+        root_label = "OntologyEpisode"
+        root_id = compute_node_id(root_label, project, version_key, episode.episode_id)
+        root_props = episode.to_dict()
+        root_params = (
+            root_id,
+            root_label,
+            project,
+            version_key,
+            episode.content_hash,
+            _props_text(root_props),
+        )
+
+        nodes: list[dict[str, Any]] = []
+        edges: list[dict[str, Any]] = []
+
+        def add_target(
+            label: str, natural_key: str, rel_type: str, props: dict[str, str]
+        ) -> None:
+            natural_key = _require_non_empty_str(natural_key, "projection target")
+            target_id = compute_node_id(label, project, version_key, natural_key)
+            nodes.append(
+                {
+                    "node_id": target_id,
+                    "label": label,
+                    "project": project,
+                    "version_key": version_key,
+                    "props": props,
+                }
+            )
+            edges.append(
+                {
+                    "src_id": root_id,
+                    "dst_id": target_id,
+                    "rel_type": rel_type,
+                    "project": project,
+                    "version_key": version_key,
+                }
+            )
+
+        add_target(
+            "ProjectionEntity",
+            hash_payload([episode.entity_type, episode.natural_id]),
+            "DESCRIBES",
+            {"entity_type": episode.entity_type, "natural_id": episode.natural_id},
+        )
+        for ref in dict.fromkeys(episode.source_ref_ids):
+            add_target("ProjectionSourceRef", ref, "REFERENCES", {"source_ref_id": ref})
+        for source_event_id in dict.fromkeys(episode.source_event_ids):
+            add_target(
+                "ProjectionSourceEvent",
+                source_event_id,
+                "DERIVED_FROM",
+                {"source_event_id": source_event_id},
+            )
+        nodes.sort(key=lambda row: row["node_id"])
+        edges.sort(key=lambda row: (row["src_id"], row["rel_type"], row["dst_id"]))
+
+        try:
+            with self.transaction() as conn:
+                if getattr(conn, "autocommit", False):
+                    raise ValueError("injected connection must not be autocommit")
+                with conn.cursor() as cur:
+                    cur.execute(_INSERT_EPISODE_ROOT_SQL, root_params)
+                    if cur.fetchone() is None:
+                        cur.execute(
+                            _SELECT_EPISODE_ROOT_SQL,
+                            (root_id, root_label, project, version_key),
+                        )
+                        existing = cur.fetchone()
+                        if existing is None:
+                            raise GraphNodeIdentityConflictError(
+                                "pg graph node identity conflict"
+                            )
+                        if isinstance(existing, Mapping):
+                            existing_hash = existing.get("content_hash")
+                        else:
+                            existing_hash = existing[0]
+                        if existing_hash != episode.content_hash:
+                            raise GraphNodeIdentityConflictError(
+                                "pg graph node identity conflict"
+                            )
+                        return "duplicate"
+                self.upsert_nodes_batch(nodes, conn=conn)
+                self.upsert_edges_batch(edges, conn=conn)
+        except GraphStoreError:
+            raise
+        except Exception as exc:
+            raise GraphStoreError("pg graph store operation failed") from exc
+        return "inserted"
 
     # -- reads ------------------------------------------------------------
 

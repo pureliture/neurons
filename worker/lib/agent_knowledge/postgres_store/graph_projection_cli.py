@@ -10,9 +10,23 @@ import argparse
 import os
 import sys
 import time
-from ..llm_brain_core.runtime_graph import build_graph_adapter_from_env
+from ..llm_brain_core.runtime_graph import (
+    GRAPH_BACKEND_UNAVAILABLE_MESSAGE,
+    GRAPH_BACKEND_UNSUPPORTED_MESSAGE,
+    PI_GRAPH_UNAVAILABLE_MESSAGE,
+    build_graph_projection_adapter_from_env as build_graph_adapter_from_env,
+    graph_pg_dsn_from_env,
+)
 from .outbox_worker import GraphProjectionWorker
 from .pgvector_store import PgVectorStore
+
+_KNOWN_GRAPH_ADAPTER_ERROR_MESSAGES = frozenset(
+    {
+        GRAPH_BACKEND_UNSUPPORTED_MESSAGE,
+        GRAPH_BACKEND_UNAVAILABLE_MESSAGE,
+        PI_GRAPH_UNAVAILABLE_MESSAGE,
+    }
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -22,8 +36,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--pg-dsn",
-        default=os.environ.get("NEURON_LBRAIN_PGVECTOR_DSN", ""),
-        help="PostgreSQL DSN (or set NEURON_LBRAIN_PGVECTOR_DSN env)",
+        default=None,
+        help="PostgreSQL DSN (or set NEURON_LBRAIN_PGVECTOR_DSN / LLM_BRAIN_PGVECTOR_DSN env)",
     )
     parser.add_argument(
         "--graph-required",
@@ -76,9 +90,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not args.pg_dsn:
+    pg_dsn = (
+        args.pg_dsn.strip()
+        if args.pg_dsn is not None
+        else graph_pg_dsn_from_env(os.environ)
+    )
+    if not pg_dsn:
         print(
-            "error: --pg-dsn or NEURON_LBRAIN_PGVECTOR_DSN env is required",
+            "error: --pg-dsn or NEURON_LBRAIN_PGVECTOR_DSN/LLM_BRAIN_PGVECTOR_DSN env is required",
             file=sys.stderr,
         )
         return 2
@@ -96,18 +115,31 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # Required graph consumption fails here, before PgVectorStore init,
         # dead-letter reset, or any outbox lease claim/mutation.
+        override = {}
+        if (
+            args.pg_dsn is not None
+            and os.environ.get("LLM_BRAIN_GRAPH_STORE", "").strip().lower() == "pg"
+        ):
+            override["environ"] = {
+                **os.environ,
+                "NEURON_LBRAIN_PGVECTOR_DSN": pg_dsn,
+            }
         graph_adapter = build_graph_adapter_from_env(
             enable_flag=True,
             required_flag=True,
+            **override,
         )
     except Exception as exc:
-        print(f"error: failed to build graph adapter: {exc}", file=sys.stderr)
+        message = str(exc)
+        if message not in _KNOWN_GRAPH_ADAPTER_ERROR_MESSAGES:
+            message = GRAPH_BACKEND_UNAVAILABLE_MESSAGE
+        print(f"error: failed to build graph adapter: {message}", file=sys.stderr)
         return 1
 
     try:
-        store = PgVectorStore(dsn=args.pg_dsn)
+        store = PgVectorStore(dsn=pg_dsn)
     except Exception as exc:
-        print(f"error: failed to initialize PG store: {exc}", file=sys.stderr)
+        print(f"error: failed to initialize PG store: {type(exc).__name__}", file=sys.stderr)
         return 1
 
     if args.retry_dead_letters:
@@ -115,7 +147,10 @@ def main(argv: list[str] | None = None) -> int:
             reset_count = store.reset_graph_projection_dead_letters(source_ids=source_ids)
             print(f"reset {reset_count} dead-letter job(s) to failed for retry")
         except Exception as exc:
-            print(f"error: failed to reset dead letters: {exc}", file=sys.stderr)
+            print(
+                f"error: failed to reset dead letters: {type(exc).__name__}",
+                file=sys.stderr,
+            )
             return 1
 
     worker = GraphProjectionWorker(
