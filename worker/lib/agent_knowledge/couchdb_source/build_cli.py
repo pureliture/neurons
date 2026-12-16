@@ -937,11 +937,14 @@ def _lane_receipts(state: dict) -> list[dict]:
 
 
 def _receipt_chunk_id(state: dict) -> str:
+    chunk_id = str(state.get("session_memory_knowledge_id") or "")
+    if chunk_id:
+        return chunk_id
     for receipt in _lane_receipts(state):
         chunk_id = str(receipt.get("session_memory_knowledge_id") or "")
         if chunk_id:
             return chunk_id
-    return str(state.get("session_memory_knowledge_id") or "")
+    return ""
 
 
 def _state_segment_probes(state: dict) -> tuple[str, list[str], list[str]]:

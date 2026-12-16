@@ -330,6 +330,60 @@ def test_full_walk_probes_representation_hash_before_active_hash():
     assert calls == [("masked-chunk", representation_hash)]
 
 
+def test_full_walk_local_lane_uses_selected_receipt_chunk_id():
+    store = InMemoryCouchDBSourceStore()
+    sid, _chunk_hash, source_hash = _seed(store, "full-walk-local-session-receipt")
+    local_hash = "sha256:" + "e" * 64
+    remote_hash = "sha256:" + "f" * 64
+    state = dm.build_projection_state_document(
+        session_id_hash=sid,
+        provider=PROVIDER,
+        project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        session_memory_knowledge_id="local-chunk",
+        active_content_hash=local_hash,
+        source_hash=source_hash,
+        projected_source_hash=source_hash,
+    )
+    state["backend_receipts"] = {
+        "postgres_pgvector": {
+            "projection_status": dm.ProjectionStatus.PROJECTED,
+            "projected_source_hash": source_hash,
+            "active_content_hash": remote_hash,
+            "representation_content_hash": remote_hash,
+            "session_memory_knowledge_id": "remote-chunk",
+        },
+        "postgres_pgvector_local": {
+            LOCAL_EMBEDDING_PROFILE_ID: {
+                "projection_status": dm.ProjectionStatus.PROJECTED,
+                "projected_source_hash": source_hash,
+                "active_content_hash": local_hash,
+                "representation_content_hash": local_hash,
+                "session_memory_knowledge_id": "local-chunk",
+            }
+        },
+    }
+    store.put(state)
+    calls = []
+
+    def lookup(**kwargs):
+        calls.append((kwargs["chunk_id"], kwargs["content_hash"]))
+        return kwargs["chunk_id"] == "local-chunk" and kwargs["content_hash"] == local_hash
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        project=PROJECT,
+        provider=PROVIDER,
+        backend="postgres_pgvector",
+        embedding_profile=LOCAL_EMBEDDING_PROFILE_ID,
+        representation="session_v1",
+        ready_content_lookup=lookup,
+    )
+    assert selected == []
+    assert calls == [("local-chunk", local_hash)]
+
+
 def test_full_walk_remote_lane_ignores_local_segment_receipt():
     store = InMemoryCouchDBSourceStore()
     sid, _chunk_hash, source_hash = _seed(store, "full-walk-mixed-lane-receipt")
