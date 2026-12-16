@@ -1618,20 +1618,8 @@ class CouchDBPrivateSpoolIngestor:
             if duplicate is not None:
                 return duplicate, False
             found = layout_probe.found_by_index
-            if any(index >= len(part_ids) for index in found):
-                return (
-                    PrivateSpoolChunkOutcome(
-                        source_chunk_id=source_chunk_id,
-                        status="rejected",
-                        reason_code=REASON_PG_CHUNK_IDENTITY_CONFLICT,
-                        content_hash=canonical_hash,
-                        split_part_count=len(pieces),
-                        body_bytes=canonical_bytes,
-                        notes=notes,
-                    ),
-                    False,
-                )
-            matches_current = all(
+            same_split_bounds = all(0 <= index < len(part_ids) for index in found)
+            matches_current = same_split_bounds and all(
                 _row_matches_identity(
                     row,
                     session_id_hash=session_id_hash,

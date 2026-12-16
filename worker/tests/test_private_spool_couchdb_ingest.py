@@ -2387,6 +2387,37 @@ def test_incomplete_prefix_with_natural_scope_duplicate_does_not_complete_suffix
     assert conn.rows == rows_before
 
 
+def test_mixed_size_prefix_beyond_current_split_count_can_complete():
+    sid = _sid("mixed-size-prefix-retry")
+    body = "user: mixed-retry\n\nassistant: " + ("abcdefghij" * 50000)
+    pieces_s1 = split_oversized_utf8(body, max_bytes=65536)
+    assert len(pieces_s1) >= 5
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="c_big", body=body))
+    conn = _FakePgConnection()
+    pg = PgVectorStore(connection=conn)
+    base_id = _base_id_for(sid, body)
+    for index in range(5):
+        _insert_existing_part(
+            pg, sid=sid, base_id=base_id, index=index, piece=pieces_s1[index]
+        )
+
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=pg,
+        storage_max_bytes=131072,
+    )
+
+    outcome = result.chunk_outcomes[0]
+    prefix = "".join(pieces_s1[:5])
+    remainder_pieces = split_oversized_utf8(body[len(prefix) :], max_bytes=131072)
+    assert outcome.status == "ingested_oversized_split"
+    assert _joined_parts(pg, outcome.stored_chunk_ids) == body
+    assert len(outcome.stored_chunk_ids) == 5 + len(remainder_pieces)
+
+
 def test_gap_incomplete_split_rejected_fail_closed_without_mutation():
     sid = _sid("incomplete-gap")
     body = "user: incomplete-gap\n\nassistant: " + ("abcdefghij" * 20000)
