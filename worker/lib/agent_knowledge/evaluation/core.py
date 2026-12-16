@@ -32,12 +32,7 @@ from typing import Any
 
 DEFAULT_BASE_CONFIG = "pg_only"
 DEFAULT_TREATMENT_CONFIG = "pg_plus_graph"
-LEGACY_TREATMENT_CONFIG = "pg_plus_legacy_graph"
-SUPPORTED_CONFIGS = (
-    DEFAULT_BASE_CONFIG,
-    DEFAULT_TREATMENT_CONFIG,
-    LEGACY_TREATMENT_CONFIG,
-)
+SUPPORTED_CONFIGS = (DEFAULT_BASE_CONFIG, DEFAULT_TREATMENT_CONFIG)
 REPORT_SCHEMA = "graph_ab_evaluation.v1"
 
 # (query, brain_id, limit_k) -> ordered hits (mappings with identity/score fields)
@@ -527,18 +522,10 @@ def run_evaluation(
     limit_k: int = 5,
     base: str = DEFAULT_BASE_CONFIG,
     treatment: str = DEFAULT_TREATMENT_CONFIG,
-    treatments: Sequence[str] | None = None,
     judge: RelevanceJudge | None = None,
     graded_judge: GradedJudge | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> dict[str, Any]:
-    """Run each config and compare every treatment against ``base``.
-
-    ``treatments`` (when supplied) selects the treatment lanes to compare;
-    each gets its own paired metrics, including unique-hit relevance. With no
-    ``treatments`` the legacy single ``comparison`` (base vs ``treatment``)
-    is preserved.
-    """
     if judge is not None and graded_judge is not None:
         raise EvaluationError("judge and graded_judge are mutually exclusive")
     if not (1 <= int(limit_k) <= _MAX_LIMIT_K):
@@ -568,30 +555,16 @@ def run_evaluation(
         per_query[name] = fps
         per_query_graded[name] = graded
 
-    treatment_names: tuple[str, ...] = (treatment,) if treatments is None else tuple(treatments)
     comparison = None
-    comparisons: dict[str, Any] | None = None
-    if base in per_query:
-        built: dict[str, Any] = {}
-        for name in treatment_names:
-            if name not in per_query:
-                continue
-            built[name] = _comparison(
-                base,
-                name,
-                per_query[base],
-                per_query[name],
-                limit_k=int(limit_k),
-                treatment_graded=(
-                    per_query_graded.get(name) if graded_judge is not None else None
-                ),
-            )
-        if treatments is None:
-            comparison = built.get(treatment)
-        else:
-            comparisons = built
-            if len(built) == 1:
-                comparison = next(iter(built.values()))
+    if base in per_query and treatment in per_query:
+        comparison = _comparison(
+            base,
+            treatment,
+            per_query[base],
+            per_query[treatment],
+            limit_k=int(limit_k),
+            treatment_graded=per_query_graded.get(treatment) if graded_judge is not None else None,
+        )
 
     report: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
@@ -602,8 +575,6 @@ def run_evaluation(
         "comparison": comparison,
         "judge": "model" if graded_judge is not None else ("internal" if judge is not None else None),
     }
-    if comparisons is not None:
-        report["comparisons"] = comparisons
     assert_aggregate_only(report)
     return report
 
