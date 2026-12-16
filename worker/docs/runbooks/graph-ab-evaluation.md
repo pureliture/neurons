@@ -13,8 +13,14 @@
 - 접속은 기존 env 경로만 사용한다: `NEURON_LBRAIN_PGVECTOR_DSN` /
   `LLM_BRAIN_PGVECTOR_DSN` / `NEURON_LEDGER_PG_DSN`, Pi 그래프 env
   (`build_graph_adapter_from_env`가 읽는 기존 키들). 코드가 새 접속 방식을 만들지 않는다.
-- 외부 API로 본문을 보내는 경로는 없다. 관련성 판정(`--judge`)은 `none` 고정이며,
-  내부 판정은 프로세스 내 주입 지점(`core.run_evaluation(judge=...)`)으로만 확장한다.
+- 기본 `--judge none`에서는 외부 전송이 없다. 관련성 판정(`--judge model`)은
+  **운영자가 명시적으로 켤 때만** 동작하며, 이 경우 히트 본문은 메모리에서만
+  다루어져 기존 설정된 모델 엔드포인트(`LLM_BRAIN_LLM_BASE_URL`/`OPENAI_BASE_URL`
+  + `LLM_BRAIN_LLM_MODEL`, `build_openai_compat_completion_fn` 경로)로 전송된다.
+  엔드포인트가 설정돼 있지 않으면 fail-fast(조용히 건너뛰지 않음). 본문·질의·
+  judge 원문 응답은 파일·stdout·로그에 쓰이지 않고 집계로만 축소된다.
+  프로세스 내 주입 지점(`core.run_evaluation(judge=...)` 레거시 [0,1] 판정,
+  `graded_judge=...` 0~3 판정)도 그대로 유지된다.
 - 읽기 전용 보장(둘 다 적용):
   - libpq `PGOPTIONS`로 `transaction_read_only=on` + `statement_timeout` 주입.
   - 원본 SQL이 필요하면 세션 시작부 `BEGIN READ ONLY; SET LOCAL statement_timeout = '30000';`
@@ -45,6 +51,12 @@ python -m agent_knowledge.evaluation.cli \
 python -m agent_knowledge.evaluation.cli \
   --queries queries.json --out report.json --limit-k 5 \
   --configs pg_only,pg_plus_graph --ledger <read-only-ledger-path> --no-dry-run
+
+# 2b) execute + opt-in 관련성 judge (본문이 설정된 내부 모델 엔드포인트로 전송됨):
+python -m agent_knowledge.evaluation.cli \
+  --queries queries.json --out report.json --limit-k 5 \
+  --configs pg_only,pg_plus_graph --ledger <read-only-ledger-path> --no-dry-run \
+  --judge model [--judge-model <model>]
 ```
 
 ## Kubernetes Job 예시 (문서용, 미적용)
@@ -102,6 +114,12 @@ raw SQL로 직접 읽는 변형이 필요하면 연결 직후
   그래프에서만 나온 정보의 비율. 높을수록 그래프가 새 정보를 가져오지만,
   **관련성(relevance) 판정 없이는 유용한 정보인지 알 수 없다**.
 - `score` 분포와 `latency_ms` p50/p95: 유사도 품질·지연 비용의 대조용.
-- 한계: 이 하니스는 관련성(정답성)을 측정하지 않는다. 점수 기반 지표만으로
-  "그래프가 더 좋다"고 결론내리지 말 것 — unique 정보가 실제 정답 기여인지는
-  클러스터 내부 판정 또는 표본 수동 검수로 별도 확인한다.
+- `--judge model` 사용 시 구성별 `judged_relevance`:
+  `count`(유효 점수 수), `mean`(0~3 평균), `relevant_count`(≥2 수),
+  `relevant_rate`(관련/유효), `judge_errors`(항목별 judge 오류 수 — 예외·무효
+  점수 모두 항목 단위로 셈, 본문은 예외 메시지에 들어가지 않음).
+  비교 지표 `treatment_unique_relevant_rate` / `treatment_unique_mean_score` /
+  `treatment_unique_judged_count` / `treatment_unique_relevant_count`는
+  그래프(pg_plus_graph) 고유 히트 중 유효 점수를 받은 항목만으로 계산한다.
+- 한계: judge 점수는 모델 판정이지 정답이 아니다. "그래프가 더 좋다"는 결론은
+  `treatment_unique_relevant_rate`와 함께 표본 수동 검수로 별도 확인한다.
