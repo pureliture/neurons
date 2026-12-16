@@ -101,7 +101,7 @@ def test_upsert_edge_uses_natural_key_conflict() -> None:
     conn = FakeConnection()
     _store(conn).upsert_edge("n1", "n2", "SUPPORTS", "proj", "sha256:" + "b" * 64, props=None)
     sql, params = conn.executed[0]
-    assert "ON CONFLICT (src_id, dst_id, rel_type, version_key) DO UPDATE" in sql
+    assert "ON CONFLICT (src_id, dst_id, rel_type, project, version_key) DO UPDATE" in sql
     assert params[:5] == ("n1", "n2", "SUPPORTS", "proj", "sha256:" + "b" * 64)
     assert json.loads(params[5]) == {}
 
@@ -145,7 +145,7 @@ def test_batches_use_executemany_and_empty_is_noop() -> None:
     assert json.loads(node_params[0][5]) == {"a": 1}
     assert json.loads(node_params[1][5]) == {}
     edge_sql, edge_params = conn.executemany_calls[1]
-    assert "ON CONFLICT (src_id, dst_id, rel_type, version_key)" in edge_sql
+    assert "ON CONFLICT (src_id, dst_id, rel_type, project, version_key)" in edge_sql
     assert len(edge_params) == 1
 
 
@@ -190,13 +190,20 @@ def test_neighbors_out_direction_and_filters() -> None:
 
 def test_neighbors_in_and_both_direction_sql() -> None:
     conn_in = FakeConnection(rows=[])
-    _store(conn_in).neighbors("n1", direction="in")
+    _store(conn_in).neighbors(
+        "n1", direction="in", project="proj", version_key="sha256:" + "c" * 64
+    )
     sql, _ = conn_in.executed[0]
     assert "e.dst_id = %s" in sql
     assert "e.src_id = %s" not in sql
 
     conn_both = FakeConnection(rows=[])
-    _store(conn_both).session_neighbors("sess1", rel_types=["HAS_EVENT", "NEXT"])
+    _store(conn_both).session_neighbors(
+        "sess1",
+        rel_types=["HAS_EVENT", "NEXT"],
+        project="proj",
+        version_key="sha256:" + "c" * 64,
+    )
     sql, params = conn_both.executed[0]
     assert "(e.src_id = %s OR e.dst_id = %s)" in sql
     assert "CASE WHEN e.src_id = %s" in sql
@@ -206,7 +213,9 @@ def test_neighbors_in_and_both_direction_sql() -> None:
 def test_neighbors_invalid_direction_emits_no_sql() -> None:
     conn = FakeConnection()
     with pytest.raises(ValueError):
-        _store(conn).neighbors("n1", direction="sideways")
+        _store(conn).neighbors(
+            "n1", direction="sideways", project="proj", version_key="sha256:" + "c" * 64
+        )
     assert conn.executed == []
 
 
@@ -245,3 +254,78 @@ def test_props_invalid_type_is_fail_closed() -> None:
     with pytest.raises(GraphStoreError):
         _store(conn).upsert_node("n1", "PiFact", "proj", "", props=123)
     assert conn.executed == []
+
+
+_V = "sha256:" + "c" * 64
+
+
+def test_upsert_conflicts_never_overwrite_scope_columns() -> None:
+    conn = FakeConnection()
+    store = _store(conn)
+    store.upsert_node("n1", "PiFact", "proj-a", _V, props={"k": 1}, content_hash="h1")
+    node_sql, _ = conn.executed[0]
+    assert "content_hash = EXCLUDED.content_hash" in node_sql
+    assert "props = EXCLUDED.props" in node_sql
+    assert "label = EXCLUDED.label" not in node_sql
+    assert "project = EXCLUDED.project" not in node_sql
+    assert "version_key = EXCLUDED.version_key" not in node_sql
+
+    store.upsert_edge("n1", "n2", "SUPPORTS", "proj-a", _V, props={})
+    edge_sql, _ = conn.executed[1]
+    assert "ON CONFLICT (src_id, dst_id, rel_type, project, version_key)" in edge_sql
+    for col in ("src_id", "dst_id", "rel_type", "project", "version_key"):
+        assert f"{col} = EXCLUDED.{col}" not in edge_sql
+    assert "UNIQUE (src_id, dst_id, rel_type, project, version_key)" in PgGraphStore.schema_sql()
+
+
+def test_scoped_reads_require_project_and_version_keywords() -> None:
+    conn = FakeConnection()
+    store = _store(conn)
+    with pytest.raises(TypeError):
+        store.neighbors("n1")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        store.session_neighbors("s1")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        store.count_nodes_by_label()  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        store.neighbors("n1", allow_unversioned=True)  # type: ignore[call-arg]
+    with pytest.raises(ValueError):
+        store.neighbors("n1", project="proj", version_key=None)
+    with pytest.raises(ValueError):
+        store.count_nodes_by_label(project="proj", version_key="")
+    assert conn.executed == []
+
+    # Explicit unscoped/unversioned queries are the only unfiltered path.
+    store.neighbors("n1", project=None, version_key=None, allow_unversioned=True)
+    sql, _ = conn.executed[-1]
+    assert "e.project = %s" not in sql
+    store.count_nodes_by_label(project=None, version_key=None, allow_unversioned=True)
+    sql, _ = conn.executed[-1]
+    assert "WHERE" not in sql
+    store.count_nodes_by_label(project="proj", version_key="", allow_unversioned=True)
+    _, params = conn.executed[-1]
+    assert params == ("proj", "")
+
+
+def test_unserializable_props_are_wrapped_and_emit_no_sql() -> None:
+    conn = FakeConnection()
+    store = _store(conn)
+    with pytest.raises(GraphStoreError):
+        store.upsert_node("n1", "PiFact", "proj", _V, props={"bad": object()})
+    with pytest.raises(GraphStoreError):
+        store.upsert_edge("n1", "n2", "SUPPORTS", "proj", _V, props={"bad": {1, 2}})
+    assert conn.executed == []
+
+
+def test_non_mapping_rows_and_bad_count_are_graph_store_errors() -> None:
+    conn = FakeConnection(rows=[("not-a-mapping",)])  # type: ignore[list-item]
+    with pytest.raises(GraphStoreError):
+        _store(conn).neighbors("n1", project="proj", version_key=_V)
+
+    conn_count = FakeConnection(rows=[("not-a-mapping",)])  # type: ignore[list-item]
+    with pytest.raises(GraphStoreError):
+        _store(conn_count).count_nodes_by_label(project="proj", version_key=_V)
+
+    conn_bad = FakeConnection(rows=[{"label": "PiFact", "count": "not-int"}])
+    with pytest.raises(GraphStoreError):
+        _store(conn_bad).count_nodes_by_label(project="proj", version_key=_V)

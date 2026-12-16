@@ -25,7 +25,7 @@ graph_nodes(node_id TEXT PK, label TEXT, project TEXT, version_key TEXT,
 graph_edges(edge_id BIGSERIAL PK, src_id TEXT -> graph_nodes FK,
             dst_id TEXT -> graph_nodes FK, rel_type TEXT, project TEXT,
             version_key TEXT, props JSONB, updated_at TIMESTAMPTZ,
-            UNIQUE(src_id, dst_id, rel_type, version_key))
+            UNIQUE(src_id, dst_id, rel_type, project, version_key))
 ```
 
 이 스키마를 전제로 하는 질의는 `graph_spike_queries.sql`에 있다. 실제 인덱스는
@@ -92,12 +92,15 @@ graph_edges(edge_id BIGSERIAL PK, src_id TEXT -> graph_nodes FK,
   결정적 해시로 만든다: `(label, project, version_key, 라벨 자연키)`를 입력으로
   한 sha256 해시. 같은 원본 행을 두 번 이관해도 같은 `node_id`가 나와
   중복 노드가 생기지 않는다. 해시 원문 규칙의 상세는 이관 슬라이스가 소유한다.
-- 엣지는 `UNIQUE(src_id, dst_id, rel_type, version_key)`를 충돌 축으로
+- 엣지는 `UNIQUE(src_id, dst_id, rel_type, project, version_key)`를 충돌 축으로
   `ON CONFLICT ... DO UPDATE` 업서트한다. 근거는 다음과 같다.
-  - 같은 방향·같은 관계·같은 버전의 엣지는 그래프 의미상 최대 하나만 존재해야 한다.
-    `version_key`를 넣은 이유는 버전이 바뀌면 같은 쌍도 새 스코프라 별도 취급하기 때문이다.
+  - 같은 방향·같은 관계·같은 프로젝트·같은 버전의 엣지는 그래프 의미상 최대 하나만 존재해야 한다.
+    `project`/`version_key`를 넣은 이유는 스코프가 바뀌면 같은 쌍도 새 스코프라 별도 취급하기 때문이다.
   - `edge_id`는 순수 행 식별용이라 재적재 때마다 새로 발급돼도 무방하다.
-    정체성은 UNIQUE 네 컬럼이 담당하고, `edge_id`는 조회 반환용이다.
+    정체성은 UNIQUE 다섯 컬럼이 담당하고, `edge_id`는 조회 반환용이다.
+  - 노드 충돌 시 격리 컬럼(`label`/`project`/`version_key`)은 덮어쓰지 않고
+    `content_hash`/`props`/`updated_at`만 갱신한다. 엣지도 충돌 시
+    `props`/`updated_at`만 갱신하며 스코프 컬럼은 갱신하지 않는다.
   - props가 바뀌는 재적재는 `props`와 `updated_at`만 갱신하고, 동일 내용
     재실행은 `content_hash` 비교로 실질적 무변경(no-op)에 가깝게 유지한다.
 
@@ -137,7 +140,7 @@ Q3에서 `CYCLE` 절이 `path_ids` 배열과 `is_cycle` 플래그를 시스템�
 1. Neo4j CSV export — 라벨별 노드 파일과 관계 타입별 엣지 파일을 내보낸다.
 2. `graph_migrate_from_neo4j.py` 변환 — 자연키를 결정적 `node_id` 해시로 바꾸고,
    스코프(`project`, `version_key`)와 `props`를 채운다. 엣지 파일은
-   `UNIQUE(src_id, dst_id, rel_type, version_key)` 축으로 접는다.
+   `UNIQUE(src_id, dst_id, rel_type, project, version_key)` 축으로 접는다.
 3. dry-run — 실제 적재 없이 행 수, 중복 축 충돌, 스코프 누락, 자연키 결손을 집계한다.
 4. 대조 리포트 — 원본 노드/엣지 수와 적재 후 노드/엣지 수, 라벨별·관계별 분포,
    Q1·Q2·Q4·Q5 대표 질의 결과 대조를 낸다. 불일치가 있으면 적재를 중단한다.

@@ -12,6 +12,7 @@ import pytest
 
 from agent_knowledge.postgres_store.graph_migrate_from_neo4j import (
     NATURAL_KEY_FIELDS,
+    _pick,
     compute_node_id,
     main,
     parse_labels,
@@ -47,8 +48,15 @@ class FakeSink:
         self.edge_batches.append(batch)
         self.edges.extend(batch)
 
-    def count_nodes_by_label(self) -> dict[str, int]:
-        return dict(Counter(n["label"] for n in self.nodes))
+    def count_nodes_by_label(
+        self, project: Any = None, version_key: Any = None, allow_unversioned: bool = False
+    ) -> dict[str, int]:
+        nodes = self.nodes
+        if project is not None:
+            nodes = [n for n in nodes if n.get("project") == project]
+        if version_key is not None:
+            nodes = [n for n in nodes if n.get("version_key") == version_key]
+        return dict(Counter(n["label"] for n in nodes))
 
 
 class NoCountSink(FakeSink):
@@ -58,8 +66,15 @@ class NoCountSink(FakeSink):
 class LossyCountSink(FakeSink):
     """Accepts writes but reports one fewer PiFact (lost row)."""
 
-    def count_nodes_by_label(self) -> dict[str, int]:
-        counts = Counter(n["label"] for n in self.nodes)
+    def count_nodes_by_label(
+        self, project: Any = None, version_key: Any = None, allow_unversioned: bool = False
+    ) -> dict[str, int]:
+        nodes = self.nodes
+        if project is not None:
+            nodes = [n for n in nodes if n.get("project") == project]
+        if version_key is not None:
+            nodes = [n for n in nodes if n.get("version_key") == version_key]
+        counts = Counter(n["label"] for n in nodes)
         if counts.get("PiFact"):
             counts["PiFact"] -= 1
         return dict(counts)
@@ -379,10 +394,13 @@ def test_count_reconciliation_match(tmp_path: Path):
 
 
 def test_count_reconciliation_match_without_count_method(tmp_path: Path):
+    # No scoped count available -> unverified (recorded fallback only, never ok).
     sink = NoCountSink()
     report = run_migration(_nodes_csv(tmp_path), None, sink)
-    assert report.status == "ok"
+    assert report.status == "unverified"
+    assert report.loaded_count_source == "recorded_unverified"
     assert report.loaded_label_counts == report.expected_label_counts
+    assert report.to_dict()["loaded_count_source"] == "recorded_unverified"
 
 
 def test_count_reconciliation_mismatch(tmp_path: Path):
@@ -445,3 +463,135 @@ def test_cli_missing_input_is_redacted_error(tmp_path: Path, capsys: pytest.Capt
     assert rc == 2
     assert json.loads(out) == {"status": "error", "reason_code": "input_unreadable"}
     assert str(missing) not in out
+
+
+def test_pick_prefers_first_nonempty_candidate():
+    assert _pick({"_id": "", "id": " x "}, ("_id", "id")) == ("id", "x")
+    assert _pick({"_id": "  ", "id": "y"}, ("_id", "id")) == ("id", "y")
+    assert _pick({"_id": "", "id": ""}, ("_id", "id")) == ("_id", "")
+    assert _pick({}, ("_id", "id")) == ("", "")
+
+
+def test_scoped_reconciliation_ignores_other_scope_rows(tmp_path: Path):
+    sink = FakeSink()
+    sink.nodes.append(
+        {
+            "node_id": "other-scope-node",
+            "label": "PiFact",
+            "project": "other-project",
+            "version_key": "sha256:" + "e" * 64,
+            "content_hash": None,
+            "props": {},
+        }
+    )
+    report = run_migration(_nodes_csv(tmp_path), _edges_csv(tmp_path), sink)
+    assert report.status == "ok"
+    assert report.loaded_count_source == "sink_scoped"
+    assert report.loaded_label_counts == report.expected_label_counts
+
+
+def test_scoped_alias_collision_is_ambiguous_ref_dead_letter(tmp_path: Path):
+    nodes = _write(
+        tmp_path,
+        "ambig.csv",
+        "labels,fact_id,canonical_key,project,version_key\n"
+        f"PiFact,shared,,neurons,{VERSION}\n"
+        f"PiEntity,,shared,neurons,{VERSION}\n",
+    )
+    edges = _write(
+        tmp_path,
+        "ambig_edges.csv",
+        "start_id,end_id,type,project,version_key\n"
+        f"shared,shared,SUPPORTS,neurons,{VERSION}\n",
+    )
+    sink = FakeSink()
+    report = run_migration(nodes, edges, sink)
+    assert report.nodes_valid == 2
+    assert report.edges_valid == 0
+    assert {d.reason_code for d in report.dead_letters} == {"ambiguous_ref"}
+    assert report.status == "dead_letter"
+    assert sink.edges == []
+
+
+def test_global_alias_collision_is_ambiguous_ref_dead_letter(tmp_path: Path):
+    other_version = "sha256:" + "b" * 64
+    third_version = "sha256:" + "d" * 64
+    nodes = _write(
+        tmp_path,
+        "gambig.csv",
+        "labels,fact_id,project,version_key\n"
+        f"PiFact,fact-1,neurons,{VERSION}\n"
+        f"PiFact,fact-1,neurons,{other_version}\n",
+    )
+    edges = _write(
+        tmp_path,
+        "gambig_edges.csv",
+        "start_id,end_id,type,project,version_key\n"
+        f"fact-1,fact-1,SUPPORTS,neurons,{third_version}\n",
+    )
+    report = run_migration(nodes, edges, FakeSink())
+    assert report.nodes_valid == 2
+    assert report.edges_valid == 0
+    assert {d.reason_code for d in report.dead_letters} == {"ambiguous_ref"}
+
+
+def test_duplicate_nodes_and_edges_are_deduped_and_counted(tmp_path: Path):
+    nodes = _write(
+        tmp_path,
+        "dup_nodes.csv",
+        "labels,fact_id,canonical_key,project,version_key\n"
+        f"PiFact,fact-1,,neurons,{VERSION}\n"
+        f"PiFact,fact-1,,neurons,{VERSION}\n"
+        f"PiEntity,,entity-1,neurons,{VERSION}\n",
+    )
+    edges = _write(
+        tmp_path,
+        "dup_edges.csv",
+        "start_id,end_id,type,project,version_key\n"
+        f"fact-1,entity-1,SUPPORTS,neurons,{VERSION}\n"
+        f"fact-1,entity-1,SUPPORTS,neurons,{VERSION}\n",
+    )
+    sink = FakeSink()
+    report = run_migration(nodes, edges, sink)
+    assert report.status == "ok"
+    assert report.nodes_input == 3
+    assert report.nodes_valid == 2
+    assert report.edges_input == 2
+    assert report.edges_valid == 1
+    assert report.duplicate_nodes == 1
+    assert report.duplicate_edges == 1
+    payload = report.to_dict()
+    assert payload["duplicate_nodes"] == 1
+    assert payload["duplicate_edges"] == 1
+    assert len(sink.nodes) == 2
+    assert len(sink.edges) == 1
+
+
+def test_dead_letters_make_status_not_ok_and_cli_rc_nonzero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    nodes = _write(
+        tmp_path,
+        "mixed.csv",
+        "labels,fact_id,project,version_key\n"
+        f"PiFact,,neurons,{VERSION}\n"
+        f"PiFact,fact-ok,neurons,{VERSION}\n",
+    )
+    report = run_migration(nodes, None, FakeSink())
+    assert report.status == "dead_letter"
+    assert report.dead_letters
+
+    rc = main(["--nodes", str(nodes), "--dry-run"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert payload["status"] == "dead_letter"
+
+
+def test_empty_input_files_are_errors(tmp_path: Path):
+    nodes = _write(tmp_path, "empty_nodes.csv", "labels,fact_id,project,version_key")
+    with pytest.raises(ValueError):
+        run_migration(nodes, None, FakeSink())
+
+    edges = _write(tmp_path, "empty_edges.csv", "start_id,end_id,type,project,version_key")
+    with pytest.raises(ValueError):
+        run_migration(_nodes_csv(tmp_path), edges, FakeSink())

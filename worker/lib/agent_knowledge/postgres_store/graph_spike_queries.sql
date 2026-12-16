@@ -5,7 +5,7 @@
 --   graph_nodes(node_id PK, label, project, version_key, content_hash, props, updated_at)
 --   graph_edges(edge_id PK, src_id -> graph_nodes, dst_id -> graph_nodes, rel_type,
 --               project, version_key, props, updated_at,
---               UNIQUE(src_id, dst_id, rel_type, version_key))
+--               UNIQUE(src_id, dst_id, rel_type, project, version_key))
 -- Neo4j label/relationship meaning (pi_compact/neo4j_store.py):
 --   labels: PiSession / PiEvent / PiFact / PiEntity / PiSupport
 --   rels:   PiSession -HAS_EVENT-> PiEvent, PiEvent -NEXT-> PiEvent (timeline chain),
@@ -28,8 +28,11 @@
 -- Q1. 세션 스코프 1홉 이웃
 -- 목적: 주어진 PiSession 노드에서 1홉으로 연결된 모든 노드와 엣지를 방향과 함께 반환한다.
 -- 의도 인덱스: graph_edges의 src 순방향/ dst 역방향 인덱스를 각각 타는 UNION ALL 형태.
--- 파라미터 순서: (project, version_key, session_node_id, project, version_key) x 2
---   (outgoing 절, incoming 절).
+-- 파라미터 순서: (project, version_key) x 3 (앵커 PiSession, 이웃 노드, 엣지) +
+--   session_node_id를 절마다 끼운 순서로, 절당
+--   (project, version_key, project, version_key, session_node_id,
+--    project, version_key) x 2 (outgoing 절, incoming 절) = 14개.
+-- 이웃 노드 조인에도 앵커·엣지와 같은 (project, version_key) 스코프를 건다.
 SELECT 'outgoing' AS direction,
        e.edge_id,
        e.rel_type,
@@ -44,7 +47,10 @@ JOIN graph_nodes anchor
  AND anchor.label = 'PiSession'
  AND anchor.project = %s
  AND anchor.version_key = %s
-JOIN graph_nodes n ON n.node_id = e.dst_id
+JOIN graph_nodes n
+  ON n.node_id = e.dst_id
+ AND n.project = %s
+ AND n.version_key = %s
 WHERE anchor.node_id = %s
   AND e.project = %s
   AND e.version_key = %s
@@ -65,7 +71,10 @@ JOIN graph_nodes anchor
  AND anchor.label = 'PiSession'
  AND anchor.project = %s
  AND anchor.version_key = %s
-JOIN graph_nodes n ON n.node_id = e.src_id
+JOIN graph_nodes n
+  ON n.node_id = e.src_id
+ AND n.project = %s
+ AND n.version_key = %s
 WHERE anchor.node_id = %s
   AND e.project = %s
   AND e.version_key = %s;
@@ -158,7 +167,9 @@ ORDER BY t.depth, t.node_id;
 --   PiSupport -EVIDENCES-> PiEntity 가 대표적인 incoming 경로다.
 -- 의도 인덱스: idx_graph_edges_dst_rel(dst_id, rel_type) 역방향 탐색과
 --   idx_graph_edges_src_rel(src_id, rel_type) 순방향 탐색을 UNION ALL 로 분리.
--- 파라미터 순서: (project, version_key, entity_node_id, project, version_key) x 2.
+-- 파라미터 순서: 절당 (project, version_key, project, version_key,
+--   entity_node_id, project, version_key) x 2 = 14개 (앵커 PiEntity,
+--   이웃 노드, 엣지에 같은 스코프를 건다).
 SELECT direction,
        rel_type,
        neighbor_label,
@@ -177,7 +188,10 @@ FROM (
      AND anchor.label = 'PiEntity'
      AND anchor.project = %s
      AND anchor.version_key = %s
-    JOIN graph_nodes n ON n.node_id = e.dst_id
+    JOIN graph_nodes n
+      ON n.node_id = e.dst_id
+     AND n.project = %s
+     AND n.version_key = %s
     WHERE anchor.node_id = %s
       AND e.project = %s
       AND e.version_key = %s
@@ -195,7 +209,10 @@ FROM (
      AND anchor.label = 'PiEntity'
      AND anchor.project = %s
      AND anchor.version_key = %s
-    JOIN graph_nodes n ON n.node_id = e.src_id
+    JOIN graph_nodes n
+      ON n.node_id = e.src_id
+     AND n.project = %s
+     AND n.version_key = %s
     WHERE anchor.node_id = %s
       AND e.project = %s
       AND e.version_key = %s
@@ -206,13 +223,17 @@ ORDER BY direction, rel_type, neighbor_label, neighbor_node_id;
 -- Q5. 세션 타임라인 순서
 -- 목적: 주어진 PiSession의 HAS_EVENT로 연결된 PiEvent를 발생 순서대로 반환한다.
 -- 기본 경로: props의 order_index(정수 캐스트) 우선, 없으면 occurred_at 순으로 정렬한다.
+-- 캐스트 안전장치: order_index가 '^-?\d+$' 정규식을 통과할 때만 캐스트한다.
+--   통과하지 못하는 값(빈 문자열·비숫자 레거시 값)은 NULL이 되어 정렬에서 뒤로 밀린다.
 -- 의도 인덱스: idx_graph_edges_src_rel(src_id, rel_type)로 세션의 이벤트 수집.
 --   props 정렬 키가 핫해지면 occurred_at/order_index 승격 또는 표현식 인덱스가 후속 과제다.
 -- 파라미터 순서: (project, version_key) x 2 (HAS_EVENT 엣지, PiEvent),
 --   그다음 (session_node_id, project, version_key).
 SELECT e.node_id AS event_node_id,
        e.props->>'event_id' AS event_id,
-       (e.props->>'order_index')::integer AS order_index,
+       CASE WHEN e.props->>'order_index' ~ '^-?\d+$'
+            THEN (e.props->>'order_index')::integer
+       END AS order_index,
        e.props->>'occurred_at' AS occurred_at,
        e.props
 FROM graph_nodes s
@@ -230,7 +251,9 @@ WHERE s.node_id = %s
   AND s.label = 'PiSession'
   AND s.project = %s
   AND s.version_key = %s
-ORDER BY (e.props->>'order_index')::integer ASC NULLS LAST,
+ORDER BY CASE WHEN e.props->>'order_index' ~ '^-?\d+$'
+              THEN (e.props->>'order_index')::integer
+         END ASC NULLS LAST,
          e.props->>'occurred_at' ASC NULLS LAST,
          e.node_id ASC;
 
@@ -238,11 +261,17 @@ ORDER BY (e.props->>'order_index')::integer ASC NULLS LAST,
 -- 대안 Q5-B. NEXT 체인 타임라인 (order_index가 없는 레거시 행 폴백)
 -- 목적: HAS_EVENT 집합에서 NEXT incoming이 없는 머리(head) 이벤트를 찾아
 --   NEXT 체인을 따라 순서를 재구성한다. step 상한으로 사이클성 체인을 유한하게 자른다.
+-- 세션 멤버십: 머리 판정의 prev.src와 재귀의 nxt.dst 모두 같은 세션의
+--   HAS_EVENT 집합(EXISTS)에 속할 때만 체인으로 인정한다. 다른 세션의
+--   NEXT 체인이 섞이면 머리가 잘리거나 남의 이벤트가 딸려오므로,
+--   재귀항은 session_node_id를 들고 다니며 매 스텝 멤버십을 다시 검사한다.
 -- 파라미터 순서: (project, version_key) x 2 (HAS_EVENT 엣지, PiEvent),
---   (session_node_id, project, version_key), (project, version_key) x 2
---   (머리 탐색의 NEXT 역엣지, NEXT 순방향 엣지), max_step.
-WITH RECURSIVE next_chain(node_id, step) AS (
-    SELECT e.node_id, 0
+--   (session_node_id, project, version_key),
+--   (project, version_key) x 4 (prev NEXT 엣지, prev.src 멤버십 HAS_EVENT,
+--   nxt NEXT 엣지, nxt.dst 멤버십 HAS_EVENT), max_step,
+--   (project, version_key) (최종 PiEvent 조인) = 18개.
+WITH RECURSIVE next_chain(session_node_id, node_id, step) AS (
+    SELECT s.node_id, e.node_id, 0
     FROM graph_nodes s
     JOIN graph_edges he
       ON he.src_id = s.node_id
@@ -265,17 +294,35 @@ WITH RECURSIVE next_chain(node_id, step) AS (
             AND prev.rel_type = 'NEXT'
             AND prev.project = %s
             AND prev.version_key = %s
+            AND EXISTS (
+                SELECT 1
+                FROM graph_edges he_prev
+                WHERE he_prev.src_id = s.node_id
+                  AND he_prev.rel_type = 'HAS_EVENT'
+                  AND he_prev.dst_id = prev.src_id
+                  AND he_prev.project = %s
+                  AND he_prev.version_key = %s
+            )
       )
 
     UNION ALL
 
-    SELECT nxt.dst_id, c.step + 1
+    SELECT c.session_node_id, nxt.dst_id, c.step + 1
     FROM next_chain c
     JOIN graph_edges nxt
       ON nxt.src_id = c.node_id
      AND nxt.rel_type = 'NEXT'
      AND nxt.project = %s
      AND nxt.version_key = %s
+     AND EXISTS (
+         SELECT 1
+         FROM graph_edges he_nxt
+         WHERE he_nxt.src_id = c.session_node_id
+           AND he_nxt.rel_type = 'HAS_EVENT'
+           AND he_nxt.dst_id = nxt.dst_id
+           AND he_nxt.project = %s
+           AND he_nxt.version_key = %s
+     )
     WHERE c.step < %s
 )
 SELECT c.step,
@@ -283,5 +330,9 @@ SELECT c.step,
        e.props->>'event_id' AS event_id,
        e.props->>'occurred_at' AS occurred_at
 FROM next_chain c
-JOIN graph_nodes e ON e.node_id = c.node_id
-ORDER BY c.step;
+JOIN graph_nodes e
+  ON e.node_id = c.node_id
+ AND e.label = 'PiEvent'
+ AND e.project = %s
+ AND e.version_key = %s
+ORDER BY c.step ASC, e.node_id ASC;

@@ -45,13 +45,29 @@ def _props_text(props: Any) -> str:
     raise GraphStoreError("pg graph store operation failed")
 
 
+def _validate_scope(project: str | None, version_key: str | None, allow_unversioned: bool) -> None:
+    """Require an explicit (project, version_key) scope for scoped reads.
+
+    ``project``/``version_key`` are required keyword arguments. Passing
+    ``None`` (no filter) or an empty ``version_key`` (unversioned rows) is
+    only allowed with ``allow_unversioned=True``; an empty ``project`` is
+    never a valid scope.
+    """
+    if project == "":
+        raise ValueError("project must be non-empty")
+    if allow_unversioned:
+        return
+    if not project or not version_key:
+        raise ValueError(
+            "project and version_key are required; pass allow_unversioned=True "
+            "for an explicitly unscoped/unversioned query"
+        )
+
+
 _UPSERT_NODE_SQL = """
 INSERT INTO graph_nodes (node_id, label, project, version_key, content_hash, props)
 VALUES (%s, %s, %s, %s, %s, %s::jsonb)
 ON CONFLICT (node_id) DO UPDATE SET
-    label = EXCLUDED.label,
-    project = EXCLUDED.project,
-    version_key = EXCLUDED.version_key,
     content_hash = EXCLUDED.content_hash,
     props = EXCLUDED.props,
     updated_at = NOW()
@@ -60,7 +76,7 @@ ON CONFLICT (node_id) DO UPDATE SET
 _UPSERT_EDGE_SQL = """
 INSERT INTO graph_edges (src_id, dst_id, rel_type, project, version_key, props)
 VALUES (%s, %s, %s, %s, %s, %s::jsonb)
-ON CONFLICT (src_id, dst_id, rel_type, version_key) DO UPDATE SET
+ON CONFLICT (src_id, dst_id, rel_type, project, version_key) DO UPDATE SET
     props = EXCLUDED.props,
     updated_at = NOW()
 """
@@ -187,10 +203,15 @@ class PgGraphStore:
         *,
         conn: Any | None = None,
     ) -> str:
-        """Insert or update one graph node on ``node_id`` conflict."""
+        """Insert or update one graph node on ``node_id`` conflict.
 
-        params = (node_id, label, project, version_key, content_hash, _props_text(props))
+        On conflict only ``content_hash``/``props``/``updated_at`` change;
+        the isolation columns (``label``/``project``/``version_key``) of the
+        existing row are never overwritten by a later upsert.
+        """
+
         try:
+            params = (node_id, label, project, version_key, content_hash, _props_text(props))
             with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
                 with db.cursor() as cur:
                     cur.execute(_UPSERT_NODE_SQL, params)
@@ -211,10 +232,14 @@ class PgGraphStore:
         *,
         conn: Any | None = None,
     ) -> None:
-        """Insert or update one graph edge on its natural-key conflict."""
+        """Insert or update one graph edge on its natural-key conflict.
 
-        params = (src_id, dst_id, rel_type, project, version_key, _props_text(props))
+        On conflict only ``props``/``updated_at`` change; the scope columns
+        in the conflict key are never overwritten.
+        """
+
         try:
+            params = (src_id, dst_id, rel_type, project, version_key, _props_text(props))
             with self._scope(conn=conn, write=conn is None and self.connection is None) as db:
                 with db.cursor() as cur:
                     cur.execute(_UPSERT_EDGE_SQL, params)
@@ -293,21 +318,25 @@ class PgGraphStore:
         self,
         node_id: str,
         *,
+        project: str | None,
+        version_key: str | None,
         rel_types: Sequence[str] | str | None = None,
         direction: str = "out",
-        project: str | None = None,
-        version_key: str | None = None,
+        allow_unversioned: bool = False,
         conn: Any | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Return one-hop ``{"nodes": [...], "edges": [...]}`` around a node.
 
         ``direction`` is ``'out'`` (edges from ``node_id``), ``'in'`` (edges
-        to ``node_id``), or ``'both'``. ``project`` / ``version_key`` filter on
-        the traversed edge's scope columns.
+        to ``node_id``), or ``'both'``. ``project`` / ``version_key`` are
+        required scope filters on the traversed edge; pass
+        ``allow_unversioned=True`` only for an explicitly unscoped or
+        unversioned (``version_key=''``/``None``) query.
         """
 
         if direction not in _DIRECTIONS:
             raise ValueError("direction must be 'out', 'in', or 'both'")
+        _validate_scope(project, version_key, allow_unversioned)
         if isinstance(rel_types, str):
             rel_type_list: list[str] | None = [rel_types]
         elif rel_types is None:
@@ -376,7 +405,7 @@ WHERE {' AND '.join(clauses)}
         edges: list[dict[str, Any]] = []
         for row in rows:
             if not isinstance(row, Mapping):
-                continue
+                raise GraphStoreError("pg graph store operation failed")
             neighbor_id = row.get("neighbor_node_id")
             if neighbor_id is not None and neighbor_id not in seen:
                 seen.add(str(neighbor_id))
@@ -410,22 +439,41 @@ WHERE {' AND '.join(clauses)}
         self,
         session_node_id: str,
         *,
+        project: str | None,
+        version_key: str | None,
         rel_types: Sequence[str] | str | None = None,
+        allow_unversioned: bool = False,
         conn: Any | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         """Return the one-hop neighbourhood of a session node (both ways)."""
 
-        return self.neighbors(session_node_id, rel_types=rel_types, direction="both", conn=conn)
+        return self.neighbors(
+            session_node_id,
+            project=project,
+            version_key=version_key,
+            rel_types=rel_types,
+            direction="both",
+            allow_unversioned=allow_unversioned,
+            conn=conn,
+        )
 
     def count_nodes_by_label(
         self,
-        project: str | None = None,
-        version_key: str | None = None,
         *,
+        project: str | None,
+        version_key: str | None,
+        allow_unversioned: bool = False,
         conn: Any | None = None,
     ) -> dict[str, int]:
-        """Return per-label node counts, for migration comparison vs Neo4j."""
+        """Return per-label node counts for one (project, version_key) scope.
 
+        Both scope arguments are required. ``allow_unversioned=True`` is the
+        only way to count unscoped (``None``) or unversioned (``''``) rows.
+        Row-shape and count conversion failures are fail-closed
+        ``GraphStoreError`` instances, never silently skipped rows.
+        """
+
+        _validate_scope(project, version_key, allow_unversioned)
         clauses: list[str] = []
         params: list[Any] = []
         if project is not None:
@@ -441,12 +489,16 @@ WHERE {' AND '.join(clauses)}
                 with db.cursor() as cur:
                     cur.execute(sql, tuple(params))
                     rows = cur.fetchall() or []
+            counts: dict[str, int] = {}
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    raise GraphStoreError("pg graph store operation failed")
+                label = row.get("label")
+                if label is None:
+                    raise GraphStoreError("pg graph store operation failed")
+                counts[str(label)] = int(row.get("count"))
         except GraphStoreError:
             raise
         except Exception as exc:
             raise GraphStoreError("pg graph store operation failed") from exc
-        return {
-            str(row.get("label")): int(row.get("count") or 0)
-            for row in rows
-            if isinstance(row, Mapping) and row.get("label") is not None
-        }
+        return counts

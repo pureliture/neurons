@@ -111,8 +111,11 @@ DEFAULT_COLUMN_MAPPING = ColumnMapping()
 @runtime_checkable
 class GraphSink(Protocol):
     """Minimal sink contract. ``count_nodes_by_label`` is optional: when the
-    sink provides it, reconciliation compares against it; otherwise the counts
-    recorded from our own upsert batches are used."""
+    sink provides a scoped ``count_nodes_by_label(project=..., version_key=...)``
+    reconciliation compares per-(project, version_key) scope against it.
+    When it is absent/unscoped/unusable the report is ``unverified`` (the
+    counts recorded from our own upsert batches are shown only as a recorded
+    fallback and never reported as ``ok``)."""
 
     def upsert_nodes_batch(self, nodes: Sequence[Mapping[str, Any]]) -> Any: ...  # pragma: no cover
     def upsert_edges_batch(self, edges: Sequence[Mapping[str, Any]]) -> Any: ...  # pragma: no cover
@@ -181,7 +184,7 @@ class LabelMismatch:
 
 @dataclass(frozen=True)
 class MigrationReport:
-    status: str  # "ok" | "mismatch" | "dry_run"
+    status: str  # "ok" | "mismatch" | "unverified" | "dead_letter" | "dry_run"
     nodes_input: int = 0
     nodes_valid: int = 0
     edges_input: int = 0
@@ -192,6 +195,9 @@ class MigrationReport:
     edge_batches: int = 0
     unversioned_nodes: int = 0
     unversioned_edges: int = 0
+    duplicate_nodes: int = 0
+    duplicate_edges: int = 0
+    loaded_count_source: str = ""
     input_label_counts: dict[str, int] = field(default_factory=dict)
     expected_label_counts: dict[str, int] = field(default_factory=dict)
     loaded_label_counts: dict[str, int] = field(default_factory=dict)
@@ -211,6 +217,9 @@ class MigrationReport:
             "edge_batches": self.edge_batches,
             "unversioned_nodes": self.unversioned_nodes,
             "unversioned_edges": self.unversioned_edges,
+            "duplicate_nodes": self.duplicate_nodes,
+            "duplicate_edges": self.duplicate_edges,
+            "loaded_count_source": self.loaded_count_source,
             "input_label_counts": dict(sorted(self.input_label_counts.items())),
             "expected_label_counts": dict(sorted(self.expected_label_counts.items())),
             "loaded_label_counts": dict(sorted(self.loaded_label_counts.items())),
@@ -245,11 +254,22 @@ def _normalized_row(raw: Mapping[Any, Any]) -> dict[str, str]:
 
 
 def _pick(row: Mapping[str, str], candidates: Sequence[str]) -> tuple[str, str]:
-    """Return (column, stripped value) of the first candidate present."""
+    """Return (column, stripped value) of the first non-empty candidate.
+
+    A present-but-empty/whitespace primary candidate must not shadow a
+    later candidate carrying a value; only when every present candidate is
+    empty is the first present column returned (with ``""``).
+    """
+    first_present: tuple[str, str] | None = None
     for cand in candidates:
-        if cand in row:
-            return cand, row[cand].strip()
-    return "", ""
+        if cand not in row:
+            continue
+        value = row[cand].strip()
+        if value:
+            return cand, value
+        if first_present is None:
+            first_present = (cand, value)
+    return first_present or ("", "")
 
 
 def _read_rows(path: str | Path) -> list[dict[str, str]]:
@@ -283,11 +303,17 @@ def _infer_label(row: Mapping[str, str]) -> str:
 @dataclass
 class _RefIndex:
     """Original node key -> node_id. Scoped (project, version) hits first;
-    global fallback only when the alias is unambiguous."""
+    global fallback only when the alias is unambiguous.
+
+    Both indexes keep the *distinct* node_id set per alias. When a scoped
+    or global alias maps to more than one distinct node_id it is removed
+    from resolution (``ambiguous_ref`` at the edge that references it)
+    instead of silently keeping the first/last registration.
+    """
 
     scoped: dict[tuple[str, str, str], str] = field(default_factory=dict)
-    global_counts: Counter = field(default_factory=Counter)
-    global_ids: dict[str, str] = field(default_factory=dict)
+    scoped_ids: dict[tuple[str, str, str], set[str]] = field(default_factory=dict)
+    global_ids: dict[str, set[str]] = field(default_factory=dict)
     node_scope: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def register(self, aliases: Sequence[str], node_id: str, project: str, version_key: str) -> None:
@@ -296,17 +322,33 @@ class _RefIndex:
             alias = alias.strip()
             if not alias:
                 continue
-            self.scoped[(project, version_key, alias)] = node_id
-            self.global_counts[alias] += 1
-            self.global_ids.setdefault(alias, node_id)
+            key = (project, version_key, alias)
+            ids = self.scoped_ids.setdefault(key, set())
+            ids.add(node_id)
+            if len(ids) == 1:
+                self.scoped[key] = node_id
+            else:
+                self.scoped.pop(key, None)
+            self.global_ids.setdefault(alias, set()).add(node_id)
+
+    def is_ambiguous(self, ref: str, project: str, version_key: str) -> bool:
+        ref = ref.strip()
+        if len(self.scoped_ids.get((project, version_key, ref), ())) > 1:
+            return True
+        if (project, version_key, ref) in self.scoped:
+            return False
+        return len(self.global_ids.get(ref, ())) > 1
 
     def resolve(self, ref: str, project: str, version_key: str) -> str:
         ref = ref.strip()
         hit = self.scoped.get((project, version_key, ref), "")
         if hit:
             return hit
-        if self.global_counts.get(ref, 0) == 1:
-            return self.global_ids.get(ref, "")
+        if len(self.scoped_ids.get((project, version_key, ref), ())) > 1:
+            return ""
+        ids = self.global_ids.get(ref, set())
+        if len(ids) == 1:
+            return next(iter(ids))
         return ""
 
 
@@ -335,6 +377,10 @@ def run_migration(
     input_label_counts: Counter[str] = Counter()
 
     node_rows = _read_rows(nodes_csv)
+    if not node_rows:
+        raise ValueError("empty nodes input")
+    seen_node_ids: set[str] = set()
+    duplicate_nodes = 0
     for row in node_rows:
         _, labels_raw = _pick(row, mapping.node_label_columns)
         labels = parse_labels(labels_raw)
@@ -379,6 +425,10 @@ def run_migration(
         _, source_hash = _pick(row, mapping.content_hash_columns)
         content_hash = source_hash or compute_content_hash(label, project, version_key, natural_key, props)
         node_id = compute_node_id(label, project, version_key, natural_key)
+        if node_id in seen_node_ids:
+            duplicate_nodes += 1
+            continue
+        seen_node_ids.add(node_id)
         nodes.append(
             {
                 "node_id": node_id,
@@ -393,6 +443,10 @@ def run_migration(
 
     edges: list[dict[str, Any]] = []
     edge_rows = _read_rows(edges_csv) if edges_csv else []
+    if edges_csv and not edge_rows:
+        raise ValueError("empty edges input")
+    seen_edge_keys: set[tuple[str, str, str, str, str]] = set()
+    duplicate_edges = 0
     for row in edge_rows:
         _, start_ref = _pick(row, mapping.edge_start_columns)
         _, end_ref = _pick(row, mapping.edge_end_columns)
@@ -411,7 +465,13 @@ def run_migration(
         src_id = refs.resolve(start_ref, project, version_key)
         dst_id = refs.resolve(end_ref, project, version_key)
         if not src_id or not dst_id:
-            dead.append(DeadLetter("edge", "unresolved_edge_ref", row_digest(row)))
+            reason = (
+                "ambiguous_ref"
+                if refs.is_ambiguous(start_ref, project, version_key)
+                or refs.is_ambiguous(end_ref, project, version_key)
+                else "unresolved_edge_ref"
+            )
+            dead.append(DeadLetter("edge", reason, row_digest(row)))
             continue
         if not project or not version_key:
             scope_project, scope_version = refs.node_scope.get(src_id, ("", ""))
@@ -420,6 +480,11 @@ def run_migration(
         if not project:
             dead.append(DeadLetter("edge", "missing_project", row_digest(row)))
             continue
+        edge_key = (src_id, dst_id, rel_type, project, version_key)
+        if edge_key in seen_edge_keys:
+            duplicate_edges += 1
+            continue
+        seen_edge_keys.add(edge_key)
         # version_key == '' is valid here (unversioned), mirroring nodes.
         structural = (
             set(mapping.edge_start_columns)
@@ -443,6 +508,7 @@ def run_migration(
     expected_counts = dict(Counter(n["label"] for n in nodes))
     nodes_upserted = edges_upserted = node_batches = edge_batches = 0
     loaded_counts: dict[str, int] = {}
+    loaded_count_source = ""
     mismatches: tuple[LabelMismatch, ...] = ()
     status = "dry_run"
 
@@ -461,14 +527,47 @@ def run_migration(
             edge_batches += 1
             edges_upserted += len(chunk)
 
-        loaded_counts = _sink_label_counts(sink) or dict(sorted(recorded.items()))
-        mismatches = tuple(
-            LabelMismatch(label, expected_counts.get(label, 0), loaded_counts.get(label, 0))
-            for label in sorted(set(expected_counts) | set(loaded_counts))
-            if expected_counts.get(label, 0) != loaded_counts.get(label, 0)
-        )
-        if mismatches:
-            status = "mismatch"
+        # Reconcile per (project, version_key) scope against the sink, never
+        # against whole-table counts (other scopes/pre-existing rows would
+        # pollute them). A scope the sink cannot count scoped makes the
+        # whole load ``unverified``: the recorded fallback counts are shown
+        # with ``loaded_count_source="recorded_unverified"`` and are never
+        # reported as ``ok``.
+        scopes = sorted({(n["project"], n["version_key"]) for n in nodes})
+        expected_by_scope: dict[tuple[str, str], Counter[str]] = {}
+        for node in nodes:
+            expected_by_scope.setdefault((node["project"], node["version_key"]), Counter())[
+                node["label"]
+            ] += 1
+        loaded_total: Counter[str] = Counter()
+        scoped_mismatches: list[LabelMismatch] = []
+        unverified = not scopes
+        for scope_project, scope_version in scopes:
+            loaded_scope = _sink_label_counts(sink, scope_project, scope_version)
+            if loaded_scope is None:
+                unverified = True
+                break
+            loaded_total.update(loaded_scope)
+            expected_scope = expected_by_scope[(scope_project, scope_version)]
+            for label in sorted(set(expected_scope) | set(loaded_scope)):
+                if expected_scope.get(label, 0) != loaded_scope.get(label, 0):
+                    scoped_mismatches.append(
+                        LabelMismatch(label, expected_scope.get(label, 0), loaded_scope.get(label, 0))
+                    )
+        if unverified:
+            loaded_counts = dict(sorted(recorded.items()))
+            loaded_count_source = "recorded_unverified"
+            mismatches = ()
+            status = "unverified"
+        else:
+            loaded_counts = dict(sorted(loaded_total.items()))
+            loaded_count_source = "sink_scoped"
+            mismatches = tuple(scoped_mismatches)
+            if mismatches:
+                status = "mismatch"
+
+    if dead and status not in {"mismatch", "unverified"}:
+        status = "dead_letter"
 
     return MigrationReport(
         status=status,
@@ -482,6 +581,9 @@ def run_migration(
         edge_batches=edge_batches,
         unversioned_nodes=sum(1 for n in nodes if n["version_key"] == ""),
         unversioned_edges=sum(1 for e in edges if e["version_key"] == ""),
+        duplicate_nodes=duplicate_nodes,
+        duplicate_edges=duplicate_edges,
+        loaded_count_source=loaded_count_source,
         input_label_counts=dict(sorted(input_label_counts.items())),
 
         expected_label_counts=dict(sorted(expected_counts.items())),
@@ -504,17 +606,33 @@ def _upsert_batch(sink: Any, chunk: list[dict[str, Any]], *, batch_attr: str, si
     raise TypeError("unsupported_sink")
 
 
-def _sink_label_counts(sink: Any) -> dict[str, int] | None:
+def _sink_label_counts(sink: Any, project: str, version_key: str) -> dict[str, int] | None:
+    """Scoped label counts for one (project, version_key), or ``None``.
+
+    ``None`` (absent method, unscoped-only signature, non-Mapping or
+    unconvertible result) means *unverified* to the caller — whole-table
+    counts are never substituted for a scoped count.
+    """
     fn = getattr(sink, "count_nodes_by_label", None)
     if not callable(fn):
         return None
     try:
-        result = fn()
+        result = fn(
+            project=project,
+            version_key=version_key,
+            allow_unversioned=(version_key == ""),
+        )
     except TypeError:
-        return None
+        try:
+            result = fn(project=project, version_key=version_key)
+        except TypeError:
+            return None
     if not isinstance(result, Mapping):
         return None
-    return {str(k): int(v) for k, v in result.items()}
+    try:
+        return {str(k): int(v) for k, v in result.items()}
+    except (TypeError, ValueError):
+        return None
 
 
 # --- CLI ---------------------------------------------------------------------

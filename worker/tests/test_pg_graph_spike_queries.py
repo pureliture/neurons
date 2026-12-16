@@ -147,9 +147,48 @@ def test_design_doc_covers_required_topics():
         "props",
         "version_key",
         "ON CONFLICT",
-        "UNIQUE(src_id, dst_id, rel_type, version_key)",
+        "UNIQUE(src_id, dst_id, rel_type, project, version_key)",
         "dry-run",
         "LBRAIN_TEST_PG_DSN",
         "graph_migrate_from_neo4j.py",
     ):
         assert needle in doc, needle
+
+
+def test_q1_q4_neighbor_joins_carry_scope():
+    sections = _sections()
+    for number in (1, 4):
+        code = _strip_comments(sections[number])
+        assert code.count("n.project = %s") == 2, number
+        assert code.count("n.version_key = %s") == 2, number
+
+
+def test_q5_order_index_cast_is_regex_guarded():
+    code = _strip_comments(_sections()[5])
+    assert code.count(r"~ '^-?\d+$'") == 2
+
+
+def test_q5b_session_membership_scoped_final_join_and_deterministic_order():
+    code = _strip_comments(_sections()[5])
+    # prev.src and nxt.dst must both be in the same session's HAS_EVENT set.
+    assert "he_prev.dst_id = prev.src_id" in code
+    assert "he_prev.rel_type = 'HAS_EVENT'" in code
+    assert "he_prev.src_id = s.node_id" in code
+    assert "he_nxt.dst_id = nxt.dst_id" in code
+    assert "he_nxt.rel_type = 'HAS_EVENT'" in code
+    assert "he_nxt.src_id = c.session_node_id" in code
+    # Final join is scoped to the PiEvent label + (project, version_key).
+    assert re.search(
+        r"JOIN graph_nodes e\s+ON e\.node_id = c\.node_id\s+"
+        r"AND e\.label = 'PiEvent'\s+AND e\.project = %s\s+AND e\.version_key = %s",
+        code,
+    )
+    assert "ORDER BY c.step ASC, e.node_id ASC" in code
+
+
+def test_parameter_counts_per_section():
+    # Q5 section includes both Q5 (7 params) and Q5-B (18 params) = 25.
+    expected = {1: 14, 2: 9, 3: 8, 4: 14, 5: 25}
+    sections = _sections()
+    for number, count in expected.items():
+        assert _strip_comments(sections[number]).count("%s") == count, number

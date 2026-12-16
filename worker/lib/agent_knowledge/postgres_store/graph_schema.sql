@@ -6,7 +6,8 @@
 -- Purpose: prove that the Pi session-fact graph currently projected to Neo4j
 -- (PiEntity / PiFact / PiSupport / PiSession / PiEvent nodes; SUPPORTS,
 -- EVIDENCES, HAS_EVENT, NEXT relationships) can be stored in plain
--- PostgreSQL tables keyed by node_id / (src_id, dst_id, rel_type, version_key)
+-- PostgreSQL tables keyed by node_id /
+-- (src_id, dst_id, rel_type, project, version_key)
 -- before any cutover decision. This is spike DDL, not the production schema:
 -- it is additive and idempotent (CREATE ... IF NOT EXISTS only) and must be
 -- applied through PgGraphStore.execute_ddl() / schema_sql().
@@ -40,7 +41,7 @@ CREATE TABLE IF NOT EXISTS graph_edges (
     version_key TEXT NOT NULL CHECK (version_key = '' OR version_key ~ '^sha256:[0-9a-f]{64}$'),
     props JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (src_id, dst_id, rel_type, version_key)
+    UNIQUE (src_id, dst_id, rel_type, project, version_key)
 );
 
 -- Indexes for the traversal / migration-comparison patterns used by the spike.
