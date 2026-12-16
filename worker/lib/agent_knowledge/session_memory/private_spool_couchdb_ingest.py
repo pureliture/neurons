@@ -1463,6 +1463,80 @@ class CouchDBPrivateSpoolIngestor:
                 return match
         return None
 
+    def _whole_body_duplicate_outcome(
+        self,
+        *,
+        source_chunk_id: str,
+        session_id_hash: str,
+        provider: str,
+        project: str,
+        canonical_body: str,
+        canonical_hash: str,
+        canonical_bytes: int,
+        base_chunk_id: str,
+        notes: tuple[str, ...],
+        seen_content_hashes: dict[str, tuple[str, str]],
+    ) -> PrivateSpoolChunkOutcome | None:
+        base_row = _load_existing_chunks(self.pg_store, (base_chunk_id,)).get(
+            base_chunk_id
+        )
+        if base_row is not None:
+            if not _row_matches_identity(
+                base_row,
+                session_id_hash=session_id_hash,
+                project=project,
+                provider=provider,
+                content_hash=canonical_hash,
+                content_markdown=canonical_body,
+            ):
+                return PrivateSpoolChunkOutcome(
+                    source_chunk_id=source_chunk_id,
+                    status="rejected",
+                    reason_code=REASON_PG_CHUNK_IDENTITY_CONFLICT,
+                    content_hash=canonical_hash,
+                    body_bytes=canonical_bytes,
+                    notes=notes,
+                )
+            existing_status, existing_locator, mismatch = (
+                _summarize_existing_provenance([base_row])
+            )
+            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
+            return PrivateSpoolChunkOutcome(
+                source_chunk_id=source_chunk_id,
+                status="skipped_duplicate",
+                reason_code=REASON_DUPLICATE_CONTENT_HASH,
+                stored_chunk_ids=(base_chunk_id,),
+                content_hash=canonical_hash,
+                body_bytes=canonical_bytes,
+                notes=_with_duplicate_provenance_note(notes, mismatch),
+                existing_source_status=existing_status,
+                existing_source_locator_hash=existing_locator,
+            )
+        natural_match = self._find_natural_scope_match(
+            session_id_hash=session_id_hash,
+            provider=provider,
+            project=project,
+            canonical_hash=canonical_hash,
+            canonical_body=canonical_body,
+        )
+        if natural_match is not None:
+            existing_status, existing_locator, mismatch = (
+                _summarize_existing_provenance([natural_match])
+            )
+            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
+            return PrivateSpoolChunkOutcome(
+                source_chunk_id=source_chunk_id,
+                status="skipped_duplicate",
+                reason_code=REASON_DUPLICATE_CONTENT_HASH,
+                stored_chunk_ids=(str(natural_match.chunk_id),),
+                content_hash=canonical_hash,
+                body_bytes=canonical_bytes,
+                notes=_with_duplicate_provenance_note(notes, mismatch),
+                existing_source_status=existing_status,
+                existing_source_locator_hash=existing_locator,
+            )
+        return None
+
     def _ingest_oversized_split_chunk(
         self,
         *,
@@ -1529,6 +1603,20 @@ class CouchDBPrivateSpoolIngestor:
                 False,
             )
         if isinstance(layout_probe, _IncompleteSplitLayout):
+            duplicate = self._whole_body_duplicate_outcome(
+                source_chunk_id=source_chunk_id,
+                session_id_hash=session_id_hash,
+                provider=provider,
+                project=project,
+                canonical_body=canonical_body,
+                canonical_hash=canonical_hash,
+                canonical_bytes=canonical_bytes,
+                base_chunk_id=base_chunk_id,
+                notes=notes,
+                seen_content_hashes=seen_content_hashes,
+            )
+            if duplicate is not None:
+                return duplicate, False
             found = layout_probe.found_by_index
             if any(index >= len(part_ids) for index in found):
                 return (
@@ -1697,75 +1785,20 @@ class CouchDBPrivateSpoolIngestor:
                 False,
             )
 
-        base_row = _load_existing_chunks(self.pg_store, (base_chunk_id,)).get(
-            base_chunk_id
-        )
-        if base_row is not None:
-            if not _row_matches_identity(
-                base_row,
-                session_id_hash=session_id_hash,
-                project=project,
-                provider=provider,
-                content_hash=canonical_hash,
-                content_markdown=canonical_body,
-            ):
-                return (
-                    PrivateSpoolChunkOutcome(
-                        source_chunk_id=source_chunk_id,
-                        status="rejected",
-                        reason_code=REASON_PG_CHUNK_IDENTITY_CONFLICT,
-                        content_hash=canonical_hash,
-                        split_part_count=len(pieces),
-                        body_bytes=canonical_bytes,
-                        notes=notes,
-                    ),
-                    False,
-                )
-            existing_status, existing_locator, mismatch = (
-                _summarize_existing_provenance([base_row])
-            )
-            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
-            return (
-                PrivateSpoolChunkOutcome(
-                    source_chunk_id=source_chunk_id,
-                    status="skipped_duplicate",
-                    reason_code=REASON_DUPLICATE_CONTENT_HASH,
-                    stored_chunk_ids=(base_chunk_id,),
-                    content_hash=canonical_hash,
-                    body_bytes=canonical_bytes,
-                    notes=_with_duplicate_provenance_note(notes, mismatch),
-                    existing_source_status=existing_status,
-                    existing_source_locator_hash=existing_locator,
-                ),
-                False,
-            )
-
-        natural_match = self._find_natural_scope_match(
+        duplicate = self._whole_body_duplicate_outcome(
+            source_chunk_id=source_chunk_id,
             session_id_hash=session_id_hash,
             provider=provider,
             project=project,
-            canonical_hash=canonical_hash,
             canonical_body=canonical_body,
+            canonical_hash=canonical_hash,
+            canonical_bytes=canonical_bytes,
+            base_chunk_id=base_chunk_id,
+            notes=notes,
+            seen_content_hashes=seen_content_hashes,
         )
-        if natural_match is not None:
-            existing_status, existing_locator, mismatch = (
-                _summarize_existing_provenance([natural_match])
-            )
-            seen_content_hashes[canonical_hash] = (existing_status, existing_locator)
-            return (
-                PrivateSpoolChunkOutcome(
-                    source_chunk_id=source_chunk_id,
-                    status="skipped_duplicate",
-                    reason_code=REASON_DUPLICATE_CONTENT_HASH,
-                    stored_chunk_ids=(str(natural_match.chunk_id),),
-                    content_hash=canonical_hash,
-                    body_bytes=canonical_bytes,
-                    notes=_with_duplicate_provenance_note(notes, mismatch),
-                    existing_source_status=existing_status,
-                    existing_source_locator_hash=existing_locator,
-                ),
-                False,
-            )
+        if duplicate is not None:
+            return duplicate, False
 
         if dry_run:
             seen_content_hashes[canonical_hash] = _combined_split_seen_provenance(

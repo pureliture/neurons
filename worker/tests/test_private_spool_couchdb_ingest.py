@@ -2307,6 +2307,86 @@ def test_incomplete_prefix_split_completed_at_different_split_size():
     assert second.notes == (REASON_DUPLICATE_PROVENANCE_MISMATCH,)
 
 
+def test_incomplete_prefix_with_existing_base_row_does_not_complete_suffix():
+    sid = _sid("incomplete-with-base-row")
+    body = "user: incomplete-base\n\nassistant: " + ("abcdefghij" * 20000)
+    pieces_s1 = split_oversized_utf8(body, max_bytes=65536)
+    assert len(pieces_s1) >= 3
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="c_big", body=body))
+    conn = _FakePgConnection()
+    pg = PgVectorStore(connection=conn)
+    base_id = _base_id_for(sid, body)
+    pg.insert_chunk(
+        SessionChunk(
+            chunk_id=base_id,
+            session_id_hash=sid,
+            project="neurons",
+            provider="hermes",
+            content_markdown=body,
+            content_hash=sha256_hash(body),
+            embedding_model=LOCAL_EMBEDDING_MODEL,
+            source_status=PRIVATE_SPOOL_SOURCE_STATUS,
+            source_locator_hash="",
+        )
+    )
+    _insert_existing_part(pg, sid=sid, base_id=base_id, index=0, piece=pieces_s1[0])
+    rows_before = dict(conn.rows)
+
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=pg,
+        storage_max_bytes=131072,
+    )
+
+    assert result.status == "skipped_duplicate"
+    assert result.chunk_outcomes[0].stored_chunk_ids == (base_id,)
+    assert result.mutation_performed is False
+    assert conn.rows == rows_before
+
+
+def test_incomplete_prefix_with_natural_scope_duplicate_does_not_complete_suffix():
+    sid = _sid("incomplete-with-natural-match")
+    body = "user: incomplete-natural\n\nassistant: " + ("abcdefghij" * 20000)
+    pieces_s1 = split_oversized_utf8(body, max_bytes=65536)
+    assert len(pieces_s1) >= 3
+    store = InMemoryCouchDBSourceStore()
+    store.put(_make_session_doc(sid))
+    store.put(_make_chunk_doc(sid, chunk_id="c_big", body=body))
+    conn = _FakePgConnection()
+    pg = PgVectorStore(connection=conn)
+    base_id = _base_id_for(sid, body)
+    pg.insert_chunk(
+        SessionChunk(
+            chunk_id="legacy-other-chunk-id",
+            session_id_hash=sid,
+            project="neurons",
+            provider="hermes",
+            content_markdown=body,
+            content_hash=sha256_hash(body),
+            embedding_model=LOCAL_EMBEDDING_MODEL,
+            source_status=PRIVATE_SPOOL_SOURCE_STATUS,
+            source_locator_hash="",
+        )
+    )
+    _insert_existing_part(pg, sid=sid, base_id=base_id, index=0, piece=pieces_s1[0])
+    rows_before = dict(conn.rows)
+
+    result = ingest_private_spool_session_from_couchdb(
+        session_id_hash=sid,
+        source_store=store,
+        pg_store=pg,
+        storage_max_bytes=131072,
+    )
+
+    assert result.status == "skipped_duplicate"
+    assert result.chunk_outcomes[0].stored_chunk_ids == ("legacy-other-chunk-id",)
+    assert result.mutation_performed is False
+    assert conn.rows == rows_before
+
+
 def test_gap_incomplete_split_rejected_fail_closed_without_mutation():
     sid = _sid("incomplete-gap")
     body = "user: incomplete-gap\n\nassistant: " + ("abcdefghij" * 20000)
