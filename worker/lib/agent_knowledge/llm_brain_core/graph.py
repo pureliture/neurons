@@ -12,9 +12,11 @@ from .models import GraphMemoryResult, OntologyEpisode
 UpsertEpisodeResult = Literal["inserted", "duplicate", "skipped_disabled", "failed"]
 
 
-class GraphMemoryAdapter(Protocol):
+class GraphProjectionWriteAdapter(Protocol):
     def upsert_episode(self, episode: OntologyEpisode) -> UpsertEpisodeResult: ...
 
+
+class GraphMemoryAdapter(GraphProjectionWriteAdapter, Protocol):
     def search_context(
         self,
         *,

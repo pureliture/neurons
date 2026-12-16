@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Sequence
 
 from ..public_safe_util import ensure_public_safe, hash_payload, require_sha256
+from ..llm_brain_core.neo4j_write_policy import require_neo4j_writes_enabled
 from ..llm_brain_core.pi_compact.models import stable_pi_version_key
 
 from .pi_checkpoint_store import (
@@ -460,6 +461,7 @@ def execute_pi_migration(
     crash-injection and writer-fence verification in disposable tests.
     """
 
+    require_neo4j_writes_enabled()
     project = _pi_require_text(project, "project")
     legacy, graph_inventory, version = _validate_both_stores(pg, graph, project)
     provenance = _graph_provenance(graph, project)
@@ -537,6 +539,7 @@ def execute_pi_migration(
 def _backfill_label(graph: Any, project: str, version: str, generation: int, label: str) -> list[str]:
     """Idempotently set version scope on one label; conflict is a hard error."""
 
+    require_neo4j_writes_enabled()
     id_field = _LABEL_ID_FIELDS[label]
     with_generation = label in _GENERATION_LABELS
 
@@ -742,6 +745,7 @@ def rollback_pi_migration(
     labels) in one transaction after validating the graph inventory.
     """
 
+    require_neo4j_writes_enabled()
     project = _pi_require_text(project, "project")
     legacy, graph_inventory, derived_version = _validate_both_stores(pg, graph, project)
     if execution is not None:
@@ -791,6 +795,8 @@ def rollback_pi_migration(
 
 def _strip_backfill(graph: Any, project: str, version: str, generation: int) -> dict[str, int]:
     """Remove backfilled properties in one transaction; conflicts refuse."""
+
+    require_neo4j_writes_enabled()
 
     def work(tx: Any) -> dict[str, int]:
         for label in _BACKFILL_LABELS:
@@ -1064,6 +1070,8 @@ def apply_pi_identity_constraints(
 ) -> dict[str, Any]:
     """Audit and optionally apply the 10 fenced composite Pi identity constraints."""
 
+    if execute:
+        require_neo4j_writes_enabled()
     audit = audit_pi_identity_constraints(graph)
     if audit["conflicting_constraints"] > 0:
         raise PiMigrationError("pi identity constraint definition conflict")

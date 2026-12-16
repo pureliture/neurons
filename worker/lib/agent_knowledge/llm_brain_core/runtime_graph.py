@@ -4,7 +4,12 @@ import os
 from collections.abc import Iterable, Mapping
 
 from .context_builder import project_from_brain_id
-from .graph import GraphMemoryAdapter, NullGraphMemoryAdapter, UnavailableGraphMemoryAdapter
+from .graph import (
+    GraphMemoryAdapter,
+    GraphProjectionWriteAdapter,
+    NullGraphMemoryAdapter,
+    UnavailableGraphMemoryAdapter,
+)
 
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -24,11 +29,23 @@ GRAPH_BACKEND_UNSUPPORTED_MESSAGE = (
 )
 GRAPH_BACKEND_UNSUPPORTED_REASON = "graph_backend_unsupported"
 _GRAPH_BACKEND_ENV = "LLM_BRAIN_GRAPH_BACKEND"
+_GRAPH_STORE_ENV = "LLM_BRAIN_GRAPH_STORE"
+_GRAPH_STORE_PG = "pg"
+_GRAPH_STORE_NEO4J = "neo4j"
 _PI_GRAPH_ENV = "LLM_BRAIN_PI_GRAPH_ENABLED"
 _PI_GRAPH_PROJECTS_ENV = "LLM_BRAIN_PI_GRAPH_PROJECTS"
 _PI_ALLOWLIST_WILDCARD_CHARS = frozenset("*?[]")
 _PI_DSN_ENV_NAMES = ("NEURON_LBRAIN_PGVECTOR_DSN", "LLM_BRAIN_PGVECTOR_DSN")
 _PI_NEO4J_URI_ENV_NAMES = ("LLM_BRAIN_NEO4J_URI", "NEO4J_URI")
+
+
+def graph_pg_dsn_from_env(env: Mapping[str, str]) -> str:
+    """First nonblank PG DSN; NEURON takes precedence over the legacy name."""
+    for name in _PI_DSN_ENV_NAMES:
+        candidate = str(env.get(name) or "").strip()
+        if candidate:
+            return candidate
+    return ""
 
 
 def graph_env_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -173,3 +190,54 @@ def build_graph_adapter_from_env(
     return UnavailableGraphMemoryAdapter(GRAPH_BACKEND_UNAVAILABLE_REASON)
 
 
+def build_graph_projection_adapter_from_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    enable_flag: bool | None = None,
+    required_flag: bool = False,
+) -> GraphProjectionWriteAdapter:
+    """Build the write-only projection adapter selected by LLM_BRAIN_GRAPH_STORE.
+
+    Disabled stays Null; required + explicit false is invalid. ``pg`` wins over
+    Pi enablement and is created lazily from the first configured PG DSN.
+    Unset/neo4j delegates to the unchanged read factory; missing DSN, failed
+    initialization, and unknown selectors fail closed with static reasons.
+    """
+    require = bool(required_flag)
+    if require and enable_flag is False:
+        raise ValueError("graph is required but not enabled")
+
+    env = os.environ if environ is None else environ
+    store = str(env.get(_GRAPH_STORE_ENV) or "").strip().lower()
+    if store in ("", _GRAPH_STORE_NEO4J):
+        return build_graph_adapter_from_env(
+            env,
+            enable_flag=enable_flag,
+            required_flag=require,
+        )
+
+    should_enable = require or (
+        graph_env_enabled(env) if enable_flag is None else bool(enable_flag)
+    )
+    if not should_enable:
+        return NullGraphMemoryAdapter()
+
+    if store != _GRAPH_STORE_PG:
+        if require:
+            raise RuntimeError(GRAPH_BACKEND_UNSUPPORTED_MESSAGE)
+        return UnavailableGraphMemoryAdapter(GRAPH_BACKEND_UNSUPPORTED_REASON)
+
+    dsn = graph_pg_dsn_from_env(env)
+    if not dsn:
+        if require:
+            raise RuntimeError(GRAPH_BACKEND_UNAVAILABLE_MESSAGE)
+        return UnavailableGraphMemoryAdapter(GRAPH_BACKEND_UNAVAILABLE_REASON)
+
+    try:
+        from ..postgres_store.pg_graph_store import PgGraphStore
+
+        return PgGraphStore(dsn=dsn)
+    except Exception:
+        if require:
+            raise RuntimeError(GRAPH_BACKEND_UNAVAILABLE_MESSAGE) from None
+        return UnavailableGraphMemoryAdapter(GRAPH_BACKEND_UNAVAILABLE_REASON)

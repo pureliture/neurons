@@ -24,6 +24,7 @@ from ...postgres_store.pgvector_store import PgVectorStore
 from ...public_safe_util import SafeErrorClass, SafeReasonCode, build_safe_gap_diagnostic
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
+from ..neo4j_write_policy import require_neo4j_writes_enabled
 from . import contract, slicer
 from .extractor import MAX_SPLIT_DEPTH_CAP, PiRpcClient, PiRpcError, extract_window
 from .models import (
@@ -618,6 +619,7 @@ def run_pi_window_pipeline(
     verify_supports: bool = False,
 ) -> dict[str, Any]:
     """Run the complete verified source -> durable -> promoted Pi sequence."""
+    require_neo4j_writes_enabled()
     counts = {
         "windows_sliced": 0,
         "windows_extracted": 0,
@@ -1079,6 +1081,7 @@ def build_pi_runtime(
     read_allowlist: Iterable[str] | None = None,
 ) -> tuple[Any, Any, Any]:
     """Construct real runtime collaborators; configuration is never reported."""
+    require_neo4j_writes_enabled(environ)
     env = os.environ if environ is None else environ
     if pg is None:
         dsn = str(pg_dsn or "").strip() or _pick_env(env, _DSN_ENV_NAMES)

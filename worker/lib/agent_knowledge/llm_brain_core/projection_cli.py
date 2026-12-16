@@ -11,7 +11,7 @@ import os
 from agent_knowledge.ledger import Ledger
 from agent_knowledge.session_memory.brain_read_model import LegacyLedgerBrainReadModel
 
-from .runtime_graph import build_graph_adapter_from_env
+from .runtime_graph import build_graph_projection_adapter_from_env as build_graph_adapter_from_env
 from .ledger_adapter import (
     EXTRACTION_LEVEL_ENTITY,
     EXTRACTION_LEVEL_EPISODIC,

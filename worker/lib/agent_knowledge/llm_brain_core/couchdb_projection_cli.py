@@ -55,7 +55,7 @@ from .runtime import (
     session_episode_from_couchdb_source,
     session_source_revision_from_couchdb_source,
 )
-from .runtime_graph import build_graph_adapter_from_env
+from .runtime_graph import build_graph_projection_adapter_from_env as build_graph_adapter_from_env
 from .pi_compact.report import aggregate_pi_run_report
 
 COUCHDB_GRAPH_PROJECTION_SCHEMA_VERSION = "llm_brain_couchdb_graph_projection.v1"

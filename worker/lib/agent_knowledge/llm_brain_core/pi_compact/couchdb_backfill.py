@@ -18,6 +18,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 from .._util import build_safe_gap_diagnostic, public_safe_text
+from ..neo4j_write_policy import require_neo4j_writes_enabled
 from .couchdb_feed import (
     COUCHDB_FEED_SCHEMA_VERSION,
     DEFAULT_ORDINAL_RETRY_LIMIT,
@@ -428,6 +429,8 @@ def run_couchdb_pi_backfill(
     and are never counted as success; only actual graph promotion resolves.
     """
 
+    if not dry_run_select:
+        require_neo4j_writes_enabled(environ)
     run_started = time.monotonic()
     http_stats_enabled = couchdb_http_stats_enabled(environ)
     auto_max_items: int | None = None
