@@ -73,6 +73,17 @@ def test_schema_sql_returns_graph_schema_file() -> None:
     assert "CREATE EXTENSION" not in sql
 
 
+def test_schema_indexes_constraints_and_storage_parameters() -> None:
+    sql = PgGraphStore.schema_sql()
+    assert "CREATE INDEX IF NOT EXISTS idx_graph_nodes_project_version_label" in sql
+    assert "ON graph_nodes(project, version_key, label);" in sql
+    assert "idx_graph_nodes_label_project" not in sql
+    assert "idx_graph_edges_src_rel" not in sql
+    assert "CONSTRAINT graph_edges_natural_key" in sql
+    assert "ON DELETE RESTRICT" in sql
+    assert sql.count("WITH (fillfactor = 90)") == 2
+
+
 def test_init_requires_dsn_or_connection_and_not_both() -> None:
     with pytest.raises(ValueError):
         PgGraphStore()
@@ -101,7 +112,7 @@ def test_upsert_edge_uses_natural_key_conflict() -> None:
     conn = FakeConnection()
     _store(conn).upsert_edge("n1", "n2", "SUPPORTS", "proj", "sha256:" + "b" * 64, props=None)
     sql, params = conn.executed[0]
-    assert "ON CONFLICT (src_id, dst_id, rel_type, project, version_key) DO UPDATE" in sql
+    assert "ON CONFLICT (src_id, rel_type, dst_id, project, version_key) DO UPDATE" in sql
     assert params[:5] == ("n1", "n2", "SUPPORTS", "proj", "sha256:" + "b" * 64)
     assert json.loads(params[5]) == {}
 
@@ -145,7 +156,7 @@ def test_batches_use_executemany_and_empty_is_noop() -> None:
     assert json.loads(node_params[0][5]) == {"a": 1}
     assert json.loads(node_params[1][5]) == {}
     edge_sql, edge_params = conn.executemany_calls[1]
-    assert "ON CONFLICT (src_id, dst_id, rel_type, project, version_key)" in edge_sql
+    assert "ON CONFLICT (src_id, rel_type, dst_id, project, version_key)" in edge_sql
     assert len(edge_params) == 1
 
 
@@ -272,10 +283,10 @@ def test_upsert_conflicts_never_overwrite_scope_columns() -> None:
 
     store.upsert_edge("n1", "n2", "SUPPORTS", "proj-a", _V, props={})
     edge_sql, _ = conn.executed[1]
-    assert "ON CONFLICT (src_id, dst_id, rel_type, project, version_key)" in edge_sql
+    assert "ON CONFLICT (src_id, rel_type, dst_id, project, version_key)" in edge_sql
     for col in ("src_id", "dst_id", "rel_type", "project", "version_key"):
         assert f"{col} = EXCLUDED.{col}" not in edge_sql
-    assert "UNIQUE (src_id, dst_id, rel_type, project, version_key)" in PgGraphStore.schema_sql()
+    assert "UNIQUE (src_id, rel_type, dst_id, project, version_key)" in PgGraphStore.schema_sql()
 
 
 def test_scoped_reads_require_project_and_version_keywords() -> None:

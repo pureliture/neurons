@@ -22,21 +22,26 @@
 ```sql
 graph_nodes(node_id TEXT PK, label TEXT, project TEXT, version_key TEXT,
             content_hash TEXT, props JSONB, updated_at TIMESTAMPTZ)
-graph_edges(edge_id BIGSERIAL PK, src_id TEXT -> graph_nodes FK,
-            dst_id TEXT -> graph_nodes FK, rel_type TEXT, project TEXT,
+graph_edges(edge_id BIGSERIAL PK, src_id TEXT -> graph_nodes FK ON DELETE RESTRICT,
+            dst_id TEXT -> graph_nodes FK ON DELETE RESTRICT, rel_type TEXT, project TEXT,
             version_key TEXT, props JSONB, updated_at TIMESTAMPTZ,
-            UNIQUE(src_id, dst_id, rel_type, project, version_key))
+            UNIQUE(src_id, rel_type, dst_id, project, version_key))
 ```
 
-이 스키마를 전제로 하는 질의는 `graph_spike_queries.sql`에 있다. 실제 인덱스는
-`graph_schema.sql`의 정의대로 다음 네 개이며, 질의 주석에 접근 경로를 명시했다.
+두 테이블은 `WITH (fillfactor = 90)`으로 페이지 여유를 남겨 재적재 UPDATE의
+HOT 갱신을 유도한다. FK는 부모 노드 삭제를 `RESTRICT`로 막는다(레거시 정의의
+기본 `NO ACTION`과 삭제 차단 의미는 같지만 `RESTRICT`는 지연 불가).
 
-- `idx_graph_nodes_label_project` (`graph_nodes(label, project)`) — 라벨·프로젝트 탐색(Q1·Q2·Q4·Q5).
-- `idx_graph_edges_src_rel` (`graph_edges(src_id, rel_type)`) — 순방향 탐색(Q1 outgoing, Q3, Q5).
+이 스키마를 전제로 하는 질의는 `graph_spike_queries.sql`에 있다. 실제 인덱스는
+`graph_schema.sql`의 정의대로 다음 네 개(UNIQUE 제약 인덱스 포함)이며, 질의 주석에 접근 경로를 명시했다.
+
+- `idx_graph_nodes_project_version_label` (`graph_nodes(project, version_key, label)`) — 스코프·라벨 탐색(Q1·Q2·Q4·Q5).
+- `graph_edges_natural_key` (`graph_edges(src_id, rel_type, dst_id, project, version_key)` UNIQUE 제약 인덱스) — 순방향 탐색(Q1 outgoing, Q3, Q5)과 엣지 충돌 축. 선두 두 컬럼이 기존 `idx_graph_edges_src_rel(src_id, rel_type)`을 대체한다.
 - `idx_graph_edges_dst_rel` (`graph_edges(dst_id, rel_type)`) — 역방향 탐색(Q2의 `SUPPORTS` 역조회, Q4 incoming, Q5-B 머리 탐색).
 - `idx_graph_edges_project_rel` (`graph_edges(project, rel_type)`) — 프로젝트 내 관계 타입 수집.
 
-`version_key`는 위 네 인덱스에는 없고, 인덱스 탐색 후 필터로 적용된다.
+`version_key`는 노드 인덱스의 앞쪽에 있어 스코프 조건으로 바로 사용되고,
+엣지 인덱스에서는 접두 탐색 뒤 필터로 적용된다.
 
 ## 스키마 규칙
 
@@ -92,8 +97,10 @@ graph_edges(edge_id BIGSERIAL PK, src_id TEXT -> graph_nodes FK,
   결정적 해시로 만든다: `(label, project, version_key, 라벨 자연키)`를 입력으로
   한 sha256 해시. 같은 원본 행을 두 번 이관해도 같은 `node_id`가 나와
   중복 노드가 생기지 않는다. 해시 원문 규칙의 상세는 이관 슬라이스가 소유한다.
-- 엣지는 `UNIQUE(src_id, dst_id, rel_type, project, version_key)`를 충돌 축으로
-  `ON CONFLICT ... DO UPDATE` 업서트한다. 근거는 다음과 같다.
+- 엣지는 `UNIQUE(src_id, rel_type, dst_id, project, version_key)`를 충돌 축으로
+  `ON CONFLICT (src_id, rel_type, dst_id, project, version_key) DO UPDATE` 업서트한다.
+  컬럼 집합은 기존과 같아 중복 방지 의미는 그대로이고, `src_id`/`rel_type`을 선두에
+  두어 `(src_id, rel_type)` 순방향 탐색을 별도 인덱스 없이 처리한다. 근거는 다음과 같다.
   - 같은 방향·같은 관계·같은 프로젝트·같은 버전의 엣지는 그래프 의미상 최대 하나만 존재해야 한다.
     `project`/`version_key`를 넣은 이유는 스코프가 바뀌면 같은 쌍도 새 스코프라 별도 취급하기 때문이다.
   - `edge_id`는 순수 행 식별용이라 재적재 때마다 새로 발급돼도 무방하다.
@@ -140,18 +147,90 @@ Q3에서 `CYCLE` 절이 `path_ids` 배열과 `is_cycle` 플래그를 시스템�
 1. Neo4j CSV export — 라벨별 노드 파일과 관계 타입별 엣지 파일을 내보낸다.
 2. `graph_migrate_from_neo4j.py` 변환 — 자연키를 결정적 `node_id` 해시로 바꾸고,
    스코프(`project`, `version_key`)와 `props`를 채운다. 엣지 파일은
-   `UNIQUE(src_id, dst_id, rel_type, project, version_key)` 축으로 접는다.
+   `UNIQUE(src_id, rel_type, dst_id, project, version_key)` 축으로 접는다.
 3. dry-run — 실제 적재 없이 행 수, 중복 축 충돌, 스코프 누락, 자연키 결손을 집계한다.
 4. 대조 리포트 — 원본 노드/엣지 수와 적재 후 노드/엣지 수, 라벨별·관계별 분포,
    Q1·Q2·Q4·Q5 대표 질의 결과 대조를 낸다. 불일치가 있으면 적재를 중단한다.
 5. 적재 — dry-run 통과 후에만 노드→엣지 순서로 업서트하고, 같은 `version_key`
    재실행으로 멱등성을 확인한다.
 
+## 기존 DB 마이그레이션
+
+`graph_schema.sql`은 `CREATE ... IF NOT EXISTS`만 사용하므로 이미 만들어진 테이블의
+제약·인덱스·스토리지 파라미터는 자동으로 바뀌지 않는다. 기존 DB에 새 정의를
+적용할 때는 아래 순서를 별도 변경 절차로 수행한다(본 작업은 운영 DB에 접속하지
+않았다). 먼저 실제 이름을 확인한다.
+
+```sql
+SELECT indexname, indexdef FROM pg_indexes
+ WHERE tablename IN ('graph_nodes', 'graph_edges');
+SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+ WHERE conrelid IN ('graph_nodes'::regclass, 'graph_edges'::regclass);
+```
+
+1. 엣지 UNIQUE 교체 — 구 제약의 컬럼 집합과 새 제약의 컬럼 집합이 같으므로
+   중복 행은 생길 수 없다. 가능하면 새 인덱스를 먼저 동시(concurrently) 만들고,
+   앱의 `ON CONFLICT` 대상을 새 순서로 바꾼 뒤 구 제약을 제거한다. 구 제약을
+   먼저 지우면 그 틈에 자연키 중복을 막을 수 없다.
+
+   ```sql
+   -- 트랜잭션 블록 밖에서 실행
+   CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS graph_edges_natural_key_idx
+       ON graph_edges (src_id, rel_type, dst_id, project, version_key);
+   -- 트랜잭션 안에서 실행
+   ALTER TABLE graph_edges ADD CONSTRAINT graph_edges_natural_key
+       UNIQUE USING INDEX graph_edges_natural_key_idx;  -- 인덱스 이름이 제약 이름으로 바뀜
+   ALTER TABLE graph_edges DROP CONSTRAINT <구_UNIQUE_제약_이름>;
+   ```
+
+   유지보수 창에서는 `ALTER TABLE graph_edges DROP CONSTRAINT <구_UNIQUE_제약_이름>;
+   ALTER TABLE graph_edges ADD CONSTRAINT graph_edges_natural_key UNIQUE
+   (src_id, rel_type, dst_id, project, version_key);`로 한 트랜잭션에 교체할 수 있다.
+   동시 인덱스 생성이 실패하면 `DROP INDEX CONCURRENTLY IF EXISTS
+   graph_edges_natural_key_idx`로 정리하고 구 제약을 유지한다.
+
+2. 노드 인덱스 교체 — `EXPLAIN`으로 새 인덱스가 쓰이는지 확인한 뒤 구 인덱스를
+   제거한다. 두 문장 모두 트랜잭션 블록 밖에서 실행한다.
+
+   ```sql
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_graph_nodes_project_version_label
+       ON graph_nodes (project, version_key, label);
+   DROP INDEX CONCURRENTLY IF EXISTS idx_graph_nodes_label_project;
+   ```
+
+3. FK 명시 — 구 FK 이름을 확인해 `src_id`, `dst_id` 각각을 `ON DELETE RESTRICT`로
+   교체한다. 같은 트랜잭션에서 `DROP CONSTRAINT`/`ADD CONSTRAINT`을 처리하고,
+   적재를 잠시 중단해 부모 삭제가 끼어들 틈을 없앤다.
+
+   ```sql
+   ALTER TABLE graph_edges DROP CONSTRAINT <구_src_FK_이름>;
+   ALTER TABLE graph_edges ADD CONSTRAINT graph_edges_src_id_fkey
+       FOREIGN KEY (src_id) REFERENCES graph_nodes(node_id) ON DELETE RESTRICT;
+   ALTER TABLE graph_edges DROP CONSTRAINT <구_dst_FK_이름>;
+   ALTER TABLE graph_edges ADD CONSTRAINT graph_edges_dst_id_fkey
+       FOREIGN KEY (dst_id) REFERENCES graph_nodes(node_id) ON DELETE RESTRICT;
+   ```
+
+4. fillfactor 반영 — 메타데이터만 바뀌고 기존 페이지는 그대로다. 이미 적재된
+   페이지까지 적용하려면 테이블 재작성(`VACUUM FULL`/`CLUSTER`/`pg_repack`)이
+   별도 승인 하의 유지보수 창에서 필요하다. 재작성·live GC는 이 스파이크 범위가 아니다.
+
+   ```sql
+   ALTER TABLE graph_nodes SET (fillfactor = 90);
+   ALTER TABLE graph_edges SET (fillfactor = 90);
+   ```
+
+5. 검증 — 새 축으로 `GROUP BY (src_id, rel_type, dst_id, project, version_key)
+   HAVING count(*) > 1`이 0건인지, Q1~Q5 `EXPLAIN`이 의도 인덱스를 타는지,
+   같은 `version_key` 업서트를 두 번 실행해 행 수가 그대로인지 확인한다.
+   롤백은 앱의 `ON CONFLICT` 대상을 먼저 되돌린 뒤 구 UNIQUE/노드 인덱스를
+   다시 만들고 새 제약·인덱스를 제거하는 순서로 한다.
+
 ## 미검증 항목
 
 - live PostgreSQL 미검증: 질의는 정적 텍스트로만 검증했다. 실제 실행에는
   `LBRAIN_TEST_PG_DSN`으로 지정한 전용 테스트 DB가 필요하며, 본 스파이크는
-  어떤 DB에도 접속하지 않았다.
+  어떤 DB에도 접속하지 않았다. 위 마이그레이션 절차도 기존 DB에서 실행하지 않았다.
 - N홉 성능·인덱스 튜닝 미검증: Q3의 깊이·팬아웃에 따른 실행 계획과
   `CYCLE` 오버헤드는 측정하지 않았다.
 - 대용량 배치 미검증: COPY와 executemany 중 무엇이 이관에 맞는지,
