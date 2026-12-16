@@ -11,6 +11,11 @@ Privacy contract
   model injected by the caller). This module has no HTTP/external call path;
   without a judge, relevance metrics are ``None`` and all score-based
   metrics still compute.
+* The opt-in graded (0~3) model judge follows the same rule: hit text is
+  placed in the prompt only in memory and handed to an injected completion
+  function (the existing configured model client built by the CLI). Its
+  parsed per-item scores are reduced to aggregate numbers in the same run;
+  raw judge output and hit bodies never reach the report or logs.
 """
 
 from __future__ import annotations
@@ -34,6 +39,19 @@ REPORT_SCHEMA = "graph_ab_evaluation.v1"
 SearchFn = Callable[[str, str, int], Iterable[Mapping[str, Any]]]
 # (query, hits) -> relevance scores in [0, 1], aligned with hits. In-process only.
 RelevanceJudge = Callable[[str, Sequence[Mapping[str, Any]]], Sequence[float]]
+# chat messages -> assistant text (existing model-client shape, e.g.
+# ``session_memory.extraction_llm.build_openai_compat_completion_fn``).
+CompletionFn = Callable[[list[dict[str, str]]], str]
+# (query, hits) -> per-hit graded scores in [0, 3] (int) or None, aligned
+# with hits. ``None``/out-of-range/missing entries count as per-item judge
+# errors. In-process only; supplied by ``make_model_graded_judge``.
+GradedJudge = Callable[[str, Sequence[Mapping[str, Any]]], Sequence[Any]]
+
+JUDGE_SCORE_MAX = 3
+RELEVANT_SCORE_MIN = 2  # graded score >= 2 counts as relevant
+
+_HIT_TEXT_FIELDS = ("summary", "snippet", "fact_text", "text", "body", "content", "title")
+_MAX_JUDGE_TEXT_CHARS = 2000
 
 _IDENTITY_FIELDS = (
     "memory_id",
@@ -142,6 +160,121 @@ def _stats(values: Sequence[float], *, with_p95: bool = False) -> dict[str, Any]
     return out
 
 
+def _graded_value(value: Any, *, allow_str: bool = False) -> int | None:
+    """Coerce a judge score to an int in [0, JUDGE_SCORE_MAX], else None."""
+    if isinstance(value, bool):
+        return None
+    if allow_str and isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        number = int(value)
+    else:
+        return None
+    return number if 0 <= number <= JUDGE_SCORE_MAX else None
+
+
+def _hit_text(hit: Mapping[str, Any]) -> str:
+    """In-memory prompt text for one hit (identity fields never included)."""
+    for field in _HIT_TEXT_FIELDS:
+        value = hit.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:_MAX_JUDGE_TEXT_CHARS]
+    return ""
+
+
+def build_graded_judge_messages(query: str, hit_texts: Sequence[str]) -> list[dict[str, str]]:
+    """Numbered prompt: query + results -> per-number 0~3 scores JSON only."""
+    system = (
+        "You are a relevance judge for a memory retrieval system. "
+        f"Score each numbered result from 0 to {JUDGE_SCORE_MAX} for relevance to the query "
+        "(0=irrelevant, 1=weakly related, 2=relevant, 3=directly answers the query). "
+        'Respond with ONLY a JSON object: {"scores": [<one int per result number, in order>]}'
+    )
+    lines = "\n\n".join(
+        f"[{number}] {text}" for number, text in enumerate(hit_texts, start=1)
+    )
+    user = f"QUERY:\n{query.strip()[:_MAX_JUDGE_TEXT_CHARS]}\n\nRESULTS:\n{lines}\n\nANSWER:"
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+
+def parse_graded_scores(raw: Any, expected: int) -> list[int | None]:
+    """Parse judge JSON into per-item 0~3 scores aligned to ``expected`` items.
+
+    Accepted shapes: ``{"scores": [...]}``, a bare list, or a 1-based map
+    ``{"1": score, ...}`` (optionally fenced / wrapped in prose). Anything
+    unparsable, out of range, or missing becomes ``None`` for that item so
+    the caller can count it as a per-item judge error. Never raises and
+    never embeds ``raw`` in an error.
+    """
+    if expected <= 0:
+        return []
+    invalid: list[int | None] = [None] * expected
+    if not isinstance(raw, str) or not raw.strip():
+        return invalid
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.strip("`").strip()
+        if text[:4].lower() == "json":
+            text = text[4:].strip()
+    parsed: Any = None
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        starts = [i for i in (text.find("{"), text.find("[")) if i >= 0]
+        ends = [i for i in (text.rfind("}"), text.rfind("]")) if i >= 0]
+        if not starts or not ends:
+            return invalid
+        try:
+            parsed = json.loads(text[min(starts) : max(ends) + 1])
+        except ValueError:
+            return invalid
+    sequence: Any = None
+    if isinstance(parsed, list):
+        sequence = parsed
+    elif isinstance(parsed, Mapping):
+        inner = parsed.get("scores")
+        if isinstance(inner, list):
+            sequence = inner
+        elif isinstance(inner, Mapping):
+            sequence = [inner.get(str(n)) for n in range(1, expected + 1)]
+        else:
+            sequence = [parsed.get(str(n)) for n in range(1, expected + 1)]
+    if not isinstance(sequence, list):
+        return invalid
+    scores = [
+        _graded_value(sequence[pos], allow_str=True) if pos < len(sequence) else None
+        for pos in range(expected)
+    ]
+    return scores
+
+
+def make_model_graded_judge(completion_fn: CompletionFn) -> GradedJudge:
+    """Adapt an injected completion client to a per-hit 0~3 graded judge.
+
+    ``completion_fn`` is the existing configured model path (messages ->
+    assistant text). Transport errors propagate to the caller, which counts
+    them per item by exception type only.
+    """
+
+    def _judge(query: str, hits: Sequence[Mapping[str, Any]]) -> list[int | None]:
+        texts = [_hit_text(hit) for hit in hits]
+        raw = completion_fn(build_graded_judge_messages(query, texts))
+        return parse_graded_scores(raw, len(texts))
+
+    return _judge
+
+
 def load_queries(raw: Any, *, default_project: str = "") -> list[QueryInput]:
     """Parse query-set JSON: a list, or ``{"queries": [...]}``.
 
@@ -185,13 +318,17 @@ def _run_one_config(
     *,
     limit_k: int,
     judge: RelevanceJudge | None,
+    graded_judge: GradedJudge | None,
     clock: Callable[[], float],
-) -> tuple[dict[str, Any], dict[int, list[str]]]:
-    """Run one configuration. Returns (aggregate, per-query fingerprints)."""
+) -> tuple[dict[str, Any], dict[int, list[str]], dict[int, dict[str, int]]]:
+    """Run one configuration: (aggregate, per-query fingerprints, per-query graded scores by fingerprint)."""
     returned: list[float] = []
     scores: list[float] = []
     latencies_ms: list[float] = []
     relevance: list[float] = []
+    graded_scores: list[int] = []
+    graded_by_query: dict[int, dict[str, int]] = {}
+    judge_errors = 0
     error_types: Counter[str] = Counter()
     errors = 0
     fingerprints: dict[int, list[str]] = {}
@@ -208,9 +345,11 @@ def _run_one_config(
         latencies_ms.append((clock() - start) * 1000.0)
         returned.append(float(len(hits)))
         fps: list[str] = []
+        hit_fps: list[str] = []
         seen: set[str] = set()
         for position, hit in enumerate(hits):
             fp = _fingerprint(hit, position=position, scope=name)
+            hit_fps.append(fp)
             if fp not in seen:
                 seen.add(fp)
                 fps.append(fp)
@@ -218,7 +357,27 @@ def _run_one_config(
             if score is not None:
                 scores.append(score)
         fingerprints[index] = fps
-        if judge is not None and hits:
+        if graded_judge is not None and hits:
+            try:
+                raw_scores = list(graded_judge(item.query, hits))
+            except Exception as exc:  # per-item count; type name only, never the message
+                judge_errors += len(hits)
+                errors += len(hits)
+                error_types[f"judge:{type(exc).__name__}"] += len(hits)
+            else:
+                per_query_scores: dict[str, int] = {}
+                for position, fp in enumerate(hit_fps):
+                    value = _graded_value(raw_scores[position]) if position < len(raw_scores) else None
+                    if value is None:
+                        judge_errors += 1
+                        errors += 1
+                        error_types["judge:InvalidScore"] += 1
+                        continue
+                    graded_scores.append(value)
+                    per_query_scores.setdefault(fp, value)
+                if per_query_scores:
+                    graded_by_query[index] = per_query_scores
+        elif judge is not None and hits:
             try:
                 judged = judge(item.query, hits)
             except Exception as exc:
@@ -247,8 +406,26 @@ def _run_one_config(
             "max": _round(max(latencies_ms)) if latencies_ms else None,
         },
         "relevance": _stats(relevance) if judge is not None else None,
+        "judged_relevance": (
+            {
+                "count": len(graded_scores),
+                "mean": _round(sum(graded_scores) / len(graded_scores)) if graded_scores else None,
+                "relevant_count": sum(1 for value in graded_scores if value >= RELEVANT_SCORE_MIN),
+                "relevant_rate": (
+                    _round(
+                        sum(1 for value in graded_scores if value >= RELEVANT_SCORE_MIN)
+                        / len(graded_scores)
+                    )
+                    if graded_scores
+                    else None
+                ),
+                "judge_errors": judge_errors,
+            }
+            if graded_judge is not None
+            else None
+        ),
     }
-    return aggregate, fingerprints
+    return aggregate, fingerprints, graded_by_query
 
 
 def _comparison(
@@ -258,8 +435,14 @@ def _comparison(
     treatment_fps: Mapping[int, list[str]],
     *,
     limit_k: int,
+    treatment_graded: Mapping[int, Mapping[str, int]] | None = None,
 ) -> dict[str, Any]:
-    """Paired overlap/unique metrics over queries both configs answered."""
+    """Paired overlap/unique metrics over queries both configs answered.
+
+    With a graded judge, also reports relevance over treatment-only
+    (graph-unique) hits: fingerprints present in the treatment top-k but
+    absent from the base top-k, restricted to hits with a valid score.
+    """
     paired = sorted(set(base_fps) & set(treatment_fps))
     overlaps: list[float] = []
     jaccards: list[float] = []
@@ -267,6 +450,7 @@ def _comparison(
     treatment_unique_rates: list[float] = []
     base_unique_rates: list[float] = []
     treatment_only_total = 0
+    treatment_unique_scores: list[int] = []
     base_only_total = 0
     union_total = 0
 
@@ -285,6 +469,11 @@ def _comparison(
             len(base_topk - treat_topk) / len(base_topk) if base_topk else 0.0
         )
         treatment_only_total += len(treat_topk - base_topk)
+        if treatment_graded is not None:
+            scored = treatment_graded.get(index, {})
+            treatment_unique_scores.extend(
+                scored[fp] for fp in (treat_topk - base_topk) if fp in scored
+            )
         base_only_total += len(base_topk - treat_topk)
         union_total += len(union)
 
@@ -306,6 +495,23 @@ def _comparison(
         "treatment_unique_share_of_union": (
             _round(treatment_only_total / union_total) if union_total else None
         ),
+        "treatment_unique_judged_count": len(treatment_unique_scores),
+        "treatment_unique_relevant_count": sum(
+            1 for value in treatment_unique_scores if value >= RELEVANT_SCORE_MIN
+        ),
+        "treatment_unique_relevant_rate": (
+            _round(
+                sum(1 for value in treatment_unique_scores if value >= RELEVANT_SCORE_MIN)
+                / len(treatment_unique_scores)
+            )
+            if treatment_unique_scores
+            else None
+        ),
+        "treatment_unique_mean_score": (
+            _round(sum(treatment_unique_scores) / len(treatment_unique_scores))
+            if treatment_unique_scores
+            else None
+        ),
     }
 
 
@@ -317,8 +523,11 @@ def run_evaluation(
     base: str = DEFAULT_BASE_CONFIG,
     treatment: str = DEFAULT_TREATMENT_CONFIG,
     judge: RelevanceJudge | None = None,
+    graded_judge: GradedJudge | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> dict[str, Any]:
+    if judge is not None and graded_judge is not None:
+        raise EvaluationError("judge and graded_judge are mutually exclusive")
     if not (1 <= int(limit_k) <= _MAX_LIMIT_K):
         raise EvaluationError(f"limit_k must be within 1..{_MAX_LIMIT_K}")
     if not queries:
@@ -331,17 +540,30 @@ def run_evaluation(
 
     aggregates: dict[str, Any] = {}
     per_query: dict[str, dict[int, list[str]]] = {}
+    per_query_graded: dict[str, dict[int, dict[str, int]]] = {}
     for name, search in configs.items():
-        aggregate, fps = _run_one_config(
-            name, search, queries, limit_k=int(limit_k), judge=judge, clock=clock
+        aggregate, fps, graded = _run_one_config(
+            name,
+            search,
+            queries,
+            limit_k=int(limit_k),
+            judge=judge,
+            graded_judge=graded_judge,
+            clock=clock,
         )
         aggregates[name] = aggregate
         per_query[name] = fps
+        per_query_graded[name] = graded
 
     comparison = None
     if base in per_query and treatment in per_query:
         comparison = _comparison(
-            base, treatment, per_query[base], per_query[treatment], limit_k=int(limit_k)
+            base,
+            treatment,
+            per_query[base],
+            per_query[treatment],
+            limit_k=int(limit_k),
+            treatment_graded=per_query_graded.get(treatment) if graded_judge is not None else None,
         )
 
     report: dict[str, Any] = {
@@ -351,7 +573,7 @@ def run_evaluation(
         "limit_k": int(limit_k),
         "configs": aggregates,
         "comparison": comparison,
-        "judge": "internal" if judge is not None else None,
+        "judge": "model" if graded_judge is not None else ("internal" if judge is not None else None),
     }
     assert_aggregate_only(report)
     return report

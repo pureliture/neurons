@@ -6,9 +6,13 @@ services from existing env wiring (``NEURON_LBRAIN_PGVECTOR_DSN`` /
 ``LLM_BRAIN_PGVECTOR_DSN`` / ``NEURON_LEDGER_PG_DSN``, Pi graph env) and
 executes both configurations. Output contains aggregate numbers only.
 
-There is deliberately no flag that sends hit bodies to an external API.
-Relevance judging is supported only as an in-process injection point in
-``core.run_evaluation``; this CLI never enables it.
+``--judge model`` is the single opt-in exception: hit text (memory only)
+is sent to the already-configured internal model endpoint built from the
+existing model env (``resolve_model_connection_config`` +
+``build_openai_compat_completion_fn``). No endpoint is configured for you
+and failure to resolve one fails fast instead of silently skipping the
+judge. ``--judge none`` (default) never enables judging; the legacy
+in-process ``judge=`` injection in ``core.run_evaluation`` is unchanged.
 """
 
 from __future__ import annotations
@@ -23,11 +27,14 @@ from typing import Any
 
 from .core import (
     SUPPORTED_CONFIGS,
+    CompletionFn,
     EvaluationError,
+    GradedJudge,
     QueryInput,
     SearchFn,
     assert_aggregate_only,
     load_queries,
+    make_model_graded_judge,
     run_evaluation,
 )
 
@@ -136,6 +143,42 @@ def build_search_fns_from_env(
     return fns, lanes
 
 
+def build_model_judge_from_env(
+    *,
+    model: str = "",
+    environ: Mapping[str, str] | None = None,
+    completion_fn: CompletionFn | None = None,
+) -> GradedJudge:
+    """Build the opt-in 0~3 model judge from existing configured model env.
+
+    Uses only the established paths: ``resolve_model_connection_config``
+    (``LLM_BRAIN_LLM_BASE_URL``/``OPENAI_BASE_URL``, ``LLM_BRAIN_LLM_MODEL``)
+    and ``build_openai_compat_completion_fn``. An injected ``completion_fn``
+    (tests) bypasses env entirely. Fails fast with a content-free error
+    when no base URL is configured — never a silent ``none`` fallback.
+    """
+    if completion_fn is not None:
+        return make_model_graded_judge(completion_fn)
+    env = os.environ if environ is None else environ
+    from ..model_connectors.env import resolve_model_connection_config
+    from ..session_memory.llm_judge import DEFAULT_JUDGE_MODEL
+
+    config = resolve_model_connection_config(env)
+    if not config.llm.base_url:
+        raise EvaluationError(
+            "--judge model requires a configured model endpoint "
+            "(LLM_BRAIN_LLM_BASE_URL or OPENAI_BASE_URL); refusing to skip judging"
+        )
+    chosen_model = model or config.llm.model or DEFAULT_JUDGE_MODEL
+    api_key = str(env.get("LLM_BRAIN_LLM_API_KEY") or env.get("OPENAI_API_KEY") or "")
+    from ..session_memory.extraction_llm import build_openai_compat_completion_fn
+
+    completion = build_openai_compat_completion_fn(
+        config.llm.base_url, chosen_model, api_key=api_key
+    )
+    return make_model_graded_judge(completion)
+
+
 def _parse_configs(raw: str) -> tuple[str, ...]:
     configs = tuple(part.strip() for part in raw.split(",") if part.strip())
     if not configs:
@@ -171,9 +214,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--judge",
-        choices=("none",),
+        choices=("none", "model"),
         default="none",
-        help="relevance judge selection; only 'none' exists — external judging is not supported",
+        help=(
+            "relevance judging: 'none' (default, no judging) or 'model' — send hit text "
+            "in memory to the already-configured internal model endpoint (existing env) "
+            "and score each top-k hit 0~3; report carries aggregates only"
+        ),
+    )
+    parser.add_argument(
+        "--judge-model",
+        default="",
+        help="override the judge model for --judge model (default: LLM_BRAIN_LLM_MODEL, then the llm_judge default)",
     )
     return parser
 
@@ -192,14 +244,17 @@ def main(argv: list[str] | None = None) -> int:
                 "query_count": len(queries),
                 "limit_k": args.limit_k,
                 "configs_requested": list(configs),
-                "judge": None,
+                "judge": None if args.judge == "none" else "model",
             }
             assert_aggregate_only(report)
         else:
             if not args.ledger:
                 raise EvaluationError("--ledger is required with --no-dry-run")
             fns, lanes = build_search_fns_from_env(configs=configs, ledger_path=args.ledger)
-            report = run_evaluation(queries, fns, limit_k=args.limit_k)
+            graded_judge = (
+                build_model_judge_from_env(model=args.judge_model) if args.judge == "model" else None
+            )
+            report = run_evaluation(queries, fns, limit_k=args.limit_k, graded_judge=graded_judge)
             report["lanes_bound"] = lanes
             assert_aggregate_only(report)
     except (EvaluationError, OSError, ValueError) as exc:

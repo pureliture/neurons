@@ -8,15 +8,19 @@ them.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
+from agent_knowledge.evaluation.cli import build_model_judge_from_env
 from agent_knowledge.evaluation.cli import main as cli_main
 from agent_knowledge.evaluation.core import (
     EvaluationError,
     QueryInput,
     assert_aggregate_only,
     load_queries,
+    make_model_graded_judge,
+    parse_graded_scores,
     run_evaluation,
 )
 
@@ -219,3 +223,158 @@ def test_cli_execute_requires_ledger(tmp_path):
     )
     assert rc == 2
     assert not out.exists()
+
+
+def test_model_judge_aggregation_accuracy():
+    store = _FakeStore(
+        {"q": [_hit("a", 0.9), _hit("b", 0.5), _hit("c", 0.4), _hit("d", 0.1)]}
+    )
+    captured: list[list[dict]] = []
+
+    def fake_completion(messages):
+        captured.append(messages)
+        return '{"scores": [3, 2, 1, 0]}'
+
+    report = run_evaluation(
+        _queries("q"),
+        {"pg_only": store.search},
+        limit_k=5,
+        graded_judge=make_model_graded_judge(fake_completion),
+    )
+    # prompt (in-memory only): query + numbered results, identity fields excluded
+    assert len(captured) == 1
+    assert "0 to 3" in captured[0][0]["content"]
+    user = captured[0][1]["content"]
+    assert "[1]" in user and "[4]" in user and SECRET_BODY in user
+    assert '"memory_id"' not in user
+
+    assert report["judge"] == "model"
+    judged = report["configs"]["pg_only"]["judged_relevance"]
+    assert judged == {
+        "count": 4,
+        "mean": 1.5,
+        "relevant_count": 2,
+        "relevant_rate": 0.5,
+        "judge_errors": 0,
+    }
+    assert report["configs"]["pg_only"]["relevance"] is None  # legacy path untouched
+
+
+def test_model_judge_graph_unique_relevance():
+    pg = _FakeStore({"q": [_hit("a", 0.9), _hit("b", 0.5)]})
+    graph = _FakeStore({"q": [_hit("a", 0.9), _hit("c-graph", 0.7), _hit("d-graph", 0.2)]})
+    by_id = {"a": 0, "b": 2, "c-graph": 3, "d-graph": 1}
+
+    def fake_graded(query, hits):
+        return [by_id[h["memory_id"]] for h in hits]
+
+    report = run_evaluation(
+        _queries("q"),
+        {"pg_only": pg.search, "pg_plus_graph": graph.search},
+        limit_k=5,
+        graded_judge=fake_graded,
+    )
+    cmp = report["comparison"]
+    assert cmp["treatment_only_total"] == 2
+    assert cmp["treatment_unique_judged_count"] == 2
+    assert cmp["treatment_unique_relevant_count"] == 1
+    assert cmp["treatment_unique_relevant_rate"] == pytest.approx(0.5)
+    assert cmp["treatment_unique_mean_score"] == pytest.approx(2.0)
+    assert report["configs"]["pg_only"]["judged_relevance"]["mean"] == pytest.approx(1.0)
+    assert report["configs"]["pg_plus_graph"]["judged_relevance"]["relevant_rate"] == pytest.approx(1 / 3)
+
+
+def test_model_judge_report_has_no_forbidden_patterns():
+    store = _FakeStore({"q": [_hit("mem-secret-id", 0.5), _hit("other", 0.25)]})
+
+    def fake_completion(messages):
+        return '{"scores": [2, 0]}'
+
+    report = run_evaluation(
+        _queries("q"),
+        {"pg_only": store.search},
+        limit_k=5,
+        graded_judge=make_model_graded_judge(fake_completion),
+    )
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert SECRET_BODY not in serialized
+    assert SECRET_HASH not in serialized
+    assert "mem-secret-id" not in serialized
+    assert not re.search(r"[0-9a-f]{64}", serialized, re.IGNORECASE)
+    assert set(report["configs"]["pg_only"]["judged_relevance"]) == {
+        "count", "mean", "relevant_count", "relevant_rate", "judge_errors",
+    }
+    assert_aggregate_only(report)  # no raise
+
+
+def test_model_judge_error_counts_per_item_and_keeps_aggregates():
+    store = _FakeStore({"q": [_hit("a", 0.9), _hit("b", 0.1)]})
+
+    def failing_completion(messages):
+        raise RuntimeError(f"boom {SECRET_BODY}")
+
+    report = run_evaluation(
+        _queries("q"),
+        {"pg_only": store.search},
+        limit_k=5,
+        graded_judge=make_model_graded_judge(failing_completion),
+    )
+    agg = report["configs"]["pg_only"]
+    assert agg["returned"]["total"] == 2  # search aggregates survive judge failure
+    assert agg["errors"] == 2  # one per judged item, not per query, not fatal
+    assert agg["error_types"] == {"judge:RuntimeError": 2}
+    assert agg["judged_relevance"] == {
+        "count": 0, "mean": None, "relevant_count": 0, "relevant_rate": None, "judge_errors": 2,
+    }
+    assert SECRET_BODY not in json.dumps(report, ensure_ascii=False)
+
+
+def test_model_judge_invalid_scores_counted_per_item():
+    store = _FakeStore({"q": [_hit("a", 0.9), _hit("b", 0.5), _hit("c", 0.1)]})
+
+    def fake_completion(messages):
+        return '{"scores": [2, 99, "x"]}'
+
+    report = run_evaluation(
+        _queries("q"),
+        {"pg_only": store.search},
+        limit_k=5,
+        graded_judge=make_model_graded_judge(fake_completion),
+    )
+    judged = report["configs"]["pg_only"]["judged_relevance"]
+    assert judged["count"] == 1
+    assert judged["mean"] == 2.0
+    assert judged["relevant_count"] == 1
+    assert judged["judge_errors"] == 2
+    assert report["configs"]["pg_only"]["error_types"] == {"judge:InvalidScore": 2}
+
+
+def test_parse_graded_scores_shapes():
+    assert parse_graded_scores('{"scores": [3, 0]}', 2) == [3, 0]
+    assert parse_graded_scores("[1, 2]", 2) == [1, 2]
+    assert parse_graded_scores('{"1": 2, "2": 3}', 2) == [2, 3]
+    assert parse_graded_scores("```json\n{\"scores\": [2]}\n```", 1) == [2]
+    assert parse_graded_scores("not json", 2) == [None, None]
+    assert parse_graded_scores('{"scores": [3]}', 3) == [3, None, None]
+    assert parse_graded_scores('{"scores": [true, 2.0]}', 2) == [None, 2]
+
+
+def test_build_model_judge_fail_fast_without_endpoint():
+    with pytest.raises(EvaluationError):
+        build_model_judge_from_env(environ={})
+    judge = build_model_judge_from_env(environ={}, completion_fn=lambda m: '{"scores": [1]}')
+    assert list(judge("q", [_hit("a", 0.5)])) == [1]
+
+
+def test_cli_dry_run_with_judge_model_is_plan_only(tmp_path):
+    queries = tmp_path / "q.json"
+    queries.write_text(
+        json.dumps({"queries": [{"query": "alpha topic", "project": "demo"}]}),
+        encoding="utf-8",
+    )
+    out = tmp_path / "report.json"
+    rc = cli_main(["--queries", str(queries), "--out", str(out), "--judge", "model"])
+    assert rc == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["judge"] == "model"
+    assert "alpha topic" not in out.read_text(encoding="utf-8")
