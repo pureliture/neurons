@@ -943,23 +943,20 @@ def _receipt_chunk_id(state: dict) -> str:
 
 
 def _state_segment_probes(state: dict) -> tuple[str, list[str], list[str]]:
-    """Return the stored representation hash and segment id/hash pairs."""
+    """Return the selected lane's representation hash and segment id/hash pairs."""
     representation_hash = str(state.get("representation_content_hash") or "")
-    segment_ids: list[str] = []
-    segment_hashes: list[str] = []
-    for receipt in _lane_receipts(state):
-        if not representation_hash:
-            representation_hash = str(receipt.get("representation_content_hash") or "")
-        ids = receipt.get("segment_ids")
-        if isinstance(ids, list) and ids and not segment_ids:
-            segment_ids = [str(value) for value in ids]
-            segment_hashes = [
-                str(value) for value in (receipt.get("segment_content_hashes") or [])
-            ]
-    if not segment_ids and isinstance(state.get("segment_ids"), list):
-        segment_ids = [str(value) for value in state["segment_ids"]]
-        segment_hashes = [str(value) for value in (state.get("segment_content_hashes") or [])]
-    return representation_hash, segment_ids, segment_hashes
+    raw_ids = state.get("segment_ids")
+    if not isinstance(raw_ids, list) or not raw_ids:
+        return representation_hash, [], []
+    raw_hashes = state.get("segment_content_hashes")
+    segment_hashes = (
+        [str(value) for value in raw_hashes] if isinstance(raw_hashes, list) else []
+    )
+    return (
+        representation_hash,
+        [str(value) for value in raw_ids],
+        segment_hashes,
+    )
 
 
 def _build_ready_content_lookup(lookup_store, embedding_profile: str):

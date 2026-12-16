@@ -286,6 +286,66 @@ def test_full_walk_segment_receipt_checks_each_segment_ready_row():
     assert calls == expected
 
 
+def test_full_walk_remote_lane_ignores_local_segment_receipt():
+    store = InMemoryCouchDBSourceStore()
+    sid, _chunk_hash, source_hash = _seed(store, "full-walk-mixed-lane-receipt")
+    remote_hash = "sha256:" + "d" * 64
+    state = dm.build_projection_state_document(
+        session_id_hash=sid,
+        provider=PROVIDER,
+        project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        session_memory_knowledge_id="remote-chunk",
+        active_content_hash=remote_hash,
+        source_hash=source_hash,
+        projected_source_hash=source_hash,
+    )
+    state["backend_receipts"] = {
+        "postgres_pgvector": {
+            "projection_status": dm.ProjectionStatus.PROJECTED,
+            "projected_source_hash": source_hash,
+            "active_content_hash": remote_hash,
+            "representation_content_hash": remote_hash,
+            "session_memory_knowledge_id": "remote-chunk",
+        },
+        "postgres_pgvector_local": {
+            LOCAL_EMBEDDING_PROFILE_ID: {
+                "receipt_version": 4,
+                "representation": "segment_v1",
+                "projection_status": dm.ProjectionStatus.PROJECTED,
+                "projected_source_hash": source_hash,
+                "active_content_hash": "sha256:" + "e" * 64,
+                "representation_content_hash": "sha256:" + "e" * 64,
+                "session_memory_knowledge_id": "local-segment",
+                "embedding_profile": LOCAL_EMBEDDING_PROFILE_ID,
+                "segment_ids": ["local-segment", "local-segment-2"],
+                "segment_content_hashes": [
+                    "sha256:" + "f" * 64,
+                    "sha256:" + "0" * 64,
+                ],
+            }
+        },
+    }
+    store.put(state)
+    calls = []
+
+    def lookup(**kwargs):
+        calls.append((kwargs["chunk_id"], kwargs["content_hash"]))
+        return kwargs["chunk_id"] == "remote-chunk" and kwargs["content_hash"] == remote_hash
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        project=PROJECT,
+        provider=PROVIDER,
+        backend="postgres_pgvector",
+        representation="session_v1",
+        ready_content_lookup=lookup,
+    )
+    assert selected == []
+    assert calls == [("remote-chunk", remote_hash)]
+
+
 def test_exhausted_session_does_not_consume_full_walk_limit(tmp_path, monkeypatch):
     monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(tmp_path / "cp.json"))
     store = InMemoryCouchDBSourceStore()
