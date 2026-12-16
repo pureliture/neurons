@@ -76,7 +76,7 @@ ON CONFLICT (node_id) DO UPDATE SET
 _UPSERT_EDGE_SQL = """
 INSERT INTO graph_edges (src_id, dst_id, rel_type, project, version_key, props)
 VALUES (%s, %s, %s, %s, %s, %s::jsonb)
-ON CONFLICT (src_id, dst_id, rel_type, project, version_key) DO UPDATE SET
+ON CONFLICT (src_id, rel_type, dst_id, project, version_key) DO UPDATE SET
     props = EXCLUDED.props,
     updated_at = NOW()
 """

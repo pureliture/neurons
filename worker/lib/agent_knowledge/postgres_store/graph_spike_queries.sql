@@ -5,7 +5,7 @@
 --   graph_nodes(node_id PK, label, project, version_key, content_hash, props, updated_at)
 --   graph_edges(edge_id PK, src_id -> graph_nodes, dst_id -> graph_nodes, rel_type,
 --               project, version_key, props, updated_at,
---               UNIQUE(src_id, dst_id, rel_type, project, version_key))
+--               UNIQUE(src_id, rel_type, dst_id, project, version_key))
 -- Neo4j label/relationship meaning (pi_compact/neo4j_store.py):
 --   labels: PiSession / PiEvent / PiFact / PiEntity / PiSupport
 --   rels:   PiSession -HAS_EVENT-> PiEvent, PiEvent -NEXT-> PiEvent (timeline chain),
@@ -16,12 +16,13 @@
 --   each query is stated in its section comment. Execute one statement at a
 --   time; do not bind parameters through the comments of this file.
 -- Indexes (actual definitions in graph_schema.sql):
---   idx_graph_nodes_label_project(graph_nodes(label, project)),
---   idx_graph_edges_src_rel(graph_edges(src_id, rel_type)),
+--   idx_graph_nodes_project_version_label(graph_nodes(project, version_key, label)),
+--   graph_edges_natural_key(graph_edges(src_id, rel_type, dst_id, project, version_key),
+--     the UNIQUE constraint index that replaces idx_graph_edges_src_rel),
 --   idx_graph_edges_dst_rel(graph_edges(dst_id, rel_type)),
 --   idx_graph_edges_project_rel(graph_edges(project, rel_type)).
--- version_key is not in any of these indexes; it is applied as a filter
--- after an index lookup.
+-- version_key is leading in the node index; on the edge indexes it is still
+-- applied as a filter after an index lookup.
 -- ==============================================================================
 
 
@@ -83,8 +84,8 @@ WHERE anchor.node_id = %s
 -- Q2. 팩트 -> 지원(supports) -> 지원 세션 도달
 -- 목적: 주어진 PiFact의 SUPPORTS 역방향 PiSupport를 거쳐, 그 지원을 만든 PiSession까지 도달한다.
 -- 의도 인덱스: idx_graph_edges_dst_rel(dst_id, rel_type)로 SUPPORTS 역조회,
---   idx_graph_nodes_label_project(label, project)의 session 스캔에 props 세션 키 조인.
---   version_key는 두 인덱스 모두에 없어 탐색 후 필터로 적용된다.
+--   idx_graph_nodes_project_version_label(project, version_key, label)의 session 스캔에
+--   props 세션 키 조인.
 -- 주의: PiSupport에서 PiSession으로의 직접 엣지는 스파이크 스키마에 없다.
 --   두 노드의 props->>'session_id_hash' 일치로 투영(projection) 조인하며,
 --   이 조인이 핫해지면 session_id_hash 승격 또는 표현식 인덱스가 후속 과제다.
@@ -123,7 +124,7 @@ WHERE fact.node_id = %s
 
 -- Q3. N홉 도달 노드 (재귀 탐색, 사이클 차단)
 -- 목적: 주어진 시작 노드에서 outgoing 방향으로 깊이 제한까지 도달 노드, 경로, 깊이를 반환한다.
--- 의도 인덱스: idx_graph_edges_src_rel(src_id, rel_type) 반복 탐색. 자유로운 방향 전환이
+-- 의도 인덱스: graph_edges_natural_key(src_id, rel_type, ...) 반복 탐색. 자유로운 방향 전환이
 --   필요하면 src/dst를 맞바꾼 절을 더하는 방식으로 확장한다(미구현, 이 스파이크는 outgoing 전용).
 -- 사이클 차단: PG14+ CYCLE 절. SET is_cycle USING path_ids 로 경로 배열과 사이클 플래그를
 --   시스템이 유지하므로, 재귀항은 path/is_cycle 열을 직접 만들지 않는다. 사이클 행도
@@ -166,7 +167,7 @@ ORDER BY t.depth, t.node_id;
 -- 목적: 주어진 PiEntity의 incoming/outgoing 1홉 이웃을 방향과 rel_type별로 반환한다.
 --   PiSupport -EVIDENCES-> PiEntity 가 대표적인 incoming 경로다.
 -- 의도 인덱스: idx_graph_edges_dst_rel(dst_id, rel_type) 역방향 탐색과
---   idx_graph_edges_src_rel(src_id, rel_type) 순방향 탐색을 UNION ALL 로 분리.
+--   graph_edges_natural_key(src_id, rel_type, ...) 순방향 탐색을 UNION ALL 로 분리.
 -- 파라미터 순서: 절당 (project, version_key, project, version_key,
 --   entity_node_id, project, version_key) x 2 = 14개 (앵커 PiEntity,
 --   이웃 노드, 엣지에 같은 스코프를 건다).
@@ -225,7 +226,7 @@ ORDER BY direction, rel_type, neighbor_label, neighbor_node_id;
 -- 기본 경로: props의 order_index(정수 캐스트) 우선, 없으면 occurred_at 순으로 정렬한다.
 -- 캐스트 안전장치: order_index가 '^-?\d+$' 정규식을 통과할 때만 캐스트한다.
 --   통과하지 못하는 값(빈 문자열·비숫자 레거시 값)은 NULL이 되어 정렬에서 뒤로 밀린다.
--- 의도 인덱스: idx_graph_edges_src_rel(src_id, rel_type)로 세션의 이벤트 수집.
+-- 의도 인덱스: graph_edges_natural_key(src_id, rel_type, ...)로 세션의 이벤트 수집.
 --   props 정렬 키가 핫해지면 occurred_at/order_index 승격 또는 표현식 인덱스가 후속 과제다.
 -- 파라미터 순서: (project, version_key) x 2 (HAS_EVENT 엣지, PiEvent),
 --   그다음 (session_node_id, project, version_key).
