@@ -286,6 +286,50 @@ def test_full_walk_segment_receipt_checks_each_segment_ready_row():
     assert calls == expected
 
 
+def test_full_walk_probes_representation_hash_before_active_hash():
+    store = InMemoryCouchDBSourceStore()
+    sid, _chunk_hash, source_hash = _seed(store, "full-walk-representation-hash")
+    active_hash = "sha256:" + "a" * 64
+    representation_hash = "sha256:" + "b" * 64
+    state = dm.build_projection_state_document(
+        session_id_hash=sid,
+        provider=PROVIDER,
+        project=PROJECT,
+        projection_status=dm.ProjectionStatus.PROJECTED,
+        session_memory_knowledge_id="masked-chunk",
+        active_content_hash=active_hash,
+        source_hash=source_hash,
+        projected_source_hash=source_hash,
+    )
+    state["backend_receipts"] = {
+        "postgres_pgvector": {
+            "projection_status": dm.ProjectionStatus.PROJECTED,
+            "projected_source_hash": source_hash,
+            "active_content_hash": active_hash,
+            "representation_content_hash": representation_hash,
+            "session_memory_knowledge_id": "masked-chunk",
+        }
+    }
+    store.put(state)
+    calls = []
+
+    def lookup(**kwargs):
+        calls.append((kwargs["chunk_id"], kwargs["content_hash"]))
+        return kwargs["chunk_id"] == "masked-chunk" and kwargs["content_hash"] == representation_hash
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        project=PROJECT,
+        provider=PROVIDER,
+        backend="postgres_pgvector",
+        representation="session_v1",
+        ready_content_lookup=lookup,
+    )
+    assert selected == []
+    assert calls == [("masked-chunk", representation_hash)]
+
+
 def test_full_walk_remote_lane_ignores_local_segment_receipt():
     store = InMemoryCouchDBSourceStore()
     sid, _chunk_hash, source_hash = _seed(store, "full-walk-mixed-lane-receipt")

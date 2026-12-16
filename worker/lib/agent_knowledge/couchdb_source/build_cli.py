@@ -486,6 +486,7 @@ def _select_sessions_needing_projection(
                 and _repair_projected_source_hash(
                     store, state, session_id_hash, current_source_hash,
                     allow_repair=allow_repair,
+                    embedding_profile=embedding_profile,
                 )
             ):
                 continue
@@ -581,6 +582,7 @@ def _select_sessions_needing_projection(
                 and _repair_projected_source_hash(
                     store, state, session_id_hash, resolved.source_hash,
                     allow_repair=allow_repair,
+                    embedding_profile=embedding_profile,
                 )
             ):
                 continue
@@ -1138,6 +1140,7 @@ def _repair_projected_source_hash(
     current_source_hash: str,
     *,
     allow_repair: bool = True,
+    embedding_profile: str = "",
 ) -> bool:
     """Repair a stale source-hash pointer after verifying identical content.
 
@@ -1179,24 +1182,22 @@ def _repair_projected_source_hash(
         current_content_hash = ""
     if current_content_hash:
         repaired["active_content_hash"] = current_content_hash
+    lane = _pg_receipt_lane(embedding_profile)
     receipts = repaired.get("backend_receipts")
     if isinstance(receipts, dict):
-        pg = receipts.get("postgres_pgvector")
-        if isinstance(pg, dict):
-            pg["projected_source_hash"] = current_source_hash
+        if lane == "postgres_pgvector":
+            receipt = receipts.get("postgres_pgvector")
+        else:
+            local = receipts.get("postgres_pgvector_local")
+            receipt = (
+                local.get(embedding_profile) if isinstance(local, dict) else None
+            )
+        if isinstance(receipt, dict):
+            receipt["projected_source_hash"] = current_source_hash
             if current_content_hash:
                 for _key in ("active_content_hash", "representation_content_hash"):
-                    if _key in pg:
-                        pg[_key] = current_content_hash
-        local = receipts.get("postgres_pgvector_local")
-        if isinstance(local, dict):
-            for receipt in local.values():
-                if isinstance(receipt, dict):
-                    receipt["projected_source_hash"] = current_source_hash
-                    if current_content_hash:
-                        for _key in ("active_content_hash", "representation_content_hash"):
-                            if _key in receipt:
-                                receipt[_key] = current_content_hash
+                    if _key in receipt:
+                        receipt[_key] = current_content_hash
     try:
         put_if_revision = getattr(store, "put_if_revision", None)
         expected_rev = str(canonical.get("_rev") or "")
@@ -1242,8 +1243,8 @@ def _pg_ready_row_missing(
 ) -> bool:
     """True when the PG ready row for a current receipt cannot be confirmed.
 
-    The probe key is the receipt's PG content hash (active, else
-    representation), never the source-revision hash. Segment receipts are
+    The probe key is the receipt's PG content hash (representation, else
+    active), never the source-revision hash. Segment receipts are
     probed per segment id/content hash because local PG rows store each
     segment's own source hash, not the representation hash. A stale receipt
     chunk id retries by session identity with the same content hash/scope, so
@@ -1260,8 +1261,8 @@ def _pg_ready_row_missing(
         return False
     try:
         content_hash = str(
-            merged_state.get("active_content_hash")
-            or merged_state.get("representation_content_hash")
+            merged_state.get("representation_content_hash")
+            or merged_state.get("active_content_hash")
             or ""
         )
         if not content_hash and store is not None:
@@ -1434,6 +1435,7 @@ def _evaluate_session_change(
             and _repair_projected_source_hash(
                 store, state, session_id_hash, current_source_hash,
                 allow_repair=allow_repair,
+                embedding_profile=embedding_profile,
             )
         ):
             return False, None
