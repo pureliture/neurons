@@ -123,7 +123,7 @@ def test_pg_session_projector_requires_ready_local_vector_before_receipt() -> No
     helper_src = inspect.getsource(
         PgSessionMemoryProjector._raise_local_pending_or_terminal
     )
-    assert "raise EmbeddingChunksPending()" in helper_src
+    assert "raise EmbeddingChunksPending(durable_deferred_enqueue=True)" in helper_src
     assert "raise LocalEmbeddingTerminalFailure()" in helper_src
 
 

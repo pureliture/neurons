@@ -622,9 +622,12 @@ def test_defer_local_embedding_session_v1_enqueues_without_inline_worker(monkeyp
     provider = SegmentEmbedProvider()
     projector = PgSessionMemoryProjector(store, provider, representation="session_v1")
 
-    with pytest.raises(EmbeddingChunksPending):
+    with pytest.raises(EmbeddingChunksPending) as excinfo:
         projector.project(target_profile=INDEX_RECALL_PROFILE, document=document)
 
+    # The local outbox row for this chunk is committed: the pending must be a
+    # verified durable enqueue so the build guard counts it as progress.
+    assert excinfo.value.durable_deferred_enqueue is True
     assert CountingWorker.created == 0
     assert provider.calls == 0
     assert store.insert_count == 1
