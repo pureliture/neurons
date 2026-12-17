@@ -24,7 +24,8 @@ from ...postgres_store.pgvector_store import PgVectorStore
 from ...public_safe_util import SafeErrorClass, SafeReasonCode, build_safe_gap_diagnostic
 from ...redaction import redact_text_v2
 from .._util import extract_safe_error_diagnostics
-from ..neo4j_write_policy import require_neo4j_writes_enabled
+from ..neo4j_write_policy import require_pi_store_writes_enabled
+from ..runtime_graph import build_pi_write_store_from_env, pi_graph_store_from_env
 from . import contract, slicer
 from .extractor import MAX_SPLIT_DEPTH_CAP, PiRpcClient, PiRpcError, extract_window
 from .models import (
@@ -619,7 +620,7 @@ def run_pi_window_pipeline(
     verify_supports: bool = False,
 ) -> dict[str, Any]:
     """Run the complete verified source -> durable -> promoted Pi sequence."""
-    require_neo4j_writes_enabled()
+    require_pi_store_writes_enabled(store)
     counts = {
         "windows_sliced": 0,
         "windows_extracted": 0,
@@ -1081,23 +1082,31 @@ def build_pi_runtime(
     read_allowlist: Iterable[str] | None = None,
 ) -> tuple[Any, Any, Any]:
     """Construct real runtime collaborators; configuration is never reported."""
-    require_neo4j_writes_enabled(environ)
     env = os.environ if environ is None else environ
+    # Keep the preflight for injected/Neo4j stores; the PG store selected by
+    # LLM_BRAIN_GRAPH_STORE=pg never opens a Neo4j session.
+    if store is not None or pi_graph_store_from_env(env) != "pg":
+        require_pi_store_writes_enabled(store, env)
     if pg is None:
         dsn = str(pg_dsn or "").strip() or _pick_env(env, _DSN_ENV_NAMES)
         if not dsn:
             raise PiPipelineError("pi pg dsn is not configured")
         pg = PiPgAuthorityAdapter(PgVectorStore(dsn=dsn))
     if store is None:
-        uri = str(neo4j_uri or "").strip() or _pick_env(env, _NEO4J_URI_ENV_NAMES)
-        if not uri:
-            raise PiPipelineError("pi neo4j uri is not configured")
-        store = PiNeo4jStore(
-            uri=uri,
-            user=str(neo4j_user or env.get("LLM_BRAIN_NEO4J_USER", "neo4j") or "neo4j"),
-            password=str(env.get(str(neo4j_password_env or ""), "") or ""),
-            read_allowlist=read_allowlist,
-        )
+        if pi_graph_store_from_env(env) == "pg":
+            store = build_pi_write_store_from_env(
+                env, dsn=pg_dsn, read_allowlist=read_allowlist
+            )
+        else:
+            uri = str(neo4j_uri or "").strip() or _pick_env(env, _NEO4J_URI_ENV_NAMES)
+            if not uri:
+                raise PiPipelineError("pi neo4j uri is not configured")
+            store = PiNeo4jStore(
+                uri=uri,
+                user=str(neo4j_user or env.get("LLM_BRAIN_NEO4J_USER", "neo4j") or "neo4j"),
+                password=str(env.get(str(neo4j_password_env or ""), "") or ""),
+                read_allowlist=read_allowlist,
+            )
     if client is None:
         client_kwargs: dict[str, Any] = {
             "provider": str(provider or env.get("PI_PROVIDER", "") or ""),
