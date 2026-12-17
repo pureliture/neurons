@@ -19,6 +19,7 @@ from agent_knowledge.couchdb_source.document_model import (
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
     EXCLUSION_CLASSIFICATIONS,
+    EXCLUSION_EMPTY_PROJECT,
     EXCLUSION_EXPLICIT,
     EXCLUSION_HASH_INVALID,
     EXCLUSION_NO_DIALOGUE_TURNS,
@@ -256,6 +257,47 @@ def test_project_missing_is_repairable_barrier_and_rescanned_after_correction() 
 
     assert repaired.exclusions == ()
     assert [item.session_id_hash for item in repaired.candidates] == [session_hash]
+
+
+def test_blank_project_resolves_from_chunk_metadata() -> None:
+    store, session_hash = _store_with_session(label="blank-project-resolved")
+    session_doc = next(
+        doc
+        for doc in store._docs.values()
+        if doc.get("doc_type") == SourceDocType.TRANSCRIPT_SESSION
+    )
+    session_doc["project"] = "   "
+
+    selection = iter_eligible_session_candidates(store, limit=10)
+
+    assert [item.session_id_hash for item in selection.candidates] == [session_hash]
+    assert selection.candidates[0].project == "neurons"
+    assert selection.exclusions == ()
+
+
+def test_unresolvable_blank_project_is_terminal_exclusion_and_advances_cursor() -> None:
+    store, session_hash = _store_with_session(
+        project="   ", label="blank-project-excluded"
+    )
+
+    first = iter_eligible_session_candidates(store, limit=10)
+
+    assert first.candidates == ()
+    assert [(item.session_id_hash, item.reason_code) for item in first.exclusions] == [
+        (session_hash, EXCLUSION_EMPTY_PROJECT)
+    ]
+    assert EXCLUSION_CLASSIFICATIONS[EXCLUSION_EMPTY_PROJECT][0] == "terminal"
+    assert first.exclusion_reason_counts == ((EXCLUSION_EMPTY_PROJECT, 1),)
+    assert first.excluded_sessions_total == 1
+    assert first.scan_barrier is False
+    assert first.truncated is False
+    assert first.next_cursor.token()
+
+    resumed = iter_eligible_session_candidates(
+        store, limit=10, cursor=first.next_cursor.token()
+    )
+    assert resumed.candidates == ()
+    assert resumed.exclusions == ()
 
 
 def test_hash_invalid_is_repairable_barrier_and_blocks_cursor_advance() -> None:
