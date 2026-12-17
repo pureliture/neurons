@@ -821,6 +821,55 @@ WHERE {' AND '.join(clauses)}
         _validate_scope(project, version_key, allow_unversioned)
         return self._count_nodes_by_label(project, version_key, conn)
 
+    def read_node(
+        self,
+        node_id: str,
+        *,
+        project: str,
+        version_key: str,
+        conn: Any | None = None,
+    ) -> dict[str, Any] | None:
+        """Read one scoped node's stored state; no row is an explicit ``None``.
+
+        Identity columns are selected alongside props so callers can detect a
+        reused node_id instead of silently accepting a foreign scope.
+        """
+
+        node_id = _require_non_empty_str(node_id, "node_id")
+        _validate_scope(project, version_key, allow_unversioned=False)
+        sql = """
+SELECT node_id, label, project, version_key, content_hash, props
+FROM graph_nodes
+WHERE node_id = %s AND project = %s AND version_key = %s
+"""
+        try:
+            with self._scope(conn=conn) as db:
+                with db.cursor() as cur:
+                    cur.execute(sql, (node_id, project, version_key))
+                    row = cur.fetchone()
+            if row is None:
+                return None
+            if isinstance(row, Mapping):
+                result = dict(row)
+            else:
+                result = {
+                    "node_id": row[0], "label": row[1], "project": row[2],
+                    "version_key": row[3], "content_hash": row[4], "props": row[5],
+                }
+            if (result.get("project") != project or result.get("version_key") != version_key):
+                raise GraphNodeIdentityConflictError("pg graph node identity conflict")
+            props = result.get("props")
+            if isinstance(props, str):
+                try:
+                    result["props"] = json.loads(props)
+                except (TypeError, ValueError) as exc:
+                    raise GraphStoreError("pg graph store operation failed") from exc
+            return result
+        except GraphStoreError:
+            raise
+        except Exception as exc:
+            raise GraphStoreError("pg graph store operation failed") from exc
+
     def admin_count_nodes_by_label(
         self,
         *,

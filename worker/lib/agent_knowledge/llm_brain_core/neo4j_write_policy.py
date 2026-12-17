@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import os
+from typing import Any
 
 _GRAPH_STORE_ENV = "LLM_BRAIN_GRAPH_STORE"
 _WRITES_ENV = "LLM_BRAIN_NEO4J_WRITES_ENABLED"
@@ -24,3 +25,15 @@ def require_neo4j_writes_enabled(environ: Mapping[str, str] | None = None) -> No
     """Refuse direct Neo4j writes unless every checked environment allows them."""
     if not _allows(os.environ) or (environ is not None and not _allows(environ)):
         raise RuntimeError(_DISABLED)
+
+
+def require_pi_store_writes_enabled(store: Any, environ: Mapping[str, str] | None = None) -> None:
+    """Guard only stores that actually write to Neo4j.
+
+    A PG graph store is selected explicitly by ``LLM_BRAIN_GRAPH_STORE=pg`` and
+    never opens a Neo4j session, so the Neo4j-disable flag must not reject it.
+    Class-level detection avoids touching caller-owned fake stores.
+    """
+    if getattr(type(store), "uses_pg_graph_store", False):
+        return
+    require_neo4j_writes_enabled(environ)

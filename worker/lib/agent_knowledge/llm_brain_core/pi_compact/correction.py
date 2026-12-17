@@ -14,7 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from .._util import require_non_empty
-from ..neo4j_write_policy import require_neo4j_writes_enabled
+from ..neo4j_write_policy import require_pi_store_writes_enabled
 from .neo4j_store import (
     PiPgAuthority,
     PiNeo4jStore,
@@ -46,7 +46,7 @@ def correct_fact(
     reason_code: str = "pi_fact_correction",
 ) -> PiCorrectionReceipt:
     """Dispute first, then deactivate exactly those supports in Neo4j."""
-    require_neo4j_writes_enabled()
+    require_pi_store_writes_enabled(store)
     ids = tuple(dict.fromkeys(str(item) for item in (support_ids or ()) if str(item)))
     if not ids:
         raise ValueError("pi correction requires at least one support id")
@@ -111,7 +111,7 @@ def resume_corrections(
     lease: Any,
 ) -> int:
     """Replay pending/inflight disputes and, while stable, committed correction receipts."""
-    require_neo4j_writes_enabled()
+    require_pi_store_writes_enabled(store)
     scope = require_non_empty(str(project or ""), "project")
     recovery_reader = getattr(pg, "read_pi_version_recovery_snapshot", None)
     snapshot = recovery_reader(scope) if callable(recovery_reader) else pg.read_pi_version_snapshot(scope)

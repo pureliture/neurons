@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterable, Mapping
+from typing import Any
 
 from .context_builder import project_from_brain_id
 from .graph import (
@@ -188,6 +189,55 @@ def build_graph_adapter_from_env(
     if require:
         raise RuntimeError(GRAPH_BACKEND_UNAVAILABLE_MESSAGE)
     return UnavailableGraphMemoryAdapter(GRAPH_BACKEND_UNAVAILABLE_REASON)
+
+
+def pi_graph_store_from_env(environ: Mapping[str, str] | None = None) -> str:
+    """Normalize the explicit graph-store selector; unset means Neo4j rollback."""
+
+    env = os.environ if environ is None else environ
+    return str(env.get(_GRAPH_STORE_ENV) or "").strip().lower()
+
+
+def build_pi_write_store_from_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    dsn: str = "",
+    read_allowlist: Iterable[str] | None = None,
+) -> Any:
+    """Build the Pi pipeline write store selected by ``LLM_BRAIN_GRAPH_STORE``.
+
+    Unset/``neo4j`` keeps the existing store as the rollback path. ``pg``
+    routes all graph writes through ``PgPiStore``/``PgGraphStore``; missing DSN
+    or an unknown selector fails closed without opening either backend.
+    """
+
+    env = os.environ if environ is None else environ
+    selected = pi_graph_store_from_env(env)
+    if selected in ("", _GRAPH_STORE_NEO4J):
+        from .pi_compact.neo4j_store import PiNeo4jStore
+
+        uri = next(
+            (str(env.get(name, "")).strip() for name in _PI_NEO4J_URI_ENV_NAMES if env.get(name)),
+            "",
+        )
+        if not uri:
+            raise RuntimeError(PI_GRAPH_UNAVAILABLE_MESSAGE)
+        return PiNeo4jStore(
+            uri=uri,
+            user=str(env.get("LLM_BRAIN_NEO4J_USER", "neo4j") or "neo4j"),
+            password=str(env.get("LLM_BRAIN_NEO4J_PASSWORD", "") or ""),
+            database=str(env.get("LLM_BRAIN_NEO4J_DATABASE", "") or "") or None,
+            read_allowlist=read_allowlist,
+        )
+    if selected != _GRAPH_STORE_PG:
+        raise RuntimeError(GRAPH_BACKEND_UNSUPPORTED_MESSAGE)
+    pg_dsn = str(dsn or "").strip() or graph_pg_dsn_from_env(env)
+    if not pg_dsn:
+        raise RuntimeError(GRAPH_BACKEND_UNAVAILABLE_MESSAGE)
+    from ..postgres_store.pg_graph_store import PgGraphStore
+    from .pi_compact.pg_pi_store import PgPiStore
+
+    return PgPiStore(graph=PgGraphStore(dsn=pg_dsn), read_allowlist=read_allowlist)
 
 
 def build_graph_projection_adapter_from_env(
