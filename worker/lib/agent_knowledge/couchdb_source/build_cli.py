@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,6 +80,40 @@ BUILD_CLI_OPERATION = "couchdb_session_memory_build"
 # proceed (no-progress guard). Its change-feed entry re-enters if the source
 # still differs from the projected revision.
 MAX_PENDING_ATTEMPTS = 6
+
+# The full walk reads every source session; paging must not shrink to the
+# selection cap, or a capped cycle degenerates into one HTTP round trip per
+# handful of documents. The walk loop still stops at ``limit`` selections.
+_SELECTION_SCAN_PAGE_SIZE = 1000
+# Selection is the longest silent phase of a build cycle. Emit at most one
+# counter event per minute so the freshness checker observes real scan progress
+# rather than process liveness, without unbounded log growth.
+_SELECTION_PROGRESS_INTERVAL_SECONDS = 60.0
+_selection_progress_last_emit = 0.0
+
+
+def _emit_selection_progress(done: int, total: int = 0) -> None:
+    """Throttled ``selection`` progress event carrying real work counters."""
+
+    global _selection_progress_last_emit
+    done = int(done)
+    if done <= 0:
+        return
+    now = time.monotonic()
+    if (
+        _selection_progress_last_emit
+        and now - _selection_progress_last_emit < _SELECTION_PROGRESS_INTERVAL_SECONDS
+    ):
+        return
+    _selection_progress_last_emit = now
+    total = int(total)
+    emit_progress("selection", done, total if total >= done else 0)
+
+
+def _with_selection_progress(items, *, total: int = 0):
+    for index, item in enumerate(items, 1):
+        _emit_selection_progress(index, total)
+        yield item
 
 EXPLICIT_TARGET_DIGEST_SCHEMA = "agent_knowledge_explicit_session_targets.v1"
 EXPLICIT_TARGET_ATOMICITY = "per_session_non_atomic"
@@ -382,12 +417,14 @@ def _select_sessions_needing_projection(
     unresolved_skipped = 0
     last_unresolved_reason = ""
     sessions = iter(
-        _iter_by_type(
-            store,
-            SourceDocType.TRANSCRIPT_SESSION,
-            fields=["_id", "session_id_hash", "provider", "project"],
-            selector=scope_selector,
-            page_size=max(1, limit) if limit > 0 else 10000,
+        _with_selection_progress(
+            _iter_by_type(
+                store,
+                SourceDocType.TRANSCRIPT_SESSION,
+                fields=["_id", "session_id_hash", "provider", "project"],
+                selector=scope_selector,
+                page_size=_SELECTION_SCAN_PAGE_SIZE,
+            )
         )
     )
     while limit <= 0 or len(selected) < limit:
@@ -513,7 +550,8 @@ def _select_sessions_needing_projection(
     # is eligible only after that resolver proves it is the active revision;
     # generic/orphan copies are never used as legacy source discovery, and a
     # corrupt control document still propagates from the strict resolver.
-    for session_id_hash in current_only_session_ids:
+    for position, session_id_hash in enumerate(current_only_session_ids, 1):
+        _emit_selection_progress(position, len(current_only_session_ids))
         if limit > 0 and len(selected) >= limit:
             break
         if session_id_hash in excluded_session_ids:
@@ -1542,6 +1580,7 @@ def _select_sessions_incremental(
         if str(document.get("session_id_hash") or "") != session_id_hash:
             raise ValueError("change document session mismatch")
         examined.add(session_id_hash)
+        _emit_selection_progress(len(examined), 0)
         needs, session = _evaluate_session_change(
             store,
             session_id_hash,
@@ -1631,7 +1670,8 @@ def _resolve_pending_sessions(
     if not pending_ids:
         return []
     still_pending: list[dict] = []
-    for session_id_hash in pending_ids:
+    for position, session_id_hash in enumerate(pending_ids, 1):
+        _emit_selection_progress(position, len(pending_ids))
         try:
             needs_projection, session = _evaluate_session_change(
                 store,
@@ -1704,6 +1744,7 @@ def _pending_state_session_ids(
         if not _session_in_shard(sid, shard_index, shard_count):
             continue
         scanned += 1
+        _emit_selection_progress(scanned, 0)
         chunk_docs = store.find_by_type(
             SourceDocType.CONVERSATION_CHUNK,
             fields=["session_id_hash"],

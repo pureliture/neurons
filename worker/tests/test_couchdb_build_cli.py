@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent_knowledge.couchdb_source import build_cli
 from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.couchdb_source.build_cli import (
     BUILD_CLI_SCHEMA_VERSION,
@@ -982,6 +983,51 @@ class TestSelectSessionsNeedingProjection:
         selected = _select_sessions_needing_projection(store, limit=0)
         assert len(selected) == 4
 
+    def test_limit_does_not_shrink_full_walk_page_size(self, monkeypatch) -> None:
+        page_sizes: list[int] = []
+        real_iter = build_cli._iter_by_type
+
+        def spy(store, doc_type, *, fields, selector, page_size=10000):
+            if doc_type == dm.SourceDocType.TRANSCRIPT_SESSION:
+                page_sizes.append(page_size)
+            return real_iter(
+                store, doc_type, fields=fields, selector=selector, page_size=page_size
+            )
+
+        monkeypatch.setattr(build_cli, "_iter_by_type", spy)
+        store = InMemoryCouchDBSourceStore()
+        _build_synthetic_session(store, provider="claude", project="neurons", raw_id="page-size")
+
+        _select_sessions_needing_projection(store, limit=1)
+
+        assert page_sizes == [build_cli._SELECTION_SCAN_PAGE_SIZE]
+
+    def test_selection_emits_scan_progress_events(self, monkeypatch) -> None:
+        events: list[tuple[str, int, int]] = []
+        ticks = {"now": 0.0}
+
+        def fake_clock() -> float:
+            ticks["now"] += build_cli._SELECTION_PROGRESS_INTERVAL_SECONDS
+            return ticks["now"]
+
+        monkeypatch.setattr(
+            build_cli,
+            "emit_progress",
+            lambda stage, done, total, **_kw: events.append((stage, done, total)),
+        )
+        monkeypatch.setattr(build_cli, "_selection_progress_last_emit", 0.0)
+        monkeypatch.setattr(build_cli.time, "monotonic", fake_clock)
+        store = InMemoryCouchDBSourceStore()
+        for i in range(3):
+            _build_synthetic_session(store, provider="claude", project="neurons", raw_id=f"hb{i}")
+
+        selected = _select_sessions_needing_projection(store, limit=0)
+
+        assert len(selected) == 3
+        assert ("selection", 1, 0) in events
+        assert ("selection", 3, 0) in events
+        assert all(stage == "selection" for stage, _done, _total in events)
+
     def test_scopes_selection_by_project_and_provider(self) -> None:
         store = InMemoryCouchDBSourceStore()
         a = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="a")
@@ -1113,11 +1159,9 @@ class TestSelectSessionsNeedingProjection:
         selected = _select_sessions_needing_projection(store, limit=2)
 
         assert len(selected) == 2
+        # Early stop no longer depends on shrinking the page to the limit: the
+        # generator is abandoned after the cap is reached.
         assert store.iter_yield_counts[dm.SourceDocType.TRANSCRIPT_SESSION] == 2
-        session_call = next(
-            call for call in store.iter_calls if call["doc_type"] == dm.SourceDocType.TRANSCRIPT_SESSION
-        )
-        assert session_call["page_size"] == 2
 
     def test_in_memory_selection_uses_deterministic_id_order(self) -> None:
         store = InMemoryCouchDBSourceStore()
