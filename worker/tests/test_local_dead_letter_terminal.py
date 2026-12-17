@@ -141,12 +141,16 @@ def test_terminal_dead_letter_raises_terminal_not_pending():
 def test_non_dead_letter_failure_stays_pending():
     projector = _projector_with(_LookupStore(terminal=False))
 
-    with pytest.raises(EmbeddingChunksPending):
+    with pytest.raises(EmbeddingChunksPending) as excinfo:
         projector._raise_local_pending_or_terminal(
             target_id="a" * 64,
             content_hash="sha256:" + "b" * 64,
             input_hash="sha256:" + "c" * 64,
         )
+
+    # The outbox row was committed by the caller: the consumer owns completion,
+    # so this is a verified durable enqueue rather than a no-op deferral.
+    assert excinfo.value.durable_deferred_enqueue is True
 
 
 def test_missing_lookup_is_explicit_not_pending():

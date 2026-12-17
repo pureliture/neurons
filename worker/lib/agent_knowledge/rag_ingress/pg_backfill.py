@@ -1045,6 +1045,11 @@ class PgSessionMemoryProjector:
         A dead-lettered job is terminal for the current source until an operator
         requeues it. A missing lookup is a programming/config error and is
         surfaced instead of being silently downgraded to pending.
+
+        Every call site runs after the local outbox row was committed in the
+        same transaction, so a retryable row is a durable deferred enqueue: the
+        outbox consumer owns completion. It must be reported as verified
+        progress, not as lock-contention/budget pending that enqueued nothing.
         """
         from .pg_embedding_chunks import (
             EmbeddingChunksPending,
@@ -1066,7 +1071,7 @@ class PgSessionMemoryProjector:
         self.last_local_representation_receipt = None
         if terminal:
             raise LocalEmbeddingTerminalFailure()
-        raise EmbeddingChunksPending()
+        raise EmbeddingChunksPending(durable_deferred_enqueue=True)
 
     def _project_local_profile(
         self,
