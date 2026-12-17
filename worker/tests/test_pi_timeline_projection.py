@@ -8,10 +8,17 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_knowledge.couchdb_source.document_model import (
+    build_conversation_chunk_document,
+    build_transcript_session_document,
+)
+from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
 from agent_knowledge.public_safe_util import ensure_public_safe
+from agent_knowledge.session_memory.transcript_model import TranscriptChunk, TranscriptSession
 from agent_knowledge.llm_brain_core.pi_compact import couchdb_backfill
 from agent_knowledge.llm_brain_core.pi_compact.couchdb_feed import (
     EXCLUSION_CLASSIFICATIONS,
+    EXCLUSION_EMPTY_PROJECT,
     EXCLUSION_NO_USER_TURN,
     EXCLUSION_ROLE_STRUCTURE_MISSING,
     EXCLUSION_SOURCE_UNRESOLVED,
@@ -848,6 +855,79 @@ def test_backfill_holds_cursor_before_busy_session(monkeypatch) -> None:
     assert report["scheduler"]["next_cursor"] == FeedCursor.from_scan_position(
         _PROJECT, first.session_id_hash
     ).token()
+
+
+def _blank_project_source(*, session_project: str, chunk_project: str) -> InMemoryCouchDBSourceStore:
+    source = InMemoryCouchDBSourceStore()
+    session_hash = _hash("blank-project-session")
+    source.put(
+        build_transcript_session_document(
+            session=TranscriptSession(
+                session_id_hash=session_hash,
+                provider="codex",
+                project=session_project,
+                started_at="2026-01-01T00:00:00Z",
+                ended_at="2026-01-01T00:10:00Z",
+                source_status="source_locator_private_spool_only",
+                source_locator_hash=_hash("/private/blank.jsonl"),
+                observed_at_start="2026-01-01T00:00:00Z",
+                observed_at_end="2026-01-01T00:10:00Z",
+            )
+        )
+    )
+    chunk = TranscriptChunk.from_text(
+        chunk_id="chunk_blank",
+        session_id_hash=session_hash,
+        provider="codex",
+        project=chunk_project,
+        turn_start_index=1,
+        turn_end_index=2,
+        text=(
+            f"session_id_hash: {session_hash}\n"
+            "turn_start_index: 1\n\nuser: hello\n\nassistant: hi"
+        ),
+        observed_at_start="2026-01-01T00:00:00Z",
+        observed_at_end="2026-01-01T00:10:00Z",
+    )
+    source.put(build_conversation_chunk_document(chunk=chunk))
+    return source
+
+
+def test_backfill_resolves_blank_project_before_timeline(monkeypatch) -> None:
+    source = _blank_project_source(session_project="   ", chunk_project="neurons")
+    monkeypatch.setattr(
+        couchdb_backfill,
+        "run_pi_window_pipeline",
+        lambda **kwargs: {"status": "ok", "counts": {"windows_promoted": 1}, "gaps": ()},
+    )
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=source, pg=_SupportPg(), store=store, client=object(), limit=10
+    )
+
+    assert report["selection"]["exclusion_reasons"] == {}
+    assert report["pi"]["session_counts"]["healthy"] == 1
+    assert store.staged == 1
+    assert store.promoted == 1
+    assert "pi_timeline_projection_failed" not in report["pi"]["gaps"]
+
+
+def test_backfill_blank_project_is_terminal_exclusion_not_timeline_failure() -> None:
+    source = _blank_project_source(session_project="   ", chunk_project="   ")
+    store = _TimelineStore()
+
+    report = couchdb_backfill.run_couchdb_pi_backfill(
+        source_store=source, pg=_SupportPg(), store=store, client=object(), limit=10
+    )
+
+    assert report["selection"]["exclusion_reasons"] == {EXCLUSION_EMPTY_PROJECT: 1}
+    assert report["selection"]["excluded_sessions"] == 1
+    assert report["selection"]["scan_barrier"] is False
+    assert report["pi"]["session_counts"]["failed"] == 0
+    assert store.staged == 0
+    assert store.promoted == 0
+    assert "pi_timeline_projection_failed" not in report["pi"]["gaps"]
 
 
 def test_backfill_marks_partial_when_timeline_projection_fails(monkeypatch) -> None:

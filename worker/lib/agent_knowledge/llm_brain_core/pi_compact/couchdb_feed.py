@@ -80,6 +80,15 @@ limits are invocation artifacts, not source-content barriers.
 | selection_limit_reached         | transient    | invocation artifact; not emitted as a       |
 |                                 |              | source exclusion                            |
 +---------------------------------+--------------+---------------------------------------------+
+| excluded_empty_project          | terminal     | blank project resolved from active metadata |
+|                                 |              | or chunks when possible; otherwise retry    |
+|                                 |              | cannot make the session eligible            |
++---------------------------------+--------------+---------------------------------------------+
+
+A blank/whitespace project in active revision metadata is resolved from the
+session document and chunk documents.  When none yields a usable project, the
+session is recorded as ``excluded_empty_project`` (terminal) and the cursor
+advances instead of reaching the timeline's public-safe project gate.
 
 Scan-budget transport cost: ``scan_limit`` bounds the retained scan window,
 not CouchDB transport or discovery work.  Each selector invocation still
@@ -150,6 +159,7 @@ ORDINAL_ANOMALY_DETAIL_KINDS = frozenset(
 # Stable exclusion reasons.  These are the only values a report may carry.
 EXCLUSION_HASH_INVALID = "session_hash_invalid"
 EXCLUSION_PROJECT_MISSING = "project_missing"
+EXCLUSION_EMPTY_PROJECT = "excluded_empty_project"
 EXCLUSION_PROVIDER_MISSING = "provider_missing"
 EXCLUSION_SOURCE_UNRESOLVED = "source_unresolved"
 EXCLUSION_SOURCE_REVISION_MISSING = "source_revision_missing"
@@ -188,6 +198,10 @@ EXCLUSION_CLASSIFICATIONS = {
     EXCLUSION_PROJECT_MISSING: (
         "repairable",
         "Adding the missing project changes the scan key, so the scan must retry this position.",
+    ),
+    EXCLUSION_EMPTY_PROJECT: (
+        "terminal",
+        "No active metadata or chunk project resolves the blank project, so retrying cannot make the session eligible.",
     ),
     EXCLUSION_PROVIDER_MISSING: (
         "repairable",
@@ -899,6 +913,33 @@ def _pi_scan_document_key(document: Mapping[str, Any]) -> tuple[str, str]:
             )
         return (stored_project, stored_session)
     return computed
+
+
+def _resolved_candidate_project(resolved: Any, *, session_project: str) -> str:
+    """Resolve a usable project from active metadata, session doc, or chunks.
+
+    ``require_non_empty`` strips whitespace before rejecting a project, so a
+    whitespace-only source value is not usable even though it passes a raw
+    truthiness check.  Active revision metadata is authoritative; the session
+    document and chunk documents are the documented fallbacks.
+    """
+
+    sessions = getattr(resolved, "sessions", ())
+    session_meta = sessions[0] if isinstance(sessions, (list, tuple)) and sessions else {}
+    values: list[Any] = []
+    if isinstance(session_meta, Mapping):
+        values.append(session_meta.get("project"))
+    values.append(session_project)
+    chunks = getattr(resolved, "conversation_chunks", ())
+    if isinstance(chunks, (list, tuple)):
+        values.extend(
+            chunk.get("project") for chunk in chunks if isinstance(chunk, Mapping)
+        )
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
 
 
 def _metadata_exclusion_reason(
@@ -4576,8 +4617,10 @@ def _resolve_and_parse_session(
             active_session_meta = (
                 resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
             )
-            active_project = str(active_session_meta.get("project") or "")
-            if scope_project and (active_project or session_project) != scope_project:
+            effective_project = _resolved_candidate_project(
+                resolved, session_project=session_project
+            )
+            if scope_project and effective_project != scope_project:
                 return resolved, False, (), (), (), False, attempt
             try:
                 turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
@@ -4607,8 +4650,10 @@ def _resolve_and_parse_session(
         active_session_meta = (
             resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
         )
-        active_project = str(active_session_meta.get("project") or "")
-        if scope_project and (active_project or session_project) != scope_project:
+        effective_project = _resolved_candidate_project(
+            resolved, session_project=session_project
+        )
+        if scope_project and effective_project != scope_project:
             return resolved, False, (), (), (), False, attempt
         try:
             turns, incomplete_ordinals, source_work, has_parsed = _parse_session_chunks(
@@ -6146,7 +6191,12 @@ def iter_eligible_session_candidates(
             active_session_meta = (
                 resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
             )
-            active_project = str(active_session_meta.get("project") or "")
+            effective_project = _resolved_candidate_project(
+                resolved, session_project=session_project
+            )
+            if not effective_project:
+                exclude(EXCLUSION_EMPTY_PROJECT)
+                continue
 
             source_hash = str(getattr(resolved, "source_hash", "") or "")
             source_locator_hash = str(document.get("source_locator_hash") or "")
@@ -6204,7 +6254,7 @@ def iter_eligible_session_candidates(
                 or ""
             )
             candidate = CouchSessionCandidate(
-                project=active_project or session_project,
+                project=effective_project,
                 provider=session_provider,
                 session_id_hash=session_hash,
                 source_hash=source_hash,
@@ -6580,6 +6630,7 @@ __all__ = [
     "CouchFeedError",
     "EXCLUSION_CHUNKS_UNPARSEABLE",
     "EXCLUSION_CLASSIFICATIONS",
+    "EXCLUSION_EMPTY_PROJECT",
     "FEED_EXCLUSION_UNCLASSIFIED",
     "FEED_EXCLUSION_DETAIL_KINDS",
     "FEED_EXCLUSION_DETAIL_KINDS_BY_REASON",
