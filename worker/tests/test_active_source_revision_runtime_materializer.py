@@ -295,11 +295,15 @@ def test_projection_commit_rechecks_new_active_pointer_membership() -> None:
 
 
 @pytest.mark.parametrize(
-    "corruption",
-    ("malformed_pointer", "missing_manifest"),
+    ("corruption", "reason_code"),
+    (
+        ("malformed_pointer", "source_revision_hash_invalid"),
+        ("missing_manifest", "active_source_pointer_manifest_invalid"),
+    ),
 )
 def test_invalid_active_pointer_fails_closed_before_artifact_or_projection(
     corruption: str,
+    reason_code: str,
 ) -> None:
     store = InMemoryCouchDBSourceStore()
     _seed_source(store, activate=True, include_legacy_only=False)
@@ -318,8 +322,9 @@ def test_invalid_active_pointer_fails_closed_before_artifact_or_projection(
     artifact_store = InMemorySessionMemoryArtifactStore()
     projector = RecordingSessionMemoryProjector()
 
-    with pytest.raises(SourceRevisionResolutionError):
+    with pytest.raises(SourceRevisionResolutionError) as resolution_error:
         resolve_active_source_revision(store=store, session_id_hash=_session_id_hash())
+    assert resolution_error.value.reason_code == reason_code
     with pytest.raises(SourceRevisionResolutionError):
         session_source_revision_from_couchdb_source(
             session_id_hash=_session_id_hash(),
@@ -350,6 +355,28 @@ def test_invalid_active_pointer_fails_closed_before_artifact_or_projection(
     assert projector.calls == []
     assert store.get(dm.coverage_manifest_doc_id(_session_id_hash())) is None
     assert store.get(dm.projection_state_doc_id(_session_id_hash())) is None
+
+
+def test_changed_source_member_reports_specific_reason_code() -> None:
+    store = InMemoryCouchDBSourceStore()
+    documents = _seed_source(store, activate=True, include_legacy_only=False)
+    # Simulate an external writer mutating a pinned source document in place:
+    # the store's write guard would reject this, but the resolver must still
+    # fail closed with a specific reason when it observes such drift.
+    active = resolve_active_source_revision(
+        store=store,
+        session_id_hash=_session_id_hash(),
+    )
+    snapshot_chunk_id = str(active.conversation_chunks[0]["_id"])
+    store._docs[snapshot_chunk_id]["body"] = "Mutated after the active revision was recorded."
+
+    with pytest.raises(SourceRevisionResolutionError) as resolution_error:
+        resolve_active_source_revision(
+            store=store,
+            session_id_hash=_session_id_hash(),
+        )
+
+    assert resolution_error.value.reason_code == "active_source_source_changed"
 
 
 def test_evidence_addendum_survives_full_conversation_prose_budget() -> None:

@@ -39,6 +39,7 @@ from agent_knowledge.couchdb_source.session_memory_materializer import (
 from agent_knowledge.rag_ingress.pg_embedding_chunks import PG_INPUT_POLICY_VERSION
 from agent_knowledge.rag_ingress.pg_embedding_privacy import EGRESS_POLICY_ERROR
 from agent_knowledge.couchdb_source.source_revision import (
+    SourceRevisionCurrentnessLimitError,
     SourceRevisionResolutionError,
     active_source_origin_document_ids,
     activate_source_revision,
@@ -374,7 +375,14 @@ class __builtins_context:
 import contextlib
 
 
-def _run(argv: list[str], store: InMemoryCouchDBSourceStore, *, projector=None, extra_env=None) -> tuple[int, dict]:
+def _run(
+    argv: list[str],
+    store: InMemoryCouchDBSourceStore,
+    *,
+    projector=None,
+    extra_env=None,
+    store_attrs=None,
+) -> tuple[int, dict]:
     """Run main() with an InMemoryCouchDBSourceStore injected.
 
     build_cli.py uses local imports inside main(), so we patch at the source module
@@ -421,6 +429,15 @@ def _run(argv: list[str], store: InMemoryCouchDBSourceStore, *, projector=None, 
 
         def delete(self, *a, **kw):
             return store.delete(*a, **kw)
+
+        def get_bounded(self, *a, **kw):
+            return store.get_bounded(*a, **kw)
+
+        def iter_by_session(self, *a, **kw):
+            return store.iter_by_session(*a, **kw)
+
+    for attr_name, attr_value in (store_attrs or {}).items():
+        setattr(_FakeHttpStore, attr_name, attr_value)
 
     with contextlib.ExitStack() as stack:
         # Patch the class in its home module so the local import resolves to our fake
@@ -1344,9 +1361,456 @@ class TestDefaultProjectionBackend:
         )
 
 
+class TestSourceRevisionResolutionFailure:
+    """An unresolvable active revision is terminal, not a failed cycle."""
+
+    def _run_with_materializer_error(self, tmp_path, monkeypatch, error):
+        store = InMemoryCouchDBSourceStore()
+        _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        approval = _write_approval(tmp_path, argv=["--approval", str(tmp_path / "approval.json")])
+
+        def _raise(**_kwargs):
+            raise error
+
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.session_memory_materializer.materialize_and_project",
+            _raise,
+        )
+        return _run(
+            ["--approval", str(approval)],
+            store,
+            projector=RecordingSessionMemoryProjector(),
+        )
+
+    def test_unresolvable_source_revision_is_terminal_skip_and_exits_zero(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        rc, report = self._run_with_materializer_error(
+            tmp_path,
+            monkeypatch,
+            SourceRevisionResolutionError(
+                "active source revision member changed",
+                reason_code="active_source_member_changed",
+            ),
+        )
+
+        assert rc == 0
+        assert report["failed"] == 0
+        assert report["terminal_skipped"] == 1
+        assert report["terminal_skipped_reason_counts"] == {
+            "active_source_member_changed": 1
+        }
+        assert [row["status"] for row in report["sessions"]] == ["terminal_skipped"]
+
+    def test_generic_projection_error_still_fails(self, tmp_path, monkeypatch) -> None:
+        rc, report = self._run_with_materializer_error(
+            tmp_path,
+            monkeypatch,
+            RuntimeError("unexpected projection failure"),
+        )
+
+        assert rc == 1
+        assert report["failed"] == 1
+        assert report["terminal_skipped"] == 0
+
+    def test_currentness_limit_remains_pending_instead_of_terminal(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        checkpoint_path = tmp_path / "selection-checkpoint.json"
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint_path))
+        rc, report = self._run_with_materializer_error(
+            tmp_path,
+            monkeypatch,
+            SourceRevisionCurrentnessLimitError("read budget exceeded"),
+        )
+
+        assert rc == 1
+        assert report["failed"] == 1
+        assert report["terminal_skipped"] == 0
+        assert [row["status"] for row in report["sessions"]] == ["failed"]
+        # Retryable read budget: the identity must not be settled terminal.
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        assert report["sessions"][0]["session_id_hash"] not in (
+            checkpoint.get("exhausted_session_ids") or {}
+        )
+
+    def test_body_hash_mismatch_suppresses_until_source_identity_changes(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        checkpoint_path = tmp_path / "selection-checkpoint.json"
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint_path))
+        # Force the full walk so exclusion is decided by the exhausted identity
+        # rather than by an empty change feed.
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_MODE", "full")
+        approval = _write_approval(
+            tmp_path, argv=["--approval", str(tmp_path / "approval.json")]
+        )
+
+        def _raise_body_mismatch(**_kwargs):
+            raise SourceRevisionResolutionError(
+                "active source revision source body does not match its material hash",
+                reason_code="source_body_hash_mismatch",
+            )
+
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.session_memory_materializer.materialize_and_project",
+            _raise_body_mismatch,
+        )
+        argv = ["--approval", str(approval)]
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        assert rc == 0 and report["terminal_skipped"] == 1
+
+        source_hash = session_source_revision_from_couchdb_source(
+            session_id_hash=sid, source_store=store
+        )
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        assert checkpoint["exhausted_session_ids"] == {sid: source_hash}
+
+        # Same source identity (body drift is invisible to the currentness
+        # hash): the exhausted record must keep suppressing the session.
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        assert rc == 0
+        assert report["selected"] == 0
+
+        # A real source identity change releases the suppression.
+        active = resolve_active_source_revision(store=store, session_id_hash=sid)
+        successor_chunk = dm.build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="successor",
+                session_id_hash=sid,
+                provider="claude",
+                project="neurons",
+                turn_start_index=1,
+                turn_end_index=1,
+                text="successor source after suppression",
+            )
+        )
+        store.put_if_absent(successor_chunk)
+        activate_source_revision(
+            store=store,
+            session_id_hash=sid,
+            source_document_ids=(
+                *active_source_origin_document_ids(active),
+                successor_chunk["_id"],
+            ),
+        )
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        assert report["selected"] == 1
+
+    def test_terminal_audit_failure_does_not_abort_the_cycle(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        store = InMemoryCouchDBSourceStore()
+        _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s2")
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(tmp_path / "checkpoint.json"))
+        monkeypatch.setenv("LLM_BRAIN_LEDGER_PATH", str(tmp_path / "ledger.sqlite"))
+        audit_calls: list[int] = []
+
+        def _broken_audit(*_args, **_kwargs):
+            audit_calls.append(1)
+            raise RuntimeError("audit ledger unavailable")
+
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.build_cli.record_terminal_skipped_audit",
+            _broken_audit,
+        )
+
+        def _raise(**_kwargs):
+            raise SourceRevisionResolutionError(
+                "active source revision member changed",
+                reason_code="active_source_member_changed",
+            )
+
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.session_memory_materializer.materialize_and_project",
+            _raise,
+        )
+        approval = _write_approval(
+            tmp_path, argv=["--approval", str(tmp_path / "approval.json")]
+        )
+        rc, report = _run(
+            ["--approval", str(approval)],
+            store,
+            projector=RecordingSessionMemoryProjector(),
+        )
+
+        # The failing audit must not abort the remaining sessions or the report.
+        assert len(audit_calls) == 2
+        assert rc == 0
+        assert report["terminal_skipped"] == 2
+        assert [row["status"] for row in report["sessions"]] == [
+            "terminal_skipped",
+            "terminal_skipped",
+        ]
+
+    def test_source_moved_during_failure_is_not_settled_terminal(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        from agent_knowledge.couchdb_source import session_memory_materializer
+
+        store = InMemoryCouchDBSourceStore()
+        sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        checkpoint_path = tmp_path / "selection-checkpoint.json"
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint_path))
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_MODE", "full")
+        approval = _write_approval(
+            tmp_path, argv=["--approval", str(tmp_path / "approval.json")]
+        )
+        argv = ["--approval", str(approval)]
+
+        real_materialize = session_memory_materializer.materialize_and_project
+
+        def _fail_after_successor_activation(**_kwargs):
+            active = resolve_active_source_revision(store=store, session_id_hash=sid)
+            successor_chunk = dm.build_conversation_chunk_document(
+                chunk=TranscriptChunk.from_text(
+                    chunk_id="successor",
+                    session_id_hash=sid,
+                    provider="claude",
+                    project="neurons",
+                    turn_start_index=1,
+                    turn_end_index=1,
+                    text="successor activated during the failed attempt",
+                )
+            )
+            store.put_if_absent(successor_chunk)
+            activate_source_revision(
+                store=store,
+                session_id_hash=sid,
+                source_document_ids=(
+                    *active_source_origin_document_ids(active),
+                    successor_chunk["_id"],
+                ),
+            )
+            raise SourceRevisionResolutionError(
+                "active source revision member changed",
+                reason_code="active_source_member_changed",
+            )
+
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.session_memory_materializer.materialize_and_project",
+            _fail_after_successor_activation,
+        )
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        assert rc == 0
+        assert report["terminal_skipped"] == 0
+        assert [row["status"] for row in report["sessions"]] == ["pending"]
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        assert checkpoint.get("exhausted_session_ids") in (None, {})
+
+        # The healthy successor must not be suppressed.
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.session_memory_materializer.materialize_and_project",
+            real_materialize,
+        )
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        assert rc == 0
+        assert report["selected"] == 1
+        assert report["projected"] == 1
+
+    def test_corrupt_member_with_stable_pointer_is_terminal_until_pointer_changes(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        checkpoint_path = tmp_path / "selection-checkpoint.json"
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint_path))
+        approval = _write_approval(
+            tmp_path, argv=["--approval", str(tmp_path / "approval.json")]
+        )
+        argv = ["--approval", str(approval)]
+
+        # Seed a projection_state hash for the legacy source.
+        bulk_store = {"base_url": "http://couchdb.test"}
+        rc, report = _run(
+            argv,
+            store,
+            projector=RecordingSessionMemoryProjector(),
+            store_attrs=bulk_store,
+        )
+        assert rc == 0 and report["projected"] == 1
+
+        # Activate B, then remove one of its pinned source documents: full
+        # resolution and currentness fail, while the pointer identity stays B.
+        active = resolve_active_source_revision(store=store, session_id_hash=sid)
+        successor_chunk = dm.build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="successor",
+                session_id_hash=sid,
+                provider="claude",
+                project="neurons",
+                turn_start_index=1,
+                turn_end_index=1,
+                text="successor source with a damaged member",
+            )
+        )
+        store.put_if_absent(successor_chunk)
+        activate_source_revision(
+            store=store,
+            session_id_hash=sid,
+            source_document_ids=(
+                *active_source_origin_document_ids(active),
+                successor_chunk["_id"],
+            ),
+        )
+        source_hash = session_source_revision_from_couchdb_source(
+            session_id_hash=sid, source_store=store
+        )
+        damaged = resolve_active_source_revision(store=store, session_id_hash=sid)
+        snapshot_chunk_id = str(damaged.conversation_chunks[0]["_id"])
+        saved_chunk = store._docs.pop(snapshot_chunk_id)
+
+        # Force this one cycle onto the damaged session: production reaches it
+        # through the bulk-hash path when it is not the probe session.
+        from agent_knowledge.couchdb_source import build_cli as build_cli_module
+
+        real_select = build_cli_module._select_sessions_for_cycle
+        monkeypatch.setattr(
+            build_cli_module,
+            "_select_sessions_for_cycle",
+            lambda *_args, **_kwargs: [
+                {
+                    "_id": sid,
+                    "session_id_hash": sid,
+                    "provider": "claude",
+                    "project": "neurons",
+                }
+            ],
+        )
+        rc, report = _run(
+            argv,
+            store,
+            projector=RecordingSessionMemoryProjector(),
+            store_attrs=bulk_store,
+        )
+        monkeypatch.setattr(build_cli_module, "_select_sessions_for_cycle", real_select)
+
+        # The pointer did not move, so the stale projection hash must not be
+        # read as a revision change: the failure stays terminal, not pending.
+        assert rc == 0
+        assert report["terminal_skipped"] == 1
+        assert [row["status"] for row in report["sessions"]] == ["terminal_skipped"]
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        assert checkpoint["exhausted_session_ids"] == {sid: source_hash}
+
+        # Next cycle: the stable pointer keeps the suppression even though
+        # currentness cannot validate the damaged revision.
+        rc, report = _run(
+            argv,
+            store,
+            projector=RecordingSessionMemoryProjector(),
+            store_attrs=bulk_store,
+        )
+        assert rc == 0
+        assert report["selected"] == 0
+
+        # A real pointer change releases the suppression.
+        store._docs[snapshot_chunk_id] = saved_chunk
+        repaired_chunk = dm.build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="repaired",
+                session_id_hash=sid,
+                provider="claude",
+                project="neurons",
+                turn_start_index=2,
+                turn_end_index=2,
+                text="source revision after repair",
+            )
+        )
+        store.put_if_absent(repaired_chunk)
+        activate_source_revision(
+            store=store,
+            session_id_hash=sid,
+            source_document_ids=(
+                *active_source_origin_document_ids(damaged),
+                repaired_chunk["_id"],
+            ),
+        )
+        rc, report = _run(
+            argv,
+            store,
+            projector=RecordingSessionMemoryProjector(),
+            store_attrs=bulk_store,
+        )
+        assert rc == 0
+        assert report["selected"] == 1
+        assert report["projected"] == 1
+
+    def test_explicit_build_with_moved_identity_stays_retryable(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+
+        def _fail_after_successor_activation(**_kwargs):
+            active = resolve_active_source_revision(store=store, session_id_hash=sid)
+            successor_chunk = dm.build_conversation_chunk_document(
+                chunk=TranscriptChunk.from_text(
+                    chunk_id="successor",
+                    session_id_hash=sid,
+                    provider="claude",
+                    project="neurons",
+                    turn_start_index=1,
+                    turn_end_index=1,
+                    text="successor activated during the explicit attempt",
+                )
+            )
+            store.put_if_absent(successor_chunk)
+            activate_source_revision(
+                store=store,
+                session_id_hash=sid,
+                source_document_ids=(
+                    *active_source_origin_document_ids(active),
+                    successor_chunk["_id"],
+                ),
+            )
+            raise SourceRevisionResolutionError(
+                "active source revision member changed",
+                reason_code="active_source_member_changed",
+            )
+
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.session_memory_materializer.materialize_and_project",
+            _fail_after_successor_activation,
+        )
+        argv = ["--approval", str(tmp_path / "approval.json"), "--session-id-hash", sid]
+        approval = _write_approval(tmp_path, argv=argv)
+        rc, report = _run(
+            [*argv[:1], str(approval), *argv[2:]],
+            store,
+            projector=RecordingSessionMemoryProjector(),
+        )
+
+        # The watch ACKs exit-0 runs: a moved identity must stay retryable so
+        # the event is redelivered (NAK) instead of silently dropped.
+        assert rc == 1
+        assert report["failed"] == 1
+        assert [row["status"] for row in report["sessions"]] == ["failed"]
+
+    def test_release_keeps_suppression_when_pointer_unreadable(self) -> None:
+        from agent_knowledge.couchdb_source.build_cli import _release_changed_exhausted
+
+        class _UnreadableStore:
+            def get(self, _doc_id):
+                raise RuntimeError("store unavailable")
+
+        identity = "sha256:" + "1" * 64
+        exhausted = {identity: "sha256:" + "2" * 64}
+        pending_attempts = {identity: 3}
+
+        _release_changed_exhausted(_UnreadableStore(), exhausted, pending_attempts)
+
+        assert exhausted == {identity: "sha256:" + "2" * 64}
+        assert pending_attempts == {identity: 3}
+
+
 # ---------------------------------------------------------------------------
 # Approval gate tests (live run)
 # ---------------------------------------------------------------------------
+
 
 class TestApprovalGate:
     def test_live_run_without_approval_fails_closed(self, tmp_path) -> None:

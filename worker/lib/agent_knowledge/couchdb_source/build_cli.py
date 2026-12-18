@@ -61,14 +61,17 @@ def _record_terminal_input_skip(
     ledger_path = str(os.environ.get("LLM_BRAIN_LEDGER_PATH", "") or "")
     if not ledger_path:
         return False
-    return record_terminal_skipped_audit(
-        Ledger(Path(ledger_path)),
-        session_id_hash=session_id_hash,
-        provider=provider,
-        project=project,
-        reason=reason,
-        source_hash_present=source_hash_present,
-    )
+    try:
+        return record_terminal_skipped_audit(
+            Ledger(Path(ledger_path)),
+            session_id_hash=session_id_hash,
+            provider=provider,
+            project=project,
+            reason=reason,
+            source_hash_present=source_hash_present,
+        )
+    except Exception:  # noqa: BLE001 - audit is best effort and must not fail the build
+        return False
 
 class ProjectionDeadLetterLookupError(RuntimeError):
     """The local dead-letter state needed for terminal suppression is unavailable."""
@@ -1273,6 +1276,65 @@ def _recorded_source_hash(store, session_id_hash: str) -> str:
     state = store.get(projection_state_doc_id(session_id_hash)) or {}
     return str(state.get("source_hash") or "")
 
+
+def _pointer_identity(store, session_id_hash: str) -> tuple[bool, str]:
+    """(readable, source_hash) for the active pointer.
+
+    ``readable`` is False only when the control document could not be read at
+    all; an absent pointer is ``(True, "")``.
+    """
+    from .document_model import active_source_revision_pointer_doc_id
+
+    try:
+        pointer = store.get(active_source_revision_pointer_doc_id(session_id_hash))
+    except Exception:  # noqa: BLE001 - identity capture must never fail the cycle
+        return False, ""
+    if not pointer:
+        return True, ""
+    return True, str(pointer.get("source_hash") or "")
+
+
+def _attempt_source_hash(store, session_id_hash: str) -> tuple[bool, str]:
+    """(known, identity) an attempt starts from.
+
+    Pinned sessions answer from the pointer control document alone. Legacy
+    unpinned sessions have no pointer, so they use the currentness hash.
+    ``known`` is False when the identity could not be read.
+    """
+    readable, pointer_hash = _pointer_identity(store, session_id_hash)
+    if not readable:
+        return False, ""
+    if pointer_hash:
+        return True, pointer_hash
+    try:
+        return True, _recorded_source_hash(store, session_id_hash)
+    except Exception:  # noqa: BLE001 - identity capture must never fail the cycle
+        return False, ""
+
+
+def _release_changed_exhausted(
+    store,
+    exhausted: dict[str, str],
+    pending_attempts: dict[str, int],
+) -> None:
+    """Release exhausted identities only when their source identity moved.
+
+    The active pointer is the authority the exhausted record was settled
+    against. A projection_state hash can lag the active revision, so using it
+    here would release a still-broken session on every cycle.
+    """
+    for identity, recorded_hash in list(exhausted.items()):
+        readable, current_hash = _pointer_identity(store, identity)
+        if not readable:
+            # Cannot prove a change: keep the suppression.
+            continue
+        if not current_hash:
+            current_hash = _recorded_source_hash(store, identity)
+        if current_hash and current_hash != recorded_hash:
+            exhausted.pop(identity, None)
+            pending_attempts.pop(identity, None)
+
+
 def _pg_ready_row_missing(
     merged_state: dict,
     *,
@@ -1891,11 +1953,7 @@ def _select_sessions_for_cycle(
     )
     pending_attempts = dict(checkpoint.get("pending_session_attempts") or {})
     exhausted = dict(checkpoint.get("exhausted_session_ids") or {})
-    for identity, recorded_hash in list(exhausted.items()):
-        current_hash = _recorded_source_hash(store, identity)
-        if current_hash and current_hash != recorded_hash:
-            exhausted.pop(identity, None)
-            pending_attempts.pop(identity, None)
+    _release_changed_exhausted(store, exhausted, pending_attempts)
     attempts_before = set(pending_attempts)
     pending_sessions, pending_attempts, dropped_pending = _apply_pending_attempt_cap(
         pending_sessions, pending_attempts
@@ -1907,7 +1965,8 @@ def _select_sessions_for_cycle(
         )
     exhausted_identities = attempts_before - set(pending_attempts)
     for identity in exhausted_identities:
-        exhausted[identity] = _recorded_source_hash(store, identity)
+        _, pointer_hash = _pointer_identity(store, identity)
+        exhausted[identity] = pointer_hash or _recorded_source_hash(store, identity)
         pending_attempts[identity] = MAX_PENDING_ATTEMPTS
     if limit <= 0:
         processed_pending = pending_sessions
@@ -2075,7 +2134,7 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
         if str(row.get("status") or "") in {"projected", "terminal_skipped"}
     }
     terminal = {
-        str(row.get("session_id_hash") or "")
+        str(row.get("session_id_hash") or ""): str(row.get("source_hash") or "")
         for row in session_reports
         if str(row.get("status") or "") == "terminal_skipped"
     }
@@ -2096,7 +2155,10 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
         for key, value in (checkpoint.get("pending_session_attempts") or {}).items()
         if key in pending_set or key in exhausted
     }
-    exhausted.update({sid: "terminal_input_reason" for sid in terminal if sid})
+    # Record the source identity the terminal decision was made against, not
+    # a sentinel: selection releases an exhausted identity only when the
+    # current identity actually differs, and a sentinel differs immediately.
+    exhausted.update({sid: source_hash for sid, source_hash in terminal.items() if sid})
     try:
         _write_selection_checkpoint(
             path,
@@ -2478,6 +2540,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- Projector construction (live run only) ------------------------------
     from .session_memory_materializer import materialize_and_project
+    from .source_revision import (
+        SourceRevisionCurrentnessLimitError,
+        SourceRevisionResolutionError,
+    )
     # Fail-closed: 오타 등으로 알 수 없는 backend가 들어오면 조용히 fallback하지 않고
     # 명시적으로 거부한다.
     if backend != "postgres_pgvector":
@@ -2574,6 +2640,9 @@ def main(argv: list[str] | None = None) -> int:
                 skipped += 1
                 continue
             failure_reason = ""
+            attempt_known, attempt_source_hash = _attempt_source_hash(
+                store, session_id_hash
+            )
             try:
                 if hasattr(projector, "last_local_identity_resolution"):
                     projector.last_local_identity_resolution = ""
@@ -2627,6 +2696,86 @@ def main(argv: list[str] | None = None) -> int:
                 session_reports.append(
                     {"session_id_hash": session_id_hash, "status": outcome, "error_class": failure_reason}
                 )
+            except SourceRevisionCurrentnessLimitError as exc:
+                # A read-budget limit is retryable, so the session has to stay
+                # pending: keep it on the ordinary failure lane instead of
+                # settling it as a terminal input.
+                failed += 1
+                failure_reason = _safe_reason_code(type(exc).__name__)
+                session_reports.append(
+                    {
+                        "session_id_hash": session_id_hash,
+                        "status": "failed",
+                        "error_class": type(exc).__name__,
+                    }
+                )
+            except SourceRevisionResolutionError as exc:
+                # An unresolvable active source revision is a contract outcome
+                # for this revision, not a transport fault: retrying the same
+                # revision cannot succeed. Treat it like the other terminal
+                # input reasons: audit it, count it as terminal_skipped (so the
+                # cycle exits 0), and let _persist_post_projection_pending
+                # settle it into the exhausted set so selection leaves it out
+                # until its source changes.
+                reason = _safe_reason_code(
+                    getattr(exc, "reason_code", "") or type(exc).__name__
+                )
+                # A concurrent ingest can activate a successor while this
+                # revision fails. Compare identities read the same way before
+                # and after the attempt: a projection_state hash is not
+                # evidence of a revision change because it can lag the active
+                # pointer. An unreadable identity is not proof of stability,
+                # so it stays retryable instead of terminal.
+                observed_known, observed_hash = _attempt_source_hash(
+                    store, session_id_hash
+                )
+                if (
+                    not attempt_known
+                    or not observed_known
+                    or (observed_hash and observed_hash != attempt_source_hash)
+                ):
+                    failure_reason = reason
+                    if explicit_session_ids:
+                        # The watch ACKs exit-0 runs and explicit builds have
+                        # no checkpoint to hand off to: keep it retryable so
+                        # the moved identity is redelivered (NAK), not lost.
+                        failed += 1
+                        row_status = "failed"
+                    else:
+                        skipped += 1
+                        row_status = "pending"
+                    session_reports.append(
+                        {
+                            "session_id_hash": session_id_hash,
+                            "status": row_status,
+                            "error_class": reason,
+                        }
+                    )
+                else:
+                    terminal_skipped += 1
+                    terminal_reason_counts[reason] = (
+                        terminal_reason_counts.get(reason, 0) + 1
+                    )
+                    failure_reason = reason
+                    # Record the identity this attempt started from, the same
+                    # one the exhaustion release check compares against.
+                    recorded_source_hash = attempt_source_hash
+                    if _record_terminal_input_skip(
+                        session_id_hash=session_id_hash,
+                        provider=str(session.get("provider") or ""),
+                        project=str(session.get("project") or ""),
+                        reason=reason,
+                        source_hash_present=bool(recorded_source_hash),
+                    ):
+                        terminal_audit_written += 1
+                    session_reports.append(
+                        {
+                            "session_id_hash": session_id_hash,
+                            "status": "terminal_skipped",
+                            "error_class": reason,
+                            "source_hash": recorded_source_hash,
+                        }
+                    )
             except Exception as exc:
                 failed += 1
                 failure_reason = _safe_reason_code(type(exc).__name__)
