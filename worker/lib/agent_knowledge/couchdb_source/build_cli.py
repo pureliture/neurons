@@ -1277,20 +1277,27 @@ def _recorded_source_hash(store, session_id_hash: str) -> str:
     return str(state.get("source_hash") or "")
 
 
-def _attempt_source_hash(store, session_id_hash: str) -> str:
-    """Source identity an attempt starts from.
-
-    Pinned sessions answer from the pointer control document alone. Legacy
-    unpinned sessions have no pointer, so they use the currentness hash,
-    which is the same value the exhaustion release check compares against.
-    """
+def _pointer_source_hash(store, session_id_hash: str) -> str:
+    """Active pointer source hash, or "" when it is absent or unreadable."""
     from .document_model import active_source_revision_pointer_doc_id
 
     try:
         pointer = store.get(active_source_revision_pointer_doc_id(session_id_hash)) or {}
-        pointer_hash = str(pointer.get("source_hash") or "")
-        if pointer_hash:
-            return pointer_hash
+        return str(pointer.get("source_hash") or "")
+    except Exception:  # noqa: BLE001 - identity capture must never fail the cycle
+        return ""
+
+
+def _attempt_source_hash(store, session_id_hash: str) -> str:
+    """Source identity an attempt starts from.
+
+    Pinned sessions answer from the pointer control document alone. Legacy
+    unpinned sessions have no pointer, so they use the currentness hash.
+    """
+    pointer_hash = _pointer_source_hash(store, session_id_hash)
+    if pointer_hash:
+        return pointer_hash
+    try:
         return _recorded_source_hash(store, session_id_hash)
     except Exception:  # noqa: BLE001 - identity capture must never fail the cycle
         return ""
@@ -2683,14 +2690,18 @@ def main(argv: list[str] | None = None) -> int:
                     getattr(exc, "reason_code", "") or type(exc).__name__
                 )
                 # A concurrent ingest can activate a successor while this
-                # revision fails. Settling the successor's identity would
-                # suppress a healthy revision, so a moved identity stays
-                # pending instead of terminal.
-                try:
-                    current_source_hash = _recorded_source_hash(store, session_id_hash)
-                except Exception:  # noqa: BLE001 - keep the resolution failure primary
-                    current_source_hash = ""
-                if current_source_hash and current_source_hash != attempt_source_hash:
+                # revision fails. Compare the pointer identity with the one
+                # read before the attempt: a projection_state hash is not
+                # evidence of a revision change because it can lag the active
+                # pointer. A moved identity stays pending instead of terminal,
+                # since settling the successor would suppress a healthy
+                # revision.
+                current_pointer_hash = _pointer_source_hash(store, session_id_hash)
+                if (
+                    attempt_source_hash
+                    and current_pointer_hash
+                    and current_pointer_hash != attempt_source_hash
+                ):
                     skipped += 1
                     failure_reason = reason
                     session_reports.append(
@@ -2708,7 +2719,7 @@ def main(argv: list[str] | None = None) -> int:
                     failure_reason = reason
                     # Record the identity this attempt started from, the same
                     # one the exhaustion release check compares against.
-                    recorded_source_hash = attempt_source_hash or current_source_hash
+                    recorded_source_hash = attempt_source_hash
                     if _record_terminal_input_skip(
                         session_id_hash=session_id_hash,
                         provider=str(session.get("provider") or ""),

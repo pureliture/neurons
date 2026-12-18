@@ -1600,6 +1600,77 @@ class TestSourceRevisionResolutionFailure:
         assert report["selected"] == 1
         assert report["projected"] == 1
 
+    def test_corrupt_member_with_stable_pointer_is_terminal(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        from agent_knowledge.couchdb_source import build_cli as build_cli_module
+
+        store = InMemoryCouchDBSourceStore()
+        sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        checkpoint_path = tmp_path / "selection-checkpoint.json"
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint_path))
+        approval = _write_approval(
+            tmp_path, argv=["--approval", str(tmp_path / "approval.json")]
+        )
+        argv = ["--approval", str(approval)]
+
+        # Seed a projection_state hash for the legacy source.
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        assert rc == 0 and report["projected"] == 1
+
+        # Activate B, then remove one of its pinned source documents: full
+        # resolution and currentness fail, while the pointer identity stays B.
+        active = resolve_active_source_revision(store=store, session_id_hash=sid)
+        successor_chunk = dm.build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="successor",
+                session_id_hash=sid,
+                provider="claude",
+                project="neurons",
+                turn_start_index=1,
+                turn_end_index=1,
+                text="successor source with a damaged member",
+            )
+        )
+        store.put_if_absent(successor_chunk)
+        activate_source_revision(
+            store=store,
+            session_id_hash=sid,
+            source_document_ids=(
+                *active_source_origin_document_ids(active),
+                successor_chunk["_id"],
+            ),
+        )
+        source_hash = session_source_revision_from_couchdb_source(
+            session_id_hash=sid, source_store=store
+        )
+        damaged = resolve_active_source_revision(store=store, session_id_hash=sid)
+        store._docs.pop(str(damaged.conversation_chunks[0]["_id"]))
+
+        # Selection is bypassed: production reaches this state through the
+        # bulk-hash path, which the in-memory test store does not exercise.
+        monkeypatch.setattr(
+            build_cli_module,
+            "_select_sessions_for_cycle",
+            lambda *_args, **_kwargs: [
+                {
+                    "_id": sid,
+                    "session_id_hash": sid,
+                    "provider": "claude",
+                    "project": "neurons",
+                }
+            ],
+        )
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+
+        # The pointer did not move, so the stale projection hash must not be
+        # read as a revision change: the failure stays terminal, not pending.
+        assert rc == 0
+        assert report["terminal_skipped"] == 1
+        assert [row["status"] for row in report["sessions"]] == ["terminal_skipped"]
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        assert checkpoint["exhausted_session_ids"] == {sid: source_hash}
+
 
 # ---------------------------------------------------------------------------
 # Approval gate tests (live run)
