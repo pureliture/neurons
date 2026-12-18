@@ -16,6 +16,9 @@ Privacy contract
   function (the existing configured model client built by the CLI). Its
   parsed per-item scores are reduced to aggregate numbers in the same run;
   raw judge output and hit bodies never reach the report or logs.
+* Optional fusion strategies merge the two per-query result lists in memory
+  only. Merge keys are in-run fingerprints, never raw identifiers, and the
+  report carries aggregate sections per strategy.
 """
 
 from __future__ import annotations
@@ -34,6 +37,10 @@ DEFAULT_BASE_CONFIG = "pg_only"
 DEFAULT_TREATMENT_CONFIG = "pg_plus_graph"
 SUPPORTED_CONFIGS = (DEFAULT_BASE_CONFIG, DEFAULT_TREATMENT_CONFIG)
 REPORT_SCHEMA = "graph_ab_evaluation.v1"
+
+DEFAULT_FUSION = "concat"
+FUSION_NAMES = ("concat", "rrf", "min-score", "graph-weight")
+DEFAULT_RRF_K = 60
 
 # (query, brain_id, limit_k) -> ordered hits (mappings with identity/score fields)
 SearchFn = Callable[[str, str, int], Iterable[Mapping[str, Any]]]
@@ -98,6 +105,36 @@ class EvaluationError(ValueError):
 class QueryInput:
     query: str
     brain_id: str
+
+
+@dataclass(frozen=True)
+class FusionSpec:
+    """One deterministic merge rule over a paired base/treatment query."""
+
+    name: str
+    k: int = DEFAULT_RRF_K
+    threshold: float | None = None
+    weight: float | None = None
+
+    def as_arg(self) -> str:
+        if self.name == "rrf" and self.k != DEFAULT_RRF_K:
+            return f"rrf:k={self.k}"
+        if self.name == "min-score" and self.threshold is not None:
+            return f"min-score={self.threshold}"
+        if self.name == "graph-weight" and self.weight is not None:
+            return f"graph-weight={self.weight}"
+        return self.name
+
+
+# (aggregate, per-query fps, per-query graded scores, per-query (fp, hit) pairs,
+#  per-query latency ms). Hits stay in-process and never reach the report.
+ConfigRun = tuple[
+    dict[str, Any],
+    dict[int, list[str]],
+    dict[int, dict[str, int]],
+    dict[int, list[tuple[str, Mapping[str, Any]]]],
+    dict[int, float],
+]
 
 
 def _fingerprint(hit: Mapping[str, Any], *, position: int, scope: str) -> str:
@@ -311,6 +348,127 @@ def load_queries(raw: Any, *, default_project: str = "") -> list[QueryInput]:
     return queries
 
 
+def parse_fusion_specs(raw: str | Sequence[str] | None = None) -> tuple[FusionSpec, ...]:
+    """Parse ``--fusion`` entries; ``None`` means the concat default.
+
+    Accepted syntax: ``concat``, ``rrf`` / ``rrf:k=<int>`` (k >= 0),
+    ``min-score=<float>``, ``graph-weight=<float>`` (w >= 0). An explicit
+    empty sequence disables fusion; an empty CLI string keeps the default.
+    """
+    if raw is None:
+        return (FusionSpec(DEFAULT_FUSION),)
+    if isinstance(raw, str):
+        tokens = [part for part in raw.split(",") if part.strip()]
+    else:
+        tokens = [part for item in raw for part in str(item).split(",") if part.strip()]
+    if not tokens and isinstance(raw, str):
+        return (FusionSpec(DEFAULT_FUSION),)
+
+    specs: list[FusionSpec] = []
+    for token in tokens:
+        head, equals, argument = token.strip().lower().partition("=")
+        name, colon, option = head.partition(":")
+        name = name.strip()
+        if name == "concat":
+            if equals or colon:
+                raise EvaluationError("concat takes no parameter")
+            specs.append(FusionSpec(name))
+        elif name == "rrf":
+            k = DEFAULT_RRF_K
+            if colon:
+                if option.strip() != "k" or not equals:
+                    raise EvaluationError("rrf parameter must be rrf:k=<int>")
+                try:
+                    k = int(argument.strip())
+                except ValueError as exc:
+                    raise EvaluationError("rrf k must be an integer") from exc
+                if k < 0:
+                    raise EvaluationError("rrf k must be non-negative")
+            elif equals:
+                raise EvaluationError("rrf parameter must be rrf:k=<int>")
+            specs.append(FusionSpec(name, k=k))
+        elif name in ("min-score", "graph-weight"):
+            if colon or not equals:
+                raise EvaluationError(f"{name} requires =<float>")
+            try:
+                value = float(argument.strip())
+            except ValueError as exc:
+                raise EvaluationError(f"{name} must be a finite number") from exc
+            if not math.isfinite(value) or (name == "graph-weight" and value < 0):
+                raise EvaluationError(f"{name} has an invalid value")
+            if name == "min-score":
+                specs.append(FusionSpec(name, threshold=value))
+            else:
+                specs.append(FusionSpec(name, weight=value))
+        else:
+            raise EvaluationError("unsupported fusion strategy")
+    if len({spec.name for spec in specs}) != len(specs):
+        raise EvaluationError("duplicate fusion strategy")
+    return tuple(specs)
+
+
+def fuse_hits(
+    spec: FusionSpec,
+    base: Sequence[tuple[str, Mapping[str, Any]]],
+    treatment: Sequence[tuple[str, Mapping[str, Any]]],
+    *,
+    limit_k: int,
+) -> list[Mapping[str, Any]]:
+    """Merge two ranked lanes into a deterministic top-k list.
+
+    Lanes are ``(fingerprint, hit)`` pairs in rank order: ``base`` first,
+    then ``treatment``. Fingerprint dedupe keeps the first occurrence, so a
+    hit shared by both lanes counts as base (graph-weight applies only to
+    treatment-only hits). Missing scores are 0 for ordering and are excluded
+    by min-score. Ties keep base before treatment, then earlier rank.
+    """
+    if spec.name not in FUSION_NAMES:
+        raise EvaluationError("unsupported fusion strategy")
+    if spec.name == "min-score" and spec.threshold is None:
+        raise EvaluationError("min-score requires a threshold")
+    ranked: list[tuple[str, Mapping[str, Any], str, int]] = []
+    seen: set[str] = set()
+    for lane, pairs in (("base", base), ("treatment", treatment)):
+        for rank, (fp, hit) in enumerate(pairs, start=1):
+            if fp in seen:
+                continue
+            seen.add(fp)
+            ranked.append((fp, hit, lane, rank))
+
+    fused_scores: dict[str, float] = {}
+    if spec.name == "rrf":
+        for pairs in (base, treatment):
+            for rank, (fp, _) in enumerate(pairs, start=1):
+                fused_scores[fp] = fused_scores.get(fp, 0.0) + 1.0 / (spec.k + rank)
+
+    selected: list[tuple[str, Mapping[str, Any], str, int, float]] = []
+    for order, (fp, hit, lane, rank) in enumerate(ranked):
+        original = _hit_score(hit)
+        if spec.name == "min-score":
+            if original is None or original < (spec.threshold or 0.0):
+                continue
+            effective = original
+        elif spec.name == "rrf":
+            effective = fused_scores[fp]
+        elif spec.name == "graph-weight":
+            effective = (original or 0.0) * (spec.weight if lane == "treatment" else 1.0)
+        else:  # concat: preserve lane order and original scores
+            effective = original if original is not None else 0.0
+        selected.append((fp, hit, lane, order, effective))
+
+    if spec.name in ("rrf", "graph-weight"):
+        selected.sort(key=lambda item: (-item[4], 0 if item[2] == "base" else 1, item[3]))
+    ordered = selected[:limit_k]
+
+    fused: list[Mapping[str, Any]] = []
+    for fp, hit, _, _, effective in ordered:
+        copied = dict(hit)
+        if spec.name in ("rrf", "graph-weight"):
+            copied["score"] = effective
+        fused.append(copied)
+    return fused
+
+
 def _run_one_config(
     name: str,
     search: SearchFn,
@@ -320,14 +478,16 @@ def _run_one_config(
     judge: RelevanceJudge | None,
     graded_judge: GradedJudge | None,
     clock: Callable[[], float],
-) -> tuple[dict[str, Any], dict[int, list[str]], dict[int, dict[str, int]]]:
-    """Run one configuration: (aggregate, per-query fingerprints, per-query graded scores by fingerprint)."""
+) -> ConfigRun:
+    """Run one configuration; hits stay in-process (see :data:`ConfigRun`)."""
     returned: list[float] = []
     scores: list[float] = []
     latencies_ms: list[float] = []
     relevance: list[float] = []
     graded_scores: list[int] = []
     graded_by_query: dict[int, dict[str, int]] = {}
+    hit_pairs_by_query: dict[int, list[tuple[str, Mapping[str, Any]]]] = {}
+    latency_by_query: dict[int, float] = {}
     judge_errors = 0
     error_types: Counter[str] = Counter()
     errors = 0
@@ -343,13 +503,16 @@ def _run_one_config(
             latencies_ms.append((clock() - start) * 1000.0)
             continue
         latencies_ms.append((clock() - start) * 1000.0)
+        latency_by_query[index] = latencies_ms[-1]
         returned.append(float(len(hits)))
         fps: list[str] = []
         hit_fps: list[str] = []
+        hit_pairs: list[tuple[str, Mapping[str, Any]]] = []
         seen: set[str] = set()
         for position, hit in enumerate(hits):
             fp = _fingerprint(hit, position=position, scope=name)
             hit_fps.append(fp)
+            hit_pairs.append((fp, hit))
             if fp not in seen:
                 seen.add(fp)
                 fps.append(fp)
@@ -357,6 +520,7 @@ def _run_one_config(
             if score is not None:
                 scores.append(score)
         fingerprints[index] = fps
+        hit_pairs_by_query[index] = hit_pairs
         if graded_judge is not None and hits:
             try:
                 raw_scores = list(graded_judge(item.query, hits))
@@ -425,7 +589,7 @@ def _run_one_config(
             else None
         ),
     }
-    return aggregate, fingerprints, graded_by_query
+    return aggregate, fingerprints, graded_by_query, hit_pairs_by_query, latency_by_query
 
 
 def _comparison(
@@ -525,6 +689,7 @@ def run_evaluation(
     judge: RelevanceJudge | None = None,
     graded_judge: GradedJudge | None = None,
     clock: Callable[[], float] = time.perf_counter,
+    fusions: Sequence[FusionSpec] | str | None = None,
 ) -> dict[str, Any]:
     if judge is not None and graded_judge is not None:
         raise EvaluationError("judge and graded_judge are mutually exclusive")
@@ -538,11 +703,15 @@ def run_evaluation(
     if unknown:
         raise EvaluationError(f"unsupported config(s): {sorted(unknown)}")
 
+    fusion_specs = parse_fusion_specs(fusions)
+
     aggregates: dict[str, Any] = {}
     per_query: dict[str, dict[int, list[str]]] = {}
     per_query_graded: dict[str, dict[int, dict[str, int]]] = {}
+    hit_pairs_by_config: dict[str, dict[int, list[tuple[str, Mapping[str, Any]]]]] = {}
+    latency_by_config: dict[str, dict[int, float]] = {}
     for name, search in configs.items():
-        aggregate, fps, graded = _run_one_config(
+        aggregate, fps, graded, hit_pairs, latencies = _run_one_config(
             name,
             search,
             queries,
@@ -554,6 +723,8 @@ def run_evaluation(
         aggregates[name] = aggregate
         per_query[name] = fps
         per_query_graded[name] = graded
+        hit_pairs_by_config[name] = hit_pairs
+        latency_by_config[name] = latencies
 
     comparison = None
     if base in per_query and treatment in per_query:
@@ -566,6 +737,94 @@ def run_evaluation(
             treatment_graded=per_query_graded.get(treatment) if graded_judge is not None else None,
         )
 
+    fusion_sections: dict[str, Any] = {}
+    if fusion_specs and base in hit_pairs_by_config and treatment in hit_pairs_by_config:
+        paired = sorted(
+            set(hit_pairs_by_config[base]) & set(hit_pairs_by_config[treatment])
+        )
+        if paired:
+            fusion_queries = [queries[index] for index in paired]
+            for spec in fusion_specs:
+                fused_lists = [
+                    fuse_hits(
+                        spec,
+                        hit_pairs_by_config[base][index],
+                        hit_pairs_by_config[treatment][index],
+                        limit_k=int(limit_k),
+                    )
+                    for index in paired
+                ]
+                fused_iter = iter(fused_lists)
+
+                def fused_search(
+                    query: str,
+                    brain_id: str,
+                    limit: int,
+                    *,
+                    _iter: Any = fused_iter,
+                ) -> list[Mapping[str, Any]]:
+                    return next(_iter)
+
+                # Fusion latency = both config search latencies; in-memory
+                # merging is CPU-only and excluded from this paired metric.
+                # _run_one_config converts its clock to ms, so feed it seconds.
+                clock_values: list[float] = []
+                elapsed = 0.0
+                for index in paired:
+                    latency_ms = latency_by_config[base].get(index, 0.0) + latency_by_config[
+                        treatment
+                    ].get(index, 0.0)
+                    elapsed += latency_ms / 1000.0
+                    clock_values.extend((elapsed - latency_ms / 1000.0, elapsed))
+                fused_clock_iter = iter(clock_values)
+
+                def fused_clock(*, _iter: Any = fused_clock_iter) -> float:
+                    return next(_iter)
+
+                fused_name = f"fusion:{spec.name}"
+                aggregate, fps, graded, _, _ = _run_one_config(
+                    fused_name,
+                    fused_search,
+                    fusion_queries,
+                    limit_k=int(limit_k),
+                    judge=judge,
+                    graded_judge=graded_judge,
+                    clock=fused_clock,
+                )
+                fps_by_original = {paired[pos]: value for pos, value in fps.items()}
+                graded_by_original = {paired[pos]: value for pos, value in graded.items()}
+                fused_comparison = _comparison(
+                    base,
+                    fused_name,
+                    per_query[base],
+                    fps_by_original,
+                    limit_k=int(limit_k),
+                    treatment_graded=graded_by_original if graded_judge is not None else None,
+                )
+                judged = aggregate["judged_relevance"]
+                relevance = aggregate["relevance"]
+                fusion_sections[spec.name] = {
+                    "spec": spec.as_arg(),
+                    "aggregate": aggregate,
+                    "comparison": fused_comparison,
+                    "metrics": {
+                        "returned_total": aggregate["returned"]["total"],
+                        "judged_mean": judged["mean"] if judged is not None else None,
+                        "judged_relevant_rate": (
+                            judged["relevant_rate"] if judged is not None else None
+                        ),
+                        "relevance_mean": relevance["mean"] if relevance is not None else None,
+                        "unique_judged_count": fused_comparison[
+                            "treatment_unique_judged_count"
+                        ],
+                        "unique_relevant_rate": fused_comparison[
+                            "treatment_unique_relevant_rate"
+                        ],
+                        "unique_mean_score": fused_comparison["treatment_unique_mean_score"],
+                        "latency_ms_mean": aggregate["latency_ms"]["mean"],
+                    },
+                }
+
     report: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "mode": "execute",
@@ -574,6 +833,7 @@ def run_evaluation(
         "configs": aggregates,
         "comparison": comparison,
         "judge": "model" if graded_judge is not None else ("internal" if judge is not None else None),
+        "fusion": fusion_sections,
     }
     assert_aggregate_only(report)
     return report

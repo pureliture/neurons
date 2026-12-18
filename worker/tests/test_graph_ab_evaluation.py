@@ -16,10 +16,13 @@ from agent_knowledge.evaluation.cli import build_model_judge_from_env
 from agent_knowledge.evaluation.cli import main as cli_main
 from agent_knowledge.evaluation.core import (
     EvaluationError,
+    FusionSpec,
     QueryInput,
     assert_aggregate_only,
+    fuse_hits,
     load_queries,
     make_model_graded_judge,
+    parse_fusion_specs,
     parse_graded_scores,
     run_evaluation,
 )
@@ -378,3 +381,185 @@ def test_cli_dry_run_with_judge_model_is_plan_only(tmp_path):
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["judge"] == "model"
     assert "alpha topic" not in out.read_text(encoding="utf-8")
+
+
+def _pairs(*items: tuple[str, float | None]) -> list[tuple[str, dict]]:
+    pairs: list[tuple[str, dict]] = []
+    for memory_id, score in items:
+        hit = (
+            _hit(memory_id, score)
+            if score is not None
+            else {"memory_id": memory_id, "summary": SECRET_BODY}
+        )
+        pairs.append((f"fp-{memory_id}", hit))
+    return pairs
+
+
+def _ids(hits) -> list[str]:
+    return [hit["memory_id"] for hit in hits]
+
+
+def _pair_ids(pairs) -> list[str]:
+    return [hit["memory_id"] for _, hit in pairs]
+
+
+def test_fusion_spec_parsing_defaults_and_rejections():
+    assert parse_fusion_specs(None) == (FusionSpec("concat"),)
+    assert parse_fusion_specs("") == (FusionSpec("concat"),)
+    assert parse_fusion_specs(()) == ()
+    specs = parse_fusion_specs("rrf,min-score=0.5,graph-weight=1.25")
+    assert [spec.name for spec in specs] == ["rrf", "min-score", "graph-weight"]
+    assert specs[0].k == 60
+    assert [spec.as_arg() for spec in specs] == [
+        "rrf",
+        "min-score=0.5",
+        "graph-weight=1.25",
+    ]
+    assert parse_fusion_specs("rrf:k=5")[0].k == 5
+    for raw in (
+        "nope",
+        "rrf:k=x",
+        "rrf:k=-1",
+        "rrf=5",
+        "concat=1",
+        "min-score=x",
+        "min-score=nan",
+        "graph-weight=-1",
+        "rrf,rrf:k=5",
+    ):
+        with pytest.raises(EvaluationError):
+            parse_fusion_specs(raw)
+
+
+def test_fusion_concat_keeps_lane_order_and_is_deterministic():
+    base = _pairs(("a", 0.9), ("b", 0.5))
+    graph = _pairs(("b", 0.5), ("c", 0.7))
+    spec = FusionSpec("concat")
+    first = fuse_hits(spec, base, graph, limit_k=5)
+    assert _ids(first) == ["a", "b", "c"]
+    assert first == fuse_hits(spec, base, graph, limit_k=5)
+    assert _pair_ids(base) == ["a", "b"]  # inputs are not mutated
+    assert _ids(fuse_hits(spec, base, graph, limit_k=2)) == ["a", "b"]
+
+
+def test_fusion_rrf_uses_ranks_k_and_tie_break():
+    base = _pairs(("a", 0.1), ("b", 0.2), ("c", 0.3))
+    graph = _pairs(("c", 0.9))
+    out = fuse_hits(FusionSpec("rrf", k=0), base, graph, limit_k=3)
+    assert _ids(out) == ["c", "a", "b"]  # c = 1 + 1/3
+    assert out[0]["score"] == pytest.approx(1 + 1 / 3)
+    assert _ids(fuse_hits(FusionSpec("rrf"), base, graph, limit_k=3)) == ["c", "a", "b"]
+
+    tied = fuse_hits(
+        FusionSpec("rrf", k=0), _pairs(("a", 0.1)), _pairs(("b", 0.9)), limit_k=2
+    )
+    assert _ids(tied) == ["a", "b"]  # equal fused score: base lane first
+
+
+def test_fusion_min_score_filters_missing_and_keeps_order():
+    base = _pairs(("a", 0.9), ("b", 0.2), ("e", 0.5))
+    graph = _pairs(("b", 0.2), ("c", 0.8), ("d", None))
+    out = fuse_hits(FusionSpec("min-score", threshold=0.5), base, graph, limit_k=5)
+    assert _ids(out) == ["a", "e", "c"]  # threshold is inclusive; missing score excluded
+    assert out[0]["score"] == 0.9
+
+
+def test_fusion_graph_weight_rescores_treatment_only_deterministically():
+    base = _pairs(("a", 0.4), ("b", 0.3))
+    graph = _pairs(("c", 0.2), ("b", 0.3))
+    spec = FusionSpec("graph-weight", weight=2.0)
+    out = fuse_hits(spec, base, graph, limit_k=5)
+    assert _ids(out) == ["a", "c", "b"]  # c: 0.2 * 2 == a: 0.4; base wins tie
+    assert out[1]["score"] == pytest.approx(0.4)
+    assert _ids(fuse_hits(FusionSpec("graph-weight", weight=0.5), base, graph, limit_k=5)) == [
+        "a",
+        "b",
+        "c",
+    ]
+    assert _pair_ids(base) == ["a", "b"]
+
+
+def test_fusion_default_regression_and_multi_strategy_report_allowlist():
+    pg = _FakeStore({"q": [_hit("a", 0.9), _hit("b", 0.2)]})
+    graph = _FakeStore({"q": [_hit("a", 0.9), _hit("c", 0.8)]})
+    configs = {"pg_only": pg.search, "pg_plus_graph": graph.search}
+
+    def run(**kwargs):
+        return run_evaluation(
+            _queries("q"),
+            configs,
+            limit_k=3,
+            clock=_clock_sequence(0.0, 0.1, 0.0, 0.2),
+            **kwargs,
+        )
+
+    without_fusion = run(fusions=())
+    default = run()
+    assert without_fusion["fusion"] == {}
+    assert default["configs"] == without_fusion["configs"]
+    assert default["comparison"] == without_fusion["comparison"]
+    assert set(default["fusion"]) == {"concat"}
+    assert default["fusion"]["concat"]["metrics"]["latency_ms_mean"] == 300.0
+
+    by_id = {"a": 0, "b": 1, "c": 3}
+    report = run(
+        graded_judge=lambda query, hits: [by_id[hit["memory_id"]] for hit in hits],
+        fusions="concat,rrf:k=1,min-score=0.5,graph-weight=2",
+    )
+    assert set(report["fusion"]) == {"concat", "rrf", "min-score", "graph-weight"}
+    assert report["fusion"]["rrf"]["spec"] == "rrf:k=1"
+    expected_summary = {
+        "returned_total",
+        "judged_mean",
+        "judged_relevant_rate",
+        "relevance_mean",
+        "unique_judged_count",
+        "unique_relevant_rate",
+        "unique_mean_score",
+        "latency_ms_mean",
+    }
+    for section in report["fusion"].values():
+        assert set(section["metrics"]) == expected_summary
+        assert section["comparison"]["base"] == "pg_only"
+        assert section["comparison"]["queries_compared"] == 1
+    assert report["fusion"]["concat"]["metrics"]["returned_total"] == 3
+    assert report["fusion"]["min-score"]["metrics"]["returned_total"] == 2
+    assert report["fusion"]["graph-weight"]["metrics"]["judged_mean"] == pytest.approx(4 / 3)
+    assert report["fusion"]["concat"]["metrics"]["unique_relevant_rate"] == 1.0
+    assert report["fusion"]["concat"]["comparison"]["treatment_unique_mean_score"] == 3.0
+
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert SECRET_BODY not in serialized
+    assert SECRET_HASH not in serialized
+    assert '"memory_id"' not in serialized
+    assert_aggregate_only(report)
+
+
+def test_cli_dry_run_records_fusion_plan_and_rejects_bad_spec(tmp_path):
+    queries = tmp_path / "q.json"
+    queries.write_text(json.dumps(["alpha topic"]), encoding="utf-8")
+    out = tmp_path / "report.json"
+    assert (
+        cli_main(
+            [
+                "--queries", str(queries), "--out", str(out), "--project", "demo",
+                "--fusion", "rrf:k=20,min-score=0.5",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["fusion_requested"] == ["rrf:k=20", "min-score=0.5"]
+    assert "alpha topic" not in out.read_text(encoding="utf-8")
+
+    bad_out = tmp_path / "bad.json"
+    assert (
+        cli_main(
+            [
+                "--queries", str(queries), "--out", str(bad_out), "--project", "demo",
+                "--fusion", "rrf,rrf:k=5",
+            ]
+        )
+        == 2
+    )
+    assert not bad_out.exists()
