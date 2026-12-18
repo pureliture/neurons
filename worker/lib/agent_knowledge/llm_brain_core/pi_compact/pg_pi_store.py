@@ -31,6 +31,11 @@ from .._util import (
 from ...postgres_store.graph_migrate_from_neo4j import compute_node_id
 from ...postgres_store.pg_graph_store import GraphStoreError, PgGraphStore
 from ...relationship_graph.pg_writer import RelationshipGraphPgWriter
+from ...relationship_graph.phase2 import (
+    Phase2RelationshipGraph,
+    Phase2RelationshipGraphPgWriter,
+    Phase2RelationshipGraphWriteResult,
+)
 from ...relationship_graph.schema import RelationshipGraphWriteResult, SessionRelationshipGraph
 from .models import PiGraphAction
 from .neo4j_store import (
@@ -744,6 +749,21 @@ class PgPiStore:
 
         writer = RelationshipGraphPgWriter(self._graph)
         return writer.write_session_graph(graph, conn=conn)
+
+    def write_phase2_relationship_graph(
+        self,
+        graph: Phase2RelationshipGraph,
+        *,
+        conn: Any | None = None,
+    ) -> Phase2RelationshipGraphWriteResult:
+        """Validate and atomically write one Phase 2 relationship graph.
+
+        Phase 1 endpoint rows must already exist. A caller-owned ``conn`` is
+        used as-is: this method never opens or commits a second transaction.
+        """
+
+        writer = Phase2RelationshipGraphPgWriter(self._graph)
+        return writer.write_graph(graph, conn=conn)
 
     def rg_session_neighbors(
         self,
