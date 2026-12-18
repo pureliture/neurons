@@ -61,14 +61,17 @@ def _record_terminal_input_skip(
     ledger_path = str(os.environ.get("LLM_BRAIN_LEDGER_PATH", "") or "")
     if not ledger_path:
         return False
-    return record_terminal_skipped_audit(
-        Ledger(Path(ledger_path)),
-        session_id_hash=session_id_hash,
-        provider=provider,
-        project=project,
-        reason=reason,
-        source_hash_present=source_hash_present,
-    )
+    try:
+        return record_terminal_skipped_audit(
+            Ledger(Path(ledger_path)),
+            session_id_hash=session_id_hash,
+            provider=provider,
+            project=project,
+            reason=reason,
+            source_hash_present=source_hash_present,
+        )
+    except Exception:  # noqa: BLE001 - audit is best effort and must not fail the build
+        return False
 
 class ProjectionDeadLetterLookupError(RuntimeError):
     """The local dead-letter state needed for terminal suppression is unavailable."""
@@ -1272,6 +1275,26 @@ def _recorded_source_hash(store, session_id_hash: str) -> str:
         pass
     state = store.get(projection_state_doc_id(session_id_hash)) or {}
     return str(state.get("source_hash") or "")
+
+
+def _attempt_source_hash(store, session_id_hash: str) -> str:
+    """Source identity an attempt starts from.
+
+    Pinned sessions answer from the pointer control document alone. Legacy
+    unpinned sessions have no pointer, so they use the currentness hash,
+    which is the same value the exhaustion release check compares against.
+    """
+    from .document_model import active_source_revision_pointer_doc_id
+
+    try:
+        pointer = store.get(active_source_revision_pointer_doc_id(session_id_hash)) or {}
+        pointer_hash = str(pointer.get("source_hash") or "")
+        if pointer_hash:
+            return pointer_hash
+        return _recorded_source_hash(store, session_id_hash)
+    except Exception:  # noqa: BLE001 - identity capture must never fail the cycle
+        return ""
+
 
 def _pg_ready_row_missing(
     merged_state: dict,
@@ -2581,6 +2604,7 @@ def main(argv: list[str] | None = None) -> int:
                 skipped += 1
                 continue
             failure_reason = ""
+            attempt_source_hash = _attempt_source_hash(store, session_id_hash)
             try:
                 if hasattr(projector, "last_local_identity_resolution"):
                     projector.last_local_identity_resolution = ""
@@ -2658,29 +2682,49 @@ def main(argv: list[str] | None = None) -> int:
                 reason = _safe_reason_code(
                     getattr(exc, "reason_code", "") or type(exc).__name__
                 )
-                terminal_skipped += 1
-                terminal_reason_counts[reason] = terminal_reason_counts.get(reason, 0) + 1
-                failure_reason = reason
-                # Record the same identity the exhaustion release check
-                # compares against, so a retry is released only when the
-                # source really changed.
-                recorded_source_hash = _recorded_source_hash(store, session_id_hash)
-                if _record_terminal_input_skip(
-                    session_id_hash=session_id_hash,
-                    provider=str(session.get("provider") or ""),
-                    project=str(session.get("project") or ""),
-                    reason=reason,
-                    source_hash_present=bool(recorded_source_hash),
-                ):
-                    terminal_audit_written += 1
-                session_reports.append(
-                    {
-                        "session_id_hash": session_id_hash,
-                        "status": "terminal_skipped",
-                        "error_class": reason,
-                        "source_hash": recorded_source_hash,
-                    }
-                )
+                # A concurrent ingest can activate a successor while this
+                # revision fails. Settling the successor's identity would
+                # suppress a healthy revision, so a moved identity stays
+                # pending instead of terminal.
+                try:
+                    current_source_hash = _recorded_source_hash(store, session_id_hash)
+                except Exception:  # noqa: BLE001 - keep the resolution failure primary
+                    current_source_hash = ""
+                if current_source_hash and current_source_hash != attempt_source_hash:
+                    skipped += 1
+                    failure_reason = reason
+                    session_reports.append(
+                        {
+                            "session_id_hash": session_id_hash,
+                            "status": "pending",
+                            "error_class": reason,
+                        }
+                    )
+                else:
+                    terminal_skipped += 1
+                    terminal_reason_counts[reason] = (
+                        terminal_reason_counts.get(reason, 0) + 1
+                    )
+                    failure_reason = reason
+                    # Record the identity this attempt started from, the same
+                    # one the exhaustion release check compares against.
+                    recorded_source_hash = attempt_source_hash or current_source_hash
+                    if _record_terminal_input_skip(
+                        session_id_hash=session_id_hash,
+                        provider=str(session.get("provider") or ""),
+                        project=str(session.get("project") or ""),
+                        reason=reason,
+                        source_hash_present=bool(recorded_source_hash),
+                    ):
+                        terminal_audit_written += 1
+                    session_reports.append(
+                        {
+                            "session_id_hash": session_id_hash,
+                            "status": "terminal_skipped",
+                            "error_class": reason,
+                            "source_hash": recorded_source_hash,
+                        }
+                    )
             except Exception as exc:
                 failed += 1
                 failure_reason = _safe_reason_code(type(exc).__name__)
