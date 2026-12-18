@@ -353,60 +353,120 @@ def load_queries(raw: Any, *, default_project: str = "") -> list[QueryInput]:
     return queries
 
 
-def parse_fusion_specs(raw: str | Sequence[str] | None = None) -> tuple[FusionSpec, ...]:
+def _validate_fusion_spec(spec: FusionSpec) -> FusionSpec:
+    """Validate a prebuilt ``FusionSpec``; return it unchanged on success."""
+    if spec.name not in FUSION_NAMES:
+        raise EvaluationError("unsupported fusion strategy")
+    if isinstance(spec.k, bool) or isinstance(spec.threshold, bool) or isinstance(spec.weight, bool):
+        raise EvaluationError("fusion parameters must not be bool")
+    if spec.name == "concat":
+        if spec.k != DEFAULT_RRF_K or spec.threshold is not None or spec.weight is not None:
+            raise EvaluationError("concat takes no parameter")
+    elif spec.name == "rrf":
+        if (
+            not isinstance(spec.k, int)
+            or spec.k < 0
+            or spec.threshold is not None
+            or spec.weight is not None
+        ):
+            raise EvaluationError("rrf has invalid parameters")
+    elif spec.name == "min-score":
+        threshold = spec.threshold
+        if (
+            threshold is None
+            or not isinstance(threshold, (int, float))
+            or not math.isfinite(float(threshold))
+            or spec.k != DEFAULT_RRF_K
+            or spec.weight is not None
+        ):
+            raise EvaluationError("min-score requires a finite threshold")
+    else:
+        weight = spec.weight
+        if (
+            weight is None
+            or not isinstance(weight, (int, float))
+            or not math.isfinite(float(weight))
+            or float(weight) < 0
+            or spec.k != DEFAULT_RRF_K
+            or spec.threshold is not None
+        ):
+            raise EvaluationError("graph-weight requires a finite non-negative weight")
+    return spec
+
+
+def _parse_fusion_token(token: str) -> FusionSpec:
+    """Parse one comma-separated ``--fusion`` token into a validated spec."""
+    head, equals, argument = token.strip().lower().partition("=")
+    name, colon, option = head.partition(":")
+    name = name.strip()
+    spec: FusionSpec
+    if name == "concat":
+        if equals or colon:
+            raise EvaluationError("concat takes no parameter")
+        spec = FusionSpec(name)
+    elif name == "rrf":
+        k = DEFAULT_RRF_K
+        if colon:
+            if option.strip() != "k" or not equals:
+                raise EvaluationError("rrf parameter must be rrf:k=<int>")
+            try:
+                k = int(argument.strip())
+            except ValueError as exc:
+                raise EvaluationError("rrf k must be an integer") from exc
+            if k < 0:
+                raise EvaluationError("rrf k must be non-negative")
+        elif equals:
+            raise EvaluationError("rrf parameter must be rrf:k=<int>")
+        spec = FusionSpec(name, k=k)
+    elif name in ("min-score", "graph-weight"):
+        if colon or not equals:
+            raise EvaluationError(f"{name} requires =<float>")
+        try:
+            value = float(argument.strip())
+        except ValueError as exc:
+            raise EvaluationError(f"{name} must be a finite number") from exc
+        if not math.isfinite(value) or (name == "graph-weight" and value < 0):
+            raise EvaluationError(f"{name} has an invalid value")
+        if name == "min-score":
+            spec = FusionSpec(name, threshold=value)
+        else:
+            spec = FusionSpec(name, weight=value)
+    else:
+        raise EvaluationError("unsupported fusion strategy")
+    return _validate_fusion_spec(spec)
+
+
+def parse_fusion_specs(
+    raw: str | FusionSpec | Sequence[str | FusionSpec] | None = None,
+) -> tuple[FusionSpec, ...]:
     """Parse ``--fusion`` entries; ``None`` means the concat default.
 
     Accepted syntax: ``concat``, ``rrf`` / ``rrf:k=<int>`` (k >= 0),
-    ``min-score=<float>``, ``graph-weight=<float>`` (w >= 0). An explicit
-    empty sequence disables fusion; an empty CLI string keeps the default.
+    ``min-score=<float>``, ``graph-weight=<float>`` (w >= 0). A prebuilt
+    ``FusionSpec`` or a sequence mixing strings and specs is accepted and
+    validated. An explicit empty sequence disables fusion; an empty CLI
+    string keeps the default.
     """
     if raw is None:
         return (FusionSpec(DEFAULT_FUSION),)
+    if isinstance(raw, FusionSpec):
+        return (_validate_fusion_spec(raw),)
     if isinstance(raw, str):
         tokens = [part for part in raw.split(",") if part.strip()]
+        if not tokens:
+            return (FusionSpec(DEFAULT_FUSION),)
+        specs = [_parse_fusion_token(token) for token in tokens]
+    elif isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        specs = []
+        for item in raw:
+            if isinstance(item, FusionSpec):
+                specs.append(_validate_fusion_spec(item))
+                continue
+            for part in str(item).split(","):
+                if part.strip():
+                    specs.append(_parse_fusion_token(part))
     else:
-        tokens = [part for item in raw for part in str(item).split(",") if part.strip()]
-    if not tokens and isinstance(raw, str):
-        return (FusionSpec(DEFAULT_FUSION),)
-
-    specs: list[FusionSpec] = []
-    for token in tokens:
-        head, equals, argument = token.strip().lower().partition("=")
-        name, colon, option = head.partition(":")
-        name = name.strip()
-        if name == "concat":
-            if equals or colon:
-                raise EvaluationError("concat takes no parameter")
-            specs.append(FusionSpec(name))
-        elif name == "rrf":
-            k = DEFAULT_RRF_K
-            if colon:
-                if option.strip() != "k" or not equals:
-                    raise EvaluationError("rrf parameter must be rrf:k=<int>")
-                try:
-                    k = int(argument.strip())
-                except ValueError as exc:
-                    raise EvaluationError("rrf k must be an integer") from exc
-                if k < 0:
-                    raise EvaluationError("rrf k must be non-negative")
-            elif equals:
-                raise EvaluationError("rrf parameter must be rrf:k=<int>")
-            specs.append(FusionSpec(name, k=k))
-        elif name in ("min-score", "graph-weight"):
-            if colon or not equals:
-                raise EvaluationError(f"{name} requires =<float>")
-            try:
-                value = float(argument.strip())
-            except ValueError as exc:
-                raise EvaluationError(f"{name} must be a finite number") from exc
-            if not math.isfinite(value) or (name == "graph-weight" and value < 0):
-                raise EvaluationError(f"{name} has an invalid value")
-            if name == "min-score":
-                specs.append(FusionSpec(name, threshold=value))
-            else:
-                specs.append(FusionSpec(name, weight=value))
-        else:
-            raise EvaluationError("unsupported fusion strategy")
+        raise EvaluationError("fusion input must be a string, FusionSpec, or a sequence")
     if len({spec.name for spec in specs}) != len(specs):
         raise EvaluationError("duplicate fusion strategy")
     return tuple(specs)
@@ -427,10 +487,7 @@ def fuse_hits(
     treatment-only hits). Missing scores are 0 for ordering and are excluded
     by min-score. Ties keep base before treatment, then earlier rank.
     """
-    if spec.name not in FUSION_NAMES:
-        raise EvaluationError("unsupported fusion strategy")
-    if spec.name == "min-score" and spec.threshold is None:
-        raise EvaluationError("min-score requires a threshold")
+    spec = _validate_fusion_spec(spec)
     ranked: list[tuple[str, Mapping[str, Any], str, int]] = []
     seen: set[str] = set()
     for lane, pairs in (("base", base), ("treatment", treatment)):
@@ -450,7 +507,7 @@ def fuse_hits(
     for order, (fp, hit, lane, rank) in enumerate(ranked):
         original = _hit_score(hit)
         if spec.name == "min-score":
-            if original is None or original < (spec.threshold or 0.0):
+            if original is None or original < spec.threshold:
                 continue
             effective = original
         elif spec.name == "rrf":
@@ -694,7 +751,7 @@ def run_evaluation(
     judge: RelevanceJudge | None = None,
     graded_judge: GradedJudge | None = None,
     clock: Callable[[], float] = time.perf_counter,
-    fusions: Sequence[FusionSpec] | str | None = None,
+    fusions: Sequence[FusionSpec | str] | FusionSpec | str | None = None,
 ) -> dict[str, Any]:
     if judge is not None and graded_judge is not None:
         raise EvaluationError("judge and graded_judge are mutually exclusive")
