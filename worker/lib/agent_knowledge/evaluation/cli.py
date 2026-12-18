@@ -23,14 +23,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from .core import (
     DEFAULT_FUSION,
+    DEFAULT_PG_GRAPH_CONFIG,
+    DEFAULT_TREATMENT_CONFIG,
     FUSION_NAMES,
     SUPPORTED_CONFIGS,
     CompletionFn,
@@ -67,6 +70,29 @@ def _response_hits(response: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return hits
 
 
+def _ordered_mixed_hits(
+    pg_hits: Sequence[Mapping[str, Any]],
+    graph_hits: Sequence[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+    """Deterministic PG-first merge; graph hits may outrank by score."""
+    combined = list(pg_hits) + list(graph_hits)
+
+    def sort_key(item: tuple[int, Mapping[str, Any]]) -> tuple[float, int, int, str]:
+        index, hit = item
+        value = hit.get("score")
+        score = (
+            float(value)
+            if isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+            else 0.0
+        )
+        source_rank = 1 if hit.get("source") == "pg_graph" else 0
+        return (-score, source_rank, index, str(hit.get("memory_id") or ""))
+
+    return [hit for _, hit in sorted(enumerate(combined), key=sort_key)]
+
+
 def build_search_fns_from_env(
     *,
     configs: tuple[str, ...],
@@ -76,7 +102,8 @@ def build_search_fns_from_env(
     """Build real search functions mirroring ``agent_knowledge.cli`` wiring.
 
     ``pg_only`` binds no graph adapter; ``pg_plus_graph`` binds the env Pi
-    graph adapter (shadow-wrapped exactly as the service CLI does). Fails
+    graph adapter (shadow-wrapped exactly as the service CLI does);
+    ``pg_plus_pg_graph`` merges PG hits with read-only graph-table hits. Fails
     fast when the graph config is requested but no usable adapter exists,
     so a silent pg==pg comparison can never be reported as an A/B result.
     Returns (search_fns, lanes_bound) where lanes_bound carries booleans only.
@@ -118,6 +145,22 @@ def build_search_fns_from_env(
                 "set the Pi graph env (see runbook) or drop the config"
             )
 
+    pg_graph_adapter = None
+    if DEFAULT_PG_GRAPH_CONFIG in configs:
+        from ..postgres_store.pg_graph_store import PgGraphStore
+        from .pg_graph_adapter import PG_GRAPH_VERSION_KEY_ENV, PgGraphSearchAdapter
+
+        dsn = _pg_dsn(env)
+        version_key = str(env.get(PG_GRAPH_VERSION_KEY_ENV) or "").strip()
+        if not dsn or not version_key:
+            raise EvaluationError(
+                "pg_plus_pg_graph requires a PG DSN and "
+                f"{PG_GRAPH_VERSION_KEY_ENV}; see the runbook"
+            )
+        pg_graph_adapter = PgGraphSearchAdapter(
+            PgGraphStore(dsn=dsn), version_key=version_key
+        )
+
     def make_service(adapter: Any) -> KnowledgeSearchService:
         return KnowledgeSearchService(
             ledger=ledger,
@@ -131,7 +174,10 @@ def build_search_fns_from_env(
     fns: dict[str, SearchFn] = {}
     lanes: dict[str, dict[str, bool]] = {}
     for name in configs:
-        service = make_service(graph_adapter if name == "pg_plus_graph" else None)
+        is_pg_graph_lane = name == DEFAULT_PG_GRAPH_CONFIG
+        service = make_service(
+            None if is_pg_graph_lane else (graph_adapter if name == "pg_plus_graph" else None)
+        )
 
         def _search(
             query: str,
@@ -139,14 +185,19 @@ def build_search_fns_from_env(
             limit_k: int,
             *,
             _service: KnowledgeSearchService = service,
+            _graph: Any = pg_graph_adapter if is_pg_graph_lane else None,
         ) -> list[Mapping[str, Any]]:
             response = _service.brain_query(brain_id=brain_id, query=query, limit=limit_k)
-            return _response_hits(response)
+            pg_hits = _response_hits(response)
+            if _graph is None:
+                return pg_hits
+            return _ordered_mixed_hits(pg_hits, _graph.search(query, brain_id, limit_k))
 
         fns[name] = _search
         lanes[name] = {
             "pg_recall": pg_search is not None,
-            "graph": name == "pg_plus_graph",
+            "graph": name == "pg_plus_graph" or is_pg_graph_lane,
+            "pg_graph_tables": is_pg_graph_lane,
         }
     return fns, lanes
 
@@ -202,14 +253,14 @@ def _parse_configs(raw: str) -> tuple[str, ...]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="graph-ab-evaluation",
-        description="Aggregate-only pg_only vs pg_plus_graph A/B evaluation",
+        description="Aggregate-only pg_only / pg_plus_graph / pg_plus_pg_graph evaluation",
     )
     parser.add_argument("--queries", required=True, help="JSON query set file")
     parser.add_argument("--out", required=True, help="aggregate report JSON output path")
     parser.add_argument(
         "--configs",
         default="pg_only,pg_plus_graph",
-        help="comma-separated subset of: pg_only,pg_plus_graph",
+        help=f"comma-separated subset of: {','.join(SUPPORTED_CONFIGS)}",
     )
     parser.add_argument("--limit-k", type=int, default=5)
     parser.add_argument("--project", default="", help="default /project/<project> for queries without one")
@@ -273,10 +324,17 @@ def main(argv: list[str] | None = None) -> int:
             graded_judge = (
                 build_model_judge_from_env(model=args.judge_model) if args.judge == "model" else None
             )
+            treatment = (
+                DEFAULT_PG_GRAPH_CONFIG
+                if DEFAULT_PG_GRAPH_CONFIG in configs
+                and DEFAULT_TREATMENT_CONFIG not in configs
+                else DEFAULT_TREATMENT_CONFIG
+            )
             report = run_evaluation(
                 queries,
                 fns,
                 limit_k=args.limit_k,
+                treatment=treatment,
                 graded_judge=graded_judge,
                 fusions=fusion_specs,
             )

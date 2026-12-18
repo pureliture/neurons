@@ -9,6 +9,13 @@
 전략별 집계 섹션(`report["fusion"][<전략>]`을 추가한다. 기본값은 `concat`이며
 기존 `configs`/`comparison` 지표와 동작은 그대로다.
 
+`pg_plus_pg_graph`는 Pi 그래프 어댑터 대신 `graph_nodes` / `graph_edges`를
+읽는다. 질의의 `/project/<project>`를 스코프로 쓰고, `version_key`는
+`NEURON_LBRAIN_PG_GRAPH_VERSION_KEY`로 명시한다. 어댑터 기본값은 빈 문자열
+(운영 행과 매칭되지 않는 fail-closed sentinel)이며, 이 값으로는 CLI가
+fail-fast 한다. 키워드는 `label` / `props::text` `ILIKE`로 매칭하고 상위 k
+노드와 양방향 1홉 이웃을 점수·`node_id` 순으로 반환한다.
+
 이 문서는 클러스터 내 일회성 실행(Job) 예시다. **적용하지 않는다** — 제출은 운영자 결정.
 
 ## 안전 계약

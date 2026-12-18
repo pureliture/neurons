@@ -161,6 +161,17 @@ WHERE node_id = %s AND label = %s AND project = %s AND version_key = %s
 FOR SHARE
 """
 
+# ILIKE over jsonb text keeps this readable without an expression index.
+_SEARCH_NODES_SQL = """
+SELECT node_id, label, project, version_key, props
+FROM graph_nodes
+WHERE project = %s
+  AND version_key = %s
+  AND (label ILIKE ANY(%s) OR props::text ILIKE ANY(%s))
+ORDER BY node_id
+LIMIT %s
+"""
+
 
 class PgGraphStore:
     """Plain-PostgreSQL node/edge store mirroring the Neo4j Pi graph shape.
@@ -543,6 +554,64 @@ class PgGraphStore:
         return "inserted"
 
     # -- reads ------------------------------------------------------------
+
+    def search_nodes(
+        self,
+        terms: Sequence[str],
+        *,
+        project: str,
+        version_key: str,
+        limit: int = 50,
+        conn: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """Scoped keyword candidates from ``graph_nodes`` (label or props).
+
+        ``terms`` are literal lower-case tokens: the caller builds the
+        ``%term%`` patterns, so no expression index or full-text config is
+        needed. Rows from another scope are rejected rather than returned.
+        """
+
+        _validate_scope(project, version_key, allow_unversioned=False)
+        wanted = [str(term) for term in terms if str(term or "").strip()]
+        if not wanted:
+            return []
+        patterns = [f"%{term}%" for term in wanted]
+        bounded = max(1, min(int(limit), 200))
+        try:
+            with self._scope(conn=conn, write=False) as db:
+                with db.cursor() as cur:
+                    cur.execute(
+                        _SEARCH_NODES_SQL,
+                        (project, version_key, patterns, patterns, bounded),
+                    )
+                    rows = cur.fetchall() or []
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                if isinstance(row, Mapping):
+                    item = dict(row)
+                else:
+                    item = dict(
+                        zip(
+                            ("node_id", "label", "project", "version_key", "props"),
+                            row,
+                        )
+                    )
+                if item.get("project") != project or item.get("version_key") != version_key:
+                    raise GraphNodeIdentityConflictError("pg graph node identity conflict")
+                result.append(
+                    {
+                        "node_id": item.get("node_id"),
+                        "label": item.get("label"),
+                        "project": item.get("project"),
+                        "version_key": item.get("version_key"),
+                        "props": item.get("props"),
+                    }
+                )
+            return result
+        except GraphStoreError:
+            raise
+        except Exception as exc:
+            raise GraphStoreError("pg graph store operation failed") from exc
 
     def _query_neighbors(
         self,
