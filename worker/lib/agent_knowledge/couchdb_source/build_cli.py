@@ -1303,6 +1303,26 @@ def _attempt_source_hash(store, session_id_hash: str) -> str:
         return ""
 
 
+def _release_changed_exhausted(
+    store,
+    exhausted: dict[str, str],
+    pending_attempts: dict[str, int],
+) -> None:
+    """Release exhausted identities only when their source identity moved.
+
+    The active pointer is the authority the exhausted record was settled
+    against. A projection_state hash can lag the active revision, so using it
+    here would release a still-broken session on every cycle.
+    """
+    for identity, recorded_hash in list(exhausted.items()):
+        current_hash = _pointer_source_hash(store, identity)
+        if not current_hash:
+            current_hash = _recorded_source_hash(store, identity)
+        if current_hash and current_hash != recorded_hash:
+            exhausted.pop(identity, None)
+            pending_attempts.pop(identity, None)
+
+
 def _pg_ready_row_missing(
     merged_state: dict,
     *,
@@ -1921,11 +1941,7 @@ def _select_sessions_for_cycle(
     )
     pending_attempts = dict(checkpoint.get("pending_session_attempts") or {})
     exhausted = dict(checkpoint.get("exhausted_session_ids") or {})
-    for identity, recorded_hash in list(exhausted.items()):
-        current_hash = _recorded_source_hash(store, identity)
-        if current_hash and current_hash != recorded_hash:
-            exhausted.pop(identity, None)
-            pending_attempts.pop(identity, None)
+    _release_changed_exhausted(store, exhausted, pending_attempts)
     attempts_before = set(pending_attempts)
     pending_sessions, pending_attempts, dropped_pending = _apply_pending_attempt_cap(
         pending_sessions, pending_attempts
@@ -1937,7 +1953,9 @@ def _select_sessions_for_cycle(
         )
     exhausted_identities = attempts_before - set(pending_attempts)
     for identity in exhausted_identities:
-        exhausted[identity] = _recorded_source_hash(store, identity)
+        exhausted[identity] = _pointer_source_hash(
+            store, identity
+        ) or _recorded_source_hash(store, identity)
         pending_attempts[identity] = MAX_PENDING_ATTEMPTS
     if limit <= 0:
         processed_pending = pending_sessions

@@ -375,7 +375,14 @@ class __builtins_context:
 import contextlib
 
 
-def _run(argv: list[str], store: InMemoryCouchDBSourceStore, *, projector=None, extra_env=None) -> tuple[int, dict]:
+def _run(
+    argv: list[str],
+    store: InMemoryCouchDBSourceStore,
+    *,
+    projector=None,
+    extra_env=None,
+    store_attrs=None,
+) -> tuple[int, dict]:
     """Run main() with an InMemoryCouchDBSourceStore injected.
 
     build_cli.py uses local imports inside main(), so we patch at the source module
@@ -428,6 +435,9 @@ def _run(argv: list[str], store: InMemoryCouchDBSourceStore, *, projector=None, 
 
         def iter_by_session(self, *a, **kw):
             return store.iter_by_session(*a, **kw)
+
+    for attr_name, attr_value in (store_attrs or {}).items():
+        setattr(_FakeHttpStore, attr_name, attr_value)
 
     with contextlib.ExitStack() as stack:
         # Patch the class in its home module so the local import resolves to our fake
@@ -1600,11 +1610,9 @@ class TestSourceRevisionResolutionFailure:
         assert report["selected"] == 1
         assert report["projected"] == 1
 
-    def test_corrupt_member_with_stable_pointer_is_terminal(
+    def test_corrupt_member_with_stable_pointer_is_terminal_until_pointer_changes(
         self, tmp_path, monkeypatch
     ) -> None:
-        from agent_knowledge.couchdb_source import build_cli as build_cli_module
-
         store = InMemoryCouchDBSourceStore()
         sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
         checkpoint_path = tmp_path / "selection-checkpoint.json"
@@ -1615,7 +1623,13 @@ class TestSourceRevisionResolutionFailure:
         argv = ["--approval", str(approval)]
 
         # Seed a projection_state hash for the legacy source.
-        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        bulk_store = {"base_url": "http://couchdb.test"}
+        rc, report = _run(
+            argv,
+            store,
+            projector=RecordingSessionMemoryProjector(),
+            store_attrs=bulk_store,
+        )
         assert rc == 0 and report["projected"] == 1
 
         # Activate B, then remove one of its pinned source documents: full
@@ -1645,10 +1659,14 @@ class TestSourceRevisionResolutionFailure:
             session_id_hash=sid, source_store=store
         )
         damaged = resolve_active_source_revision(store=store, session_id_hash=sid)
-        store._docs.pop(str(damaged.conversation_chunks[0]["_id"]))
+        snapshot_chunk_id = str(damaged.conversation_chunks[0]["_id"])
+        saved_chunk = store._docs.pop(snapshot_chunk_id)
 
-        # Selection is bypassed: production reaches this state through the
-        # bulk-hash path, which the in-memory test store does not exercise.
+        # Force this one cycle onto the damaged session: production reaches it
+        # through the bulk-hash path when it is not the probe session.
+        from agent_knowledge.couchdb_source import build_cli as build_cli_module
+
+        real_select = build_cli_module._select_sessions_for_cycle
         monkeypatch.setattr(
             build_cli_module,
             "_select_sessions_for_cycle",
@@ -1661,7 +1679,13 @@ class TestSourceRevisionResolutionFailure:
                 }
             ],
         )
-        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        rc, report = _run(
+            argv,
+            store,
+            projector=RecordingSessionMemoryProjector(),
+            store_attrs=bulk_store,
+        )
+        monkeypatch.setattr(build_cli_module, "_select_sessions_for_cycle", real_select)
 
         # The pointer did not move, so the stale projection hash must not be
         # read as a revision change: the failure stays terminal, not pending.
@@ -1670,6 +1694,49 @@ class TestSourceRevisionResolutionFailure:
         assert [row["status"] for row in report["sessions"]] == ["terminal_skipped"]
         checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         assert checkpoint["exhausted_session_ids"] == {sid: source_hash}
+
+        # Next cycle: the stable pointer keeps the suppression even though
+        # currentness cannot validate the damaged revision.
+        rc, report = _run(
+            argv,
+            store,
+            projector=RecordingSessionMemoryProjector(),
+            store_attrs=bulk_store,
+        )
+        assert rc == 0
+        assert report["selected"] == 0
+
+        # A real pointer change releases the suppression.
+        store._docs[snapshot_chunk_id] = saved_chunk
+        repaired_chunk = dm.build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="repaired",
+                session_id_hash=sid,
+                provider="claude",
+                project="neurons",
+                turn_start_index=2,
+                turn_end_index=2,
+                text="source revision after repair",
+            )
+        )
+        store.put_if_absent(repaired_chunk)
+        activate_source_revision(
+            store=store,
+            session_id_hash=sid,
+            source_document_ids=(
+                *active_source_origin_document_ids(damaged),
+                repaired_chunk["_id"],
+            ),
+        )
+        rc, report = _run(
+            argv,
+            store,
+            projector=RecordingSessionMemoryProjector(),
+            store_attrs=bulk_store,
+        )
+        assert rc == 0
+        assert report["selected"] == 1
+        assert report["projected"] == 1
 
 
 # ---------------------------------------------------------------------------
