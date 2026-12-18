@@ -796,3 +796,325 @@ def test_cli_dry_run_accepts_pg_graph_config_without_datastore(tmp_path):
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["configs_requested"] == ["pg_only", "pg_plus_pg_graph"]
     assert "alpha topic" not in out.read_text(encoding="utf-8")
+
+_ALPHA_QUERY = "alpha topic"
+_MULTI_FUSION = "concat,rrf:k=20,min-score=0.5,graph-weight=1.5"
+
+
+def _cli_queries(tmp_path):
+    path = tmp_path / "queries.json"
+    path.write_text(json.dumps([_ALPHA_QUERY]), encoding="utf-8")
+    return str(path)
+
+
+def _cli_tables(configs):
+    tables = {}
+    if "pg_only" in configs:
+        tables["pg_only"] = {
+            _ALPHA_QUERY: [_hit("mem-a", 0.9), _hit("mem-b", 0.2)],
+        }
+    if "pg_plus_graph" in configs:
+        tables["pg_plus_graph"] = {
+            _ALPHA_QUERY: [_hit("mem-a", 0.9), _hit("mem-g", 0.7)],
+        }
+    if "pg_plus_pg_graph" in configs:
+        tables["pg_plus_pg_graph"] = {
+            _ALPHA_QUERY: [_hit("mem-a", 0.9), _hit("mem-pg-g", 0.6)],
+        }
+    return tables
+
+
+def _install_cli_search_fakes(monkeypatch, tables, *, judge_completion=None):
+    stores = {name: _FakeStore(table) for name, table in tables.items()}
+
+    def fake_build_search_fns(*, configs, ledger_path, environ=None):
+        assert ledger_path
+        assert set(configs) <= set(stores)
+        return (
+            {name: stores[name].search for name in configs},
+            {
+                name: {
+                    "pg_recall": True,
+                    "graph": name != "pg_only",
+                    "pg_graph_tables": name == "pg_plus_pg_graph",
+                }
+                for name in configs
+            },
+        )
+
+    monkeypatch.setattr(
+        "agent_knowledge.evaluation.cli.build_search_fns_from_env", fake_build_search_fns
+    )
+    if judge_completion is not None:
+
+        def fake_build_model_judge(*, model="", environ=None, completion_fn=None):
+            return make_model_graded_judge(completion_fn or judge_completion)
+
+        monkeypatch.setattr(
+            "agent_knowledge.evaluation.cli.build_model_judge_from_env",
+            fake_build_model_judge,
+        )
+    return stores
+
+
+def _run_cli_execute(
+    tmp_path,
+    monkeypatch,
+    *,
+    configs=("pg_only", "pg_plus_graph"),
+    fusion=None,
+    judge=None,
+    judge_completion=None,
+    out_name="report.json",
+):
+    _install_cli_search_fakes(
+        monkeypatch, _cli_tables(configs), judge_completion=judge_completion
+    )
+    out = tmp_path / out_name
+    args = [
+        "--queries",
+        _cli_queries(tmp_path),
+        "--out",
+        str(out),
+        "--project",
+        "demo",
+        "--ledger",
+        str(tmp_path / "unused-ledger.sqlite"),
+        "--configs",
+        ",".join(configs),
+        "--no-dry-run",
+    ]
+    if fusion is not None:
+        args.extend(("--fusion", fusion))
+    if judge is not None:
+        args.extend(("--judge", judge))
+    return cli_main(args), (json.loads(out.read_text(encoding="utf-8")) if out.exists() else None)
+
+
+def _assert_clean_aggregate_report(report):
+    serialized = json.dumps(report, ensure_ascii=False, sort_keys=True)
+    assert SECRET_BODY not in serialized
+    assert SECRET_HASH not in serialized
+    assert "mem-a" not in serialized
+    assert '"memory_id"' not in serialized
+    assert_aggregate_only(report)
+
+
+def _run_direct_fusion(fusions):
+    pg = _FakeStore({_ALPHA_QUERY: [_hit("a", 0.9), _hit("b", 0.2)]})
+    graph = _FakeStore({_ALPHA_QUERY: [_hit("a", 0.9), _hit("c", 0.7)]})
+    return run_evaluation(
+        [QueryInput(query=_ALPHA_QUERY, brain_id="/project/demo")],
+        {"pg_only": pg.search, "pg_plus_graph": graph.search},
+        limit_k=3,
+        fusions=fusions,
+        clock=lambda: 0.0,
+    )
+
+
+def test_cli_execute_accepts_preparsed_default_and_multi_fusion(tmp_path, monkeypatch):
+    rc, report = _run_cli_execute(tmp_path, monkeypatch, out_name="default.json")
+    assert rc == 0
+    assert set(report["fusion"]) == {"concat"}
+    assert report["fusion"]["concat"]["spec"] == "concat"
+    _assert_clean_aggregate_report(report)
+
+    rc, report = _run_cli_execute(
+        tmp_path, monkeypatch, fusion=_MULTI_FUSION, out_name="multi.json"
+    )
+    assert rc == 0
+    assert set(report["fusion"]) == {"concat", "rrf", "min-score", "graph-weight"}
+    assert report["fusion"]["rrf"]["spec"] == "rrf:k=20"
+    assert report["fusion"]["min-score"]["spec"] == "min-score=0.5"
+    assert report["fusion"]["graph-weight"]["spec"] == "graph-weight=1.5"
+    _assert_clean_aggregate_report(report)
+
+
+def test_cli_execute_fusion_config_combinations_and_treatment(tmp_path, monkeypatch):
+    cases = (
+        (("pg_only", "pg_plus_graph"), "pg_plus_graph"),
+        (("pg_only", "pg_plus_pg_graph"), "pg_plus_pg_graph"),
+        (("pg_only",), None),
+        (("pg_only", "pg_plus_graph", "pg_plus_pg_graph"), "pg_plus_graph"),
+        (("pg_plus_graph", "pg_plus_pg_graph"), None),
+    )
+    for position, (configs, expected_treatment) in enumerate(cases):
+        rc, report = _run_cli_execute(
+            tmp_path,
+            monkeypatch,
+            configs=configs,
+            fusion="rrf:k=20,graph-weight=1.5",
+            out_name=f"configs-{position}.json",
+        )
+        assert rc == 0
+        assert set(report["configs"]) == set(configs)
+        if expected_treatment is None:
+            assert report["comparison"] is None
+            assert report["fusion"] == {}
+        else:
+            assert report["comparison"]["treatment"] == expected_treatment
+            assert set(report["fusion"]) == {"rrf", "graph-weight"}
+        _assert_clean_aggregate_report(report)
+
+
+def test_cli_execute_fusion_with_model_judge(tmp_path, monkeypatch):
+    prompts = []
+
+    def fake_completion(messages):
+        prompts.append(messages)
+        return '{"scores": [3, 3, 3, 3]}'
+
+    rc, report = _run_cli_execute(
+        tmp_path,
+        monkeypatch,
+        fusion=_MULTI_FUSION,
+        judge="model",
+        judge_completion=fake_completion,
+        out_name="judge.json",
+    )
+    assert rc == 0
+    assert prompts
+    assert report["judge"] == "model"
+    assert set(report["fusion"]) == {"concat", "rrf", "min-score", "graph-weight"}
+    for section in report["fusion"].values():
+        assert section["metrics"]["judged_mean"] == 3.0
+        assert section["metrics"]["judged_relevant_rate"] == 1.0
+    _assert_clean_aggregate_report(report)
+
+
+def test_fusion_preparsed_and_mixed_inputs_match_string_input():
+    expected = _run_direct_fusion(_MULTI_FUSION)
+    once = parse_fusion_specs(_MULTI_FUSION)
+    for raw in (
+        once,
+        list(once),
+        [FusionSpec("concat"), "rrf:k=20", "min-score=0.5", "graph-weight=1.5"],
+    ):
+        assert _run_direct_fusion(raw) == expected
+    assert _run_direct_fusion(FusionSpec("concat")) == _run_direct_fusion("concat")
+    assert _run_direct_fusion((FusionSpec("rrf", k=20),)) == _run_direct_fusion("rrf:k=20")
+
+
+def test_fusion_parse_is_idempotent_and_preserves_defaults():
+    specs = parse_fusion_specs(_MULTI_FUSION)
+    assert parse_fusion_specs(specs) == specs
+    assert parse_fusion_specs([spec.as_arg() for spec in specs]) == specs
+    assert parse_fusion_specs(FusionSpec("rrf", k=20)) == (FusionSpec("rrf", k=20),)
+    assert parse_fusion_specs(None) == (FusionSpec("concat"),)
+    assert parse_fusion_specs("") == (FusionSpec("concat"),)
+    assert parse_fusion_specs("   ") == (FusionSpec("concat"),)
+    assert parse_fusion_specs(()) == ()
+    assert parse_fusion_specs([]) == ()
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        FusionSpec("nope"),
+        FusionSpec("rrf", k=-1),
+        FusionSpec("rrf", k=True),
+        FusionSpec("rrf", threshold=0.5),
+        FusionSpec("min-score"),
+        FusionSpec("min-score", threshold=float("nan")),
+        FusionSpec("min-score", threshold=True),
+        FusionSpec("graph-weight"),
+        FusionSpec("graph-weight", weight=-1.0),
+        FusionSpec("graph-weight", weight=float("inf")),
+        FusionSpec("concat", threshold=0.5),
+        FusionSpec("concat", k=1),
+    ],
+)
+def test_prebuilt_fusion_specs_are_validated(spec):
+    with pytest.raises(EvaluationError, match="unsupported fusion strategy|parameter|requires|invalid|takes no"):
+        parse_fusion_specs(spec)
+    with pytest.raises(EvaluationError):
+        parse_fusion_specs((spec,))
+    with pytest.raises(EvaluationError):
+        _run_direct_fusion((spec,))
+
+
+def test_fusion_duplicate_strategies_are_rejected_for_mixed_inputs():
+    with pytest.raises(EvaluationError, match="duplicate fusion strategy"):
+        parse_fusion_specs((FusionSpec("rrf", k=10), FusionSpec("rrf", k=20)))
+    with pytest.raises(EvaluationError, match="duplicate fusion strategy"):
+        parse_fusion_specs((FusionSpec("rrf"), "rrf:k=5"))
+    with pytest.raises(EvaluationError, match="duplicate fusion strategy"):
+        _run_direct_fusion([FusionSpec("rrf"), "rrf:k=5"])
+
+
+def test_fuse_hits_validates_prebuilt_spec():
+    with pytest.raises(EvaluationError):
+        fuse_hits(
+            FusionSpec("graph-weight"),
+            _pairs(("a", 0.9)),
+            _pairs(("g", 0.7)),
+            limit_k=3,
+        )
+
+
+@pytest.mark.parametrize(
+    "fusion_arg",
+    (
+        "concat,rrf:k=0,min-score=0,graph-weight=0",
+        "rrf:k=60,min-score=-0.5,graph-weight=1.5",
+    ),
+)
+def test_dry_run_fusion_requested_json_roundtrip(tmp_path, fusion_arg):
+    queries = _cli_queries(tmp_path)
+    first = tmp_path / "plan.json"
+    assert (
+        cli_main(
+            [
+                "--queries",
+                queries,
+                "--out",
+                str(first),
+                "--project",
+                "demo",
+                "--fusion",
+                fusion_arg,
+            ]
+        )
+        == 0
+    )
+    requested = json.loads(json.dumps(json.loads(first.read_text(encoding="utf-8"))["fusion_requested"]))
+    expected = parse_fusion_specs(fusion_arg)
+    assert parse_fusion_specs(requested) == expected
+
+    second = tmp_path / "replan.json"
+    assert (
+        cli_main(
+            [
+                "--queries",
+                queries,
+                "--out",
+                str(second),
+                "--project",
+                "demo",
+                "--fusion",
+                ",".join(requested),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(second.read_text(encoding="utf-8"))["fusion_requested"] == requested
+
+
+@pytest.mark.parametrize(
+    "fusion_arg",
+    (
+        "concat,rrf:k=0,min-score=0,graph-weight=0",
+        "rrf:k=60,min-score=-0.5,graph-weight=1.5",
+    ),
+)
+def test_execute_fusion_spec_json_roundtrip(tmp_path, monkeypatch, fusion_arg):
+    rc, report = _run_cli_execute(tmp_path, monkeypatch, fusion=fusion_arg)
+    assert rc == 0
+    reloaded = json.loads(json.dumps(report))
+    specs = parse_fusion_specs(
+        [section["spec"] for section in reloaded["fusion"].values()]
+    )
+    assert {spec.name: spec for spec in specs} == {
+        spec.name: spec for spec in parse_fusion_specs(fusion_arg)
+    }
+    _assert_clean_aggregate_report(reloaded)
