@@ -15,7 +15,7 @@ import json
 import re
 import time
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Iterable, Iterator, Mapping
 
 from . import document_model as dm
@@ -51,6 +51,17 @@ _SOURCE_MEMBER_TYPES = frozenset(
 _BODY_MATERIAL_DOC_TYPES = (
     dm.SourceDocType.CONVERSATION_CHUNK,
     dm.SourceDocType.TOOL_EVIDENCE_BUNDLE,
+)
+# A terminal, redaction-safe classification: a hashless bundle with no body is
+# excluded as one document; it never fails its whole session.
+METADATA_ONLY_BUNDLE_EXCLUSION = "excluded_metadata_only_bundle"
+# Bounded metadata scans never project ``body``; these body-derived fields are
+# the observable proxy that a bundle actually carries material.
+_BUNDLE_MATERIAL_FIELDS = (
+    "part_index",
+    "part_count",
+    "evidence_index_start",
+    "evidence_index_end",
 )
 _PROVENANCE_HASH_KEYS = frozenset(
     {"source_snapshot_hash", "predecessor_manifest_hash"}
@@ -120,6 +131,12 @@ class SourceRevisionResolutionError(SourceStoreError):
         self.reason_code = str(reason_code)
 
 
+class SourceRevisionMetadataOnlyBundleExclusion(SourceRevisionResolutionError):
+    """A hashless, bodyless bundle is terminally excluded as one document."""
+
+    code = METADATA_ONLY_BUNDLE_EXCLUSION
+
+
 class SourceRevisionCurrentnessLimitError(SourceRevisionResolutionError):
     """A currentness scan exceeded a hard memory bound and must remain pending."""
 
@@ -172,6 +189,7 @@ class ResolvedSourceRevision:
     source_hash: str
     manifest_id: str | None
     is_legacy_unpinned: bool
+    excluded_document_counts: Mapping[str, int] = field(default_factory=dict)
 
 
 class SourceResolutionMemo:
@@ -900,11 +918,10 @@ def _assert_material_body_integrity(document: Mapping[str, object]) -> None:
     if (
         doc_type == dm.SourceDocType.TOOL_EVIDENCE_BUNDLE
         and not content_hash
-        and not body
+        and document.get("body") in (None, "")
     ):
-        # Metadata-only legacy/compacted bundles carry no body. The coverage
-        # manifest still pins their coverage hash, so body validation does not
-        # apply; requiring content_hash here blocks every session that has one.
+        # Only a bodyless legacy/compacted bundle is exempt: a coverage hash may
+        # still pin it, but a body with no content hash stays fail-closed.
         return
     if not content_hash:
         raise SourceRevisionResolutionError(
@@ -1027,12 +1044,14 @@ def _load_legacy_documents(
     store: CouchDBSourceStore,
     session_id_hash: str,
     progress_callback=None,
+    exclusion_counts: dict[str, int] | None = None,
 ) -> list[dict]:
     with _LEGACY_SCAN_SEMAPHORE:
         return _load_legacy_documents_impl(
             store=store,
             session_id_hash=session_id_hash,
             progress_callback=progress_callback,
+            exclusion_counts=exclusion_counts,
         )
 
 
@@ -1041,6 +1060,7 @@ def _load_legacy_documents_impl(
     store: CouchDBSourceStore,
     session_id_hash: str,
     progress_callback=None,
+    exclusion_counts: dict[str, int] | None = None,
 ) -> list[dict]:
     documents: list[dict] = []
     for doc_type in (
@@ -1053,15 +1073,19 @@ def _load_legacy_documents_impl(
         def emit_page(done: int, _total: int, *, _base: int = base) -> None:
             _emit_progress(progress_callback, _base + int(done), 0)
 
-        documents.extend(
-            document
-            for document in store.find_by_session(
-                session_id_hash=session_id_hash,
-                doc_type=doc_type,
-                progress_callback=emit_page,
-            )
-            if not _is_immutable_source_copy(document)
-        )
+        for document in store.find_by_session(
+            session_id_hash=session_id_hash,
+            doc_type=doc_type,
+            progress_callback=emit_page,
+        ):
+            if _is_immutable_source_copy(document):
+                continue
+            # Keep the document in the hash preimage: exclusion removes it from
+            # projection members, not from the session's source identity.
+            reason = _bundle_exclusion_reason(document, full_document=True)
+            if reason is not None:
+                _record_exclusion(exclusion_counts, reason)
+            documents.append(document)
         _emit_progress(progress_callback, len(documents), 0)
     documents.sort(key=lambda document: str(document.get("_id") or ""))
     return documents
@@ -1122,12 +1146,65 @@ _LEGACY_METADATA_FIELDS: dict[str, list[str]] = {
 _LEGACY_METADATA_SESSION_PAGE_SIZE = 8
 
 
+def _record_exclusion(counts: dict[str, int] | None, reason: str) -> None:
+    if counts is not None:
+        counts[reason] = counts.get(reason, 0) + 1
+
+
+def _is_metadata_only_bundle_stub(
+    document: Mapping[str, object], *, full_document: bool = False
+) -> bool:
+    """True only when a bundle has neither material hash nor any body.
+
+    The bounded metadata projection never returns ``body``, so its
+    part/evidence index fields are the observable proxy for a stored body.
+    Full documents use the strict empty/null-body proof instead.
+    """
+    if str(document.get("doc_type") or "") != dm.SourceDocType.TOOL_EVIDENCE_BUNDLE:
+        return False
+    if _has_material_hash_field(document):
+        return False
+    if full_document:
+        return _is_bodyless_tool_evidence_bundle(document, full_document=True)
+    if any(str(document.get(field) or "") for field in _BUNDLE_MATERIAL_FIELDS):
+        return False
+    return str(document.get("body") or "") == ""
+
+
+def _bundle_exclusion_reason(
+    document: Mapping[str, object], *, full_document: bool = False
+) -> str | None:
+    """Terminal document-level exclusion code, or None when the document is material."""
+    if (
+        str(document.get("doc_type") or "") == dm.SourceDocType.TOOL_EVIDENCE_BUNDLE
+        and not _has_material_hash_field(document)
+        and _is_metadata_only_bundle_stub(document, full_document=full_document)
+    ):
+        return METADATA_ONLY_BUNDLE_EXCLUSION
+    return None
+
+
+def _require_metadata_material_hash(document: Mapping[str, object]) -> None:
+    """Fail closed on unhashed material; typed-exclude a proven metadata stub."""
+    if _has_material_hash_field(document):
+        return
+    if _bundle_exclusion_reason(document) is not None:
+        raise SourceRevisionMetadataOnlyBundleExclusion(
+            "metadata-only tool evidence bundle is excluded from source members"
+        )
+    raise SourceRevisionResolutionError(
+        "legacy metadata scan requires a material hash for body-bearing source types"
+    )
+
+
 def _iter_legacy_metadata_members(
     *,
     store: CouchDBSourceStore,
     session_id_hash: str,
     doc_type: str,
     progress_callback=None,
+    exclusion_counts: dict[str, int] | None = None,
+    excluded_documents: list[dict] | None = None,
 ) -> Iterator[dict]:
     """Stream scalar legacy member metadata; never retain a source body."""
     fields = _LEGACY_METADATA_FIELDS.get(doc_type)
@@ -1157,12 +1234,19 @@ def _iter_legacy_metadata_members(
                 raise SourceRevisionResolutionError("legacy metadata page escaped its session scope")
             if _is_immutable_source_copy(document):
                 continue
+            excluded = False
             if doc_type in _BODY_MATERIAL_DOC_TYPES and not _has_material_hash_field(document):
-                raise SourceRevisionResolutionError(
-                    "legacy metadata scan requires a material hash for body-bearing source types"
-                )
+                try:
+                    _require_metadata_material_hash(document)
+                except SourceRevisionMetadataOnlyBundleExclusion as exc:
+                    _record_exclusion(exclusion_counts, exc.code)
+                    excluded = True
             done += 1
             _emit_progress(progress_callback, done, 0)
+            if excluded:
+                if excluded_documents is not None:
+                    excluded_documents.append(document)
+                continue
             yield document
     except SourceRevisionResolutionError:
         raise
@@ -1217,12 +1301,15 @@ def _stream_legacy_metadata_resolution(
     body-hash validation stays in the materialize path, which is unchanged.
     """
     sessions = list(_iter_legacy_sessions(store=store, session_id_hash=session_id_hash))
+    exclusion_counts: dict[str, int] = {}
+    excluded_documents: list[dict] = []
     chunks = list(
         _iter_legacy_metadata_members(
             store=store,
             session_id_hash=session_id_hash,
             doc_type=dm.SourceDocType.CONVERSATION_CHUNK,
             progress_callback=progress_callback,
+            exclusion_counts=exclusion_counts,
         )
     )
     bundles = list(
@@ -1231,13 +1318,17 @@ def _stream_legacy_metadata_resolution(
             session_id_hash=session_id_hash,
             doc_type=dm.SourceDocType.TOOL_EVIDENCE_BUNDLE,
             progress_callback=progress_callback,
+            exclusion_counts=exclusion_counts,
+            excluded_documents=excluded_documents,
         )
     )
-    documents = [*sessions, *chunks, *bundles]
+    # Excluded stubs stay in the hash preimage so source identity is stable;
+    # only the returned projection members leave them out.
     try:
-        source_hash = _source_hash(documents)
+        source_hash = _source_hash([*sessions, *chunks, *bundles, *excluded_documents])
     except (TypeError, ValueError) as exc:
         raise SourceRevisionResolutionError("active source revision source is invalid") from exc
+    documents = [*sessions, *chunks, *bundles]
     documents.sort(key=lambda document: str(document.get("_id") or ""))
     return _resolved(
         session_id_hash=session_id_hash,
@@ -1246,6 +1337,7 @@ def _stream_legacy_metadata_resolution(
         manifest_id=None,
         is_legacy_unpinned=True,
         copy_documents=False,
+        excluded_document_counts=exclusion_counts,
     )
 
 
@@ -1340,6 +1432,7 @@ def _resolved(
     manifest_id: str | None,
     is_legacy_unpinned: bool,
     copy_documents: bool = True,
+    excluded_document_counts: Mapping[str, int] | None = None,
 ) -> ResolvedSourceRevision:
     grouped = {
         doc_type: tuple(
@@ -1357,6 +1450,7 @@ def _resolved(
         source_hash=source_hash,
         manifest_id=manifest_id,
         is_legacy_unpinned=is_legacy_unpinned,
+        excluded_document_counts=dict(excluded_document_counts or {}),
     )
 
 
@@ -1819,18 +1913,26 @@ def resolve_active_source_revision(
             if memo is not None
             else ""
         )
+        exclusion_counts: dict[str, int] = {}
         documents = _load_legacy_documents(
             store=store,
             session_id_hash=session_id_hash,
             progress_callback=progress_callback,
+            exclusion_counts=exclusion_counts,
         )
         source_hash = _resolved_source_hash(documents)
+        members = [
+            document
+            for document in documents
+            if _bundle_exclusion_reason(document, full_document=True) is None
+        ]
         resolved = _resolved(
             session_id_hash=session_id_hash,
-            documents=documents,
+            documents=members,
             source_hash=source_hash,
             manifest_id=None,
             is_legacy_unpinned=True,
+            excluded_document_counts=exclusion_counts,
             # find_by_session already returns fresh documents; a second deep
             # copy of every body would only double the request's peak heap.
             copy_documents=False,

@@ -50,6 +50,7 @@ from .hermes_project_scope import (
     decide_hermes_project_scope,
 )
 from .source_revision import (
+    METADATA_ONLY_BUNDLE_EXCLUSION,
     ResolvedSourceRevision,
     SourceResolutionMemo,
     resolve_active_source_hash,
@@ -75,6 +76,7 @@ class MaterializedSessionMemory:
     observed_at_end: str = ""
     materialized_at: str = ""
     notes: tuple[str, ...] = field(default_factory=tuple)
+    excluded_document_counts: Mapping[str, int] = field(default_factory=dict)
     conversation_views: tuple[ChunkView, ...] = field(default_factory=tuple)
     tool_evidence_bodies: tuple[str, ...] = field(default_factory=tuple)
 
@@ -94,6 +96,7 @@ class MaterializedSessionMemory:
             "materialized_at": self.materialized_at,
             "conversation_views": self.conversation_views,
             "tool_evidence_bodies": self.tool_evidence_bodies,
+            "excluded_document_counts": dict(self.excluded_document_counts),
         }
 
 
@@ -973,7 +976,13 @@ def materialize_session_memory(
     if coverage is not None:
         expected_chunks = int(coverage.get("conversation_chunk_count", 0))
         expected_bundles = int(coverage.get("tool_evidence_bundle_count", 0))
-        if len(chunks) < expected_chunks or len(bundles) < expected_bundles:
+        excluded_bundles = int(
+            (resolved.excluded_document_counts or {}).get(METADATA_ONLY_BUNDLE_EXCLUSION, 0)
+        )
+        if (
+            len(chunks) < expected_chunks
+            or len(bundles) + excluded_bundles < expected_bundles
+        ):
             fully_materialized = False
             notes.append("materialization_loss")
     else:
@@ -1015,6 +1024,7 @@ def materialize_session_memory(
         content_hash=sha256_hash(body),
         conversation_chunk_count=len(chunks),
         tool_evidence_bundle_count=len(bundles),
+        excluded_document_counts=dict(resolved.excluded_document_counts),
         fully_materialized=fully_materialized,
         source_hash=source_hash,
         observed_at_start=observed_at_start,
@@ -1749,6 +1759,7 @@ def materialize_and_project(
         "fully_materialized": materialized.fully_materialized,
         "conversation_chunk_count": materialized.conversation_chunk_count,
         "tool_evidence_bundle_count": materialized.tool_evidence_bundle_count,
+        "excluded_document_counts": dict(materialized.excluded_document_counts),
         "content_hash": materialized.content_hash,
         "source_hash": materialized.source_hash,
         "observed_at_start": materialized.observed_at_start,
