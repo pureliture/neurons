@@ -108,7 +108,16 @@ SOURCE_CURRENTNESS_MAX_RETRIES = 1
 
 
 class SourceRevisionResolutionError(SourceStoreError):
-    """An active source revision cannot be proven complete and unchanged."""
+    """An active source revision cannot be proven complete and unchanged.
+
+    ``reason_code`` names the failed contract check with a closed identifier.
+    It stays empty where no specific check is named, so callers that fall back
+    to the exception class name keep their existing reason.
+    """
+
+    def __init__(self, message: str, *, reason_code: str = "") -> None:
+        super().__init__(message)
+        self.reason_code = str(reason_code)
 
 
 class SourceRevisionCurrentnessLimitError(SourceRevisionResolutionError):
@@ -373,9 +382,16 @@ def _source_member_descriptor(document: Mapping[str, object], *, session_id_hash
     doc_id = str(document.get("_id") or "")
     doc_type = str(document.get("doc_type") or "")
     if not doc_id or doc_type not in _SOURCE_MEMBER_TYPES:
-        raise SourceRevisionResolutionError("source revision member contract is invalid")
+        raise SourceRevisionResolutionError(
+            "source revision member contract is invalid",
+            reason_code="source_member_contract_invalid",
+        )
     if str(document.get("session_id_hash") or "") != session_id_hash:
-        raise SourceRevisionResolutionError("source revision member session does not match")
+        raise SourceRevisionResolutionError(
+            "source revision member session does not match",
+            reason_code="source_member_session_mismatch",
+        )
+
     try:
         material_hash_field, material_hash = _material_identity(document)
         member_revision_hash = _revision_fingerprint(
@@ -384,8 +400,10 @@ def _source_member_descriptor(document: Mapping[str, object], *, session_id_hash
         source_document_hash = _source_document_hash(document)
     except (TypeError, ValueError) as exc:
         raise SourceRevisionResolutionError(
-            "source revision member material is invalid"
+            "source revision member material is invalid",
+            reason_code="source_member_material_invalid",
         ) from exc
+
     return {
         "source_document_id": doc_id,
         "source_doc_type": doc_type,
@@ -412,12 +430,23 @@ def _source_member_descriptor_from_streamed_document(
     doc_id = str(document.get("_id") or "")
     doc_type = str(document.get("doc_type") or "")
     if not doc_id or doc_type not in _SOURCE_MEMBER_TYPES:
-        raise SourceRevisionResolutionError("source revision member contract is invalid")
+        raise SourceRevisionResolutionError(
+            "source revision member contract is invalid",
+            reason_code="source_member_contract_invalid",
+        )
     if str(document.get("session_id_hash") or "") != session_id_hash:
-        raise SourceRevisionResolutionError("source revision member session does not match")
+        raise SourceRevisionResolutionError(
+            "source revision member session does not match",
+            reason_code="source_member_session_mismatch",
+        )
+
     source_document_hash = str(document.get("__source_document_hash") or "")
     if not source_document_hash:
-        raise SourceRevisionResolutionError("source revision canonical stream hash is missing")
+        raise SourceRevisionResolutionError(
+            "source revision canonical stream hash is missing",
+            reason_code="source_stream_hash_missing",
+        )
+
     try:
         dm.assert_hash_like("source_document_hash", source_document_hash)
         material_hash_field = "document_hash"
@@ -439,8 +468,10 @@ def _source_member_descriptor_from_streamed_document(
         )
     except (TypeError, ValueError) as exc:
         raise SourceRevisionResolutionError(
-            "source revision member material is invalid"
+            "source revision member material is invalid",
+            reason_code="source_member_material_invalid",
         ) from exc
+
     return {
         "source_document_id": doc_id,
         "source_doc_type": doc_type,
@@ -877,11 +908,13 @@ def _assert_material_body_integrity(document: Mapping[str, object]) -> None:
         return
     if not content_hash:
         raise SourceRevisionResolutionError(
-            "active source revision source is missing its material hash"
+            "active source revision source is missing its material hash",
+            reason_code="source_material_hash_missing",
         )
     if not isinstance(body, str) or not body or dm.sha256_hash(body) != content_hash:
         raise SourceRevisionResolutionError(
-            "active source revision source body does not match its material hash"
+            "active source revision source body does not match its material hash",
+            reason_code="source_body_hash_mismatch",
         )
 
 
@@ -917,7 +950,8 @@ def _resolved_source_hash(documents: Iterable[Mapping[str, object]]) -> str:
         return _source_hash(items)
     except (TypeError, ValueError) as exc:
         raise SourceRevisionResolutionError(
-            "active source revision source is invalid"
+            "active source revision source is invalid",
+            reason_code="source_revision_hash_invalid",
         ) from exc
 
 
@@ -970,8 +1004,10 @@ def _validate_provenance(
     except (TypeError, ValueError) as exc:
         if resolution:
             raise SourceRevisionResolutionError(
-                "active source revision provenance is invalid"
+                "active source revision provenance is invalid",
+                reason_code="active_source_provenance_invalid",
             ) from exc
+
         raise SourceStoreConflict("source revision provenance is invalid") from exc
 
 
@@ -1330,8 +1366,10 @@ def _require_hash(value: object) -> str:
         dm.assert_hash_like("source_revision_hash", candidate)
     except ValueError as exc:
         raise SourceRevisionResolutionError(
-            "active source revision hash is invalid"
+            "active source revision hash is invalid",
+            reason_code="source_revision_hash_invalid",
         ) from exc
+
     return candidate
 
 
@@ -1341,11 +1379,18 @@ def _parse_pointer(pointer: Mapping[str, object], *, session_id_hash: str) -> di
         or str(pointer.get("_id") or "") != dm.active_source_revision_pointer_doc_id(session_id_hash)
         or str(pointer.get("session_id_hash") or "") != session_id_hash
     ):
-        raise SourceRevisionResolutionError("active source revision pointer is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision pointer is invalid",
+            reason_code="active_source_pointer_invalid",
+        )
     active_revision = _require_hash(pointer.get("active_revision"))
     manifest_id = str(pointer.get("manifest_id") or "")
     if manifest_id != dm.source_revision_manifest_doc_id(session_id_hash, active_revision):
-        raise SourceRevisionResolutionError("active source revision pointer manifest is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision pointer manifest is invalid",
+            reason_code="active_source_pointer_manifest_invalid",
+        )
+
     return {
         "active_revision": active_revision,
         "manifest_id": manifest_id,
@@ -1476,13 +1521,24 @@ def _parse_manifest(
         or str(manifest.get("source_revision") or "") != active_revision
         or str(manifest.get("source_hash") or "") != expected_source_hash
     ):
-        raise SourceRevisionResolutionError("active source revision manifest is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision manifest is invalid",
+            reason_code="active_source_manifest_invalid",
+        )
     raw_members = manifest.get("members")
     if not isinstance(raw_members, list) or not raw_members:
-        raise SourceRevisionResolutionError("active source revision membership is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision membership is invalid",
+            reason_code="active_source_membership_invalid",
+        )
+
     members = [dict(member) for member in raw_members if isinstance(member, Mapping)]
     if len(members) != len(raw_members):
-        raise SourceRevisionResolutionError("active source revision membership is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision membership is invalid",
+            reason_code="active_source_membership_invalid",
+        )
+
     provenance = _validate_provenance(manifest.get("provenance", {}), resolution=True)
     if _manifest_hash(
         session_id_hash=session_id_hash,
@@ -1491,10 +1547,18 @@ def _parse_manifest(
         members=members,
         provenance=provenance,
     ) != expected_manifest_hash or str(manifest.get("manifest_hash") or "") != expected_manifest_hash:
-        raise SourceRevisionResolutionError("active source revision manifest changed")
+        raise SourceRevisionResolutionError(
+            "active source revision manifest changed",
+            reason_code="active_source_manifest_changed",
+        )
+
     member_ids = [str(member.get("member_id") or "") for member in members]
     if not all(member_ids) or len(member_ids) != len(set(member_ids)):
-        raise SourceRevisionResolutionError("active source revision membership is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision membership is invalid",
+            reason_code="active_source_membership_invalid",
+        )
+
     return sorted(members, key=lambda member: str(member["member_id"]))
 
 
@@ -1569,17 +1633,28 @@ def _validate_member_record(
     source_doc_type = str(membership.get("source_doc_type") or "")
     material_hash_field = str(membership.get("material_hash_field") or "")
     if source_doc_type not in _SOURCE_MEMBER_TYPES or not source_document_id or not member_id:
-        raise SourceRevisionResolutionError("active source revision member is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision member is invalid",
+            reason_code="active_source_member_invalid",
+        )
+
     expected_member_id = dm.source_revision_member_doc_id(
         session_id_hash,
         source_revision,
         source_document_id,
     )
     if member_id != expected_member_id:
-        raise SourceRevisionResolutionError("active source revision member is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision member is invalid",
+            reason_code="active_source_member_invalid",
+        )
+
     member_hash = _require_hash(membership.get("member_hash"))
     if member is None:
-        raise SourceRevisionResolutionError("active source revision member is missing")
+        raise SourceRevisionResolutionError(
+            "active source revision member is missing",
+            reason_code="active_source_member_missing",
+        )
     member_fields = {
         "member_id": member_id,
         "source_document_id": source_document_id,
@@ -1603,7 +1678,11 @@ def _validate_member_record(
         )
         or str(member.get("member_hash") or "") != member_hash
     ):
-        raise SourceRevisionResolutionError("active source revision member changed")
+        raise SourceRevisionResolutionError(
+            "active source revision member changed",
+            reason_code="active_source_member_changed",
+        )
+
     return member_fields
 
 
@@ -1615,7 +1694,11 @@ def _validate_source_document_against_member(
 ) -> dict:
     descriptor = _source_member_descriptor(source, session_id_hash=session_id_hash)
     if any(descriptor.get(key) != member_fields.get(key) for key in descriptor):
-        raise SourceRevisionResolutionError("active source revision source changed")
+        raise SourceRevisionResolutionError(
+            "active source revision source changed",
+            reason_code="active_source_source_changed",
+        )
+
     return descriptor
 
 
@@ -1638,7 +1721,10 @@ def _validate_member_and_source(
     )
     source = get_document(source_document_id)
     if source is None:
-        raise SourceRevisionResolutionError("active source revision source is missing")
+        raise SourceRevisionResolutionError(
+            "active source revision source is missing",
+            reason_code="active_source_source_missing",
+        )
     _validate_source_document_against_member(
         source=source,
         session_id_hash=session_id_hash,
@@ -1758,7 +1844,11 @@ def resolve_active_source_revision(
     parsed_pointer = _parse_pointer(pointer, session_id_hash=session_id_hash)
     manifest = store.get(parsed_pointer["manifest_id"])
     if manifest is None:
-        raise SourceRevisionResolutionError("active source revision manifest is missing")
+        raise SourceRevisionResolutionError(
+            "active source revision manifest is missing",
+            reason_code="active_source_manifest_missing",
+        )
+
     members = _parse_manifest(
         manifest,
         session_id_hash=session_id_hash,
@@ -1812,7 +1902,10 @@ def resolve_active_source_revision(
         _emit_progress(progress_callback, index, len(members))
     _check_budget(len(members), len(members))
     if _resolved_source_hash(documents) != parsed_pointer["source_hash"]:
-        raise SourceRevisionResolutionError("active source revision hash changed")
+        raise SourceRevisionResolutionError(
+            "active source revision hash changed",
+            reason_code="active_source_hash_changed",
+        )
     resolved = _resolved(
         session_id_hash=session_id_hash,
         documents=documents,
@@ -1951,7 +2044,11 @@ def resolve_active_source_revision_from_snapshot(
     parsed_pointer = _parse_pointer(pointer, session_id_hash=session_id_hash)
     manifest = documents_by_id.get(parsed_pointer["manifest_id"])
     if manifest is None:
-        raise SourceRevisionResolutionError("active source revision manifest is missing")
+        raise SourceRevisionResolutionError(
+            "active source revision manifest is missing",
+            reason_code="active_source_manifest_missing",
+        )
+
     members = _parse_manifest(
         manifest,
         session_id_hash=session_id_hash,
@@ -1969,7 +2066,10 @@ def resolve_active_source_revision_from_snapshot(
         for member in members
     ]
     if _resolved_source_hash(resolved_documents) != parsed_pointer["source_hash"]:
-        raise SourceRevisionResolutionError("active source revision hash changed")
+        raise SourceRevisionResolutionError(
+            "active source revision hash changed",
+            reason_code="active_source_hash_changed",
+        )
     return _resolved(
         session_id_hash=session_id_hash,
         documents=resolved_documents,
@@ -2406,9 +2506,16 @@ def _active_currentness_components(
         reason_code="source_revision_manifest_bytes_exceeded",
     )
     if manifest is None:
-        raise SourceRevisionResolutionError("active source revision manifest is missing")
+        raise SourceRevisionResolutionError(
+            "active source revision manifest is missing",
+            reason_code="active_source_manifest_missing",
+        )
+
     if not isinstance(manifest, Mapping):
-        raise SourceRevisionResolutionError("active source revision manifest is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision manifest is invalid",
+            reason_code="active_source_manifest_invalid",
+        )
     raw_members = manifest.get("members")
     if (
         isinstance(raw_members, list)
@@ -2439,7 +2546,10 @@ def _active_currentness_components(
     members_by_id = {str(member["member_id"]): member for member in members}
     members_by_source = {str(member["source_document_id"]): member for member in members}
     if len(members_by_id) != len(members) or len(members_by_source) != len(members):
-        raise SourceRevisionResolutionError("active source revision membership is invalid")
+        raise SourceRevisionResolutionError(
+            "active source revision membership is invalid",
+            reason_code="active_source_membership_invalid",
+        )
 
     member_fields_by_source: dict[str, dict[str, str]] = {}
     seen_member_ids: set[str] = set()
@@ -2455,7 +2565,11 @@ def _active_currentness_components(
         member_id = str(member_document.get("member_id") or "")
         membership = members_by_id.get(member_id)
         if membership is None or member_id in seen_member_ids:
-            raise SourceRevisionResolutionError("active source revision member is invalid")
+            raise SourceRevisionResolutionError(
+                "active source revision member is invalid",
+                reason_code="active_source_member_invalid",
+            )
+
         seen_member_ids.add(member_id)
         source_document_id = str(membership["source_document_id"])
         member_fields_by_source[source_document_id] = _validate_member_record(
@@ -2465,7 +2579,10 @@ def _active_currentness_components(
             membership=membership,
         )
     if set(member_fields_by_source) != set(members_by_source):
-        raise SourceRevisionResolutionError("active source revision member is missing")
+        raise SourceRevisionResolutionError(
+            "active source revision member is missing",
+            reason_code="active_source_member_missing",
+        )
 
     components: list[dict[str, str]] = []
     seen_source_ids: set[str] = set()
@@ -2513,7 +2630,10 @@ def _active_currentness_components(
     budget["compact_bytes"] = source_budget["compact_bytes"]
     budget["rows"] = max(budget["rows"], member_budget["rows"], source_budget["rows"])
     if seen_source_ids != set(members_by_source):
-        raise SourceRevisionResolutionError("active source revision source is missing")
+        raise SourceRevisionResolutionError(
+            "active source revision source is missing",
+            reason_code="active_source_source_missing",
+        )
     return components
 
 
@@ -3135,7 +3255,10 @@ def resolve_source_hash_for_currentness(
         )
         source_hash = _source_hash_from_currentness_components(components)
         if source_hash != parsed_pointer["source_hash"]:
-            raise SourceRevisionResolutionError("active source revision hash changed")
+            raise SourceRevisionResolutionError(
+                "active source revision hash changed",
+                reason_code="active_source_hash_changed",
+            )
         pointer_after = _get_bounded_currentness_document(
             store=store,
             document_id=dm.active_source_revision_pointer_doc_id(session_id_hash),

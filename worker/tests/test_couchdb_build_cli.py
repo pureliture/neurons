@@ -1344,9 +1344,63 @@ class TestDefaultProjectionBackend:
         )
 
 
+class TestSourceRevisionResolutionFailure:
+    """An unresolvable active revision is terminal, not a failed cycle."""
+
+    def _run_with_materializer_error(self, tmp_path, monkeypatch, error):
+        store = InMemoryCouchDBSourceStore()
+        _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        approval = _write_approval(tmp_path, argv=["--approval", str(tmp_path / "approval.json")])
+
+        def _raise(**_kwargs):
+            raise error
+
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.session_memory_materializer.materialize_and_project",
+            _raise,
+        )
+        return _run(
+            ["--approval", str(approval)],
+            store,
+            projector=RecordingSessionMemoryProjector(),
+        )
+
+    def test_unresolvable_source_revision_is_terminal_skip_and_exits_zero(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        rc, report = self._run_with_materializer_error(
+            tmp_path,
+            monkeypatch,
+            SourceRevisionResolutionError(
+                "active source revision member changed",
+                reason_code="active_source_member_changed",
+            ),
+        )
+
+        assert rc == 0
+        assert report["failed"] == 0
+        assert report["terminal_skipped"] == 1
+        assert report["terminal_skipped_reason_counts"] == {
+            "active_source_member_changed": 1
+        }
+        assert [row["status"] for row in report["sessions"]] == ["terminal_skipped"]
+
+    def test_generic_projection_error_still_fails(self, tmp_path, monkeypatch) -> None:
+        rc, report = self._run_with_materializer_error(
+            tmp_path,
+            monkeypatch,
+            RuntimeError("unexpected projection failure"),
+        )
+
+        assert rc == 1
+        assert report["failed"] == 1
+        assert report["terminal_skipped"] == 0
+
+
 # ---------------------------------------------------------------------------
 # Approval gate tests (live run)
 # ---------------------------------------------------------------------------
+
 
 class TestApprovalGate:
     def test_live_run_without_approval_fails_closed(self, tmp_path) -> None:

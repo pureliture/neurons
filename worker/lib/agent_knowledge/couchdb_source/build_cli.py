@@ -2478,6 +2478,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- Projector construction (live run only) ------------------------------
     from .session_memory_materializer import materialize_and_project
+    from .source_revision import SourceRevisionResolutionError
     # Fail-closed: 오타 등으로 알 수 없는 backend가 들어오면 조용히 fallback하지 않고
     # 명시적으로 거부한다.
     if backend != "postgres_pgvector":
@@ -2626,6 +2627,35 @@ def main(argv: list[str] | None = None) -> int:
                     failure_reason = reason
                 session_reports.append(
                     {"session_id_hash": session_id_hash, "status": outcome, "error_class": failure_reason}
+                )
+            except SourceRevisionResolutionError as exc:
+                # An unresolvable active source revision is a contract outcome
+                # for this revision, not a transport fault: retrying the same
+                # revision cannot succeed. Treat it like the other terminal
+                # input reasons: audit it, count it as terminal_skipped (so the
+                # cycle exits 0), and let _persist_post_projection_pending
+                # settle it into the exhausted set so selection leaves it out
+                # until its source changes.
+                reason = _safe_reason_code(
+                    getattr(exc, "reason_code", "") or type(exc).__name__
+                )
+                terminal_skipped += 1
+                terminal_reason_counts[reason] = terminal_reason_counts.get(reason, 0) + 1
+                failure_reason = reason
+                if _record_terminal_input_skip(
+                    session_id_hash=session_id_hash,
+                    provider=str(session.get("provider") or ""),
+                    project=str(session.get("project") or ""),
+                    reason=reason,
+                    source_hash_present=bool(session.get("source_hash")),
+                ):
+                    terminal_audit_written += 1
+                session_reports.append(
+                    {
+                        "session_id_hash": session_id_hash,
+                        "status": "terminal_skipped",
+                        "error_class": reason,
+                    }
                 )
             except Exception as exc:
                 failed += 1
