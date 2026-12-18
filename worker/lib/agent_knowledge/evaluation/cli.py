@@ -13,6 +13,10 @@ existing model env (``resolve_model_connection_config`` +
 and failure to resolve one fails fast instead of silently skipping the
 judge. ``--judge none`` (default) never enables judging; the legacy
 in-process ``judge=`` injection in ``core.run_evaluation`` is unchanged.
+
+``--fusion`` adds per-strategy aggregate sections over the two paired
+result lists (default: ``concat``). Merge rules are in-memory and covered
+in ``worker/docs/runbooks/graph-ab-evaluation.md``.
 """
 
 from __future__ import annotations
@@ -26,15 +30,19 @@ from pathlib import Path
 from typing import Any
 
 from .core import (
+    DEFAULT_FUSION,
+    FUSION_NAMES,
     SUPPORTED_CONFIGS,
     CompletionFn,
     EvaluationError,
+    FusionSpec,
     GradedJudge,
     QueryInput,
     SearchFn,
     assert_aggregate_only,
     load_queries,
     make_model_graded_judge,
+    parse_fusion_specs,
     run_evaluation,
 )
 
@@ -227,6 +235,15 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="override the judge model for --judge model (default: LLM_BRAIN_LLM_MODEL, then the llm_judge default)",
     )
+    parser.add_argument(
+        "--fusion",
+        default=DEFAULT_FUSION,
+        help=(
+            "comma-separated merge strategies over paired config results: "
+            f"{list(FUSION_NAMES)}; rrf:k=<int> (default k=60), "
+            "min-score=<float>, graph-weight=<float> (default: concat)"
+        ),
+    )
     return parser
 
 
@@ -234,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         configs = _parse_configs(args.configs)
+        fusion_specs: tuple[FusionSpec, ...] = parse_fusion_specs(args.fusion)
         raw_queries = json.loads(Path(args.queries).read_text(encoding="utf-8"))
         queries: list[QueryInput] = load_queries(raw_queries, default_project=args.project)
 
@@ -244,6 +262,7 @@ def main(argv: list[str] | None = None) -> int:
                 "query_count": len(queries),
                 "limit_k": args.limit_k,
                 "configs_requested": list(configs),
+                "fusion_requested": [spec.as_arg() for spec in fusion_specs],
                 "judge": None if args.judge == "none" else "model",
             }
             assert_aggregate_only(report)
@@ -254,7 +273,13 @@ def main(argv: list[str] | None = None) -> int:
             graded_judge = (
                 build_model_judge_from_env(model=args.judge_model) if args.judge == "model" else None
             )
-            report = run_evaluation(queries, fns, limit_k=args.limit_k, graded_judge=graded_judge)
+            report = run_evaluation(
+                queries,
+                fns,
+                limit_k=args.limit_k,
+                graded_judge=graded_judge,
+                fusions=fusion_specs,
+            )
             report["lanes_bound"] = lanes
             assert_aggregate_only(report)
     except (EvaluationError, OSError, ValueError) as exc:

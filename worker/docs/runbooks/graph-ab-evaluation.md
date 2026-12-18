@@ -5,6 +5,10 @@
 비교해 **집계 지표만** 출력한다. 본문·질의·식별자(청크 ID, 해시, 노드 ID)는 출력에
 포함되지 않으며 `assert_aggregate_only`가 쓰기 전에 검증한다.
 
+`--fusion`은 같은 질의의 `pg_only`/`pg_plus_graph` 결과를 메모리에서 병합해
+전략별 집계 섹션(`report["fusion"][<전략>]`을 추가한다. 기본값은 `concat`이며
+기존 `configs`/`comparison` 지표와 동작은 그대로다.
+
 이 문서는 클러스터 내 일회성 실행(Job) 예시다. **적용하지 않는다** — 제출은 운영자 결정.
 
 ## 안전 계약
@@ -105,6 +109,52 @@ spec:
 raw SQL로 직접 읽는 변형이 필요하면 연결 직후
 `BEGIN READ ONLY`와 `SET LOCAL statement_timeout = '30000'`를 적용하고,
 롤백으로 종료한다 (쓰기 트랜잭션 전환 금지).
+
+## 병합 전략 (`--fusion`)
+
+같은 질의에서 두 구성이 모두 성공한 경우에만 병합한다. 입력은 각 구성의
+순위 있는 히트 목록이며, `pg_only`가 base lane, `pg_plus_graph`가 treatment
+(graph) lane이다. 식별자는 출력에 쓰지 않는 in-run SHA-256 fingerprint로
+중복 제거한다. 첫 등장(base 우선)을 유지하므로 두 lane에 모두 있는 히트는
+base로 간주하고 `graph-weight`를 적용하지 않는다. 점수가 없는 히트는 정렬에서는
+0으로, `min-score`에서는 제외 대상으로 처리한다. 동점은 base → treatment,
+그 다음 원래 순위 순서다. 병합 결과는 `limit_k`로 자른다.
+
+| 전략 | 규칙 | 결정성 |
+| --- | --- | --- |
+| `concat` (기본) | base 순서 전체 + treatment 고유 히트 순서. 점수·순위 재계산 없음. | 입력 순서 그대로 |
+| `rrf` / `rrf:k=<int>` | lane별 순위 `r`(1부터)에 `1/(k+r)`를 합산해 내림차순. `k=60` 기본, `k>=0`. | 동점은 base 우선 후 원래 순위 |
+| `min-score=<float>` | 히트 점수가 임계값 미만이면 제외. 유효 점수가 없는 히트도 제외. 남은 히트는 `concat` 순서 유지. | 임계값과 원래 순서로 고정 |
+| `graph-weight=<float>` | treatment-only 히트 점수에 `w`를 곱하고 내림차순. `w>=0`, base 점수는 그대로. | 동점은 base 우선 후 원래 순위 |
+
+문법은 쉼표 구분이다(예: `--fusion rrf,min-score=0.5,graph-weight=1.5`).
+같은 전략을 중복 지정하면 오류다. `rrf:k=20`처럼 파라미터를 조정할 수 있다.
+`rrf` 전략의 `score` 집계는 원래 유사도가 아니라 RRF 점수다. `graph-weight`
+집계의 `score`는 가중 후 점수다. `concat`/`min-score`는 원래 점수를 유지한다.
+
+전략별 섹션에는 `spec`, `aggregate`(기존 구성 지표와 동일한 returned/score/
+latency/judged_relevance), `comparison`(base vs 병합 결과, 고유 히트 judge
+지표 포함), `metrics`(반환 수, judge 평균·관련 비율, 고유 히트 관련성,
+지연)가 들어간다. 병합 지연은 두 구성 검색 지연의 합이며, 메모리 내 병합
+CPU 시간은 제외한다. judge를 켜지 않으면 judge 관련 값은 `null`이다.
+
+```bash
+# 기본(concat) dry-run: DB 접속 없음
+python -m agent_knowledge.evaluation.cli \
+  --queries queries.json --out report-concat.json --limit-k 5
+
+# 전략별 동시 평가 dry-run: 계획에만 전략 이름이 기록됨
+python -m agent_knowledge.evaluation.cli \
+  --queries queries.json --out report-fusion-plan.json --limit-k 5 \
+  --fusion rrf:k=20,min-score=0.5,graph-weight=1.5
+
+# 실행 예시(운영자 승인 후에만): 전략별 집계를 한 보고서에 기록
+python -m agent_knowledge.evaluation.cli \
+  --queries queries.json --out report-fusion.json --limit-k 5 \
+  --configs pg_only,pg_plus_graph --ledger <read-only-ledger-path> --no-dry-run \
+  --fusion rrf:k=20,min-score=0.5,graph-weight=1.5 \
+  --judge model
+```
 
 ## 지표 해석
 
