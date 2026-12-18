@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import groupby
 import json
@@ -17,6 +18,11 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg import IsolationLevel
 
+from ..couchdb_source.couchdb_http_store import (
+    DEFAULT_COUCHDB_DB,
+    CouchDBHttpSourceStore,
+    basic_auth_header,
+)
 from ..llm_brain_core.pi_compact.pg_pi_store import PgPiStore
 from ..postgres_store.pg_graph_store import PgGraphStore
 from ..project_scope import infer_project_scope_kind
@@ -29,6 +35,7 @@ from ..session_memory.transcript_model import (
     canonicalize_provider,
 )
 from ..session_memory.transcript_parsers import ParsedTranscript
+from .corpus_couchdb import CouchDBCorpusLedger
 from .corpus_sql import (
     LOCK_WRITER,
     SELECT_CHUNKS,
@@ -49,6 +56,7 @@ from .phase2 import (
 from .schema import OMISSION_REASON_CODES, compute_relationship_version_key
 
 _PROJECT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}")
+_SAFE_REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,95}\Z")
 
 _REASON_PHASE1_EXTRACT = "phase1_extract"
 _REASON_PHASE1_WRITE = "phase1_write"
@@ -464,6 +472,14 @@ def _run_corpus_impl(
 
     selected = _rows(ledger_conn.execute(SELECT_SESSIONS, {"project": project, "limit": limit}))
     result["selected"] = len(selected)
+    for raw_reason in getattr(ledger_conn, "corpus_exclusions", ()):
+        reason = str(raw_reason)
+        if not _SAFE_REASON_RE.fullmatch(reason):
+            reason = "feed_exclusion_unclassified"
+        result["selected"] += 1
+        result["processed"] += 1
+        result["excluded"] += 1
+        _increment(result["reasons"], reason)
     _emit(progress, result)
 
     if execute:
@@ -701,6 +717,23 @@ def _parser() -> argparse.ArgumentParser:
         add_help=False,
     )
     parser.add_argument("-h", "--help", action="help", help="이 도움말을 출력하고 종료한다.")
+    parser.add_argument(
+        "--source",
+        type=str.lower,
+        choices=("pg", "couchdb"),
+        default="pg",
+        help="입력 소스: pg 원장 또는 CouchDB 트랜스크립트 코퍼스.",
+    )
+    parser.add_argument(
+        "--couchdb-url",
+        default=os.environ.get("COUCHDB_URL", ""),
+        help="CouchDB 루트 URL(COUCHDB_URL 환경변수 허용).",
+    )
+    parser.add_argument(
+        "--couchdb-db",
+        default=os.environ.get("COUCHDB_DB", DEFAULT_COUCHDB_DB),
+        help="CouchDB 데이터베이스(COUCHDB_DB 환경변수 허용).",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--dry-run", action="store_true", help="그래프 DB를 열지 않고 추출과 집계만 수행한다.")
     mode.add_argument("--execute", action="store_true", help="PostgreSQL 그래프에 Phase 1/2 투영을 커밋한다.")
@@ -746,8 +779,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     ledger_dsn, graph_dsn = _environment()
-    if not ledger_dsn or (args.execute and not graph_dsn):
-        result = _initial_result("execute" if args.execute else "dry_run")
+    if args.execute and not graph_dsn:
+        result = _initial_result("execute")
+        result["running"] = False
+        result["reasons"] = {"missing_environment": 1}
+        print(_json_text(result))
+        return 2
+
+    if args.source == "couchdb":
+        if not str(args.couchdb_url or "").strip():
+            result = _initial_result("execute" if args.execute else "dry_run")
+            result["running"] = False
+            result["reasons"] = {"missing_environment": 1}
+            print(_json_text(result))
+            return 2
+    elif not ledger_dsn:
+        result = _initial_result("dry_run")
         result["running"] = False
         result["reasons"] = {"missing_environment": 1}
         print(_json_text(result))
@@ -755,9 +802,33 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     progress = _atomic_status_writer(args.status_file) if args.status_file else None
     try:
-        with psycopg.connect(ledger_dsn, row_factory=dict_row, connect_timeout=5) as ledger_conn:
-            ledger_conn.read_only = True
-            ledger_conn.isolation_level = IsolationLevel.REPEATABLE_READ
+        if args.source == "couchdb":
+            couchdb_user = os.environ.get("COUCHDB_USER", "")
+            couchdb_password = os.environ.get("COUCHDB_PASSWORD", "")
+            couchdb_store = CouchDBHttpSourceStore(
+                base_url=str(args.couchdb_url).strip(),
+                db=str(args.couchdb_db or DEFAULT_COUCHDB_DB),
+                auth_header=(
+                    basic_auth_header(user=couchdb_user, password=couchdb_password)
+                    if couchdb_user and couchdb_password
+                    else ""
+                ),
+            )
+            ledger_context: Any = nullcontext(
+                CouchDBCorpusLedger(
+                    couchdb_store,
+                    project=args.project,
+                    limit=args.limit,
+                )
+            )
+        else:
+            ledger_context = psycopg.connect(
+                ledger_dsn, row_factory=dict_row, connect_timeout=5
+            )
+        with ledger_context as ledger_conn:
+            if args.source == "pg":
+                ledger_conn.read_only = True
+                ledger_conn.isolation_level = IsolationLevel.REPEATABLE_READ
             if args.dry_run:
                 result = run_corpus(
                     ledger_conn,
