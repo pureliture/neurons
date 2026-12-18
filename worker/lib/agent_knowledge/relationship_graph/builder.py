@@ -55,7 +55,7 @@ def _edge_time(observed_at: str | None) -> dict[str, Any]:
     }
 
 
-def _seconds_between(earlier: str | None, later: str | None) -> int | None:
+def _delta_seconds(earlier: str | None, later: str | None) -> float | None:
     if not earlier or not later:
         return None
     try:
@@ -63,8 +63,14 @@ def _seconds_between(earlier: str | None, later: str | None) -> int | None:
         end = datetime.fromisoformat(later)
     except ValueError:
         return None
-    delta = (end - start).total_seconds()
-    if delta < 0:
+    return (end - start).total_seconds()
+
+
+def _seconds_between(earlier: str | None, later: str | None) -> int | None:
+    """Strictly positive gap only; simultaneous or overlapping is not ordered."""
+
+    delta = _delta_seconds(earlier, later)
+    if delta is None or delta <= 0:
         return None
     return int(delta)
 
@@ -262,15 +268,28 @@ def build_session_graph(
         same_target = [change for change in events.changes if change.target_ref == check.target_ref]
         if not same_target:
             continue
-        resolved = [
-            change
-            for change in same_target
-            if _seconds_between(change.applied_at, check.started_at) is not None
-        ]
-        if not resolved:
-            # A check that clearly started before every same-target change is
-            # simply not a "checked after" edge; only unknown times are ambiguous.
-            if check.started_at is None or any(change.applied_at is None for change in same_target):
+        resolved = []
+        ambiguous = False
+        for change in same_target:
+            delta = _delta_seconds(change.applied_at, check.started_at)
+            if delta is None:
+                ambiguous = True
+            elif delta > 0:
+                resolved.append(change)
+            elif delta == 0:
+                # Simultaneous timestamps cannot prove "after".
+                ambiguous = True
+            else:
+                # The check started before this change. It is only clearly a
+                # non-match when it also ended before the change; an overlap or
+                # unknown end is ambiguous.
+                # end_delta is (change.applied_at - check.ended_at); positive
+                # means the check clearly ended before the change.
+                end_delta = _delta_seconds(check.ended_at, change.applied_at)
+                if check.ended_at is None or end_delta is None or end_delta <= 0:
+                    ambiguous = True
+        if ambiguous or len(resolved) != 1:
+            if resolved or ambiguous:
                 omissions.append(
                     OmissionRecord(
                         reason_code="ambiguous_check_after_order",
@@ -278,15 +297,6 @@ def build_session_graph(
                         subject_ref=hash_payload(["rg-check-after-v1", check.handle]),
                     )
                 )
-            continue
-        if len(resolved) != 1:
-            omissions.append(
-                OmissionRecord(
-                    reason_code="ambiguous_check_after_order",
-                    provider=events.provider,
-                    subject_ref=hash_payload(["rg-check-after-v1", check.handle]),
-                )
-            )
             continue
         change = resolved[0]
         add_edge(

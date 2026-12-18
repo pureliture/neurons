@@ -84,7 +84,8 @@ _EXIT_CODE_RE = re.compile(r"\bexit(?:ed)?(?: with)?(?: code)?\s*[:=]?\s*(-?\d+)
 _PYTEST_SUMMARY_RE = re.compile(r"\b(\d+)\s+(passed|failed|error|errors|skipped|xfailed|deselected)\b", re.IGNORECASE)
 _GRADLE_SUCCESS_RE = re.compile(r"\bBUILD SUCCESSFUL\b")
 _GRADLE_FAIL_RE = re.compile(r"\bBUILD FAILED\b")
-_PATCH_FILE_LINE_RE = re.compile(r"(?m)^(?:M|A|D)\s+(\S+)\s*$")
+_PATCH_FILE_LINE_RE = re.compile(r"(?m)^(M|A|D)\s+(\S+)\s*$")
+_PATCH_ROLE_BY_PREFIX = {"M": "modified", "A": "added", "D": "deleted"}
 _CLAUDE_UPDATED_FILE_RE = re.compile(
     r"(?:The file|File)\s+(\S+?)\s+has been (?:updated|created|written)", re.IGNORECASE
 )
@@ -239,6 +240,47 @@ def _check_options(command: str) -> str:
     return hash_payload(["rg-check-options-v1", flags])
 
 
+def _patch_file_entries(text: str) -> list[tuple[str, str]]:
+    """Split ``M/A/D path`` receipt lines into ``(path, role)`` pairs."""
+
+    entries: list[tuple[str, str]] = []
+    for prefix, raw_path in _PATCH_FILE_LINE_RE.findall(text):
+        path = str(raw_path).strip()
+        if path:
+            entries.append((path, _PATCH_ROLE_BY_PREFIX.get(prefix.upper(), "target")))
+    return entries
+
+
+def _structured_file_entries(files: Any) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    if not isinstance(files, (list, tuple)):
+        return entries
+    role_map = {"M": "modified", "A": "added", "D": "deleted"}
+    for item in files:
+        if isinstance(item, Mapping):
+            path = str(item.get("path") or item.get("file") or item.get("name") or "").strip()
+            role = str(item.get("role") or item.get("status") or "target")
+            role = role_map.get(role.upper(), role) if role else "target"
+            if role not in {"modified", "added", "deleted", "target"}:
+                role = "target"
+        else:
+            path = str(item or "").strip()
+            role = "target"
+        if path:
+            entries.append((path, role))
+    return entries
+
+
+def _dedupe_file_entries(entries: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    seen: set[tuple[str, str]] = set()
+    ordered: list[tuple[str, str]] = []
+    for entry in entries:
+        if entry not in seen:
+            seen.add(entry)
+            ordered.append(entry)
+    return ordered
+
+
 def _confirmed_files(
     *,
     tool_name: str,
@@ -246,8 +288,8 @@ def _confirmed_files(
     text: str,
     is_error: bool,
     require_structured: bool = False,
-) -> list[str] | None:
-    """Return confirmed changed paths, or ``None`` when no receipt exists."""
+) -> list[tuple[str, str]] | None:
+    """Return confirmed ``(path, role)`` entries, or ``None`` without a receipt."""
 
     applied = structured.get("applied")
     success = structured.get("success")
@@ -256,24 +298,28 @@ def _confirmed_files(
     if require_structured and not has_structured_receipt:
         return None
     if has_structured_receipt:
-        if isinstance(files, (list, tuple)):
-            return [str(item) for item in files if str(item)]
-        text_files = _PATCH_FILE_LINE_RE.findall(text)
-        if text_files:
-            return text_files
+        structured_entries = _structured_file_entries(files)
+        if structured_entries:
+            return _dedupe_file_entries(structured_entries)
+        text_entries = _patch_file_entries(text)
+        if text_entries:
+            return _dedupe_file_entries(text_entries)
         return []
     if is_error:
         return None
     if "Success. Updated the following files:" in text:
         tail = text.split("Success. Updated the following files:", 1)[1]
-        return [line.strip() for line in tail.splitlines() if line.strip()]
+        tail_entries = _patch_file_entries(tail)
+        if tail_entries:
+            return _dedupe_file_entries(tail_entries)
+        return [(line.strip(), "target") for line in tail.splitlines() if line.strip()]
     found = _CLAUDE_UPDATED_FILE_RE.findall(text) + _CLAUDE_WROTE_FILE_RE.findall(text)
     if found:
-        return found
+        return _dedupe_file_entries([(str(path), "target") for path in found])
     if re.search(r"\bSuccess\b|\bApplied\b", text):
-        found = _PATCH_FILE_LINE_RE.findall(text)
-        if found:
-            return found
+        text_entries = _patch_file_entries(text)
+        if text_entries:
+            return _dedupe_file_entries(text_entries)
     return None
 
 
@@ -312,8 +358,39 @@ class _Result:
 class _MatchOutcome:
     matches: dict[str, list[_Result]] = field(default_factory=dict)
     paired_call_handles: set[str] = field(default_factory=set)
+    duplicate_call_handles: set[str] = field(default_factory=set)
+    overflow_call_handles: set[str] = field(default_factory=set)
     omissions: list[OmissionRecord] = field(default_factory=list)
     stats: KeyCoverageStats = field(default_factory=KeyCoverageStats)
+
+
+def _call_link_status(match: _MatchOutcome, call: _Call) -> str:
+    if call.handle in match.matches:
+        return "matched"
+    if call.handle in match.duplicate_call_handles:
+        return "duplicate_id"
+    if call.handle in match.overflow_call_handles:
+        return "overflow"
+    return "unmatched"
+
+
+def _result_extra(result: _Result, *, result_kind: str) -> dict[str, Any]:
+    is_empty = result.text == "" and not result.structured
+    if result.is_error or result.exit_code not in (None, 0):
+        outcome = "error"
+    elif is_empty:
+        outcome = "empty"
+    else:
+        outcome = "ok"
+    return {
+        "outcome": outcome,
+        "result_kind": result_kind,
+        "final": bool(result.final) if result.final is not None else True,
+        "part": result.part or 0,
+        "is_empty": is_empty,
+        "is_partial": result.part is not None and result.final is False,
+        "exit_status": result.exit_code,
+    }
 
 
 @dataclass
@@ -504,7 +581,9 @@ def _session_node(
     precision: str,
     source_status: str,
 ) -> None:
-    natural_key = serialize_natural_key("session", ctx.provider, ctx.session_ref, ctx.source_revision)
+    # Session identity is S only; the adopted source revision lives in props and
+    # provenance so a new revision of the same S reuses the RgSession node.
+    natural_key = serialize_natural_key("session", ctx.provider, ctx.session_ref)
     props = build_node_props(
         started_at=started_at,
         ended_at=ended_at,
@@ -566,19 +645,35 @@ def _emit_turn(
     return handle
 
 
+def _chunk_attr(chunk: Any, name: str, default: Any) -> Any:
+    if isinstance(chunk, Mapping):
+        return chunk.get(name, default)
+    return getattr(chunk, name, default)
+
+
 def _emit_chunks(ctx: _EmitContext, chunks: Sequence[Any]) -> None:
     for position, chunk in enumerate(chunks):
         handle = f"chunk:{position}"
+        turn_start_index = int(_chunk_attr(chunk, "turn_start_index", 0))
+        turn_end_index = int(_chunk_attr(chunk, "turn_end_index", turn_start_index))
+        part_index = int(_chunk_attr(chunk, "part_index", 1))
+        part_count = int(_chunk_attr(chunk, "part_count", 1))
+        char_start = int(_chunk_attr(chunk, "char_start", 0))
+        char_end = int(_chunk_attr(chunk, "char_end", 0))
+        chunk_id = str(_chunk_attr(chunk, "chunk_id", "") or "")
+        if not chunk_id:
+            chunk_id = hash_payload(
+                ["rg-chunk-ref-v1", ctx.session_ref, ctx.source_revision, turn_start_index, turn_end_index, part_index]
+            )
         natural_key = serialize_natural_key(
             "chunk",
             ctx.session_ref,
             ctx.source_revision,
-            chunk.turn_start_index,
-            chunk.turn_end_index,
-            chunk.part_index,
+            chunk_id,
+            part_index,
         )
-        started_at, start_precision = normalize_utc_timestamp(chunk.observed_at_start)
-        ended_at, end_precision = normalize_utc_timestamp(chunk.observed_at_end)
+        started_at, start_precision = normalize_utc_timestamp(_chunk_attr(chunk, "observed_at_start", ""))
+        ended_at, end_precision = normalize_utc_timestamp(_chunk_attr(chunk, "observed_at_end", ""))
         precision = start_precision if start_precision == end_precision else "partial"
         props = build_node_props(
             started_at=started_at,
@@ -589,24 +684,25 @@ def _emit_chunks(ctx: _EmitContext, chunks: Sequence[Any]) -> None:
             provider=ctx.provider,
             source_ref=ctx.source_ref,
             source_revision=ctx.source_revision,
-            ordinal_range=(chunk.turn_start_index, chunk.turn_end_index),
+            ordinal_range=(turn_start_index, turn_end_index),
             extra={
-                "part_index": chunk.part_index,
-                "part_count": chunk.part_count,
-                "char_start": chunk.char_start,
-                "char_end": chunk.char_end,
+                "chunk_id": chunk_id,
+                "part_index": part_index,
+                "part_count": part_count,
+                "char_start": char_start,
+                "char_end": char_end,
             },
         )
         ctx.add_node(handle, "RgChunk", natural_key, props)
         ctx.chunks.append(
             ChunkMeta(
                 handle=handle,
-                turn_start_index=chunk.turn_start_index,
-                turn_end_index=chunk.turn_end_index,
-                part_index=chunk.part_index,
-                part_count=chunk.part_count,
-                char_start=chunk.char_start,
-                char_end=chunk.char_end,
+                turn_start_index=turn_start_index,
+                turn_end_index=turn_end_index,
+                part_index=part_index,
+                part_count=part_count,
+                char_start=char_start,
+                char_end=char_end,
             )
         )
         ctx.add_edge(
@@ -614,7 +710,7 @@ def _emit_chunks(ctx: _EmitContext, chunks: Sequence[Any]) -> None:
             "RG_HAS_CHUNK",
             handle,
             rule_id="rg.has_chunk.v1",
-            extra={"part_index": chunk.part_index},
+            extra={"part_index": part_index},
             observed_at=started_at,
             precision=precision,
         )
@@ -656,8 +752,17 @@ def _match_calls_and_results(
     pending_order: deque[tuple[str, str]] = deque()
     seen_calls: dict[str, str] = {}
     abandoned_calls: set[str] = set()
+    collided_keys: set[str] = set()
     matched_result_handles: set[str] = set()
     paired_results: dict[str, list[_Result]] = {}
+
+    def complementary(existing: list[_Result], result: _Result) -> bool:
+        """A Codex call may own both its output and a patch_apply_end, any order."""
+
+        kinds = [item.kind for item in existing]
+        if result.kind == "patch_apply_end":
+            return "patch_apply_end" not in kinds
+        return "patch_apply_end" in kinds and result.kind not in kinds
 
     def subject(kind: str, order: tuple[int, int]) -> str:
         return hash_payload(["rg-omission-subject-v1", provider, kind, order])
@@ -669,6 +774,7 @@ def _match_calls_and_results(
                 if kind == "call" and key in pending_calls:
                     evicted = pending_calls.pop(key)
                     abandoned_calls.add(key)
+                    outcome.overflow_call_handles.add(evicted.handle)
                     outcome.omissions.append(
                         OmissionRecord(
                             reason_code="pending_window_overflow",
@@ -718,9 +824,29 @@ def _match_calls_and_results(
                 )
                 continue
             if call.key in seen_calls:
+                outcome.duplicate_call_handles.add(call.handle)
                 outcome.omissions.append(
                     OmissionRecord(reason_code="duplicate_call_id", provider=provider, subject_ref=subject("call", call.order))
                 )
+                first = pending_calls.pop(call.key, None)
+                if first is not None:
+                    collided_keys.add(call.key)
+                    outcome.duplicate_call_handles.add(first.handle)
+                    outcome.omissions.append(
+                        OmissionRecord(
+                            reason_code="unmatched_call",
+                            provider=provider,
+                            subject_ref=subject("call", first.order),
+                        )
+                    )
+                    for stale in pending_results.pop(call.key, []):
+                        outcome.omissions.append(
+                            OmissionRecord(
+                                reason_code="orphan_result",
+                                provider=provider,
+                                subject_ref=subject("result", stale.order),
+                            )
+                        )
                 continue
             seen_calls[call.key] = call.handle
             waiting = pending_results.get(call.key)
@@ -743,6 +869,13 @@ def _match_calls_and_results(
                     )
                 )
                 continue
+            if result.key in collided_keys:
+                outcome.omissions.append(
+                    OmissionRecord(
+                        reason_code="orphan_result", provider=provider, subject_ref=subject("result", result.order)
+                    )
+                )
+                continue
             call = pending_calls.get(result.key)
             if call is not None:
                 pending_calls.pop(result.key, None)
@@ -759,10 +892,7 @@ def _match_calls_and_results(
                 existing = paired_results.get(seen_calls[result.key], [])
                 has_markers = result.part is not None and result.final is not None
                 existing_has_markers = bool(existing) and existing[0].part is not None
-                is_patch_end = result.kind == "patch_apply_end" and all(
-                    item.kind != "patch_apply_end" for item in existing
-                )
-                if is_patch_end:
+                if complementary(existing, result):
                     paired_results[seen_calls[result.key]].append(result)
                     matched_result_handles.add(result.handle)
                 elif has_markers and existing_has_markers:
@@ -844,9 +974,9 @@ def _emit_error_and_diagnostics(
     diagnostic_kind: str,
     error_class: str,
 ) -> None:
-    error_handle = f"error:{result.handle}"
+    error_handle = f"error:{call.handle}"
     natural_key = serialize_natural_key(
-        "error", result.handle, diagnostic_kind, error_class, len(diagnostics)
+        "error", call.handle, diagnostic_kind, error_class, len(diagnostics)
     )
     props = build_node_props(
         observed_at=result.observed_at,
@@ -896,14 +1026,27 @@ def _emit_pair_semantics(
     primary = results[0]
     combined_text = "\n".join(result.text for result in results)
     structured: dict[str, Any] = {}
+    patch_results = [item for item in results if item.kind == "patch_apply_end"]
     for item in results:
+        if item.kind == "patch_apply_end":
+            continue
         for key, value in item.structured.items():
-            if key in {"applied", "success"}:
-                structured[key] = bool(structured.get(key)) or bool(value)
-            elif key not in structured:
+            if key not in structured:
                 structured[key] = value
+    if patch_results:
+        # A patch_apply_end success=False is authoritative: never let another
+        # result's success=True mask it via a logical OR.
+        patch_ok = all(bool(item.structured.get("success")) for item in patch_results)
+        structured["success"] = patch_ok
+        structured["applied"] = patch_ok
+        if not patch_ok:
+            structured.pop("files", None)
+            structured.pop("changes", None)
     exit_code = next((item.exit_code for item in results if item.exit_code is not None), None)
-    is_error = any(item.is_error for item in results)
+    is_error = any(item.is_error for item in results) or any(
+        not bool(item.structured.get("success")) for item in patch_results
+    )
+    completed_at = max((item.observed_at for item in results if item.observed_at), default=None)
     diagnostics = _extract_diagnostics(combined_text)
 
     error_signalled = is_error or (exit_code not in (None, 0)) or bool(diagnostics)
@@ -941,9 +1084,9 @@ def _emit_pair_semantics(
             ctx.omit("unconfirmed_change", ordinal=ctx.ordinal)
         else:
             operation = "apply_patch" if tool_name == "apply_patch" else tool_name
-            change_handle = f"change:{primary.handle}"
-            natural_key = serialize_natural_key("change", primary.handle, operation, 0)
-            change_time = primary.observed_at
+            change_handle = f"change:{call.handle}"
+            natural_key = serialize_natural_key("change", call.handle, operation, 0)
+            change_time = completed_at
             props = build_node_props(
                 observed_at=change_time,
                 time_source="transcript",
@@ -968,7 +1111,7 @@ def _emit_pair_semantics(
                 observed_at=change_time,
                 precision=primary.precision,
             )
-            for file_position, raw_path in enumerate(confirmed):
+            for file_position, (raw_path, role) in enumerate(confirmed):
                 file_handle = ctx.ensure_file(raw_path, ordinal=file_position)
                 if file_handle is None:
                     continue
@@ -977,12 +1120,12 @@ def _emit_pair_semantics(
                     "RG_MODIFIED",
                     file_handle,
                     rule_id="rg.modified.v1",
-                    extra={"role": "target", "revision_ref": ctx.source_revision},
+                    extra={"role": role, "revision_ref": ctx.source_revision},
                     observed_at=change_time,
                     precision=primary.precision,
                 )
             confirmed_refs: list[str] = []
-            for raw_path in confirmed:
+            for raw_path, _role in confirmed:
                 normalized = normalize_repo_relative_path(raw_path, repo_roots=ctx.repo_roots)
                 if normalized is not None:
                     confirmed_refs.append(normalized[1])
@@ -1009,8 +1152,8 @@ def _emit_pair_semantics(
             options_digest = _check_options(command)
             env_qualifier = hash_payload(["rg-check-env-v1", ctx.project])
             check_key = hash_payload(["rg-check-key-v1", runner, target_ref, env_qualifier, options_digest])
-            check_handle = f"check:{primary.handle}"
-            natural_key = serialize_natural_key("check", primary.handle, check_key, 0)
+            check_handle = f"check:{call.handle}:{check_key[:16]}"
+            natural_key = serialize_natural_key("check", call.handle, check_key, 0)
             props = build_node_props(
                 started_at=call.observed_at,
                 ended_at=primary.observed_at,
@@ -1048,7 +1191,7 @@ def _emit_pair_semantics(
                     options_digest=options_digest,
                     outcome=outcome,
                     started_at=call.observed_at,
-                    ended_at=primary.observed_at,
+                    ended_at=completed_at,
                 )
             )
 
@@ -1301,7 +1444,12 @@ def extract_claude_session_events(
             provider=provider,
             source_ref=source_ref,
             source_revision=source_revision,
-            extra={"tool_name": call.tool_name, "call_kind": "tool_use"},
+            extra={
+                "tool_name": call.tool_name,
+                "call_kind": "tool_use",
+                "link_status": _call_link_status(match, call),
+                "attributed_to_turn": call.parent_turn is not None,
+            },
         )
         ctx.add_node(call.handle, "RgCall", call_natural, call_props)
         if call.parent_turn:
@@ -1329,12 +1477,7 @@ def extract_claude_session_events(
             provider=provider,
             source_ref=source_ref,
             source_revision=source_revision,
-            extra={
-                "outcome": "error" if (result.is_error or result.exit_code not in (None, 0)) else "ok",
-                "result_kind": "tool_result",
-                "final": bool(result.final) if result.final is not None else True,
-                "part": result.part or 0,
-            },
+            extra=_result_extra(result, result_kind="tool_result"),
         )
         ctx.add_node(result.handle, "RgResult", result_natural, result_props)
 
@@ -1539,7 +1682,12 @@ def extract_codex_session_events(
             provider=provider,
             source_ref=source_ref,
             source_revision=source_revision,
-            extra={"tool_name": call.tool_name, "call_kind": "provider_call"},
+            extra={
+                "tool_name": call.tool_name,
+                "call_kind": "provider_call",
+                "link_status": _call_link_status(match, call),
+                "attributed_to_turn": call.parent_turn is not None,
+            },
         )
         ctx.add_node(call.handle, "RgCall", call_natural, call_props)
         if call.parent_turn:
@@ -1565,12 +1713,7 @@ def extract_codex_session_events(
             provider=provider,
             source_ref=source_ref,
             source_revision=source_revision,
-            extra={
-                "outcome": "error" if (result.is_error or result.exit_code not in (None, 0)) else "ok",
-                "result_kind": str(result.payload.get("type") or "output"),
-                "final": True,
-                "part": 0,
-            },
+            extra=_result_extra(result, result_kind=str(result.payload.get("type") or "output")),
         )
         ctx.add_node(result.handle, "RgResult", result_natural, result_props)
 
@@ -1664,11 +1807,16 @@ def extract_parsed_transcript_events(
         elif branch_by_index.get(current) != branch_by_index.get(previous):
             ctx.omit("turn_branch_split", ordinal=current)
 
+    session_started_at, started_precision = normalize_utc_timestamp(source.session.started_at)
+    session_ended_at, ended_precision = normalize_utc_timestamp(source.session.ended_at)
+    session_precision = (
+        started_precision if started_precision == ended_precision else "partial"
+    )
     _session_node(
         ctx,
-        started_at=source.session.started_at or None,
-        ended_at=source.session.ended_at or None,
-        precision=_precision_for(source.session.started_at or None, source.session.ended_at or None),
+        started_at=session_started_at,
+        ended_at=session_ended_at,
+        precision=session_precision,
         source_status=source.session.source_status,
     )
     turn_handle_by_hash: dict[str, str] = {}
@@ -1829,12 +1977,21 @@ def _emit_structured_annotations(ctx: _EmitContext, annotations: Mapping[str, An
         if from_handle is None or ctx.labels.get(from_handle) not in {"RgDecision", "RgFact"}:
             ctx.omit("unresolved_citation", ordinal=position)
             continue
+        raw_target = str(item.get("target") or "")
+        target_handle = _resolve_ref(ctx, raw_target)
+        if target_handle is None and raw_target:
+            # A file reference may resolve through path normalization even
+            # before any other annotation mentioned it.
+            if "/" in raw_target or raw_target.endswith(
+                (".py", ".java", ".ts", ".tsx", ".js", ".go", ".rs", ".md", ".json", ".sql")
+            ):
+                target_handle = ctx.ensure_file(raw_target, ordinal=position)
         ctx.citations.append(
             CitationMeta(
                 from_handle=from_handle,
-                target_ref=str(item.get("target") or ""),
+                target_ref=target_handle or raw_target,
                 reference_kind=str(item.get("reference_kind") or "explicit"),
-                evidence=_evidence("rg.cites.v1", from_handle, item.get("target"), position),
+                evidence=_evidence("rg.cites.v1", from_handle, raw_target, position),
                 ordinal=position,
             )
         )

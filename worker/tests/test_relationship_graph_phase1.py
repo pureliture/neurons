@@ -84,13 +84,13 @@ def _sha(value: str) -> str:
 
 
 def _extract(provider: str, source, **kwargs):
+    kwargs.setdefault("source_revision", SOURCE_REV)
     return extract_phase1_relationship_graph(
         provider,
         source,
         project=PROJECT,
         version_key=VERSION,
         source_locator_hash=SOURCE_LOC,
-        source_revision=SOURCE_REV,
         **kwargs,
     )
 
@@ -1117,24 +1117,55 @@ def test_stored_props_never_contain_raw_source_values():
     _assert_public_safe_props(graph)
 
 
+_FORBIDDEN_IMPORT_ROOTS = {
+    "openai",
+    "anthropic",
+    "google",
+    "litellm",
+    "extraction_llm",
+    "llm_judge",
+    "neo4j",
+    "graphiti",
+}
+_FORBIDDEN_IMPORT_PREFIXES = ("pi_compact.extractor",)
+
+
+def _forbidden_imports(tree: ast.AST) -> list[str]:
+    """Check Import aliases and ImportFrom module *and* imported names."""
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        modules: list[str] = []
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if base:
+                modules.append(base)
+            for alias in node.names:
+                full = f"{base}.{alias.name}" if base else alias.name
+                modules.append(full)
+                if alias.name in _FORBIDDEN_IMPORT_ROOTS:
+                    violations.append(full)
+        for module in modules:
+            root = module.split(".", 1)[0]
+            if root in _FORBIDDEN_IMPORT_ROOTS or any(
+                prefix in module for prefix in _FORBIDDEN_IMPORT_PREFIXES
+            ):
+                violations.append(module)
+    return violations
+
+
 def test_relationship_graph_package_imports_no_llm_or_external_graph_module():
     package = Path(__file__).resolve().parents[1] / "lib" / "agent_knowledge" / "relationship_graph"
-    forbidden_roots = {"openai", "anthropic", "google", "litellm", "extraction_llm", "llm_judge", "neo4j", "graphiti"}
-    forbidden_full_prefixes = ("pi_compact.extractor",)
     violations: list[str] = []
     for path in sorted(package.glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
-            modules: list[str] = []
-            if isinstance(node, ast.Import):
-                modules = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                modules = [node.module or ""]
-            for module in modules:
-                root = module.split(".", 1)[0]
-                if root in forbidden_roots or any(prefix in module for prefix in forbidden_full_prefixes):
-                    violations.append(f"{path.name}:{getattr(node, 'lineno', 0)}:{module}")
+        violations.extend(f"{path.name}:{module}" for module in _forbidden_imports(tree))
     assert violations == []
+    # ImportFrom aliases must be caught too (e.g. ``from x import extraction_llm``).
+    assert _forbidden_imports(ast.parse("from somewhere import extraction_llm")) == ["somewhere.extraction_llm"]
+    assert _forbidden_imports(ast.parse("from agent_knowledge.llm_brain_core.pi_compact import extractor"))
 
 
 def test_key_coverage_stats_and_omission_codes_are_exact():
@@ -1238,3 +1269,194 @@ def test_phase1_label_and_edge_sets_are_exact():
     assert len(RG_PHASE1_EDGE_TYPES) == 17
     assert all(label.startswith("Rg") for label in RG_PHASE1_NODE_LABELS)
     assert all(rel.startswith("RG_") and not rel.startswith("RG_POSSIBLE_") for rel in RG_PHASE1_EDGE_TYPES)
+
+
+# ===========================================================================
+# Audit regressions
+# ===========================================================================
+
+
+def _codex_session_record() -> dict:
+    return {"type": "session_meta", "timestamp": TS0, "payload": {"id": "codex-session"}}
+
+
+def _codex_message_record() -> dict:
+    return {
+        "type": "response_item",
+        "timestamp": TS0,
+        "payload": {"type": "message", "role": "user", "content": [{"type": "text", "text": "hello"}]},
+    }
+
+
+def test_codex_patch_end_before_output_pairs_and_keeps_prefix_roles():
+    call_id = "call_" + "p" * 20
+    records = [
+        _codex_session_record(),
+        _codex_message_record(),
+        {"type": "response_item", "timestamp": TS1, "payload": {"type": "custom_tool_call", "call_id": call_id, "name": "apply_patch", "input": "patch"}},
+        {"type": "response_item", "timestamp": TS2, "payload": {"type": "patch_apply_end", "call_id": call_id, "success": True}},
+        {
+            "type": "response_item",
+            "timestamp": TS3,
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": call_id,
+                "output": "Success. Updated the following files:\nM src/a.py\nA src/b.py\nD src/c.py",
+            },
+        },
+    ]
+    graph = _extract("codex", records)
+    assert len(_edges(graph, "RG_APPLIED")) == 1
+    modified = _edges(graph, "RG_MODIFIED")
+    assert len(modified) == 3
+    assert {edge.props["role"] for edge in modified} == {"modified", "added", "deleted"}
+    expected_file_ids = {
+        compute_rg_node_id(
+            "RgFile",
+            PROJECT,
+            VERSION,
+            serialize_natural_key("file", normalize_repo_relative_path(path)[1]),
+        )
+        for path in ("src/a.py", "src/b.py", "src/c.py")
+    }
+    assert expected_file_ids <= {node.node_id for node in _nodes(graph, "RgFile")}
+    assert "unconfirmed_change" not in _reasons(graph)
+
+
+def test_codex_patch_failure_is_not_masked_by_success_output():
+    call_id = "call_" + "q" * 20
+    records = [
+        _codex_session_record(),
+        _codex_message_record(),
+        {"type": "response_item", "timestamp": TS1, "payload": {"type": "custom_tool_call", "call_id": call_id, "name": "apply_patch", "input": "patch"}},
+        {"type": "response_item", "timestamp": TS2, "payload": {"type": "patch_apply_end", "call_id": call_id, "success": False}},
+        {
+            "type": "response_item",
+            "timestamp": TS3,
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": call_id,
+                "output": "Success. Updated the following files:\nM src/d.py",
+            },
+        },
+    ]
+    graph = _extract("codex", records)
+    assert not _edges(graph, "RG_APPLIED")
+    assert not _edges(graph, "RG_MODIFIED")
+    assert not _nodes(graph, "RgChange")
+    assert _edges(graph, "RG_REPORTED")
+    assert "unconfirmed_change" in _reasons(graph)
+
+
+def test_retest_and_checked_after_reject_simultaneous_timestamps():
+    records = [
+        _claude_record("assistant", [_text("run"), _use("toolu_" + "r" * 20, "Bash", {"command": "pytest -q tests/test_a.py"})], TS0),
+        _claude_record("user", [_result("toolu_" + "r" * 20, "1 failed, 2 passed")], TS1),
+        _claude_record("assistant", [_text("fix"), _use("toolu_" + "s" * 20, "Edit", {"file_path": "tests/test_a.py"})], TS1),
+        _claude_record("user", [_result("toolu_" + "s" * 20, "The file tests/test_a.py has been updated successfully.")], TS1),
+        _claude_record("assistant", [_text("rerun"), _use("toolu_" + "t" * 20, "Bash", {"command": "pytest -q tests/test_a.py"})], TS1),
+        _claude_record("user", [_result("toolu_" + "t" * 20, "3 passed")], TS1),
+    ]
+    graph = _extract("claude", records)
+    assert not _edges(graph, "RG_RETEST_OF")
+    assert not _edges(graph, "RG_CHECKED_AFTER")
+    reasons = _reasons(graph)
+    assert "ambiguous_retest_order" in reasons
+    assert "ambiguous_check_after_order" in reasons
+
+
+def test_session_key_is_reused_across_source_revisions():
+    records = [
+        _claude_record("user", [_text("hello")], TS0),
+        _claude_record("assistant", [_text("world")], TS1),
+    ]
+    first = _extract("claude", records, source_revision="rev-1")
+    second = _extract("claude", records, source_revision="rev-2")
+    first_session = _nodes(first, "RgSession")[0]
+    second_session = _nodes(second, "RgSession")[0]
+    assert first_session.node_id == second_session.node_id
+    assert {node.node_id for node in _nodes(first, "RgTurn")}.isdisjoint(
+        {node.node_id for node in _nodes(second, "RgTurn")}
+    )
+    assert {node.node_id for node in _nodes(first, "RgChunk")}.isdisjoint(
+        {node.node_id for node in _nodes(second, "RgChunk")}
+    )
+
+
+def test_duplicate_call_id_before_result_never_false_matches():
+    duplicate_id = "toolu_" + "u" * 20
+    records = [
+        _claude_record("assistant", [_text("first"), _use(duplicate_id, "Bash", {"command": "echo one"})], TS0),
+        _claude_record("assistant", [_use(duplicate_id, "Bash", {"command": "echo two"})], TS1),
+        _claude_record("user", [_result(duplicate_id, "ambiguous output")], TS2),
+    ]
+    graph = _extract("claude", records)
+    assert not _edges(graph, "RG_RETURNED")
+    reasons = _reasons(graph)
+    assert "duplicate_call_id" in reasons
+    assert "unmatched_call" in reasons
+    assert "orphan_result" in reasons
+    assert "duplicate_id" in {node.props["link_status"] for node in _nodes(graph, "RgCall")}
+
+
+def test_parsed_session_accepts_z_suffixed_timestamps():
+    session = TranscriptSession(
+        session_id_hash=_sha("z-session"),
+        provider="claude",
+        project=PROJECT,
+        started_at="2026-01-01T00:00:00Z",
+        ended_at="2026-01-01T00:00:09Z",
+        source_locator_hash=SOURCE_LOC,
+    )
+    parsed = ParsedTranscript(session=session, turns=[_turn(1, "a")])
+    graph = _extract("parsed", parsed)
+    session_node = _nodes(graph, "RgSession")[0]
+    assert session_node.props["time"]["started_at"] == "2026-01-01T00:00:00+00:00"
+    assert session_node.props["time"]["ended_at"] == "2026-01-01T00:00:09+00:00"
+
+
+def test_empty_result_is_distinct_from_unmatched_call():
+    records = [
+        _claude_record("assistant", [_text("empty"), _use("toolu_" + "v" * 20, "Bash", {"command": "true"})], TS0),
+        _claude_record("user", [_result("toolu_" + "v" * 20, "")], TS1),
+        _claude_record("assistant", [_use("toolu_" + "w" * 20, "Bash", {"command": "no response"})], TS2),
+    ]
+    graph = _extract("claude", records)
+    results = _nodes(graph, "RgResult")
+    assert len(results) == 1
+    assert results[0].props["is_empty"] is True
+    assert results[0].props["outcome"] == "empty"
+    calls = _nodes(graph, "RgCall")
+    statuses = {node.props["link_status"] for node in calls}
+    assert "matched" in statuses
+    assert "unmatched" in statuses
+    unmatched = next(node for node in calls if node.props["link_status"] == "unmatched")
+    assert unmatched.props["attributed_to_turn"] is False
+
+
+def test_pg_pi_store_e2e_scope_and_identity_conflicts_propagate():
+    state = _FakeState()
+    store = _fake_store(state)
+    pi_store = PgPiStore(graph=store)
+    graph = _simple_claude_graph()
+
+    with pytest.raises(RelationshipGraphValidationError):
+        pi_store.write_relationship_graph(replace(graph, project=OTHER_PROJECT))
+    with pytest.raises(RelationshipGraphValidationError):
+        pi_store.write_relationship_graph(replace(graph, version_key=OTHER_VERSION))
+    assert not state.nodes
+    assert not state.edges
+
+    session_node = next(node for node in graph.nodes if node.label == "RgSession")
+    state.nodes[session_node.node_id] = {
+        "node_id": session_node.node_id,
+        "label": "RgTurn",
+        "project": PROJECT,
+        "version_key": VERSION,
+        "content_hash": None,
+        "props": "{}",
+    }
+    state.snapshot = (dict(state.nodes), dict(state.edges), state.edge_seq)
+    with pytest.raises(GraphNodeIdentityConflictError):
+        pi_store.write_relationship_graph(graph)
+    assert state.rollbacks >= 1
