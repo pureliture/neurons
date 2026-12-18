@@ -1505,6 +1505,7 @@ class TestSourceRevisionResolutionFailure:
         store = InMemoryCouchDBSourceStore()
         _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
         _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s2")
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(tmp_path / "checkpoint.json"))
         monkeypatch.setenv("LLM_BRAIN_LEDGER_PATH", str(tmp_path / "ledger.sqlite"))
         audit_calls: list[int] = []
 
@@ -1737,6 +1738,73 @@ class TestSourceRevisionResolutionFailure:
         assert rc == 0
         assert report["selected"] == 1
         assert report["projected"] == 1
+
+    def test_explicit_build_with_moved_identity_stays_retryable(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+
+        def _fail_after_successor_activation(**_kwargs):
+            active = resolve_active_source_revision(store=store, session_id_hash=sid)
+            successor_chunk = dm.build_conversation_chunk_document(
+                chunk=TranscriptChunk.from_text(
+                    chunk_id="successor",
+                    session_id_hash=sid,
+                    provider="claude",
+                    project="neurons",
+                    turn_start_index=1,
+                    turn_end_index=1,
+                    text="successor activated during the explicit attempt",
+                )
+            )
+            store.put_if_absent(successor_chunk)
+            activate_source_revision(
+                store=store,
+                session_id_hash=sid,
+                source_document_ids=(
+                    *active_source_origin_document_ids(active),
+                    successor_chunk["_id"],
+                ),
+            )
+            raise SourceRevisionResolutionError(
+                "active source revision member changed",
+                reason_code="active_source_member_changed",
+            )
+
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.session_memory_materializer.materialize_and_project",
+            _fail_after_successor_activation,
+        )
+        argv = ["--approval", str(tmp_path / "approval.json"), "--session-id-hash", sid]
+        approval = _write_approval(tmp_path, argv=argv)
+        rc, report = _run(
+            [*argv[:1], str(approval), *argv[2:]],
+            store,
+            projector=RecordingSessionMemoryProjector(),
+        )
+
+        # The watch ACKs exit-0 runs: a moved identity must stay retryable so
+        # the event is redelivered (NAK) instead of silently dropped.
+        assert rc == 1
+        assert report["failed"] == 1
+        assert [row["status"] for row in report["sessions"]] == ["failed"]
+
+    def test_release_keeps_suppression_when_pointer_unreadable(self) -> None:
+        from agent_knowledge.couchdb_source.build_cli import _release_changed_exhausted
+
+        class _UnreadableStore:
+            def get(self, _doc_id):
+                raise RuntimeError("store unavailable")
+
+        identity = "sha256:" + "1" * 64
+        exhausted = {identity: "sha256:" + "2" * 64}
+        pending_attempts = {identity: 3}
+
+        _release_changed_exhausted(_UnreadableStore(), exhausted, pending_attempts)
+
+        assert exhausted == {identity: "sha256:" + "2" * 64}
+        assert pending_attempts == {identity: 3}
 
 
 # ---------------------------------------------------------------------------

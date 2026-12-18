@@ -1277,30 +1277,39 @@ def _recorded_source_hash(store, session_id_hash: str) -> str:
     return str(state.get("source_hash") or "")
 
 
-def _pointer_source_hash(store, session_id_hash: str) -> str:
-    """Active pointer source hash, or "" when it is absent or unreadable."""
+def _pointer_identity(store, session_id_hash: str) -> tuple[bool, str]:
+    """(readable, source_hash) for the active pointer.
+
+    ``readable`` is False only when the control document could not be read at
+    all; an absent pointer is ``(True, "")``.
+    """
     from .document_model import active_source_revision_pointer_doc_id
 
     try:
-        pointer = store.get(active_source_revision_pointer_doc_id(session_id_hash)) or {}
-        return str(pointer.get("source_hash") or "")
+        pointer = store.get(active_source_revision_pointer_doc_id(session_id_hash))
     except Exception:  # noqa: BLE001 - identity capture must never fail the cycle
-        return ""
+        return False, ""
+    if not pointer:
+        return True, ""
+    return True, str(pointer.get("source_hash") or "")
 
 
-def _attempt_source_hash(store, session_id_hash: str) -> str:
-    """Source identity an attempt starts from.
+def _attempt_source_hash(store, session_id_hash: str) -> tuple[bool, str]:
+    """(known, identity) an attempt starts from.
 
     Pinned sessions answer from the pointer control document alone. Legacy
     unpinned sessions have no pointer, so they use the currentness hash.
+    ``known`` is False when the identity could not be read.
     """
-    pointer_hash = _pointer_source_hash(store, session_id_hash)
+    readable, pointer_hash = _pointer_identity(store, session_id_hash)
+    if not readable:
+        return False, ""
     if pointer_hash:
-        return pointer_hash
+        return True, pointer_hash
     try:
-        return _recorded_source_hash(store, session_id_hash)
+        return True, _recorded_source_hash(store, session_id_hash)
     except Exception:  # noqa: BLE001 - identity capture must never fail the cycle
-        return ""
+        return False, ""
 
 
 def _release_changed_exhausted(
@@ -1315,7 +1324,10 @@ def _release_changed_exhausted(
     here would release a still-broken session on every cycle.
     """
     for identity, recorded_hash in list(exhausted.items()):
-        current_hash = _pointer_source_hash(store, identity)
+        readable, current_hash = _pointer_identity(store, identity)
+        if not readable:
+            # Cannot prove a change: keep the suppression.
+            continue
         if not current_hash:
             current_hash = _recorded_source_hash(store, identity)
         if current_hash and current_hash != recorded_hash:
@@ -1953,9 +1965,8 @@ def _select_sessions_for_cycle(
         )
     exhausted_identities = attempts_before - set(pending_attempts)
     for identity in exhausted_identities:
-        exhausted[identity] = _pointer_source_hash(
-            store, identity
-        ) or _recorded_source_hash(store, identity)
+        _, pointer_hash = _pointer_identity(store, identity)
+        exhausted[identity] = pointer_hash or _recorded_source_hash(store, identity)
         pending_attempts[identity] = MAX_PENDING_ATTEMPTS
     if limit <= 0:
         processed_pending = pending_sessions
@@ -2629,7 +2640,9 @@ def main(argv: list[str] | None = None) -> int:
                 skipped += 1
                 continue
             failure_reason = ""
-            attempt_source_hash = _attempt_source_hash(store, session_id_hash)
+            attempt_known, attempt_source_hash = _attempt_source_hash(
+                store, session_id_hash
+            )
             try:
                 if hasattr(projector, "last_local_identity_resolution"):
                     projector.last_local_identity_resolution = ""
@@ -2708,24 +2721,33 @@ def main(argv: list[str] | None = None) -> int:
                     getattr(exc, "reason_code", "") or type(exc).__name__
                 )
                 # A concurrent ingest can activate a successor while this
-                # revision fails. Compare the pointer identity with the one
-                # read before the attempt: a projection_state hash is not
+                # revision fails. Compare identities read the same way before
+                # and after the attempt: a projection_state hash is not
                 # evidence of a revision change because it can lag the active
-                # pointer. A moved identity stays pending instead of terminal,
-                # since settling the successor would suppress a healthy
-                # revision.
-                current_pointer_hash = _pointer_source_hash(store, session_id_hash)
+                # pointer. An unreadable identity is not proof of stability,
+                # so it stays retryable instead of terminal.
+                observed_known, observed_hash = _attempt_source_hash(
+                    store, session_id_hash
+                )
                 if (
-                    attempt_source_hash
-                    and current_pointer_hash
-                    and current_pointer_hash != attempt_source_hash
+                    not attempt_known
+                    or not observed_known
+                    or (observed_hash and observed_hash != attempt_source_hash)
                 ):
-                    skipped += 1
                     failure_reason = reason
+                    if explicit_session_ids:
+                        # The watch ACKs exit-0 runs and explicit builds have
+                        # no checkpoint to hand off to: keep it retryable so
+                        # the moved identity is redelivered (NAK), not lost.
+                        failed += 1
+                        row_status = "failed"
+                    else:
+                        skipped += 1
+                        row_status = "pending"
                     session_reports.append(
                         {
                             "session_id_hash": session_id_hash,
-                            "status": "pending",
+                            "status": row_status,
                             "error_class": reason,
                         }
                     )
