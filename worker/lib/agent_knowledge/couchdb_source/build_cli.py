@@ -2075,7 +2075,7 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
         if str(row.get("status") or "") in {"projected", "terminal_skipped"}
     }
     terminal = {
-        str(row.get("session_id_hash") or "")
+        str(row.get("session_id_hash") or ""): str(row.get("source_hash") or "")
         for row in session_reports
         if str(row.get("status") or "") == "terminal_skipped"
     }
@@ -2096,7 +2096,10 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
         for key, value in (checkpoint.get("pending_session_attempts") or {}).items()
         if key in pending_set or key in exhausted
     }
-    exhausted.update({sid: "terminal_input_reason" for sid in terminal if sid})
+    # Record the source identity the terminal decision was made against, not
+    # a sentinel: selection releases an exhausted identity only when the
+    # current identity actually differs, and a sentinel differs immediately.
+    exhausted.update({sid: source_hash for sid, source_hash in terminal.items() if sid})
     try:
         _write_selection_checkpoint(
             path,
@@ -2478,7 +2481,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- Projector construction (live run only) ------------------------------
     from .session_memory_materializer import materialize_and_project
-    from .source_revision import SourceRevisionResolutionError
+    from .source_revision import (
+        SourceRevisionCurrentnessLimitError,
+        SourceRevisionResolutionError,
+    )
     # Fail-closed: 오타 등으로 알 수 없는 backend가 들어오면 조용히 fallback하지 않고
     # 명시적으로 거부한다.
     if backend != "postgres_pgvector":
@@ -2628,6 +2634,19 @@ def main(argv: list[str] | None = None) -> int:
                 session_reports.append(
                     {"session_id_hash": session_id_hash, "status": outcome, "error_class": failure_reason}
                 )
+            except SourceRevisionCurrentnessLimitError as exc:
+                # A read-budget limit is retryable, so the session has to stay
+                # pending: keep it on the ordinary failure lane instead of
+                # settling it as a terminal input.
+                failed += 1
+                failure_reason = _safe_reason_code(type(exc).__name__)
+                session_reports.append(
+                    {
+                        "session_id_hash": session_id_hash,
+                        "status": "failed",
+                        "error_class": type(exc).__name__,
+                    }
+                )
             except SourceRevisionResolutionError as exc:
                 # An unresolvable active source revision is a contract outcome
                 # for this revision, not a transport fault: retrying the same
@@ -2642,12 +2661,16 @@ def main(argv: list[str] | None = None) -> int:
                 terminal_skipped += 1
                 terminal_reason_counts[reason] = terminal_reason_counts.get(reason, 0) + 1
                 failure_reason = reason
+                # Record the same identity the exhaustion release check
+                # compares against, so a retry is released only when the
+                # source really changed.
+                recorded_source_hash = _recorded_source_hash(store, session_id_hash)
                 if _record_terminal_input_skip(
                     session_id_hash=session_id_hash,
                     provider=str(session.get("provider") or ""),
                     project=str(session.get("project") or ""),
                     reason=reason,
-                    source_hash_present=bool(session.get("source_hash")),
+                    source_hash_present=bool(recorded_source_hash),
                 ):
                     terminal_audit_written += 1
                 session_reports.append(
@@ -2655,6 +2678,7 @@ def main(argv: list[str] | None = None) -> int:
                         "session_id_hash": session_id_hash,
                         "status": "terminal_skipped",
                         "error_class": reason,
+                        "source_hash": recorded_source_hash,
                     }
                 )
             except Exception as exc:

@@ -39,6 +39,7 @@ from agent_knowledge.couchdb_source.session_memory_materializer import (
 from agent_knowledge.rag_ingress.pg_embedding_chunks import PG_INPUT_POLICY_VERSION
 from agent_knowledge.rag_ingress.pg_embedding_privacy import EGRESS_POLICY_ERROR
 from agent_knowledge.couchdb_source.source_revision import (
+    SourceRevisionCurrentnessLimitError,
     SourceRevisionResolutionError,
     active_source_origin_document_ids,
     activate_source_revision,
@@ -421,6 +422,12 @@ def _run(argv: list[str], store: InMemoryCouchDBSourceStore, *, projector=None, 
 
         def delete(self, *a, **kw):
             return store.delete(*a, **kw)
+
+        def get_bounded(self, *a, **kw):
+            return store.get_bounded(*a, **kw)
+
+        def iter_by_session(self, *a, **kw):
+            return store.iter_by_session(*a, **kw)
 
     with contextlib.ExitStack() as stack:
         # Patch the class in its home module so the local import resolves to our fake
@@ -1395,6 +1402,92 @@ class TestSourceRevisionResolutionFailure:
         assert rc == 1
         assert report["failed"] == 1
         assert report["terminal_skipped"] == 0
+
+    def test_currentness_limit_remains_pending_instead_of_terminal(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        checkpoint_path = tmp_path / "selection-checkpoint.json"
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint_path))
+        rc, report = self._run_with_materializer_error(
+            tmp_path,
+            monkeypatch,
+            SourceRevisionCurrentnessLimitError("read budget exceeded"),
+        )
+
+        assert rc == 1
+        assert report["failed"] == 1
+        assert report["terminal_skipped"] == 0
+        assert [row["status"] for row in report["sessions"]] == ["failed"]
+        # Retryable read budget: the identity must not be settled terminal.
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        assert report["sessions"][0]["session_id_hash"] not in (
+            checkpoint.get("exhausted_session_ids") or {}
+        )
+
+    def test_body_hash_mismatch_suppresses_until_source_identity_changes(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        store = InMemoryCouchDBSourceStore()
+        sid = _build_synthetic_session(store, provider="claude", project="neurons", raw_id="s1")
+        checkpoint_path = tmp_path / "selection-checkpoint.json"
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint_path))
+        # Force the full walk so exclusion is decided by the exhausted identity
+        # rather than by an empty change feed.
+        monkeypatch.setenv("SESSION_MEMORY_SELECTION_MODE", "full")
+        approval = _write_approval(
+            tmp_path, argv=["--approval", str(tmp_path / "approval.json")]
+        )
+
+        def _raise_body_mismatch(**_kwargs):
+            raise SourceRevisionResolutionError(
+                "active source revision source body does not match its material hash",
+                reason_code="source_body_hash_mismatch",
+            )
+
+        monkeypatch.setattr(
+            "agent_knowledge.couchdb_source.session_memory_materializer.materialize_and_project",
+            _raise_body_mismatch,
+        )
+        argv = ["--approval", str(approval)]
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        assert rc == 0 and report["terminal_skipped"] == 1
+
+        source_hash = session_source_revision_from_couchdb_source(
+            session_id_hash=sid, source_store=store
+        )
+        checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        assert checkpoint["exhausted_session_ids"] == {sid: source_hash}
+
+        # Same source identity (body drift is invisible to the currentness
+        # hash): the exhausted record must keep suppressing the session.
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        assert rc == 0
+        assert report["selected"] == 0
+
+        # A real source identity change releases the suppression.
+        active = resolve_active_source_revision(store=store, session_id_hash=sid)
+        successor_chunk = dm.build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="successor",
+                session_id_hash=sid,
+                provider="claude",
+                project="neurons",
+                turn_start_index=1,
+                turn_end_index=1,
+                text="successor source after suppression",
+            )
+        )
+        store.put_if_absent(successor_chunk)
+        activate_source_revision(
+            store=store,
+            session_id_hash=sid,
+            source_document_ids=(
+                *active_source_origin_document_ids(active),
+                successor_chunk["_id"],
+            ),
+        )
+        rc, report = _run(argv, store, projector=RecordingSessionMemoryProjector())
+        assert report["selected"] == 1
 
 
 # ---------------------------------------------------------------------------
