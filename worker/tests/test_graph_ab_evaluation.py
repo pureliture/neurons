@@ -12,12 +12,14 @@ import re
 
 import pytest
 
+from agent_knowledge.evaluation.cli import _ordered_mixed_hits, _parse_configs
 from agent_knowledge.evaluation.cli import build_model_judge_from_env
 from agent_knowledge.evaluation.cli import main as cli_main
 from agent_knowledge.evaluation.core import (
     EvaluationError,
     FusionSpec,
     QueryInput,
+    SUPPORTED_CONFIGS,
     assert_aggregate_only,
     fuse_hits,
     load_queries,
@@ -26,6 +28,12 @@ from agent_knowledge.evaluation.core import (
     parse_graded_scores,
     run_evaluation,
 )
+from agent_knowledge.evaluation.pg_graph_adapter import (
+    DEFAULT_PG_GRAPH_VERSION_KEY,
+    HIT_FIELDS,
+    PgGraphSearchAdapter,
+)
+from agent_knowledge.postgres_store.pg_graph_store import PgGraphStore
 
 SECRET_BODY = "SECRET_SESSION_BODY_DO_NOT_LEAK_7f3a"
 SECRET_HASH = "sha256:" + "ab" * 32
@@ -563,3 +571,228 @@ def test_cli_dry_run_records_fusion_plan_and_rejects_bad_spec(tmp_path):
         == 2
     )
     assert not bad_out.exists()
+
+
+_PG_GRAPH_VERSION = "sha256:" + "a" * 64
+
+
+class _FakeGraphCursor:
+    def __init__(self, conn: "_FakeGraphConnection") -> None:
+        self._conn = conn
+
+    def __enter__(self) -> "_FakeGraphCursor":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def execute(self, sql: str, params: object = None) -> None:
+        self._conn.executed.append((sql, params))
+
+    def fetchall(self) -> list[dict]:
+        sql, params = self._conn.executed[-1]
+        if "ILIKE ANY" in sql:
+            return list(self._conn.candidates)
+        if "FROM graph_edges e" in sql:
+            anchor = str((params or ())[0])
+            return list(self._conn.neighbors_by_anchor.get(anchor, ()))
+        return []
+
+
+class _FakeGraphConnection:
+    def __init__(
+        self,
+        *,
+        candidates: list[dict] | None = None,
+        neighbors_by_anchor: dict[str, list[dict]] | None = None,
+    ) -> None:
+        self.candidates = candidates or []
+        self.neighbors_by_anchor = neighbors_by_anchor or {}
+        self.executed: list[tuple[str, object]] = []
+
+    def cursor(self) -> _FakeGraphCursor:
+        return _FakeGraphCursor(self)
+
+    def commit(self) -> None:
+        raise AssertionError("read-only graph lane must not commit")
+
+    def rollback(self) -> None:
+        raise AssertionError("read-only graph lane must not roll back injected connection")
+
+    def close(self) -> None:
+        raise AssertionError("read-only graph lane must not close injected connection")
+
+
+def _graph_node(node_id: str, label: str, props: dict, project: str = "demo") -> dict:
+    return {
+        "node_id": node_id,
+        "label": label,
+        "project": project,
+        "version_key": _PG_GRAPH_VERSION,
+        "props": props,
+    }
+
+
+def _neighbor_row(node_id: str, label: str) -> dict:
+    return {
+        "neighbor_node_id": node_id,
+        "neighbor_label": label,
+        "neighbor_project": "demo",
+        "neighbor_version_key": _PG_GRAPH_VERSION,
+    }
+
+
+def _pg_graph_search(
+    conn: _FakeGraphConnection, *, version_key: str = _PG_GRAPH_VERSION
+) -> PgGraphSearchAdapter:
+    return PgGraphSearchAdapter(
+        PgGraphStore(connection=conn), version_key=version_key
+    )
+
+
+def test_pg_graph_adapter_matches_scopes_and_includes_one_hop_deterministically():
+    candidates = [
+        _graph_node("n-a", "PiFact", {"name": "alpha"}),
+        _graph_node("n-z", "PiFact", {"name": "alpha topic", "body": SECRET_BODY}),
+    ]
+    neighbors = {
+        "n-z": [_neighbor_row("n-n1", "PiEntity")],
+        "n-a": [_neighbor_row("n-n2", "ProjectionEntity")],
+    }
+    conn = _FakeGraphConnection(candidates=candidates, neighbors_by_anchor=neighbors)
+    adapter = _pg_graph_search(conn)
+
+    hits = adapter.search("alpha topic", "/project/demo", 4)
+    assert [hit["memory_id"] for hit in hits] == [
+        "pggraph:n-z",
+        "pggraph:n-a",
+        "pggraph:n-n1",
+        "pggraph:n-n2",
+    ]
+    assert [hit["score"] for hit in hits] == [1.0, 0.5, 0.5, 0.25]
+
+    search_sql, search_params = conn.executed[0]
+    assert "props::text ILIKE ANY" in search_sql
+    assert search_params == (
+        "demo",
+        _PG_GRAPH_VERSION,
+        ["%alpha%", "%topic%"],
+        ["%alpha%", "%topic%"],
+        50,
+    )
+    neighbor_params = [params for sql, params in conn.executed[1:] if "graph_edges e" in sql]
+    assert neighbor_params == [
+        ("n-z", "demo", _PG_GRAPH_VERSION, "n-z", "demo", _PG_GRAPH_VERSION),
+        ("n-a", "demo", _PG_GRAPH_VERSION, "n-a", "demo", _PG_GRAPH_VERSION),
+    ]
+
+    reversed_conn = _FakeGraphConnection(
+        candidates=list(reversed(candidates)), neighbors_by_anchor=neighbors
+    )
+    assert adapter.search("alpha topic", "/project/demo", 4) == hits
+    assert _pg_graph_search(reversed_conn).search("alpha topic", "/project/demo", 4) == hits
+
+
+def test_pg_graph_adapter_rejects_empty_project_and_default_version_key():
+    conn = _FakeGraphConnection()
+    adapter = _pg_graph_search(conn)
+
+    with pytest.raises(EvaluationError, match="project"):
+        adapter.search("alpha", "", 5)
+    with pytest.raises(EvaluationError, match="version_key"):
+        _pg_graph_search(conn, version_key=DEFAULT_PG_GRAPH_VERSION_KEY).search(
+            "alpha", "/project/demo", 5
+        )
+    assert conn.executed == []
+
+
+def test_pg_graph_adapter_rejects_cross_scope_rows_without_leaking_values():
+    conn = _FakeGraphConnection(
+        candidates=[_graph_node("n-other", "PiFact", {"name": "alpha"}, project="other")]
+    )
+    with pytest.raises(EvaluationError) as excinfo:
+        _pg_graph_search(conn).search("alpha", "/project/demo", 5)
+    assert "other" not in str(excinfo.value)
+    assert SECRET_BODY not in str(excinfo.value)
+
+
+def test_pg_graph_adapter_hits_and_report_stay_allowlisted():
+    conn = _FakeGraphConnection(
+        candidates=[_graph_node("n-secret", "PiFact", {"name": "alpha", "body": SECRET_BODY})],
+        neighbors_by_anchor={"n-secret": [_neighbor_row("n-peer", "PiEntity")]},
+    )
+    hits = _pg_graph_search(conn).search("alpha", "/project/demo", 2)
+    assert all(set(hit) == set(HIT_FIELDS) for hit in hits)
+    assert SECRET_BODY not in json.dumps(hits, ensure_ascii=False)
+
+    pg = _FakeStore({"alpha": [_hit("pg-a", 0.2)]})
+    report = run_evaluation(
+        _queries("alpha"),
+        {"pg_only": pg.search, "pg_plus_pg_graph": _pg_graph_search(conn).search},
+        limit_k=2,
+        treatment="pg_plus_pg_graph",
+    )
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert SECRET_BODY not in serialized
+    assert SECRET_HASH not in serialized
+    assert "n-secret" not in serialized
+    assert "pggraph:n-secret" not in serialized
+    assert report["comparison"]["treatment"] == "pg_plus_pg_graph"
+    assert_aggregate_only(report)
+
+
+def test_mixed_lane_order_is_deterministic():
+    pg_hits = [
+        {"memory_id": "pg-a", "score": 0.4},
+        {"memory_id": "pg-b", "score": 0.1},
+    ]
+    graph_hits = [
+        {"memory_id": "pggraph:g", "score": 0.4, "source": "pg_graph"},
+        {"memory_id": "pggraph:z", "score": 0.2, "source": "pg_graph"},
+    ]
+    out = _ordered_mixed_hits(pg_hits, graph_hits)
+    assert [hit["memory_id"] for hit in out] == [
+        "pg-a",
+        "pggraph:g",
+        "pggraph:z",
+        "pg-b",
+    ]
+    assert out == _ordered_mixed_hits(pg_hits, graph_hits)
+    assert [hit["memory_id"] for hit in pg_hits] == ["pg-a", "pg-b"]
+
+
+def test_unsupported_config_is_rejected_by_cli_and_core(tmp_path):
+    assert "pg_plus_pg_graph" in SUPPORTED_CONFIGS
+    with pytest.raises(EvaluationError):
+        _parse_configs("pg_only,not-a-config")
+    with pytest.raises(EvaluationError):
+        run_evaluation(_queries("q"), {"not-a-config": _FakeStore({"q": []}).search})
+
+    queries = tmp_path / "q.json"
+    queries.write_text(json.dumps(["alpha topic"]), encoding="utf-8")
+    out = tmp_path / "unsupported.json"
+    assert cli_main(
+        ["--queries", str(queries), "--out", str(out), "--configs", "not-a-config"]
+    ) == 2
+    assert not out.exists()
+
+
+def test_cli_dry_run_accepts_pg_graph_config_without_datastore(tmp_path):
+    queries = tmp_path / "q.json"
+    queries.write_text(
+        json.dumps({"queries": [{"query": "alpha topic", "project": "demo"}]}),
+        encoding="utf-8",
+    )
+    out = tmp_path / "report.json"
+    assert (
+        cli_main(
+            [
+                "--queries", str(queries), "--out", str(out),
+                "--configs", "pg_only,pg_plus_pg_graph",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["configs_requested"] == ["pg_only", "pg_plus_pg_graph"]
+    assert "alpha topic" not in out.read_text(encoding="utf-8")
