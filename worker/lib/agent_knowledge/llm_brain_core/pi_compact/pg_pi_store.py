@@ -30,6 +30,8 @@ from .._util import (
 )
 from ...postgres_store.graph_migrate_from_neo4j import compute_node_id
 from ...postgres_store.pg_graph_store import GraphStoreError, PgGraphStore
+from ...relationship_graph.pg_writer import RelationshipGraphPgWriter
+from ...relationship_graph.schema import RelationshipGraphWriteResult, SessionRelationshipGraph
 from .models import PiGraphAction
 from .neo4j_store import (
     PiFactOwnershipConflictError,
@@ -728,6 +730,41 @@ class PgPiStore:
             props.get("status") == "PROMOTED"
             and props.get("source_hash") == source_hash
             and props.get("generation") == generation
+        )
+
+    # -- Phase 1 relationship graph ---------------------------------------
+
+    def write_relationship_graph(
+        self,
+        graph: SessionRelationshipGraph,
+        *,
+        conn: Any | None = None,
+    ) -> RelationshipGraphWriteResult:
+        """Validate and atomically write one Phase 1 relationship graph."""
+
+        writer = RelationshipGraphPgWriter(self._graph)
+        return writer.write_session_graph(graph, conn=conn)
+
+    def rg_session_neighbors(
+        self,
+        session_node_id: str,
+        *,
+        project: str,
+        version_key: str,
+        rel_types: Sequence[str] | str | None = None,
+        direction: str = "out",
+        conn: Any | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Read an ``RgSession`` neighbourhood without touching Pi labels."""
+
+        writer = RelationshipGraphPgWriter(self._graph)
+        return writer.rg_session_neighbors(
+            session_node_id,
+            project=project,
+            version_key=version_key,
+            rel_types=rel_types,
+            direction=direction,
+            conn=conn,
         )
 
 
