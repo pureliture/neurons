@@ -2565,6 +2565,7 @@ def main(argv: list[str] | None = None) -> int:
     terminal_skipped = 0
     terminal_audit_written = 0
     terminal_reason_counts: dict[str, int] = {}
+    excluded_document_counts: dict[str, int] = {}
     session_reports: list[dict] = []
 
     try:
@@ -2586,6 +2587,10 @@ def main(argv: list[str] | None = None) -> int:
                     progress_callback=emit_progress,
                 )
                 projection = result.get("projection") or {}
+                for reason, count in (result.get("excluded_document_counts") or {}).items():
+                    excluded_document_counts[reason] = (
+                        excluded_document_counts.get(reason, 0) + int(count)
+                    )
                 status = str(projection.get("status") or "")
                 reason = _safe_reason_code(projection.get("reason"))
                 if reason in TERMINAL_INPUT_REASONS and (
@@ -2698,6 +2703,7 @@ def main(argv: list[str] | None = None) -> int:
         "terminal_skipped": terminal_skipped,
         "terminal_audit_written": terminal_audit_written,
         "terminal_skipped_reason_counts": dict(sorted(terminal_reason_counts.items())),
+        "excluded_document_counts": dict(sorted(excluded_document_counts.items())),
         "identity_conflicts_auto_resolved": identity_conflicts_auto_resolved,
         "segments_total": segments_total,
         "segments_reused": segments_reused,
