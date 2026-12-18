@@ -339,6 +339,24 @@ cd worker && uv run neuron-local-embedding serve --host 127.0.0.1 --port 18120
 cd worker && uv run --group dev --extra mcp-http --extra local-embedding pytest -q
 ```
 
+## 관계 그래프 코퍼스 실행 (`relationship_graph.corpus_run`)
+
+한 줄 실행 예시:
+
+```bash
+cd worker && NEURON_LEDGER_PG_DSN=... NEURON_LBRAIN_PGVECTOR_DSN=... uv run --group dev python -m agent_knowledge.relationship_graph.corpus_run --execute --project <canonical-project-slug>
+```
+
+점검 전용 실행은 `--dry-run`을 사용한다. dry-run은 graph 연결과 store를 만들지 않고 Phase 1/2 추출만 수행하며 DB를 쓰지 않는다. `--execute`와 `--dry-run`은 상호 배타적이고, `--limit`/`--batch-size`는 양의 정수다. DSN은 인자가 아니라 환경변수로만 받는다(`LLM_BRAIN_PGVECTOR_DSN`은 저장소 별칭 fallback). `--status-file`을 명시하면 같은 디렉터리의 임시 파일(0600)에 쓴 뒤 `os.replace`로 원자적으로 교체한다.
+
+이 lane은 원장의 세션/턴/도구 이벤트/chunk **메타데이터**만 읽는다. raw transcript body, private source path, raw source locator를 읽지 않고 출력하지 않으며 tool result의 원시 연결 키는 사용할 수 없다고 집계한다. 구조가 일부만 있으면 허용하지만 `missing_turns`, `missing_chunks`, `missing_tool_events`, `result_keys_unavailable` 사유를 분리 집계하고, 세 구조가 모두 없으면 해당 세션은 `missing_structure`로 제외한다. 승인되지 않은 프로젝트 그룹은 exact label을 다른 프로젝트에 재귀속하지 않고 `unapproved_project`로 제외한다. 프로젝트 scope는 명시적 operator 승인 exact ledger label이라는 전제를 사용하며 alias를 새로 추론하지 않는다.
+
+재실행은 별도 상태 파일 cursor를 사용하지 않는다. 같은 명령이 PostgreSQL의 `RgSession`/`RgProject` marker를 명시적 트랜잭션으로 다시 읽고 원장 구조를 다시 읽어 이어서 처리한다. generation version은 승인된 `(session_id_hash, revision)` 전체 목록을 고정하므로 구조 입력이나 선택 집합이 바뀌면 새 generation이 된다. `--limit`은 페이지네이션이 아니라 검증용 결정적 선두 부분집합이다. 부분 실패 후에는 커밋된 Phase 1만 재사용하고 누락분과 막힌 Phase 2만 다시 쓴다. Phase 2 marker가 있는데 해당 generation의 Phase 1 endpoint가 빠져 있으면 외부 부분 변경을 신뢰하지 않고 프로젝트를 fail-closed 한다.
+
+이 명령은 graph activation을 수행하지 않는다. writer는 session advisory lock을 사용하므로 동시에 하나의 runner만 실행해야 한다. ledger는 read-only repeatable-read 연결로 읽으므로 MVCC snapshot은 CLI 실행 시간 동안 유지된다. 프로젝트별 version과 Phase 2 입력을 결정적으로 계산하기 위해 해당 프로젝트의 메타데이터 구조를 메모리에 보유할 수 있으므로 아주 큰 프로젝트는 프로젝트 크기에 비례한 메모리를 사용한다. 배치 커밋이 실패하면 진행 카운터를 미리 앞으로 옮기지 않으며 다음 실행이 DB marker를 다시 확인한다.
+
+현재 검증은 fake connection/store 기반 단위 테스트다. 실제 PostgreSQL, cluster, S3, private file, LLM을 사용한 end-to-end 검증은 아직 수행하지 않았다.
+
 ## Hermes 혼합 project scope 판정
 
 Hermes는 한 세션 안에서 profile이 바뀔 수 있어 같은 세션의 CouchDB 문서가
