@@ -39,6 +39,8 @@ class _FakeCursor:
 
     def execute(self, sql: str, params: object = None) -> None:
         self._conn.all_sql.append(sql)
+        if getattr(self._conn, "fail_set_timeout", False) and sql == probe.SET_TIMEOUT_SQL:
+            raise RuntimeError("statement_timeout set failed")
         self._conn.record(sql)
         up = sql.upper()
         if "PI_PROJECT_VERSION_REGISTRY" in up and "TRANSITION_STATE" in up:
@@ -69,6 +71,8 @@ class _FakeConnection:
         self.info = _Info()
         self._read_only = False
         self.read_only_sets: list[bool] = []
+        self.fail_read_only_set = False
+        self.fail_set_timeout = False
 
     @property
     def read_only(self) -> bool:
@@ -76,6 +80,8 @@ class _FakeConnection:
 
     @read_only.setter
     def read_only(self, value: bool) -> None:
+        if getattr(self, "fail_read_only_set", False):
+            raise RuntimeError("read_only set failed")
         self._read_only = bool(value)
         self.read_only_sets.append(bool(value))
 
@@ -182,6 +188,23 @@ class TestReadonlyTransactions(unittest.TestCase):
         # otherwise swallow BEGIN READ ONLY) and restored afterwards.
         self.assertEqual(conn.read_only_sets.count(True), 4)
         self.assertFalse(conn.read_only)
+
+    def test_readonly_set_failure_aborts_before_any_query(self):
+        conn, store, bound, inventory = _setup({"proj-a": _cards("mem-1")})
+        conn.fail_read_only_set = True
+        with self.assertRaises(RuntimeError):
+            _run(store, bound, inventory)
+        self.assertEqual(bound.calls, [])
+        self.assertEqual(conn.transactions, [])
+        self.assertGreaterEqual(conn.rollback_calls, 1)
+
+    def test_statement_timeout_failure_aborts_and_rolls_back(self):
+        conn, store, bound, inventory = _setup({"proj-a": _cards("mem-1")})
+        conn.fail_set_timeout = True
+        with self.assertRaises(RuntimeError):
+            _run(store, bound, inventory)
+        self.assertEqual(bound.calls, [])
+        self.assertGreaterEqual(conn.rollback_calls, 1)
 
     def test_no_write_sql_is_issued(self):
         _conn, store, bound, inventory = _setup({"proj-a": _cards("mem-1")})
@@ -309,11 +332,33 @@ class TestResultShapeAndComparison(unittest.TestCase):
         self.assertEqual(result["measurement_version"], probe.MEASUREMENT_VERSION)
         self.assertEqual(result["chunk_source_table"], "session_memory_chunks")
         self.assertEqual(result["pg_rows"]["session_memory_chunks"], 159182)
-        digest = result["sample_fingerprints"][probe.API_CARDS]
-        self.assertEqual(result["sample"]["sample_fingerprint"], digest)
+        # sample_fingerprints[API] is now the *project* fingerprint (the
+        # actual PG sample); the session fingerprint is recorded separately.
+        proj_digest = probe.project_fingerprint(list(inventory))
+        self.assertEqual(result["sample_fingerprints"][probe.API_CARDS], proj_digest)
+        self.assertEqual(result["sample_fingerprints"]["project"], proj_digest)
+        self.assertEqual(result["project_fingerprint"], proj_digest)
+        self.assertEqual(result["sample"]["project_fingerprint"], proj_digest)
         self.assertEqual(
-            result["by_api"][probe.API_CARDS]["sample_fingerprint"], digest
+            result["by_api"][probe.API_CARDS]["project_fingerprint"], proj_digest
         )
+        self.assertEqual(
+            result["by_api"][probe.API_CARDS]["sample_fingerprint"], proj_digest
+        )
+        session_digest = probe.sample_fingerprint(
+            {p: inventory[p][: probe.SAMPLE_N] for p in inventory}
+        )
+        self.assertEqual(result["sample"]["sample_fingerprint"], session_digest)
+        self.assertEqual(result["session_sample_fingerprint"], session_digest)
+        self.assertEqual(
+            result["by_api"][probe.API_CARDS]["session_sample_fingerprint"],
+            session_digest,
+        )
+        self.assertNotEqual(session_digest, proj_digest)
+        self.assertEqual(result["call_unit"], probe.CALL_UNIT)
+        self.assertEqual(result["api"], probe.API_CARDS)
+        self.assertTrue(result["measurement_valid"])
+        self.assertTrue(result["baseline_eligible"])
         self.assertEqual(result["sample_fingerprints"]["graph"], probe.NA)
         self.assertEqual(result["by_api"][probe.API_CARDS]["calls"], 3)
 
@@ -333,7 +378,7 @@ class TestResultShapeAndComparison(unittest.TestCase):
         result = _run(store, bound, inventory, baseline=legacy)
         self.assertEqual(result["comparison"]["status"], "not_comparable")
         self.assertEqual(
-            result["comparison"]["reason"], "baseline_missing_sample_fingerprint"
+            result["comparison"]["reason"], "baseline_missing_project_fingerprint"
         )
         self.assertEqual(result["verdict"], "not_comparable")
         self.assertEqual(
@@ -341,13 +386,37 @@ class TestResultShapeAndComparison(unittest.TestCase):
             {"session_chunks": 10},
         )
 
-    def test_sample_replacement_is_not_comparable(self):
+    def test_session_replacement_same_projects_stays_comparable(self):
+        # PG cards are fetched once per project and never use session
+        # hashes, so a session-only change within the same projects must
+        # not invalidate the card comparison.
         _c1, store1, bound1, inv1 = _setup({"proj-a": _cards("mem-1")},
                                            inventory_projects=["proj-a"])
         first = _run(store1, bound1, {"proj-a": ["sesshash-1"]})
         _c2, store2, bound2, _inv = _setup({"proj-a": _cards("mem-1")},
                                            inventory_projects=["proj-a"])
-        second = _run(store2, bound2, {"proj-a": ["sesshash-other"]}, baseline=first)
+        second = _run(store2, bound2, {"proj-a": ["sesshash-other", "sesshash-3"]},
+                      baseline=first)
+        self.assertEqual(second["comparison"]["status"], "comparable")
+        self.assertTrue(second["comparison"]["comparable"])
+        self.assertEqual(
+            second["comparison"]["current_project_fingerprint"],
+            second["comparison"]["baseline_project_fingerprint"],
+        )
+        self.assertNotEqual(
+            first["session_sample_fingerprint"],
+            second["session_sample_fingerprint"],
+        )
+
+    def test_project_replacement_is_not_comparable(self):
+        _c1, store1, bound1, inv1 = _setup({"proj-a": _cards("mem-1")},
+                                           inventory_projects=["proj-a"])
+        first = _run(store1, bound1, {"proj-a": ["sesshash-1"]})
+        _c2, store2, bound2, _inv = _setup(
+            {"proj-b": _cards("mem-1", project="proj-b")},
+            inventory_projects=["proj-b"],
+        )
+        second = _run(store2, bound2, {"proj-b": ["sesshash-1"]}, baseline=first)
         self.assertEqual(second["comparison"]["status"], "not_comparable")
         self.assertEqual(second["comparison"]["reason"], "sample_changed")
         self.assertEqual(second["verdict"], "not_comparable")
@@ -362,17 +431,10 @@ class TestResultShapeAndComparison(unittest.TestCase):
         self.assertEqual(second["comparison"]["incomparable_metrics"], [])
 
     def test_chunk_source_change_marks_only_chunk_count_incomparable(self):
-        _conn, store, bound, inventory = _setup({"proj-a": _cards("mem-1")})
-        _run(store, bound, inventory)  # warm fake
-        baseline = {
-            "chunk_source_table": "session_chunks",
-            "sample_fingerprints": {
-                probe.API_CARDS: probe.sample_fingerprint(
-                    {p: inventory[p][: probe.SAMPLE_N] for p in inventory}
-                )
-            },
-            "pg_rows": {"session_chunks": 159182},
-        }
+        _c1, store1, bound1, inventory = _setup({"proj-a": _cards("mem-1")})
+        baseline = _run(
+            store1, bound1, inventory, chunk_source_table="session_chunks"
+        )
         _c2, store2, bound2, _inv = _setup({"proj-a": _cards("mem-1")})
         result = _run(store2, bound2, inventory, baseline=baseline)
         self.assertTrue(result["comparison"]["chunk_source_changed"])
@@ -385,6 +447,216 @@ class TestResultShapeAndComparison(unittest.TestCase):
             f"{probe.API_CARDS}.returned_total",
             result["comparison"]["incomparable_metrics"],
         )
+
+
+class TestComparabilityContract(unittest.TestCase):
+    def test_legacy_119_54_result_is_not_comparable_not_regression(self):
+        # The 2026-12-15 result (119 returned / 54 calls) carries no
+        # project fingerprint and no measurement contract, so showing
+        # 22/23 later must be not_comparable, never a drift verdict.
+        legacy = {
+            "pg_rows": {
+                "memory_cards": 4178,
+                "session_chunks": 159182,
+                "registry": 464,
+            },
+            "by_api": {
+                probe.API_CARDS: {
+                    "calls": 54,
+                    "success_rate": 1.0,
+                    "returned_total": 119,
+                    "duplicate_entries": 0,
+                }
+            },
+        }
+        _conn, store, bound, inventory = _setup({"proj-a": _cards("mem-1")})
+        result = _run(store, bound, inventory, baseline=legacy)
+        self.assertEqual(result["comparison"]["status"], "not_comparable")
+        self.assertFalse(result["comparison"]["comparable"])
+        self.assertEqual(
+            result["comparison"]["reason"],
+            "baseline_missing_project_fingerprint",
+        )
+        self.assertEqual(result["verdict"], "not_comparable")
+        self.assertIn(
+            f"{probe.API_CARDS}.returned_total",
+            result["comparison"]["incomparable_metrics"],
+        )
+
+    def test_contract_mismatch_same_fingerprint_is_not_comparable(self):
+        _c1, store1, bound1, inventory = _setup({"proj-a": _cards("mem-1")})
+        first = _run(store1, bound1, inventory)
+        cases = [
+            ("measurement_version", lambda b: b.update(
+                measurement_version="2.0.0")),
+            ("fixed_query", lambda b: b.update(fixed_query="other query")),
+            ("limit", lambda b: b.update(limit=99)),
+            ("call_unit", lambda b: b.update(call_unit="per_session")),
+            ("api", lambda b: b.update(measured_api="search_context")),
+        ]
+        for field, mutate in cases:
+            with self.subTest(field=field):
+                baseline = json.loads(json.dumps(first))
+                mutate(baseline)
+                self.assertEqual(
+                    baseline["project_fingerprint"],
+                    first["project_fingerprint"],
+                )
+                _c2, store2, bound2, _inv = _setup({"proj-a": _cards("mem-1")})
+                result = _run(store2, bound2, inventory, baseline=baseline)
+                self.assertEqual(result["comparison"]["status"], "not_comparable")
+                self.assertFalse(result["comparison"]["comparable"])
+                self.assertEqual(
+                    result["comparison"]["reason"],
+                    "measurement_contract_mismatch",
+                )
+                self.assertIn(field, result["comparison"]["contract_mismatches"])
+                self.assertEqual(result["verdict"], "not_comparable")
+
+    def test_invalid_baseline_measurement_is_not_comparable(self):
+        # A stored result whose own measurement was invalid must never
+        # become a baseline, even with matching fingerprint/contract.
+        _c1, store1, bound1, _inv1 = _setup(
+            {"proj-a": [{"project": "proj-a"}]},  # missing memory_id
+            inventory_projects=["proj-a"],
+        )
+        invalid_first = _run(store1, bound1, {"proj-a": ["sesshash-1"]})
+        self.assertFalse(invalid_first["measurement_valid"])
+        self.assertFalse(invalid_first["baseline_eligible"])
+        _c2, store2, bound2, _inv = _setup(
+            {"proj-a": _cards("mem-1")}, inventory_projects=["proj-a"]
+        )
+        result = _run(
+            store2, bound2, {"proj-a": ["sesshash-1"]}, baseline=invalid_first
+        )
+        self.assertEqual(result["comparison"]["status"], "not_comparable")
+        self.assertEqual(
+            result["comparison"]["reason"], "baseline_measurement_invalid"
+        )
+        self.assertFalse(result["comparison"]["comparable"])
+        self.assertEqual(result["verdict"], "not_comparable")
+
+    def test_count_only_failed_baseline_keeps_cards_comparable(self):
+        # measurement_valid=true but baseline_eligible=false (count
+        # failure only) must not block card comparison.
+        _c1, store1, bound1, inventory = _setup({"proj-a": _cards("mem-1")})
+        first = _run(store1, bound1, inventory)
+        baseline = json.loads(json.dumps(first))
+        baseline["baseline_eligible"] = False
+        baseline["pg_rows"]["session_memory_chunks"] = None
+        _c2, store2, bound2, _inv = _setup({"proj-a": _cards("mem-1")})
+        result = _run(store2, bound2, inventory, baseline=baseline)
+        self.assertEqual(result["comparison"]["status"], "comparable")
+        self.assertTrue(result["comparison"]["comparable"])
+        # The baseline itself has no chunk-count value, so that count
+        # stays incomparable even though the current count succeeded.
+        self.assertIn(
+            "pg_rows.session_memory_chunks",
+            result["comparison"]["incomparable_metrics"],
+        )
+        self.assertIn(
+            "pg_rows.session_memory_chunks",
+            result["comparison"]["baseline_count_failure_metrics"],
+        )
+        self.assertNotIn(
+            f"{probe.API_CARDS}.returned_total",
+            result["comparison"]["incomparable_metrics"],
+        )
+
+    def test_baseline_count_failure_from_real_run_marks_only_that_count(self):
+        counts = {
+            "memory_cards": 4178,
+            "session_memory_chunks": None,
+            "session_chunks": 159182,
+            "pi_project_version_registry": 464,
+        }
+        _c1, store1, bound1, inventory = _setup(
+            {"proj-a": _cards("mem-1")}, counts=counts
+        )
+        first = _run(store1, bound1, inventory)
+        self.assertTrue(first["measurement_valid"])
+        self.assertFalse(first["baseline_eligible"])
+        self.assertIsNone(first["pg_rows"]["session_memory_chunks"])
+        _c2, store2, bound2, _inv = _setup({"proj-a": _cards("mem-1")})
+        result = _run(store2, bound2, inventory, baseline=first)
+        self.assertTrue(result["comparison"]["comparable"])
+        self.assertEqual(
+            result["comparison"]["incomparable_metrics"],
+            ["pg_rows.session_memory_chunks"],
+        )
+
+    def test_empty_sample_is_not_comparable_and_not_baseline_eligible(self):
+        _conn, store, bound, _inv = _setup({}, inventory_projects=[])
+        result = _run(store, bound, {})
+        self.assertEqual(result["sample"]["projects_sampled"], 0)
+        self.assertEqual(result["verdict"], "empty_sample")
+        self.assertFalse(result["measurement_valid"])
+        self.assertFalse(result["baseline_eligible"])
+        self.assertEqual(result["comparison"]["status"], "not_comparable")
+        self.assertFalse(result["comparison"]["comparable"])
+        self.assertEqual(result["comparison"]["reason"], "empty_sample")
+        self.assertEqual(result["by_api"][probe.API_CARDS]["calls"], 0)
+        self.assertEqual(result["by_api"][probe.API_CARDS]["success_rate"], probe.NA)
+
+    def test_missing_required_keys_block_comparison_and_promotion(self):
+        for cards in (
+            [{"project": "proj-a"}],  # no memory_id
+            [{"memory_id": "mem-1"}],  # no project
+        ):
+            with self.subTest(cards=cards):
+                _c1, store1, bound1, inv1 = _setup(
+                    {"proj-a": _cards("mem-1")}, inventory_projects=["proj-a"]
+                )
+                first = _run(store1, bound1, {"proj-a": ["sesshash-1"]})
+                _c2, store2, bound2, _inv = _setup(
+                    {"proj-a": cards}, inventory_projects=["proj-a"]
+                )
+                result = _run(
+                    store2, bound2, {"proj-a": ["sesshash-1"]}, baseline=first
+                )
+                self.assertFalse(result["measurement_valid"])
+                self.assertFalse(result["baseline_eligible"])
+                self.assertEqual(result["verdict"], "not_comparable")
+                self.assertEqual(result["comparison"]["reason"], "measurement_error")
+                self.assertFalse(result["comparison"]["comparable"])
+                self.assertIn("measurement_error_detected", result["flags"])
+                self.assertIn(
+                    f"{probe.API_CARDS}.returned_total",
+                    result["comparison"]["incomparable_metrics"],
+                )
+
+    def test_count_failure_marks_only_that_count_and_blocks_promotion(self):
+        _c1, store1, bound1, inventory = _setup({"proj-a": _cards("mem-1")})
+        first = _run(store1, bound1, inventory)
+        counts = {
+            "memory_cards": 4178,
+            "session_memory_chunks": None,
+            "session_chunks": 159182,
+            "pi_project_version_registry": 464,
+        }
+        _c2, store2, bound2, _inv = _setup(
+            {"proj-a": _cards("mem-1")}, counts=counts
+        )
+        result = _run(store2, bound2, inventory, baseline=first)
+        # Failed count stays null (never coerced to 0) and only that
+        # count metric is incomparable; card metrics remain comparable.
+        self.assertIsNone(result["pg_rows"]["session_memory_chunks"])
+        self.assertTrue(result["comparison"]["comparable"])
+        self.assertIn(
+            "pg_rows.session_memory_chunks",
+            result["comparison"]["incomparable_metrics"],
+        )
+        self.assertIn(
+            "pg_rows.session_memory_chunks",
+            result["comparison"]["count_failure_metrics"],
+        )
+        self.assertNotIn(
+            f"{probe.API_CARDS}.returned_total",
+            result["comparison"]["incomparable_metrics"],
+        )
+        self.assertTrue(result["measurement_valid"])
+        self.assertFalse(result["baseline_eligible"])
+        self.assertIn("pg_row_count_unavailable", result["flags"])
 
 
 class TestReviewFixes(unittest.TestCase):
@@ -417,13 +689,15 @@ class TestReviewFixes(unittest.TestCase):
     def test_non_object_baseline_does_not_crash_compare(self):
         outcome = probe.compare_to_baseline("digest", [1, 2], "session_memory_chunks")  # type: ignore[arg-type]
         self.assertEqual(outcome["status"], "not_comparable")
-        self.assertEqual(outcome["reason"], "baseline_missing_sample_fingerprint")
+        self.assertEqual(outcome["reason"], "baseline_missing_project_fingerprint")
 
 
 class TestResultFilePermissions(unittest.TestCase):
     def test_result_file_is_0600_from_creation(self):
         handle_source = inspect.getsource(probe._write_result)
         self.assertIn("os.O_CREAT", handle_source)
+        self.assertIn("os.O_EXCL", handle_source)
+        self.assertIn("dir_fd", handle_source)
         self.assertIn("0o600", handle_source)
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "result.json"
@@ -435,13 +709,25 @@ class TestResultFilePermissions(unittest.TestCase):
             self.assertEqual(target.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(target.read_text()), {"verdict": "x"})
 
-    def test_existing_loose_result_is_tightened_to_0600(self):
+    def test_existing_result_file_is_rejected_and_bytes_preserved(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "result.json"
-            target.write_text("{}")
-            os.chmod(target, 0o644)
-            probe._write_result(str(target), {"verdict": "y"})
-            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            target.write_bytes(b"sentinel-original-bytes")
+            with self.assertRaises(FileExistsError):
+                probe._write_result(str(target), {"verdict": "y"})
+            self.assertEqual(target.read_bytes(), b"sentinel-original-bytes")
+
+    def test_result_symlink_is_rejected_and_target_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            target = tmp_path / "target.json"
+            target.write_bytes(b"sentinel-target-bytes")
+            link = tmp_path / "result.json"
+            link.symlink_to(target)
+            with self.assertRaises(FileExistsError):
+                probe._write_result(str(link), {"verdict": "y"})
+            self.assertEqual(target.read_bytes(), b"sentinel-target-bytes")
+            self.assertTrue(link.is_symlink())
 
 
 class TestDocAndEnvWiring(unittest.TestCase):
@@ -456,6 +742,19 @@ class TestDocAndEnvWiring(unittest.TestCase):
         ):
             self.assertIn(f"{name}=", doc)
         self.assertIn("python3 scripts/query_quality_probe.py", doc)
+
+    def test_doc_separates_baseline_from_per_run_result(self):
+        doc = DOC_PATH.read_text(encoding="utf-8")
+        # The legacy baseline result path must never be reused as the
+        # per-run result path; each run gets a fresh path.
+        self.assertNotIn(
+            "QUALITY_RESULT=<private>/quality/probe/result.json", doc
+        )
+        self.assertIn("QUALITY_RESULT=", doc)
+        self.assertIn("--baseline", doc)
+        self.assertIn("project_fingerprint", doc)
+        self.assertIn("119/54", doc)
+        self.assertIn("not_comparable", doc)
 
     def test_main_consumes_env_vars_and_never_uses_graph_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -547,6 +846,41 @@ class TestDocAndEnvWiring(unittest.TestCase):
             parsed = json.loads(out.getvalue())
             self.assertEqual(parsed["measurement_version"], probe.MEASUREMENT_VERSION)
             self.assertIn("list_context_cards", out.getvalue())
+
+    def test_main_refuses_result_hardlinked_to_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env = self._main_env(tmp_path, baseline_text='{"sentinel": true}')
+            baseline_path = tmp_path / "baseline.json"
+            result_path = tmp_path / "result.json"
+            os.link(baseline_path, result_path)
+            with redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit):
+                    probe.main([], env=env, store_factory=lambda _d: None,
+                               store_binder=lambda _db: None)
+            self.assertEqual(baseline_path.read_bytes(), b'{"sentinel": true}')
+
+    def test_main_result_created_after_check_is_not_overwritten(self):
+        # Race: the collision check passes, then the result path appears
+        # before the write. O_EXCL must refuse and preserve its bytes.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _c, store, bound, _i = _setup({"proj-a": _cards("mem-1")},
+                                          inventory_projects=["proj-a"])
+            env = self._main_env(tmp_path)
+            result_path = tmp_path / "result.json"
+
+            def factory(_dsn):
+                result_path.write_bytes(b"race-sentinel-bytes")
+                return store
+
+            err = StringIO()
+            with redirect_stdout(StringIO()), redirect_stderr(err):
+                code = probe.main([], env=env, store_factory=factory,
+                                  store_binder=lambda _db: bound)
+            self.assertEqual(code, 2)
+            self.assertIn("result_write_failed", err.getvalue())
+            self.assertEqual(result_path.read_bytes(), b"race-sentinel-bytes")
 
     def test_main_refuses_result_overwriting_inventory(self):
         with tempfile.TemporaryDirectory() as tmp:

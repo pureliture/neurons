@@ -2,11 +2,16 @@
 """Read-only, PG-only query-quality probe (baseline / trend, not a verdict).
 
 Fixed sample: up to MAX_PROJECTS projects from the private resolved
-inventory that are registered `stable` and have memory cards. The sample
-fingerprints up to SAMPLE_N most recent sessions per project, but the
-measured read path -- ``list_context_cards`` -- runs exactly once per
-project with FIXED_QUERY / LIMIT, regardless of how many sessions the
-project sample holds.
+inventory that are registered `stable` and have memory cards. The
+session sample (up to SAMPLE_N most recent sessions per project) and
+the actual project sample are fingerprinted separately. The measured
+read path -- ``list_context_cards`` -- runs exactly once per project
+(CALL_UNIT) with FIXED_QUERY / LIMIT, regardless of how many sessions
+the project sample holds, so a session-only replacement within the
+same projects does not invalidate the PG card comparison; a project
+replacement does. Card comparison is allowed only when
+MEASUREMENT_VERSION, API, FIXED_QUERY, LIMIT, CALL_UNIT and the
+project fingerprint all match the baseline.
 
 PG-only by default: no graph database import, credential, or connection
 is needed. The graph section of the result reports ``disabled`` (never
@@ -36,8 +41,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-MEASUREMENT_VERSION = "2.0.0"
+MEASUREMENT_VERSION = "2.1.0"
 KIND = "query-quality-probe"
+CALL_UNIT = "per_project"
 
 MAX_PROJECTS = 5
 SAMPLE_N = 20
@@ -120,12 +126,11 @@ def readonly_transaction(store: Any) -> Iterator[Any]:
         # connections keep their caller's session characteristics).
         has_read_only = hasattr(db, "read_only")
         previous_read_only = getattr(db, "read_only", None) if has_read_only else None
-        if has_read_only and previous_read_only is not True:
-            try:
-                db.read_only = True
-            except Exception:
-                pass
         try:
+            if has_read_only and previous_read_only is not True:
+                # A failure here aborts before any query executes: never
+                # silently continue on a possibly read-write connection.
+                db.read_only = True
             with db.cursor() as cur:
                 cur.execute(BEGIN_READONLY_SQL)
                 cur.execute(SET_TIMEOUT_SQL)
@@ -144,13 +149,27 @@ def readonly_transaction(store: Any) -> Iterator[Any]:
 
 def sample_fingerprint(sample: Mapping[str, Sequence[str]]) -> str:
     """Digest of the (project, sessions) sample set. Only the digest is kept;
-    raw session hashes never enter the result."""
+    raw session hashes never enter the result. This is the *session*
+    fingerprint: informational only, it does not gate PG card comparison."""
     canonical = {
         "sample": [
             [str(project), sorted(str(session) for session in sessions)]
             for project, sessions in sorted(sample.items())
         ]
     }
+    encoded = json.dumps(canonical, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def project_fingerprint(projects: Sequence[str]) -> str:
+    """Digest of the actual selected project set (the PG card sample).
+
+    ``list_context_cards`` is called once per project and never uses the
+    session hashes, so this -- not the session fingerprint -- is the
+    fingerprint that gates card-metric comparability. Only the digest
+    is kept; raw project names do not enter the result via this field.
+    """
+    canonical = {"projects": sorted(str(project) for project in projects)}
     encoded = json.dumps(canonical, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -194,8 +213,11 @@ def _fetch_count(cur: Any, sql: str) -> int | None:
         return None
     if row is None:
         return None
-    value = _first_value(row)
-    return int(value) if value is not None else None
+    try:
+        value = _first_value(row)
+        return int(value) if value is not None else None
+    except Exception:
+        return None
 
 
 def _validate_chunk_source_table(table: str) -> str:
@@ -255,18 +277,81 @@ def validate_cards(cards: Sequence[Any]) -> tuple[int, int]:
     return len(ids), len(ids) - len(set(ids))
 
 
-def _baseline_fingerprint(baseline: Mapping[str, Any] | None) -> str | None:
+def _baseline_project_fingerprint(baseline: Mapping[str, Any] | None) -> str | None:
+    """Project fingerprint of a previous result, or None if it has none.
+
+    Pre-2.1.0 results stored the *session* fingerprint under
+    ``sample_fingerprints[API_CARDS]``; those are rejected by the
+    measurement-version contract check before any fingerprint
+    comparison, so they can never be misread as a project fingerprint.
+    """
     if baseline is None:
         return None
-    fingerprints = baseline.get("sample_fingerprints")
-    if isinstance(fingerprints, Mapping) and fingerprints.get(API_CARDS):
-        return str(fingerprints[API_CARDS])
+    if baseline.get("project_fingerprint"):
+        return str(baseline["project_fingerprint"])
     sample = baseline.get("sample")
-    if isinstance(sample, Mapping) and sample.get("sample_fingerprint"):
-        return str(sample["sample_fingerprint"])
-    if baseline.get("sample_fingerprint"):
-        return str(baseline["sample_fingerprint"])
+    if isinstance(sample, Mapping) and sample.get("project_fingerprint"):
+        return str(sample["project_fingerprint"])
+    fingerprints = baseline.get("sample_fingerprints")
+    if isinstance(fingerprints, Mapping):
+        for key in (API_CARDS, "project"):
+            if fingerprints.get(key):
+                return str(fingerprints[key])
+    by_api = baseline.get("by_api")
+    if isinstance(by_api, Mapping):
+        entry = by_api.get(API_CARDS)
+        if isinstance(entry, Mapping) and entry.get("project_fingerprint"):
+            return str(entry["project_fingerprint"])
     return None
+
+
+def _baseline_call_unit(baseline: Mapping[str, Any], api: str) -> str | None:
+    if baseline.get("call_unit"):
+        return str(baseline["call_unit"])
+    by_api = baseline.get("by_api")
+    if isinstance(by_api, Mapping):
+        entry = by_api.get(api)
+        if isinstance(entry, Mapping) and entry.get("call_unit"):
+            return str(entry["call_unit"])
+    return None
+
+
+def _contract_mismatches(
+    baseline: Mapping[str, Any],
+    *,
+    measurement_version: str,
+    fixed_query: str,
+    limit: int,
+    call_unit: str,
+    api: str,
+) -> list[str]:
+    """Measurement-contract fields that differ from (or are absent in) baseline."""
+    mismatches: list[str] = []
+    if str(baseline.get("measurement_version") or "") != measurement_version:
+        mismatches.append("measurement_version")
+    baseline_query = baseline.get("fixed_query") or baseline.get("query")
+    if str(baseline_query or "") != fixed_query:
+        mismatches.append("fixed_query")
+    if baseline.get("limit") != limit:
+        mismatches.append("limit")
+    if _baseline_call_unit(baseline, api) != call_unit:
+        mismatches.append("call_unit")
+    api_aliases = [
+        baseline[key] for key in ("api", "measured_api") if baseline.get(key)
+    ]
+    if api_aliases:
+        if any(str(alias) != api for alias in api_aliases):
+            mismatches.append("api")
+    else:
+        by_api = baseline.get("by_api")
+        fingerprints = baseline.get("sample_fingerprints")
+        if isinstance(by_api, Mapping) and by_api and api not in by_api:
+            mismatches.append("api")
+        elif isinstance(fingerprints, Mapping) and fingerprints and api not in fingerprints:
+            mismatches.append("api")
+        elif not isinstance(by_api, Mapping) or not by_api:
+            mismatches.append("api")
+    return mismatches
 
 
 def _baseline_chunk_source_table(baseline: Mapping[str, Any] | None) -> str | None:
@@ -283,17 +368,30 @@ def _baseline_chunk_source_table(baseline: Mapping[str, Any] | None) -> str | No
 
 
 def compare_to_baseline(
-    sample_digest: str,
+    current_project_fingerprint: str | None,
     baseline: Mapping[str, Any] | None,
     chunk_source_table: str,
+    *,
+    measurement_version: str = MEASUREMENT_VERSION,
+    fixed_query: str = FIXED_QUERY,
+    limit: int = LIMIT,
+    call_unit: str = CALL_UNIT,
+    api: str = API_CARDS,
+    current_pg_rows: Mapping[str, Any] | None = None,
+    measurement_error: bool = False,
+    empty_sample: bool = False,
 ) -> dict[str, Any]:
     """Comparability vs a preserved baseline result.
 
-    No baseline -> new baseline, not a regression verdict. A baseline
-    without a fingerprint, or with a different one (sample replaced),
-    marks every compared metric ``not_comparable``. A chunk-source-table
-    change marks only that count metric incomparable; the card metrics
-    stay comparable.
+    Card metrics are comparable only when measurement version, API,
+    fixed query, limit, call unit and the actual project fingerprint
+    all match the baseline. A baseline without a project fingerprint
+    (e.g. the legacy 119/54 result), any contract mismatch, a changed
+    project sample, an empty sample, or an invalid current measurement
+    marks the card metrics ``not_comparable``. A chunk-source-table
+    change or a failed current count (``null``, never coerced to 0)
+    marks only that count metric incomparable; card metrics stay
+    comparable. No baseline -> new baseline, not a regression verdict.
     """
     if baseline is not None and not isinstance(baseline, Mapping):
         # A non-object baseline (e.g. a JSON list) carries no fingerprint or
@@ -302,43 +400,114 @@ def compare_to_baseline(
     baseline_chunk = _baseline_chunk_source_table(baseline)
     chunk_changed = bool(baseline_chunk and baseline_chunk != chunk_source_table)
     chunk_metric = f"pg_rows.{chunk_source_table}"
+    card_metrics = [f"{api}.{m}" for m in _COMPARED_METRICS]
+    count_failure_metrics = [
+        f"pg_rows.{table}"
+        for table, value in sorted((current_pg_rows or {}).items())
+        if value is None
+    ]
+    # Symmetric: a count that failed in the *baseline* has no baseline
+    # value to compare against, even when the current count succeeded.
+    # The changed chunk table is already represented by chunk_metric.
+    baseline_pg_rows = baseline.get("pg_rows") if isinstance(baseline, Mapping) else None
+    baseline_count_failure_metrics = [
+        f"pg_rows.{table}"
+        for table, value in sorted(baseline_pg_rows.items())
+        if value is None and not (chunk_changed and table == baseline_chunk)
+    ] if isinstance(baseline_pg_rows, Mapping) else []
+
+    def _dedup(metrics: Sequence[str]) -> list[str]:
+        seen: list[str] = []
+        for metric in metrics:
+            if metric not in seen:
+                seen.append(metric)
+        return seen
+
+    def _incomparable(reason: str, metrics: Sequence[str]) -> dict[str, Any]:
+        return {
+            **base,
+            "status": "not_comparable",
+            "comparable": False,
+            "reason": reason,
+            "incomparable_metrics": _dedup(metrics),
+        }
+
     base: dict[str, Any] = {
         "baseline_provided": baseline is not None,
         "preserved_baseline_pg_rows": baseline.get("pg_rows") if baseline else None,
         "chunk_source_table_baseline": baseline_chunk,
         "chunk_source_changed": chunk_changed,
+        "current_project_fingerprint": current_project_fingerprint,
+        "baseline_project_fingerprint": (
+            _baseline_project_fingerprint(baseline) if baseline else None
+        ),
+        "contract_mismatches": [],
+        "count_failure_metrics": count_failure_metrics,
+        "baseline_count_failure_metrics": baseline_count_failure_metrics,
         "incomparable_metrics": [],
     }
+    tail_metrics = (
+        ([chunk_metric] if chunk_changed else [])
+        + count_failure_metrics
+        + baseline_count_failure_metrics
+    )
+    if empty_sample:
+        return _incomparable("empty_sample", card_metrics + tail_metrics)
+    if measurement_error:
+        return _incomparable("measurement_error", card_metrics + tail_metrics)
     if baseline is None:
-        return {**base, "status": "new_baseline", "comparable": None, "reason": None}
-    card_metrics = [f"{API_CARDS}.{m}" for m in _COMPARED_METRICS]
-    baseline_digest = _baseline_fingerprint(baseline)
+        return {
+            **base,
+            "status": "new_baseline",
+            "comparable": None,
+            "reason": None,
+            "incomparable_metrics": _dedup(count_failure_metrics),
+        }
+    if baseline.get("measurement_valid") is False:
+        # A stored result whose own measurement was invalid (missing
+        # required keys, probe failure) must never become a baseline,
+        # even when its project fingerprint and contract match. Gated
+        # on measurement_valid only: a count-only failure
+        # (baseline_eligible=false, measurement_valid=true) keeps card
+        # metrics comparable. Legacy baselines lack the key entirely.
+        return _incomparable(
+            "baseline_measurement_invalid", card_metrics + tail_metrics
+        )
+    baseline_digest = _baseline_project_fingerprint(baseline)
     if not baseline_digest:
-        return {
-            **base,
-            "status": "not_comparable",
-            "comparable": False,
-            "reason": "baseline_missing_sample_fingerprint",
-            "incomparable_metrics": card_metrics + ([chunk_metric] if chunk_changed else []),
-        }
-    if str(baseline_digest) != sample_digest:
-        return {
-            **base,
-            "status": "not_comparable",
-            "comparable": False,
-            "reason": "sample_changed",
-            "incomparable_metrics": card_metrics + ([chunk_metric] if chunk_changed else []),
-        }
-    if chunk_changed:
-        base["incomparable_metrics"] = [chunk_metric]
+        return _incomparable(
+            "baseline_missing_project_fingerprint", card_metrics + tail_metrics
+        )
+    mismatches = _contract_mismatches(
+        baseline,
+        measurement_version=measurement_version,
+        fixed_query=fixed_query,
+        limit=limit,
+        call_unit=call_unit,
+        api=api,
+    )
+    base["contract_mismatches"] = mismatches
+    if mismatches:
+        return _incomparable("measurement_contract_mismatch", card_metrics + tail_metrics)
+    if str(baseline_digest) != str(current_project_fingerprint or ""):
+        return _incomparable("sample_changed", card_metrics + tail_metrics)
+    base["incomparable_metrics"] = _dedup(tail_metrics)
     return {**base, "status": "comparable", "comparable": True, "reason": None}
 
 
-def _aggregate_cards(probes: list[dict[str, Any]], digest: str) -> dict[str, Any]:
+def _aggregate_cards(
+    probes: list[dict[str, Any]],
+    proj_digest: str,
+    session_digest: str,
+) -> dict[str, Any]:
     executed = [p for p in probes if p["latency_ms"] is not None]
     lat = [p["latency_ms"] for p in executed]
     p50, p95 = pct(lat, 0.5), pct(lat, 0.95)
     return {
+        "api": API_CARDS,
+        "call_unit": CALL_UNIT,
+        "fixed_query": FIXED_QUERY,
+        "limit": LIMIT,
         "calls": len(executed),
         "success_rate": (
             round(sum(p["status"] in _SUCCESS_STATUSES for p in executed) / len(executed), 3)
@@ -351,7 +520,9 @@ def _aggregate_cards(probes: list[dict[str, Any]], digest: str) -> dict[str, Any
         "p95_ms": p95 if p95 is not None else NA,
         "error_classes": dict(Counter(p["error"] for p in probes if p["error"])),
         "status_counts": dict(Counter(p["status"] for p in probes)),
-        "sample_fingerprint": digest,
+        "sample_fingerprint": proj_digest,
+        "project_fingerprint": proj_digest,
+        "session_sample_fingerprint": session_digest,
     }
 
 
@@ -415,7 +586,8 @@ def run_probe(
     }
     selected, pg_rows = _select_projects(store, normalized, chunk_source_table)
     sample = {project: normalized[project][:SAMPLE_N] for project in selected}
-    digest = sample_fingerprint(sample)
+    session_digest = sample_fingerprint(sample)
+    proj_digest = project_fingerprint(selected)
     sessions_total = sum(len(sessions) for sessions in sample.values())
 
     probes: list[dict[str, Any]] = []
@@ -452,12 +624,30 @@ def run_probe(
         })
 
     graph_status = classify_graph(attempted=graph_attempted, error=graph_error)
-    comparison = compare_to_baseline(digest, baseline, chunk_source_table)
+    # Any non-ok probe (missing required keys, store exception) invalidates
+    # the card measurement: it must not be compared or promoted to a baseline.
+    measurement_error = any(p["status"] != "ok" for p in probes)
+    comparison = compare_to_baseline(
+        proj_digest,
+        baseline,
+        chunk_source_table,
+        current_pg_rows=pg_rows,
+        measurement_error=measurement_error,
+        empty_sample=not selected,
+    )
+    measurement_valid = bool(selected) and not measurement_error
+    baseline_eligible = measurement_valid and all(
+        value is not None for value in pg_rows.values()
+    )
 
     flags: list[str] = []
-    by_api = {API_CARDS: _aggregate_cards(probes, digest)}
+    by_api = {API_CARDS: _aggregate_cards(probes, proj_digest, session_digest)}
     if by_api[API_CARDS]["duplicate_entries"] > 0:
         flags.append("duplicate_entries_detected")
+    if measurement_error:
+        flags.append("measurement_error_detected")
+    if any(value is None for value in pg_rows.values()):
+        flags.append("pg_row_count_unavailable")
 
     if not selected:
         verdict = "empty_sample"
@@ -469,11 +659,16 @@ def run_probe(
     return {
         "kind": KIND,
         "measurement_version": MEASUREMENT_VERSION,
+        "measurement_valid": measurement_valid,
+        "baseline_eligible": baseline_eligible,
         "built_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "verdict": verdict,
         "flags": flags,
         "read_only": True,
         "statement_timeout": STATEMENT_TIMEOUT,
+        "measured_api": API_CARDS,
+        "api": API_CARDS,
+        "call_unit": CALL_UNIT,
         "fixed_query": FIXED_QUERY,
         "limit": LIMIT,
         "sample_n": SAMPLE_N,
@@ -488,9 +683,18 @@ def run_probe(
             "projects_sampled": len(selected),
             "sessions_total": sessions_total,
             "sessions_per_project_counts": sorted(len(s) for s in sample.values()),
-            "sample_fingerprint": digest,
+            "sample_fingerprint": session_digest,
+            "session_sample_fingerprint": session_digest,
+            "project_fingerprint": proj_digest,
         },
-        "sample_fingerprints": {API_CARDS: digest, "graph": NA},
+        "project_fingerprint": proj_digest,
+        "session_sample_fingerprint": session_digest,
+        "sample_fingerprints": {
+            API_CARDS: proj_digest,
+            "project": proj_digest,
+            "session": session_digest,
+            "graph": NA,
+        },
         "pg_rows": pg_rows,
         "by_api": by_api,
         "comparison": comparison,
@@ -498,12 +702,35 @@ def run_probe(
 
 
 def _write_result(path: str, result: Mapping[str, Any]) -> None:
-    # Create/restrict to 0600 before any result bytes are written; a plain
-    # open("w") under a 022 umask would briefly expose the file at 0644.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        os.fchmod(handle.fileno(), 0o600)
-        json.dump(result, handle, ensure_ascii=True, separators=(",", ":"))
+    # Create-only at 0600: O_EXCL makes "path must not already exist"
+    # atomic, so an existing file (or a symlink/hard link swapped in
+    # after the caller's collision check) is never overwritten and its
+    # bytes are preserved. Restrict to 0600 before any result bytes are
+    # written; a plain open("w") under a 022 umask would briefly expose
+    # the file at 0644. Creation and failure cleanup are anchored to a
+    # pinned parent directory descriptor, so a replaced ancestor path
+    # cannot redirect cleanup onto an unrelated file; cleanup also
+    # verifies the entry still is the file created here (same inode).
+    parent = os.path.dirname(os.path.abspath(path))
+    name = os.path.basename(path)
+    dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+        created = os.fstat(fd)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                json.dump(result, handle, ensure_ascii=True, separators=(",", ":"))
+        except BaseException:
+            try:
+                current = os.stat(name, dir_fd=dir_fd)
+                if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                    os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 def _print_summary(result: Mapping[str, Any], *, file: Any = None) -> None:
@@ -538,11 +765,16 @@ def _blocked_result(baseline: Mapping[str, Any] | None, error: str) -> dict[str,
     return {
         "kind": KIND,
         "measurement_version": MEASUREMENT_VERSION,
+        "measurement_valid": False,
+        "baseline_eligible": False,
         "built_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "verdict": "BLOCKED",
         "flags": [],
         "read_only": True,
         "statement_timeout": STATEMENT_TIMEOUT,
+        "measured_api": API_CARDS,
+        "api": API_CARDS,
+        "call_unit": CALL_UNIT,
         "fixed_query": FIXED_QUERY,
         "limit": LIMIT,
         "sample_n": SAMPLE_N,
@@ -559,11 +791,21 @@ def _blocked_result(baseline: Mapping[str, Any] | None, error: str) -> dict[str,
             "sessions_total": 0,
             "sessions_per_project_counts": [],
             "sample_fingerprint": None,
+            "session_sample_fingerprint": None,
+            "project_fingerprint": None,
         },
-        "sample_fingerprints": {API_CARDS: None, "graph": NA},
-        "pg_rows": {"memory_cards": None, "registry": None},
+        "project_fingerprint": None,
+        "session_sample_fingerprint": None,
+        "sample_fingerprints": {API_CARDS: None, "project": None, "session": None, "graph": NA},
+        "pg_rows": {
+            "memory_cards": None,
+            DEFAULT_CHUNK_SOURCE_TABLE: None,
+            "registry": None,
+        },
         "by_api": {},
-        "comparison": compare_to_baseline("", baseline, DEFAULT_CHUNK_SOURCE_TABLE),
+        "comparison": compare_to_baseline(
+            None, baseline, DEFAULT_CHUNK_SOURCE_TABLE, empty_sample=True
+        ),
     }
 
 
@@ -604,7 +846,7 @@ def main(
     parser.add_argument("--inventory", default=env.get("QUALITY_INVENTORY"),
                         help="private JSON file with projects->session hashes (env: QUALITY_INVENTORY)")
     parser.add_argument("--result", default=env.get("QUALITY_RESULT"),
-                        help="result JSON path, written 0600 (env: QUALITY_RESULT); stdout is the default")
+                        help="new result JSON path, created 0600 create-only, never overwrites (env: QUALITY_RESULT); stdout is the default")
     parser.add_argument("--baseline", default=env.get("QUALITY_BASELINE"),
                         help="previous result JSON for drift comparison (env: QUALITY_BASELINE); never overwritten")
     parser.add_argument("--chunk-source-table", default=None,
