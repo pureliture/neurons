@@ -24,19 +24,25 @@ Hardening:
     independently. Within project selection, each table count additionally
     runs under a SAVEPOINT so one failed count (e.g. a timeout) cannot abort
     the selection transaction for the remaining counts.
-  * Graph scope is (project, version_key). The measured version is resolved
-    authoritatively: the caller-explicit ``--version-key`` /
-    ``QUALITY_VERSION_KEY`` value when supplied (the PgGraphStore explicit
-    caller-scope contract), otherwise the official relationship-graph
-    projection version from
-    ``relationship_graph.schema.compute_relationship_version_key`` with its
-    defaults. No data-driven heuristic (such as picking the most common
-    version present in the tables) is used: a heuristic scope would not
-    guarantee the current corpus version and could silently drift. The
-    resolved value is used only as a query parameter and is never written
-    to the result or stdout; a digest of it is folded into
+  * Graph scope is (project, version_key), resolved *per project* from an
+    authoritative source. The corpus version written by
+    ``relationship_graph.corpus_run`` is an official hash over the project
+    label and its admitted (session, revision) pairs, and the committed
+    generation is receipted by that project's ``RgProject`` marker node.
+    The probe therefore resolves each selected project's version as: the
+    caller-explicit per-project entry from ``--version-keys`` /
+    ``QUALITY_VERSION_KEYS_JSON`` when supplied for that project
+    (PgGraphStore explicit-scope contract), otherwise the latest
+    ``RgProject`` marker version for the project (the stored official
+    corpus version). No count-based heuristic over table contents is used
+    and no single global key is forced across projects. Resolved values
+    are used only as query parameters and are never written to the result
+    or stdout; per-project digests of them are folded into
     ``sample_fingerprint`` so a version change marks metrics incomparable
-    instead of silently comparing across versions.
+    instead of silently comparing across versions. When no graph rows
+    exist under a project's resolved (project, version) scope, that
+    project's graph paths are reported as ``scope_mismatch`` rather than
+    as normal empty results.
   * Duplicate graph rows are counted by node_id / edge_id respectively;
     duplicate cards by memory_id.
   * Graph metrics have no baseline yet (the previous baseline measured the
@@ -223,37 +229,28 @@ def readonly_transaction(store: Any) -> Iterator[Any]:
         yield db
 
 
-def _resolve_version_key(explicit: str = "") -> str:
-    """Authoritative measured version for graph scope.
+def sample_fingerprint(
+    sample: Mapping[str, Sequence[str]],
+    versions: Mapping[str, str] | None = None,
+) -> str:
+    """Digest of the (project, session) sample *set* plus measured versions.
 
-    Caller-explicit value wins (PgGraphStore contract); otherwise the
-    official relationship-graph projection version with schema defaults.
-    The returned value must never be printed or persisted directly.
+    Only this digest is persisted; raw session hashes and per-project
+    version values themselves never leave the inventory file / caller
+    memory. Folding per-project version digests in means a measured-version
+    change for any sampled project alone marks the sample changed (metrics
+    incomparable) instead of comparing across versions.
     """
-    explicit = str(explicit or "").strip()
-    if explicit:
-        return explicit
-    from ...relationship_graph.schema import compute_relationship_version_key
-
-    return compute_relationship_version_key()
-
-
-def sample_fingerprint(sample: Mapping[str, Sequence[str]], version_key: str = "") -> str:
-    """Digest of the (project, session) sample *set* plus measured version.
-
-    Only this digest is persisted; raw session hashes and the version value
-    itself never leave the inventory file / caller memory. Folding the
-    version digest in means a measured-version change alone marks the
-    sample changed (metrics incomparable) instead of comparing across
-    versions.
-    """
-    version_digest = hashlib.sha256(str(version_key or "").encode("utf-8")).hexdigest()
+    versions = versions or {}
     canonical = {
         "sample": [
             [str(project), sorted(str(session) for session in sessions)]
             for project, sessions in sorted(sample.items())
         ],
-        "version_digest": version_digest,
+        "version_digests": {
+            str(project): hashlib.sha256(str(versions.get(project, "")).encode("utf-8")).hexdigest()
+            for project in sorted(sample)
+        },
     }
     encoded = json.dumps(canonical, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -351,14 +348,26 @@ def _fetch_count(cur: Any, sql: str) -> int | None:
 
 
 def _select_projects(
-    store: Any, inventory: Mapping[str, Sequence[str]]
-) -> tuple[list[str], dict[str, int | None]]:
-    """Select sampled projects and table counts (read-only).
+    store: Any,
+    inventory: Mapping[str, Sequence[str]],
+    version_keys: Mapping[str, str] | None = None,
+) -> tuple[list[str], dict[str, int | None], dict[str, str], dict[str, bool]]:
+    """Select sampled projects, per-project corpus versions/scopes, counts.
 
-    Registry membership (stable transition) is project eligibility only;
-    the measured graph version is resolved separately by
-    ``_resolve_version_key`` and never read back from table contents.
+    Registry membership (stable transition) is project eligibility only.
+    Per selected project the measured version is the explicit
+    ``version_keys`` entry when supplied, otherwise the latest
+    ``RgProject`` marker version (the stored official corpus_run
+    generation for that project; marker is the commit receipt written by
+    the official per-project hash). ``scoped`` is whether any graph row
+    exists under the resolved (project, version); False propagates
+    downstream as ``scope_mismatch``, distinct from an empty result.
     """
+    explicit = {
+        str(project): str(version)
+        for project, version in (version_keys or {}).items()
+        if str(version).strip()
+    }
     with readonly_transaction(store) as db:
         with db.cursor() as cur:
             registered = _fetch_project_set(
@@ -374,8 +383,44 @@ def _select_projects(
                 "graph_edges": _fetch_count(cur, "SELECT COUNT(*) FROM graph_edges"),
                 "registry": _fetch_count(cur, "SELECT COUNT(*) FROM pi_project_version_registry"),
             }
-    selected = [p for p in inventory if p in registered and p in with_cards][:MAX_PROJECTS]
-    return selected, pg_rows
+            selected = [p for p in inventory if p in registered and p in with_cards][:MAX_PROJECTS]
+            versions: dict[str, str] = {}
+            scoped: dict[str, bool] = {}
+            for project in selected:
+                resolved = explicit.get(project, "")
+                found = False
+                try:
+                    cur.execute("SAVEPOINT probe_scope")
+                    try:
+                        if not resolved:
+                            cur.execute(
+                                "SELECT version_key FROM graph_nodes "
+                                "WHERE project = %s AND label = 'RgProject' "
+                                "ORDER BY updated_at DESC, version_key ASC LIMIT 1",
+                                (project,),
+                            )
+                            marker_row = cur.fetchone()
+                            marker_version = (
+                                _row_at(marker_row, 0, "version_key")
+                                if marker_row is not None else None
+                            )
+                            resolved = str(marker_version) if marker_version else ""
+                        cur.execute(
+                            "SELECT EXISTS(SELECT 1 FROM graph_nodes "
+                            "WHERE project = %s AND version_key = %s)",
+                            (project, resolved),
+                        )
+                        exists_row = cur.fetchone()
+                        found = bool(_row_at(exists_row, 0)) if exists_row is not None else False
+                    except Exception:
+                        cur.execute("ROLLBACK TO SAVEPOINT probe_scope")
+                        resolved, found = explicit.get(project, ""), False
+                    cur.execute("RELEASE SAVEPOINT probe_scope")
+                except Exception:
+                    resolved, found = explicit.get(project, ""), False
+                versions[project] = resolved
+                scoped[project] = found if resolved else False
+    return selected, pg_rows, versions, scoped
 
 
 def _aggregate(probes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -405,7 +450,7 @@ def run_probe(
     store: Any,
     inventory: Mapping[str, Sequence[str]],
     baseline: Mapping[str, Any] | None = None,
-    version_key: str = "",
+    version_keys: Mapping[str, str] | None = None,
     store_binder: Any,
     clock: Any = time.monotonic,
 ) -> dict[str, Any]:
@@ -419,10 +464,9 @@ def run_probe(
         str(project): [str(session) for session in sessions]
         for project, sessions in inventory.items()
     }
-    selected, pg_rows = _select_projects(store, normalized)
-    measured_version = _resolve_version_key(version_key)
+    selected, pg_rows, versions, scoped = _select_projects(store, normalized, version_keys)
     sample = {project: normalized[project][:SAMPLE_N] for project in selected}
-    digest = sample_fingerprint(sample, measured_version)
+    digest = sample_fingerprint(sample, versions)
     sessions_total = sum(len(sessions) for sessions in sample.values())
 
     probes: list[dict[str, Any]] = []
@@ -430,8 +474,19 @@ def run_probe(
     # PG graph paths: one READ ONLY transaction per query. A failed statement
     # aborts only its own transaction, never the next query's measurement.
     for project in selected:
+        if not scoped.get(project, False):
+            # No graph rows under this project's resolved version scope:
+            # report scope_mismatch instead of executing queries that would
+            # misleadingly aggregate as successful empty results.
+            for api, _id_key, _pairs, _sql in GRAPH_QUERIES:
+                probes.append({
+                    "api": api, "status": "scope_mismatch",
+                    "returned": 0, "duplicates": 0,
+                    "latency_ms": 0.0, "error": "",
+                })
+            continue
         for api, id_key, scope_pairs, sql in GRAPH_QUERIES:
-            params = tuple([project, measured_version] * scope_pairs)
+            params = tuple([project, versions.get(project, "")] * scope_pairs)
             with readonly_transaction(store) as db:
                 with db.cursor() as cur:
                     t0 = clock()
@@ -483,6 +538,8 @@ def run_probe(
         for api in GRAPH_APIS
     ):
         flags.append("graph_errors_detected")
+    if any(not scoped.get(project, False) for project in selected):
+        flags.append("scope_mismatch_detected")
 
     if sessions_total == 0:
         verdict = "empty_sample"
@@ -548,12 +605,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="result JSON path, written 0600 (env: QUALITY_RESULT); stdout is the default")
     parser.add_argument("--baseline", default=os.environ.get("QUALITY_BASELINE"),
                         help="previous result JSON for drift comparison (env: QUALITY_BASELINE); never overwritten")
-    parser.add_argument("--version-key", default=os.environ.get("QUALITY_VERSION_KEY"),
-                        help="explicit measured graph version_key (env: QUALITY_VERSION_KEY); never printed")
+    parser.add_argument("--version-keys", default=os.environ.get("QUALITY_VERSION_KEYS_JSON"),
+                        help="JSON object mapping project -> explicit version_key (env: QUALITY_VERSION_KEYS_JSON); values never printed")
     args = parser.parse_args(argv)
 
     if not args.payload or not args.inventory:
         parser.error("--payload and --inventory are required (argument or QUALITY_PAYLOAD/QUALITY_INVENTORY env)")
+    version_keys: dict[str, str] = {}
+    if args.version_keys:
+        try:
+            parsed_versions = json.loads(args.version_keys)
+        except ValueError:
+            parser.error("--version-keys must be a JSON object mapping project to version_key")
+        if not isinstance(parsed_versions, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in parsed_versions.items()
+        ):
+            parser.error("--version-keys must be a JSON object mapping project to version_key")
+        version_keys = parsed_versions
     if args.result and args.baseline and (
         Path(args.result).resolve() == Path(args.baseline).resolve()
     ):
@@ -578,7 +646,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result = run_probe(
             store=store, inventory=inventory, baseline=baseline,
-            version_key=args.version_key or "",
+            version_keys=version_keys,
             store_binder=store_binder,
         )
         exit_code = 0

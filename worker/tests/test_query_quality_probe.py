@@ -24,7 +24,6 @@ from agent_knowledge.llm_brain_core.pi_compact.query_quality_probe import (
     GRAPH_APIS,
     GRAPH_QUERIES,
     LIMIT,
-    _resolve_version_key,
     _select_projects,
     _write_result,
     main,
@@ -72,7 +71,7 @@ class _FakeCursor:
 
     def execute(self, sql: str, params: object = None) -> None:
         self._conn.record(sql, params)
-        self._rows = self._conn.route(" ".join(str(sql).split()).upper())
+        self._rows = self._conn.route(" ".join(str(sql).split()).upper(), params)
 
     def fetchall(self) -> list:
         return list(self._rows)
@@ -86,11 +85,13 @@ class _FakeConnection:
 
     def __init__(self, *, versions, with_cards, counts,
                  graph_rows=None, fail_markers=(), fail_count_table=None,
-                 dict_rows=False) -> None:
+                 dict_rows=False, marker_versions=None, scoped=None) -> None:
         self.versions = versions
         self.with_cards = with_cards
         self.counts = counts
         self.dict_rows = dict_rows
+        self.marker_versions = dict(marker_versions or {})
+        self.scoped = dict(scoped or {})
         self.graph_rows = {**_DEFAULT_GRAPH_ROWS, **(graph_rows or {})}
         self.fail_markers = set(fail_markers)
         self.fail_count_table = fail_count_table
@@ -116,7 +117,14 @@ class _FakeConnection:
     def in_transaction(self) -> bool:
         return self._current is not None
 
-    def route(self, sql_up: str) -> list:
+    def route(self, sql_up: str, params: object = None) -> list:
+        if "LABEL = 'RGPROJECT'" in sql_up:
+            project = params[0] if params else None
+            version = self.marker_versions.get(project)
+            return [(version,)] if version else []
+        if "EXISTS(SELECT 1 FROM GRAPH_NODES" in sql_up:
+            project = params[0] if params else None
+            return [(bool(self.scoped.get(project, False)),)]
         if self.fail_count_table and sql_up.endswith(f"COUNT(*) FROM {self.fail_count_table}"):
             raise RuntimeError("count boom")
         for marker in self.fail_markers:
@@ -179,7 +187,7 @@ class _BoundStore:
 def _setup(*, cards=(), bound_error=None,
            versions=None, with_cards=("proj-a", "proj-b"),
            graph_rows=None, fail_markers=(), fail_count_table=None,
-           dict_rows=False):
+           dict_rows=False, marker_versions=None, scoped=None):
     if versions is None:
         versions = {"proj-a": _VER_A, "proj-b": _VER_B}
     conn = _FakeConnection(
@@ -190,6 +198,12 @@ def _setup(*, cards=(), bound_error=None,
         fail_markers=fail_markers,
         fail_count_table=fail_count_table,
         dict_rows=dict_rows,
+        marker_versions=(
+            marker_versions
+            if marker_versions is not None
+            else {"proj-a": _VER_A, "proj-b": _VER_B}
+        ),
+        scoped=scoped if scoped is not None else {"proj-a": True, "proj-b": True},
     )
     store = _FakeStore(conn)
     bound = _BoundStore(conn, cards, error=bound_error)
@@ -200,12 +214,12 @@ def _inventory() -> dict:
     return {"proj-a": list(_SESSIONS_A), "proj-b": list(_SESSIONS_B), "proj-c": ["sesshash-GAMMA-1"]}
 
 
-def _run(store, bound, inventory, baseline=None, version_key=""):
+def _run(store, bound, inventory, baseline=None, version_keys=None):
     return run_probe(
         store=store,
         inventory=inventory,
         baseline=baseline,
-        version_key=version_key,
+        version_keys=version_keys,
         store_binder=lambda conn: bound,
     )
 
@@ -249,12 +263,10 @@ def test_every_pg_query_runs_in_readonly_txn_with_timeout_and_no_writes():
 
 
 def test_graph_queries_scoped_by_project_and_version():
-    # Official RG projection version (schema defaults) for every project;
+    # Per-project authoritative marker versions (distinct per project);
     # exercised with both tuple rows and dict rows from the cursor (P2:
     # named-column reads must not fall back to position 0 on tuple rows).
-    from agent_knowledge.relationship_graph.schema import compute_relationship_version_key
-
-    expected_version = compute_relationship_version_key()
+    expected_versions = {"proj-a": _VER_A, "proj-b": _VER_B}
     pairs_by_api = {api: pairs for api, _key, pairs, _sql in GRAPH_QUERIES}
     for dict_rows in (False, True):
         conn, store, bound = _setup(cards=[], dict_rows=dict_rows)
@@ -268,25 +280,52 @@ def test_graph_queries_scoped_by_project_and_version():
             api = next(a for a in GRAPH_APIS if f"/* {a.upper()} */" in sql.upper())
             project = params[0]
             assert project in {"proj-a", "proj-b"}
-            assert params == tuple([project, expected_version] * pairs_by_api[api])
+            assert params == tuple([project, expected_versions[project]] * pairs_by_api[api])
             sql_up = " ".join(sql.split()).upper()
             assert "PROJECT = %S" in sql_up and "VERSION_KEY = %S" in sql_up
             assert "LIMIT 5" in sql_up
 
 
-def test_explicit_version_used_and_folded_into_fingerprint():
+def test_explicit_per_project_version_used_and_fingerprinted():
     conn, store, bound = _setup(cards=[])
     default_run = _run(store, bound, _inventory())
 
     conn2, store2, bound2 = _setup(cards=[])
-    explicit_run = _run(store2, bound2, _inventory(), version_key=_VER_EXPLICIT)
+    explicit_run = _run(
+        store2, bound2, _inventory(), version_keys={"proj-a": _VER_EXPLICIT},
+    )
+    seen = {}
     for sql, params in conn2.executed:
         if any(marker in sql.upper() for marker in _MARKERS):
-            assert _VER_EXPLICIT in params
-    # Same sample, different measured version -> different fingerprint, so
-    # cross-version metrics are marked incomparable, never silently compared.
+            seen.setdefault(params[0], set()).add(params[1])
+    # Explicit entry wins for proj-a only; proj-b keeps its marker version.
+    assert seen == {"proj-a": {_VER_EXPLICIT}, "proj-b": {_VER_B}}
+    # Same sample, different per-project measured version -> different
+    # fingerprint, so cross-version metrics are incomparable.
     assert explicit_run["sample"]["sample_fingerprint"] != default_run["sample"]["sample_fingerprint"]
     assert _VER_EXPLICIT not in json.dumps(explicit_run)
+
+
+def test_scope_mismatch_distinguished_from_empty_results():
+    conn, store, bound = _setup(
+        cards=[{"memory_id": "memid-1"}],
+        scoped={"proj-a": True, "proj-b": False},
+    )
+    result = _run(store, bound, _inventory())
+
+    nodes = result["by_api"]["graph_project_nodes"]
+    assert nodes["calls"] == 2
+    assert nodes["status_counts"] == {"ok": 1, "scope_mismatch": 1}
+    assert nodes["success_rate"] == 0.5
+    assert "scope_mismatch_detected" in result["flags"]
+    # Mismatched project's graph queries are not executed at all.
+    graph_executes = [
+        params for sql, params in conn.executed
+        if any(marker in sql.upper() for marker in _MARKERS)
+    ]
+    assert len(graph_executes) == len(GRAPH_APIS)
+    assert all(params[0] == "proj-a" for params in graph_executes)
+    assert result["by_api"][API_CARDS]["success_rate"] == 1.0
 
 
 def test_graph_metrics_and_duplicate_counting_by_node_and_edge_id():
@@ -535,9 +574,16 @@ def test_graph_queries_execute_on_live_pg_readonly():
                     conn.rollback()
 
         inventory = {project: ["live-check"] for project, _v in stable}
-        selected, _pg_rows = _select_projects(_Store(), inventory)
-        measured_version = _resolve_version_key(
-            os.environ.get("QUALITY_PROBE_LIVE_VERSION_KEY", "")
+        explicit_versions = {}
+        raw_versions = os.environ.get("QUALITY_PROBE_LIVE_VERSION_KEYS_JSON", "")
+        if raw_versions:
+            parsed = json.loads(raw_versions)
+            if isinstance(parsed, dict):
+                explicit_versions = {
+                    str(k): str(v) for k, v in parsed.items() if isinstance(v, str)
+                }
+        selected, _pg_rows, versions, scoped = _select_projects(
+            _Store(), inventory, explicit_versions
         )
         chosen = None
         edges_sql = next(
@@ -545,8 +591,10 @@ def test_graph_queries_execute_on_live_pg_readonly():
         )
         with conn.cursor() as cur:
             for project in selected:
-                if run_readonly(cur, edges_sql, (project, measured_version)):
-                    chosen = (project, measured_version)
+                if not scoped.get(project, False):
+                    continue
+                if run_readonly(cur, edges_sql, (project, versions[project])):
+                    chosen = (project, versions[project])
                     break
         if chosen is None:
             pytest.skip("no selected project with graph edges in live DB")
