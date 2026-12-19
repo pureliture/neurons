@@ -14,6 +14,7 @@ import json
 import os
 import re
 import stat
+import types
 from contextlib import contextmanager
 
 import pytest
@@ -101,6 +102,7 @@ class _FakeConnection:
         self.all_sql: list[str] = []
         self.executed: list[tuple[str, object]] = []
         self.rollback_calls = 0
+        self.info = types.SimpleNamespace(transaction_status="IDLE")
         self._current: list[str] | None = None
 
     def cursor(self) -> _FakeCursor:
@@ -113,6 +115,7 @@ class _FakeConnection:
         if " ".join(text.split()).upper() == "BEGIN READ ONLY":
             self._current = []
             self.transactions.append(self._current)
+            self.info.transaction_status = "INTRANS"
         if self._current is not None:
             self._current.append(text)
 
@@ -124,6 +127,7 @@ class _FakeConnection:
         self.rollback_calls += 1
         self.executed.append(("ROLLBACK", None))
         self._current = None
+        self.info.transaction_status = "IDLE"
 
     def route(self, sql_up: str, params: object = None) -> list:
         if (
@@ -178,6 +182,7 @@ class _FakeStore:
             # Scope exit ends the transaction (rollback+close on the real
             # store), so in_transaction is only true inside a path's txn.
             self._conn._current = None
+            self._conn.info.transaction_status = "IDLE"
 
 
 class _InjectedStore(_FakeStore):
@@ -704,6 +709,90 @@ def test_graph_queries_execute_on_live_pg_readonly():
             for _api, _key, pairs, sql in GRAPH_QUERIES:
                 rows = run_readonly(cur, sql, tuple([project, version_key] * pairs))
                 assert len(rows) <= LIMIT
+
+
+def test_caller_transaction_preserved_with_savepoint_isolation():
+    conn, store, bound = _setup(cards=[{"memory_id": "memid-1"}], injected=True)
+    conn.info.transaction_status = "INTRANS"
+    conn._current = []
+    conn.record("SELECT caller_work")
+    result = _run(store, bound, _inventory())
+
+    # Caller transaction untouched: still open, never rolled back at
+    # connection level, probe segments isolated via SAVEPOINT only.
+    assert conn.info.transaction_status == "INTRANS"
+    assert conn.rollback_calls == 0
+    assert "SELECT caller_work" in conn.all_sql
+    assert "BEGIN READ ONLY" not in conn.all_sql
+    assert any(sql.startswith("SAVEPOINT") for sql in conn.all_sql)
+    assert result["by_api"][API_CARDS]["success_rate"] == 1.0
+    assert result["by_api"]["graph_project_nodes"]["success_rate"] == 1.0
+
+
+def test_readonly_transaction_recovers_caller_txn_after_inner_failure():
+    conn, store, bound = _setup(
+        injected=True, fail_markers={"/* GRAPH_PROJECT_NODES */"},
+    )
+    conn.info.transaction_status = "INTRANS"
+    conn._current = []
+    conn.record("SELECT caller_work")
+    with pytest.raises(RuntimeError):
+        with readonly_transaction(store) as db:
+            with db.cursor() as cur:
+                cur.execute("/* graph_project_nodes */ SELECT node_id FROM graph_nodes")
+    assert conn.info.transaction_status == "INTRANS"
+    assert conn._current is not None and "SELECT caller_work" in conn._current
+    assert conn.rollback_calls == 0
+
+
+def test_fingerprintless_baseline_graph_metrics_all_new():
+    conn, store, bound = _setup(cards=[{"memory_id": "memid-1"}])
+    legacy = {
+        "kind": "query-quality-baseline-readonly",
+        "pg_rows": {"memory_cards": 800, "session_chunks": 4000, "registry": 15},
+        "by_api": {
+            **{api: {"calls": 1} for api in GRAPH_APIS},
+            API_CARDS: {"calls": 1},
+        },
+    }
+    result = _run(store, bound, _inventory(), baseline=legacy)
+
+    assert result["comparison"]["new_metrics"] == list(GRAPH_APIS)
+    assert result["comparison"]["new_metrics_reason"] == "no_pg_graph_baseline"
+    assert result["comparison"]["incomparable_reason"] == "baseline_missing_sample_fingerprint"
+    assert result["comparison"]["preserved_baseline_pg_rows"] == legacy["pg_rows"]
+
+
+def test_cli_refuses_hardlinked_result_overwriting_baseline(tmp_path):
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text("baseline-record")
+    linked = tmp_path / "result.json"
+    os.link(baseline, linked)
+    with pytest.raises(SystemExit) as excinfo:
+        main([
+            "--payload", str(tmp_path / "payload.json"),
+            "--inventory", str(tmp_path / "inventory.json"),
+            "--result", str(linked),
+            "--baseline", str(baseline),
+        ])
+    assert excinfo.value.code == 2
+    assert baseline.read_text() == "baseline-record"
+
+
+def test_cli_refuses_symlinked_result_overwriting_baseline(tmp_path):
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text("baseline-record")
+    linked = tmp_path / "result.json"
+    linked.symlink_to(baseline)
+    with pytest.raises(SystemExit) as excinfo:
+        main([
+            "--payload", str(tmp_path / "payload.json"),
+            "--inventory", str(tmp_path / "inventory.json"),
+            "--result", str(linked),
+            "--baseline", str(baseline),
+        ])
+    assert excinfo.value.code == 2
+    assert baseline.read_text() == "baseline-record"
 
 
 def test_cli_refuses_to_overwrite_baseline(tmp_path):

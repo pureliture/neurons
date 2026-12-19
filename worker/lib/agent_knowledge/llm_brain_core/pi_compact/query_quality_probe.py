@@ -220,26 +220,52 @@ def _row_id(row: Any, key: str) -> str:
     return str(value) if value is not None else ""
 
 
+def _connection_in_transaction(db: Any) -> bool:
+    """True when the connection already carries a caller-owned transaction."""
+    info = getattr(db, "info", None)
+    status = getattr(info, "transaction_status", None) if info is not None else None
+    if status is None:
+        get_status = getattr(db, "get_transaction_status", None)
+        status = get_status() if callable(get_status) else None
+    if status is None:
+        return False
+    name = str(getattr(status, "name", status)).upper()
+    return name in {"ACTIVE", "INTRANS", "INERROR"}
+
+
 @contextmanager
 def readonly_transaction(store: Any) -> Iterator[Any]:
     """Yield a connection inside BEGIN READ ONLY + statement_timeout=5s.
 
-    Always terminated by rollback in ``finally`` before leaving the block.
-    For store-owned connections the scope's own rollback/close is then a
-    no-op; for caller-owned injected connections (whose scope performs no
-    cleanup) this rollback is what ends the transaction, so a failed query
-    that put the transaction into PostgreSQL's aborted state cannot leak
-    into the next path's measurement on the same connection.
+    Termination discipline depends on who owns the transaction:
+
+    * Connection idle (store-owned scope, or idle injected connection):
+      the probe begins its own transaction and always ends it with
+      rollback in ``finally`` — a failed query that put the transaction
+      into PostgreSQL's aborted state cannot leak into the next path.
+    * Connection already in a caller-owned transaction: the probe must
+      never roll back (that would discard the caller's uncommitted work)
+      nor BEGIN (already in one). It isolates only its own segment with a
+      SAVEPOINT, applies ``statement_timeout`` via SET LOCAL inside it,
+      and in ``finally`` rolls back to the savepoint and releases it,
+      which also restores the caller's previous timeout setting while
+      leaving the caller's transaction untouched and usable.
     """
     with store._scope() as db:
+        in_caller_txn = _connection_in_transaction(db)
         try:
             with db.cursor() as cur:
-                cur.execute(BEGIN_READONLY_SQL)
+                cur.execute("SAVEPOINT probe_readonly" if in_caller_txn else BEGIN_READONLY_SQL)
                 cur.execute(SET_TIMEOUT_SQL)
             yield db
         finally:
             try:
-                db.rollback()
+                if in_caller_txn:
+                    with db.cursor() as cur:
+                        cur.execute("ROLLBACK TO SAVEPOINT probe_readonly")
+                        cur.execute("RELEASE SAVEPOINT probe_readonly")
+                else:
+                    db.rollback()
             except Exception:
                 pass
 
@@ -305,6 +331,10 @@ def compare_to_baseline(sample_digest: str, baseline: Mapping[str, Any] | None) 
     if not baseline_digest:
         # Legacy baselines (pre-fingerprint, e.g. session_chunks era) cannot
         # prove the sample is unchanged: say so instead of comparing anyway.
+        # PG-graph metrics are likewise all classified new_metrics here even
+        # when the baseline happens to carry graph entries: without a
+        # fingerprint there is no proof the measured sample/version matches,
+        # so none of them may be treated as comparable.
         return {
             "baseline_provided": True,
             "sample_changed": None,
@@ -312,8 +342,8 @@ def compare_to_baseline(sample_digest: str, baseline: Mapping[str, Any] | None) 
             "incomparable_reason": "baseline_missing_sample_fingerprint",
             "incomparable_metrics": _metric_names((API_CARDS,)),
             "preserved_baseline_pg_rows": preserved,
-            "new_metrics": graph_new,
-            "new_metrics_reason": "no_pg_graph_baseline" if graph_new else None,
+            "new_metrics": list(GRAPH_APIS),
+            "new_metrics_reason": "no_pg_graph_baseline",
         }
     changed = str(baseline_digest) != sample_digest
     graph_incomparable = (
@@ -660,6 +690,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         Path(args.result).resolve() == Path(args.baseline).resolve()
     ):
         parser.error("--result must differ from --baseline: the baseline record is preserved, never overwritten")
+    if (
+        args.result and args.baseline
+        and os.path.exists(args.result) and os.path.exists(args.baseline)
+        and os.path.samefile(args.result, args.baseline)
+    ):
+        # Hard link under a different path: string/resolve comparisons miss
+        # it, but writing through either name overwrites the baseline inode.
+        parser.error(
+            "--result and --baseline are the same file (hard link): "
+            "the baseline record is preserved, never overwritten"
+        )
 
     with open(args.payload) as handle:
         payload = json.load(handle)
