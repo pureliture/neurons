@@ -21,6 +21,7 @@ from agent_knowledge.llm_brain_core.pi_compact.query_quality_probe import (
     API_SEARCH,
     FIXED_QUERY,
     LIMIT,
+    _write_result,
     main,
     graph_logical_id,
     readonly_transaction,
@@ -60,10 +61,11 @@ class _FakeCursor:
 class _FakeConnection:
     """Records executed SQL grouped by BEGIN-led transactions."""
 
-    def __init__(self, *, registered, with_cards, counts) -> None:
+    def __init__(self, *, registered, with_cards, counts, fail_count_table=None) -> None:
         self.registered = registered
         self.with_cards = with_cards
         self.counts = counts
+        self.fail_count_table = fail_count_table
         self.transactions: list[list[str]] = []
         self.all_sql: list[str] = []
         self._current: list[str] | None = None
@@ -85,6 +87,8 @@ class _FakeConnection:
         return self._current is not None
 
     def route(self, sql_up: str) -> list:
+        if self.fail_count_table and sql_up.endswith(f"COUNT(*) FROM {self.fail_count_table}"):
+            raise RuntimeError("count boom")
         if "WHERE TRANSITION_STATE='STABLE'" in sql_up:
             return [(project,) for project in sorted(self.registered)]
         if "SELECT DISTINCT PROJECT FROM MEMORY_CARDS" in sql_up:
@@ -181,11 +185,12 @@ class _FakeAdapter:
 
 
 def _setup(*, cards=(), bound_error=None, registered=("proj-a", "proj-b", "proj-c"),
-           with_cards=("proj-a", "proj-b"), adapter=None):
+           with_cards=("proj-a", "proj-b"), adapter=None, fail_count_table=None):
     conn = _FakeConnection(
         registered=set(registered),
         with_cards=set(with_cards),
         counts={"memory_cards": 4178, "session_memory_chunks": 159182, "registry": 464},
+        fail_count_table=fail_count_table,
     )
     store = _FakeStore(conn)
     bound = _BoundStore(conn, cards, error=bound_error)
@@ -350,6 +355,42 @@ def test_cards_failure_does_not_contaminate_graph_paths():
         assert txn[0] == "BEGIN READ ONLY"
         assert txn[1] == "SET LOCAL statement_timeout = '5s'"
     assert bound.calls and all(call[3] for call in bound.calls)
+
+
+def test_failed_table_count_is_isolated_by_savepoint():
+    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(
+        cards=[{"memory_id": "memid-1"}], fail_count_table="SESSION_MEMORY_CHUNKS",
+    )
+    result = _run(store, bound, binder, _inventory(), graph_factory=graph_factory)
+
+    # registry count runs after the failing count in the same selection txn
+    # and must still succeed via savepoint rollback.
+    assert result["pg_rows"] == {
+        "memory_cards": 4178,
+        "session_memory_chunks": None,
+        "registry": 464,
+    }
+    joined = " ".join(conn.all_sql).upper()
+    assert "SAVEPOINT PROBE_COUNT" in joined
+    assert "ROLLBACK TO SAVEPOINT PROBE_COUNT" in joined
+    assert result["by_api"][API_CARDS]["success_rate"] == 1.0
+    assert result["verdict"] == "baseline/trend_only_not_final"
+
+
+def test_write_result_restricts_permissions_before_writing(tmp_path):
+    import os
+    import stat
+
+    existing = tmp_path / "existing.json"
+    existing.write_text("old")
+    os.chmod(existing, 0o644)
+    _write_result(str(existing), {"verdict": "x"})
+    assert stat.S_IMODE(os.stat(existing).st_mode) == 0o600
+
+    fresh = tmp_path / "fresh.json"
+    _write_result(str(fresh), {"verdict": "y"})
+    assert stat.S_IMODE(os.stat(fresh).st_mode) == 0o600
+    assert json.loads(fresh.read_text()) == {"verdict": "y"}
 
 
 def test_empty_sample_is_explicit_not_success():

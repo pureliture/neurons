@@ -17,7 +17,9 @@ Hardening over the original pilot probe:
     transaction with a store bound to that connection, so a failed statement
     that puts one transaction into PostgreSQL's aborted state cannot
     contaminate the remaining paths' measurements; each path rolls back
-    independently.
+    independently. Within project selection, each table count additionally
+    runs under a SAVEPOINT so one failed count (e.g. a timeout) cannot abort
+    the selection transaction for the remaining counts.
   * Graph exact-ID re-query follows the adapter contract: fact episodes are
     re-queried by ``payload.fact_id`` verbatim and event episodes by
     ``"pi_event:" + payload.event_id``. The ``episode_id`` attribute is a
@@ -200,15 +202,25 @@ def _fetch_project_set(cur: Any, sql: str) -> set[str]:
 
 
 def _fetch_count(cur: Any, sql: str) -> int | None:
+    # SAVEPOINT (no write; READ ONLY + statement_timeout stay in effect) so a
+    # failed count rolls back to the savepoint instead of leaving the whole
+    # selection transaction aborted for the remaining counts.
     try:
-        cur.execute(sql)
-        row = cur.fetchone()
-        if row is None:
+        cur.execute("SAVEPOINT probe_count")
+        try:
+            cur.execute(sql)
+            row = cur.fetchone()
+        except Exception:
+            cur.execute("ROLLBACK TO SAVEPOINT probe_count")
+            cur.execute("RELEASE SAVEPOINT probe_count")
             return None
-        value = _row_value(row)
-        return int(value) if value is not None else None
+        cur.execute("RELEASE SAVEPOINT probe_count")
     except Exception:
         return None
+    if row is None:
+        return None
+    value = _row_value(row)
+    return int(value) if value is not None else None
 
 
 def _select_projects(store: Any, inventory: Mapping[str, Sequence[str]]) -> tuple[list[str], dict[str, int | None]]:
@@ -443,9 +455,12 @@ def _print_summary(result: Mapping[str, Any]) -> None:
 
 
 def _write_result(path: str, result: Mapping[str, Any]) -> None:
-    with open(path, "w") as handle:
+    # Create/restrict to 0600 before any result bytes are written; a plain
+    # open("w") under a 022 umask would briefly expose the file at 0644.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as handle:
+        os.fchmod(handle.fileno(), 0o600)
         json.dump(result, handle, ensure_ascii=True, separators=(",", ":"))
-    os.chmod(path, 0o600)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
