@@ -187,6 +187,33 @@ GROUP BY version_key
 ORDER BY version_key
 """
 
+_EMBEDDING_NODES_SQL = """
+SELECT node_id, label, project, version_key, props
+FROM graph_nodes
+WHERE project = %s AND version_key = %s AND label = ANY(%s::text[])
+ORDER BY node_id
+LIMIT %s
+"""
+
+_RANK_EMBEDDING_NODES_SQL = """
+SELECT ordinal, score
+FROM (
+    SELECT ordinal, 1 - (value::vector <=> %s::vector) AS score
+    FROM unnest(%s::text[]) WITH ORDINALITY AS candidates(value, ordinal)
+) AS scored
+WHERE score > 0
+ORDER BY score DESC, ordinal
+LIMIT %s
+"""
+
+_EDGES_BETWEEN_NODES_SQL = """
+SELECT src_id, dst_id, rel_type
+FROM graph_edges
+WHERE project = %s AND version_key = %s
+  AND src_id = ANY(%s::text[]) AND dst_id = ANY(%s::text[])
+ORDER BY src_id, dst_id, rel_type
+"""
+
 
 class PgGraphStore:
     """Plain-PostgreSQL node/edge store mirroring the Neo4j Pi graph shape.
@@ -627,6 +654,90 @@ class PgGraphStore:
             raise
         except Exception as exc:
             raise GraphStoreError("pg graph store operation failed") from exc
+
+    def _read_rows(
+        self,
+        sql: str,
+        params: Sequence[Any],
+        columns: Sequence[str],
+        *,
+        conn: Any | None,
+    ) -> list[dict[str, Any]]:
+        """읽기 결과를 고정 컬럼 mapping으로 변환하고 오류를 내용 없이 감싼다."""
+        try:
+            with self._scope(conn=conn, write=False) as db:
+                with db.cursor() as cur:
+                    cur.execute(sql, params)
+                    return [
+                        dict(row) if isinstance(row, Mapping) else dict(zip(columns, row))
+                        for row in (cur.fetchall() or [])
+                    ]
+        except Exception:
+            raise GraphStoreError("pg graph store operation failed") from None
+
+    def embedding_nodes(
+        self,
+        *,
+        project: str,
+        version_key: str,
+        labels: Sequence[str],
+        limit: int,
+        conn: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """embedding 후보가 되는 scoped semantic node를 결정론적 순서로 읽는다."""
+        _validate_scope(project, version_key, allow_unversioned=False)
+        rows = self._read_rows(
+            _EMBEDDING_NODES_SQL,
+            (project, version_key, list(labels), max(1, min(int(limit), 513))),
+            ("node_id", "label", "project", "version_key", "props"),
+            conn=conn,
+        )
+        if any(row.get("project") != project or row.get("version_key") != version_key for row in rows):
+            raise GraphNodeIdentityConflictError()
+        return rows
+
+    def rank_embeddings(
+        self,
+        query_vector: Sequence[float],
+        vectors: Sequence[Sequence[float]],
+        *,
+        limit: int,
+        conn: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """그래프 identity 없이 transient vector argument만 pgvector로 순위화한다."""
+        if not vectors:
+            return []
+        # Adapter supplies finite, nonzero normalized vectors. No graph identity enters pgvector ranking.
+        return self._read_rows(
+            _RANK_EMBEDDING_NODES_SQL,
+            (
+                json.dumps(query_vector, allow_nan=False),
+                [json.dumps(vector, allow_nan=False) for vector in vectors],
+                limit,
+            ),
+            ("ordinal", "score"),
+            conn=conn,
+        )
+
+    def edges_between_nodes(
+        self,
+        node_ids: Sequence[str],
+        *,
+        project: str,
+        version_key: str,
+        conn: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """반환된 scoped node 집합 내부의 edge만 결정론적 순서로 읽는다."""
+        _validate_scope(project, version_key, allow_unversioned=False)
+        if not node_ids:
+            return []
+        ids = list(node_ids)
+        return self._read_rows(
+            _EDGES_BETWEEN_NODES_SQL,
+            (project, version_key, ids, ids),
+            ("src_id", "dst_id", "rel_type"),
+            conn=conn,
+        )
 
     def _query_neighbors(
         self,

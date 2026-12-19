@@ -154,7 +154,7 @@ def build_search_fns_from_env(
     pg_graph_adapter = None
     if DEFAULT_PG_GRAPH_CONFIG in configs:
         from ..postgres_store.pg_graph_store import PgGraphStore
-        from .pg_graph_adapter import PG_GRAPH_VERSION_KEY_ENV, PgGraphSearchAdapter
+        from .pg_graph_adapter import PG_GRAPH_VERSION_KEY_ENV, build_pg_graph_search_adapter_from_env
 
         dsn = _pg_dsn(env)
         version_key = str(env.get(PG_GRAPH_VERSION_KEY_ENV) or "").strip()
@@ -163,8 +163,8 @@ def build_search_fns_from_env(
                 "pg_plus_pg_graph requires a PG DSN and "
                 f"{PG_GRAPH_VERSION_KEY_ENV}; see the runbook"
             )
-        pg_graph_adapter = PgGraphSearchAdapter(
-            PgGraphStore(dsn=dsn), version_key=version_key
+        pg_graph_adapter = build_pg_graph_search_adapter_from_env(
+            PgGraphStore(dsn=dsn), version_key=version_key, environ=env
         )
 
     def make_service(adapter: Any) -> KnowledgeSearchService:
