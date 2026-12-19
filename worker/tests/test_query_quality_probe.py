@@ -1,29 +1,30 @@
-"""Read-only query-quality probe contract (fake PG/adapter, no live services).
+"""Read-only query-quality probe contract (fake cursor/store, no live services).
 
-Covers: READ ONLY + statement_timeout wiring, exact graph ID re-query via
-payload.fact_id / pi_event:payload.event_id, duplicate cards by memory_id,
-BLOCKED on graph unavailability, empty sample, and sample-drift comparison
-that preserves the baseline record.
+Covers: READ ONLY + statement_timeout wiring per read path, (project,
+version_key) scope filters on graph_nodes/graph_edges SQL, duplicate counting
+by node_id/edge_id/memory_id, empty graph results, per-path transaction
+isolation (one query's failure must not contaminate others), SAVEPOINT-isolated
+table counts, sample-drift comparison for PG recall, PG-graph metrics marked
+new_metrics against the retired-Neo4j baseline, and aggregate-only output.
 """
 
 from __future__ import annotations
 
 import json
 import re
-import types
+import stat
 from contextlib import contextmanager
 
 import pytest
 
 from agent_knowledge.llm_brain_core.pi_compact.query_quality_probe import (
-    API_BY_IDS,
     API_CARDS,
-    API_SEARCH,
     FIXED_QUERY,
+    GRAPH_APIS,
+    GRAPH_QUERIES,
     LIMIT,
     _write_result,
     main,
-    graph_logical_id,
     readonly_transaction,
     run_probe,
 )
@@ -32,8 +33,25 @@ _WRITE_RE = re.compile(r"^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|TRUNCATE|GR
 
 _SESSIONS_A = ["sesshash-ALPHA-1", "sesshash-ALPHA-2"]
 _SESSIONS_B = ["sesshash-BETA-1"]
-_FACT_ID = "factid-ALPHA-1"
-_EVENT_ID = "eventid-ALPHA-1"
+_VER_A = "sha256:" + "a" * 64
+_VER_B = "sha256:" + "b" * 64
+
+_MARKERS = tuple(f"/* {api.upper()} */" for api in GRAPH_APIS)
+_DEFAULT_GRAPH_ROWS = {
+    "/* GRAPH_PROJECT_NODES */": [("nodeid-ALPHA-1",), ("nodeid-ALPHA-2",)],
+    "/* GRAPH_PROJECT_EDGES */": [(9101,), (9102,)],
+    "/* GRAPH_EDGES_BY_REL_TYPE */": [(9201,)],
+    "/* GRAPH_NEIGHBORS_1HOP */": [(9301,), (9302,)],
+    "/* GRAPH_NEIGHBORS_NHOP */": [("nodeid-BETA-1",), ("nodeid-BETA-2",)],
+    "/* GRAPH_SESSION_TIMELINE */": [("nodeid-TURN-1",), ("nodeid-TURN-2",)],
+}
+_COUNTS = {
+    "memory_cards": 4178,
+    "session_memory_chunks": 159182,
+    "graph_nodes": 7724,
+    "graph_edges": 16943,
+    "registry": 464,
+}
 
 
 class _FakeCursor:
@@ -48,7 +66,7 @@ class _FakeCursor:
         return False
 
     def execute(self, sql: str, params: object = None) -> None:
-        self._conn.record(sql)
+        self._conn.record(sql, params)
         self._rows = self._conn.route(" ".join(str(sql).split()).upper())
 
     def fetchall(self) -> list:
@@ -61,21 +79,26 @@ class _FakeCursor:
 class _FakeConnection:
     """Records executed SQL grouped by BEGIN-led transactions."""
 
-    def __init__(self, *, registered, with_cards, counts, fail_count_table=None) -> None:
-        self.registered = registered
+    def __init__(self, *, versions, with_cards, counts,
+                 graph_rows=None, fail_markers=(), fail_count_table=None) -> None:
+        self.versions = versions
         self.with_cards = with_cards
         self.counts = counts
+        self.graph_rows = {**_DEFAULT_GRAPH_ROWS, **(graph_rows or {})}
+        self.fail_markers = set(fail_markers)
         self.fail_count_table = fail_count_table
         self.transactions: list[list[str]] = []
         self.all_sql: list[str] = []
+        self.executed: list[tuple[str, object]] = []
         self._current: list[str] | None = None
 
     def cursor(self) -> _FakeCursor:
         return _FakeCursor(self)
 
-    def record(self, sql: str) -> None:
+    def record(self, sql: str, params: object = None) -> None:
         text = str(sql)
         self.all_sql.append(text)
+        self.executed.append((text, params))
         if " ".join(text.split()).upper() == "BEGIN READ ONLY":
             self._current = []
             self.transactions.append(self._current)
@@ -89,12 +112,22 @@ class _FakeConnection:
     def route(self, sql_up: str) -> list:
         if self.fail_count_table and sql_up.endswith(f"COUNT(*) FROM {self.fail_count_table}"):
             raise RuntimeError("count boom")
-        if "WHERE TRANSITION_STATE='STABLE'" in sql_up:
-            return [(project,) for project in sorted(self.registered)]
+        for marker in self.fail_markers:
+            if marker in sql_up:
+                raise RuntimeError("graph boom")
+        for marker, rows in self.graph_rows.items():
+            if marker in sql_up:
+                return list(rows)
+        if "ACTIVE_VERSION_KEY" in sql_up:
+            return [(project, self.versions[project]) for project in sorted(self.versions)]
         if "SELECT DISTINCT PROJECT FROM MEMORY_CARDS" in sql_up:
             return [(project,) for project in sorted(self.with_cards)]
         if "COUNT(*) FROM SESSION_MEMORY_CHUNKS" in sql_up:
             return [(self.counts["session_memory_chunks"],)]
+        if "COUNT(*) FROM GRAPH_NODES" in sql_up:
+            return [(self.counts["graph_nodes"],)]
+        if "COUNT(*) FROM GRAPH_EDGES" in sql_up:
+            return [(self.counts["graph_edges"],)]
         if "COUNT(*) FROM PI_PROJECT_VERSION_REGISTRY" in sql_up:
             return [(self.counts["registry"],)]
         if "COUNT(*) FROM MEMORY_CARDS" in sql_up:
@@ -134,99 +167,46 @@ class _BoundStore:
         return list(self._cards)
 
 
-class _Episode:
-    def __init__(self, payload: dict) -> None:
-        self.payload = payload
-        # Deliberately misleading derived digests: the probe must not use these.
-        self.episode_id = "pi_fact:WRONG-DERIVED-DIGEST"
-        self.event_id = "pi_event:WRONG-DERIVED-DIGEST"
-
-
-def _fact_episode() -> _Episode:
-    return _Episode({"fact_id": _FACT_ID, "fact_text": "body-must-not-leak"})
-
-
-def _event_episode() -> _Episode:
-    return _Episode({"event_id": _EVENT_ID, "summary": "body-must-not-leak"})
-
-
-class _FakeAdapter:
-    def __init__(self, *, episodes=(), status="available", details=(),
-                 search_error: Exception | None = None,
-                 by_ids_error: Exception | None = None) -> None:
-        self._episodes = list(episodes)
-        self._status = status
-        self._details = tuple(details)
-        self._search_error = search_error
-        self._by_ids_error = by_ids_error
-        self.search_calls: list[tuple] = []
-        self.by_ids_calls: list[tuple] = []
-        self.binder_projects: tuple[str, ...] | None = None
-
-    def search_context(self, *, brain_id, query, limit, session_id_hash):
-        self.search_calls.append((brain_id, query, limit, session_id_hash))
-        if self._search_error is not None:
-            raise self._search_error
-        return types.SimpleNamespace(
-            status=self._status, episodes=tuple(self._episodes), details=self._details,
-        )
-
-    def get_episodes_by_ids(self, ids, *, brain_id=""):
-        wanted = [str(item) for item in ids]
-        self.by_ids_calls.append((wanted, brain_id))
-        if self._by_ids_error is not None:
-            raise self._by_ids_error
-        by_logical = {
-            logical: episode
-            for episode in self._episodes
-            if (logical := graph_logical_id(episode)) is not None
-        }
-        return tuple(by_logical[item] for item in wanted if item in by_logical)
-
-
-def _setup(*, cards=(), bound_error=None, registered=("proj-a", "proj-b", "proj-c"),
-           with_cards=("proj-a", "proj-b"), adapter=None, fail_count_table=None):
+def _setup(*, cards=(), bound_error=None,
+           versions=None, with_cards=("proj-a", "proj-b"),
+           graph_rows=None, fail_markers=(), fail_count_table=None):
+    if versions is None:
+        versions = {"proj-a": _VER_A, "proj-b": _VER_B}
     conn = _FakeConnection(
-        registered=set(registered),
+        versions=dict(versions),
         with_cards=set(with_cards),
-        counts={"memory_cards": 4178, "session_memory_chunks": 159182, "registry": 464},
+        counts=dict(_COUNTS),
+        graph_rows=graph_rows,
+        fail_markers=fail_markers,
         fail_count_table=fail_count_table,
     )
     store = _FakeStore(conn)
     bound = _BoundStore(conn, cards, error=bound_error)
-    if adapter is None:
-        adapter = _FakeAdapter(episodes=[_fact_episode(), _event_episode()])
-
-    def adapter_binder(graph, bound_store, projects):
-        adapter.binder_projects = projects
-        return adapter
-
-    factory_calls: list[tuple[str, ...]] = []
-
-    def graph_factory(projects):
-        factory_calls.append(projects)
-        return object()
-
-    return conn, store, bound, adapter, adapter_binder, graph_factory, factory_calls
+    return conn, store, bound
 
 
 def _inventory() -> dict:
     return {"proj-a": list(_SESSIONS_A), "proj-b": list(_SESSIONS_B), "proj-c": ["sesshash-GAMMA-1"]}
 
 
-def _run(store, bound, adapter_binder, inventory, baseline=None, graph_factory=None):
+def _run(store, bound, inventory, baseline=None):
     return run_probe(
         store=store,
         inventory=inventory,
         baseline=baseline,
         store_binder=lambda conn: bound,
-        adapter_binder=adapter_binder,
-        graph_factory=graph_factory or (lambda projects: object()),
     )
 
 
+def _assert_all_txns_readonly(conn: _FakeConnection) -> None:
+    for txn in conn.transactions:
+        assert txn[0] == "BEGIN READ ONLY"
+        assert txn[1] == "SET LOCAL statement_timeout = '5s'"
+
+
 def test_readonly_transaction_sets_read_only_and_timeout_first():
-    conn, store, *_ = _setup()
+    _conn, store, _bound = _setup()
+    conn = _conn
     with readonly_transaction(store) as db:
         with db.cursor() as cur:
             cur.execute("SELECT 1")
@@ -235,141 +215,130 @@ def test_readonly_transaction_sets_read_only_and_timeout_first():
 
 
 def test_every_pg_query_runs_in_readonly_txn_with_timeout_and_no_writes():
-    cards = [{"memory_id": "memid-ALPHA-1"}]
-    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=cards)
-    result = _run(store, bound, binder, _inventory())
+    conn, store, bound = _setup(cards=[{"memory_id": "memid-ALPHA-1"}])
+    result = _run(store, bound, _inventory())
 
     assert result["read_only"] is True
     assert result["statement_timeout"] == "5s"
-    # Selection txn + one READ ONLY txn per read path per sampled session
-    # (3 sessions x search/by-ids/cards).
-    assert len(conn.transactions) == 10
-    for txn in conn.transactions:
-        assert txn[0] == "BEGIN READ ONLY"
-        assert txn[1] == "SET LOCAL statement_timeout = '5s'"
+    # Selection txn + per-project PG-graph txns (2 projects x 6 queries)
+    # + per-session card txns (3 sessions).
+    assert len(conn.transactions) == 1 + 2 * len(GRAPH_APIS) + 3
+    _assert_all_txns_readonly(conn)
     assert not [sql for sql in conn.all_sql if _WRITE_RE.match(sql)]
-    # Current table name is used; the legacy bare session_chunks name is not.
     joined = " ".join(conn.all_sql).upper()
     assert "SESSION_MEMORY_CHUNKS" in joined
+    assert "GRAPH_NODES" in joined and "GRAPH_EDGES" in joined
     assert not re.search(r"(?<![A-Z_])SESSION_CHUNKS(?![A-Z_])", joined)
     # list_context_cards ran through the bound store inside the open txn.
     assert bound.calls
     assert all(call[3] for call in bound.calls)
     assert all(call[1] == FIXED_QUERY and call[2] == LIMIT for call in bound.calls)
-    assert result["pg_rows"] == {
-        "memory_cards": 4178,
-        "session_memory_chunks": 159182,
-        "registry": 464,
-    }
+    assert result["pg_rows"] == _COUNTS
 
 
-def test_graph_exact_id_requery_uses_payload_contract_not_episode_id():
-    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=[{"memory_id": "memid-1"}])
-    result = _run(store, bound, binder, _inventory(), graph_factory=graph_factory)
+def test_graph_queries_scoped_by_project_and_stable_version():
+    conn, store, bound = _setup(cards=[])
+    _run(store, bound, _inventory())
 
-    # Graph store is created with the selected projects (its own allowlist
-    # gate, independent of the adapter's) exactly once per run.
-    assert factory_calls == [("proj-a", "proj-b")]
-    assert adapter.binder_projects == ("proj-a", "proj-b")
-    expected = [_FACT_ID, "pi_event:" + _EVENT_ID]
-    assert adapter.by_ids_calls
-    for wanted, brain_id in adapter.by_ids_calls:
-        assert wanted == expected
-        assert brain_id in {"proj-a", "proj-b"}
-        assert not any("WRONG" in item or item.startswith("pi_fact:") for item in wanted)
-    by_ids = result["by_api"][API_BY_IDS]
-    assert by_ids["requested_ids_total"] == 2 * len(adapter.by_ids_calls)
-    assert by_ids["returned_total"] == by_ids["requested_ids_total"]
-    assert result["verdict"] == "baseline/trend_only_not_final"
-    assert result["graph_status"] == "available"
-
-
-def test_graph_logical_id_mapping():
-    assert graph_logical_id(_fact_episode()) == _FACT_ID
-    assert graph_logical_id(_event_episode()) == "pi_event:" + _EVENT_ID
-    already = _Episode({"event_id": "pi_event:" + _EVENT_ID})
-    assert graph_logical_id(already) == "pi_event:" + _EVENT_ID
-    assert graph_logical_id(_Episode({})) is None
-    assert graph_logical_id(_Episode({"source": "session_graph"})) is None
+    pairs_by_api = {api: pairs for api, _key, pairs, _sql in GRAPH_QUERIES}
+    graph_executes = [
+        (sql, params) for sql, params in conn.executed
+        if any(marker in sql.upper() for marker in _MARKERS)
+    ]
+    assert len(graph_executes) == 2 * len(GRAPH_APIS)
+    for sql, params in graph_executes:
+        api = next(a for a in GRAPH_APIS if f"/* {a.upper()} */" in sql.upper())
+        project = params[0]
+        assert project in {"proj-a", "proj-b"}
+        assert params == tuple([project, conn.versions[project]] * pairs_by_api[api])
+        sql_up = " ".join(sql.split()).upper()
+        assert "PROJECT = %S" in sql_up and "VERSION_KEY = %S" in sql_up
+        assert "LIMIT 5" in sql_up
 
 
-@pytest.mark.parametrize("adapter_kwargs,cause", [
-    ({"status": "error", "details": ("pi_unavailable",)}, "pi_unavailable"),
-    ({"search_error": RuntimeError("graph down")}, "RuntimeError"),
-])
-def test_graph_unavailable_records_blocked_with_cause(adapter_kwargs, cause):
-    adapter = _FakeAdapter(episodes=[], **adapter_kwargs)
-    conn, store, bound, _, binder, graph_factory, factory_calls = _setup(cards=[{"memory_id": "memid-1"}], adapter=adapter)
-    result = _run(store, bound, binder, _inventory())
-
-    assert result["verdict"] == "BLOCKED"
-    assert result["graph_status"] == "BLOCKED"
-    assert result["blocked_paths"][API_SEARCH] == cause
-    assert result["blocked_paths"][API_BY_IDS] == cause
-    # PG path still measured and reported; BLOCKED is not folded into success.
-    # The graph path's failure (incl. its aborted PG txn) must not contaminate
-    # the independent card path transaction.
-    assert result["by_api"][API_CARDS]["calls"] == 3
-    assert result["by_api"][API_CARDS]["success_rate"] == 1.0
-    assert result["by_api"][API_SEARCH]["success_rate"] == 0.0
-    # Selection + 3 sessions x (search + cards); no by-ids path without ids.
-    assert len(conn.transactions) == 7
-    for txn in conn.transactions:
-        assert txn[0] == "BEGIN READ ONLY"
-        assert txn[1] == "SET LOCAL statement_timeout = '5s'"
-
-
-def test_get_episodes_by_ids_failure_records_blocked_cause():
-    adapter = _FakeAdapter(
-        episodes=[_fact_episode()], by_ids_error=RuntimeError("pi graph unavailable"),
+def test_graph_metrics_and_duplicate_counting_by_node_and_edge_id():
+    conn, store, bound = _setup(
+        cards=[],
+        graph_rows={
+            "/* GRAPH_PROJECT_NODES */": [
+                ("nodeid-ALPHA-1",), ("nodeid-ALPHA-1",), ("nodeid-ALPHA-2",),
+            ],
+            "/* GRAPH_PROJECT_EDGES */": [(9101,), (9101,)],
+        },
     )
-    conn, store, bound, _, binder, graph_factory, factory_calls = _setup(cards=[], adapter=adapter)
-    result = _run(store, bound, binder, _inventory())
+    result = _run(store, bound, _inventory())
 
-    assert result["verdict"] == "BLOCKED"
-    assert result["blocked_paths"][API_BY_IDS] == "RuntimeError"
-    assert result["by_api"][API_SEARCH]["success_rate"] == 1.0
+    nodes = result["by_api"]["graph_project_nodes"]
+    assert nodes["calls"] == 2
+    assert nodes["returned_total"] == 6
+    assert nodes["duplicate_entries"] == 2
+    edges = result["by_api"]["graph_project_edges"]
+    assert edges["returned_total"] == 4
+    assert edges["duplicate_entries"] == 2
+    assert "duplicate_entries_detected" in result["flags"]
+    for api in GRAPH_APIS:
+        entry = result["by_api"][api]
+        assert entry["success_rate"] == 1.0
+        assert entry["p50_ms"] is not None and entry["p95_ms"] is not None
+
+
+def test_empty_graph_results_are_ok_zero():
+    empty = {marker: [] for marker in _MARKERS}
+    conn, store, bound = _setup(cards=[{"memory_id": "memid-1"}], graph_rows=empty)
+    result = _run(store, bound, _inventory())
+
+    for api in GRAPH_APIS:
+        entry = result["by_api"][api]
+        assert entry["calls"] == 2
+        assert entry["returned_total"] == 0
+        assert entry["success_rate"] == 1.0
+    assert result["verdict"] == "baseline/trend_only_not_final"
+
+
+def test_one_graph_query_failure_does_not_contaminate_others():
+    conn, store, bound = _setup(
+        cards=[{"memory_id": "memid-1"}],
+        fail_markers={"/* GRAPH_NEIGHBORS_NHOP */"},
+    )
+    result = _run(store, bound, _inventory())
+
+    nhop = result["by_api"]["graph_neighbors_nhop"]
+    assert nhop["success_rate"] == 0.0
+    assert nhop["error_classes"] == {"RuntimeError": 2}
+    for api in GRAPH_APIS:
+        if api != "graph_neighbors_nhop":
+            assert result["by_api"][api]["success_rate"] == 1.0, api
     assert result["by_api"][API_CARDS]["success_rate"] == 1.0
+    assert "graph_errors_detected" in result["flags"]
+    assert len(conn.transactions) == 1 + 2 * len(GRAPH_APIS) + 3
+    _assert_all_txns_readonly(conn)
 
 
 def test_cards_failure_does_not_contaminate_graph_paths():
-    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(
-        bound_error=RuntimeError("cards boom"),
-    )
-    result = _run(store, bound, binder, _inventory(), graph_factory=graph_factory)
+    conn, store, bound = _setup(bound_error=RuntimeError("cards boom"))
+    result = _run(store, bound, _inventory())
 
-    # Graph paths measured normally despite every PG card query failing in
-    # its own transaction.
-    assert result["graph_status"] == "available"
-    assert result["verdict"] == "baseline/trend_only_not_final"
-    assert result["by_api"][API_SEARCH]["success_rate"] == 1.0
-    by_ids = result["by_api"][API_BY_IDS]
-    assert by_ids["returned_total"] == by_ids["requested_ids_total"] == 6
+    for api in GRAPH_APIS:
+        assert result["by_api"][api]["success_rate"] == 1.0, api
+    assert "graph_errors_detected" not in result["flags"]
     cards_entry = result["by_api"][API_CARDS]
     assert cards_entry["success_rate"] == 0.0
     assert cards_entry["error_classes"] == {"RuntimeError": 3}
-    # Selection + 3 sessions x 3 paths, every txn read-only with timeout,
-    # and every card call executed inside its own open transaction.
-    assert len(conn.transactions) == 10
-    for txn in conn.transactions:
-        assert txn[0] == "BEGIN READ ONLY"
-        assert txn[1] == "SET LOCAL statement_timeout = '5s'"
-    assert bound.calls and all(call[3] for call in bound.calls)
+    assert result["verdict"] == "baseline/trend_only_not_final"
+    _assert_all_txns_readonly(conn)
 
 
 def test_failed_table_count_is_isolated_by_savepoint():
-    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(
+    conn, store, bound = _setup(
         cards=[{"memory_id": "memid-1"}], fail_count_table="SESSION_MEMORY_CHUNKS",
     )
-    result = _run(store, bound, binder, _inventory(), graph_factory=graph_factory)
+    result = _run(store, bound, _inventory())
 
-    # registry count runs after the failing count in the same selection txn
-    # and must still succeed via savepoint rollback.
-    assert result["pg_rows"] == {
-        "memory_cards": 4178,
-        "session_memory_chunks": None,
-        "registry": 464,
-    }
+    # registry/graph counts run after the failing count in the same
+    # selection txn and must still succeed via savepoint rollback.
+    assert result["pg_rows"]["session_memory_chunks"] is None
+    assert result["pg_rows"]["registry"] == _COUNTS["registry"]
+    assert result["pg_rows"]["graph_nodes"] == _COUNTS["graph_nodes"]
     joined = " ".join(conn.all_sql).upper()
     assert "SAVEPOINT PROBE_COUNT" in joined
     assert "ROLLBACK TO SAVEPOINT PROBE_COUNT" in joined
@@ -378,31 +347,26 @@ def test_failed_table_count_is_isolated_by_savepoint():
 
 
 def test_write_result_restricts_permissions_before_writing(tmp_path):
-    import os
-    import stat
-
     existing = tmp_path / "existing.json"
     existing.write_text("old")
-    os.chmod(existing, 0o644)
+    existing.chmod(0o644)
     _write_result(str(existing), {"verdict": "x"})
-    assert stat.S_IMODE(os.stat(existing).st_mode) == 0o600
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o600
 
     fresh = tmp_path / "fresh.json"
     _write_result(str(fresh), {"verdict": "y"})
-    assert stat.S_IMODE(os.stat(fresh).st_mode) == 0o600
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
     assert json.loads(fresh.read_text()) == {"verdict": "y"}
 
 
 def test_empty_sample_is_explicit_not_success():
-    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(registered=(), with_cards=())
-    result = _run(store, bound, binder, _inventory())
+    conn, store, bound = _setup(versions={}, with_cards=())
+    result = _run(store, bound, _inventory())
 
     assert result["verdict"] == "empty_sample"
-    assert result["graph_status"] == "not_attempted"
     assert result["by_api"] == {}
     assert result["sample"]["projects_sampled"] == 0
     assert result["sample"]["sessions_total"] == 0
-    assert adapter.search_calls == []
     assert len(conn.transactions) == 1  # selection only
 
 
@@ -412,8 +376,8 @@ def test_duplicate_cards_counted_by_memory_id_not_card_id():
         {"memory_id": "memid-ALPHA-1", "card_id": "card-2"},
         {"memory_id": "memid-ALPHA-2", "card_id": "card-1"},
     ]
-    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=cards)
-    result = _run(store, bound, binder, _inventory())
+    conn, store, bound = _setup(cards=cards)
+    result = _run(store, bound, _inventory())
 
     entry = result["by_api"][API_CARDS]
     # 3 sampled sessions x 1 duplicate (by memory_id); shared card_id ignored.
@@ -423,59 +387,71 @@ def test_duplicate_cards_counted_by_memory_id_not_card_id():
 
 
 def test_sample_change_marks_metrics_incomparable_and_preserves_baseline_rows():
-    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=[{"memory_id": "memid-1"}])
-    first = _run(store, bound, binder, _inventory())
+    conn, store, bound = _setup(cards=[{"memory_id": "memid-1"}])
+    first = _run(store, bound, _inventory())
+    assert first["comparison"]["new_metrics"] == list(GRAPH_APIS)
 
-    same = _run(store, bound, binder, _inventory(), baseline=first)
+    same = _run(store, bound, _inventory(), baseline=first)
     assert same["comparison"]["sample_changed"] is False
     assert same["comparison"]["comparable"] is True
     assert same["comparison"]["incomparable_metrics"] == []
+    assert same["comparison"]["new_metrics"] == []
     assert same["verdict"] == "baseline/trend_only_not_final"
 
     changed_inventory = _inventory()
     changed_inventory["proj-a"] = [*_SESSIONS_A, "sesshash-ALPHA-3"]
-    changed = _run(store, bound, binder, changed_inventory, baseline=first)
+    changed = _run(store, bound, changed_inventory, baseline=first)
     assert changed["verdict"] == "incomparable_sample_changed"
     assert changed["comparison"]["sample_changed"] is True
     assert changed["comparison"]["comparable"] is False
-    assert changed["comparison"]["incomparable_reason"] == "sample_changed"
     assert "list_context_cards.success_rate" in changed["comparison"]["incomparable_metrics"]
-    assert "search_context.p95_ms" in changed["comparison"]["incomparable_metrics"]
+    assert "graph_project_nodes.success_rate" in changed["comparison"]["incomparable_metrics"]
     # Existing baseline measurement record is preserved verbatim.
     assert changed["comparison"]["preserved_baseline_pg_rows"] == first["pg_rows"]
 
 
-def test_legacy_baseline_without_fingerprint_is_incomparable_but_preserved():
-    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=[{"memory_id": "memid-1"}])
+def test_legacy_neo4j_baseline_graph_metrics_are_new_but_pg_rows_preserved():
+    conn, store, bound = _setup(cards=[{"memory_id": "memid-1"}])
     legacy = {
         "kind": "query-quality-baseline-readonly",
         "verdict": "baseline/trend_only_not_final",
         "projects_sampled": 5,
         "pg_rows": {"memory_cards": 4178, "session_chunks": 159182, "registry": 464},
-        "by_api": {},
+        "by_api": {
+            "search_context": {"calls": 54},
+            "get_episodes_by_ids": {"calls": 30},
+            "list_context_cards": {"calls": 54},
+        },
     }
-    result = _run(store, bound, binder, _inventory(), baseline=legacy)
+    result = _run(store, bound, _inventory(), baseline=legacy)
 
+    # PG-graph APIs have no Neo4j-era baseline: explicitly new/incomparable.
+    assert result["comparison"]["new_metrics"] == list(GRAPH_APIS)
+    assert result["comparison"]["new_metrics_reason"] == "no_pg_graph_baseline"
+    # Card metrics follow the legacy-baseline rule (no fingerprint).
     assert result["comparison"]["comparable"] is False
-    assert result["comparison"]["sample_changed"] is None
     assert result["comparison"]["incomparable_reason"] == "baseline_missing_sample_fingerprint"
     assert result["comparison"]["preserved_baseline_pg_rows"] == legacy["pg_rows"]
-    assert result["pg_rows"]["session_memory_chunks"] == 159182
+    assert result["pg_rows"]["graph_nodes"] == _COUNTS["graph_nodes"]
+    assert result["pg_rows"]["session_memory_chunks"] == _COUNTS["session_memory_chunks"]
     assert result["verdict"] == "incomparable_baseline"
+    assert "search_context" not in result["by_api"]
 
 
-def test_result_contains_no_raw_session_card_or_fact_ids():
+def test_result_contains_no_raw_ids_version_keys_or_bodies():
     cards = [{"memory_id": "memid-ALPHA-1", "summary": "card-body-must-not-leak"}]
-    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=cards)
-    result = _run(store, bound, binder, _inventory())
+    conn, store, bound = _setup(cards=cards)
+    result = _run(store, bound, _inventory())
 
     dumped = json.dumps(result)
     for secret in (
-        *_SESSIONS_A, *_SESSIONS_B, _FACT_ID, _EVENT_ID,
-        "memid-ALPHA-1", "WRONG-DERIVED-DIGEST",
-        "body-must-not-leak", "card-body-must-not-leak",
+        *_SESSIONS_A, *_SESSIONS_B, _VER_A, _VER_B,
+        "memid-ALPHA-1", "nodeid-ALPHA-1", "nodeid-BETA-1", "nodeid-TURN-1",
+        "card-body-must-not-leak",
     ):
         assert secret not in dumped
+    assert "search_context" not in dumped
+    assert "get_episodes_by_ids" not in dumped
 
 
 def test_cli_refuses_to_overwrite_baseline(tmp_path):

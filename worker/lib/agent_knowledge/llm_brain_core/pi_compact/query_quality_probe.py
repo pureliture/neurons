@@ -4,47 +4,51 @@ Fixed query set: for up to MAX_PROJECTS registered projects that have memory
 cards, take up to SAMPLE_N most recent session hashes from the private resolved
 inventory, then run the real read paths:
 
-  * graph adapter search_context(brain_id=project, query=FIXED_QUERY, limit=5)
-  * graph adapter get_episodes_by_ids(...) using ids returned by search_context
-  * store list_context_cards(project=project, query=FIXED_QUERY, limit=5)
+  * PG graph reads on graph_nodes / graph_edges (project + version_key scope,
+    LIMIT 5): project-scoped nodes/edges, rel_type-filtered edges, bidirectional
+    1-hop neighbours, depth-3 recursive N-hop (CYCLE), and the RG_NEXT_TURN
+    session timeline. Neo4j has been retired: the former PiNeo4jGraphMemoryAdapter
+    paths (search_context / get_episodes_by_ids) were removed from this probe
+    entirely — there is no legacy/Neo4j mode in the default or any other path.
+  * store list_context_cards(project=..., query=FIXED_QUERY, limit=5) per
+    sampled session (PG recall).
 
-Hardening over the original pilot probe:
+Hardening:
 
   * Every PostgreSQL query runs inside ``BEGIN READ ONLY`` with
-    ``statement_timeout=5s``. Each read path (project selection,
-    search_context incl. adapter-internal PG verification,
-    get_episodes_by_ids, list_context_cards) runs in its *own* read-only
-    transaction with a store bound to that connection, so a failed statement
+    ``statement_timeout=5s``. Each read path (project selection, each graph
+    query, each card query) runs in its *own* read-only transaction with a
+    store bound to that connection where applicable, so a failed statement
     that puts one transaction into PostgreSQL's aborted state cannot
     contaminate the remaining paths' measurements; each path rolls back
     independently. Within project selection, each table count additionally
     runs under a SAVEPOINT so one failed count (e.g. a timeout) cannot abort
     the selection transaction for the remaining counts.
-  * Graph exact-ID re-query follows the adapter contract: fact episodes are
-    re-queried by ``payload.fact_id`` verbatim and event episodes by
-    ``"pi_event:" + payload.event_id``. The ``episode_id`` attribute is a
-    derived digest and never matches, which is why the pilot probe recorded
-    zero get_episodes_by_ids returns.
-  * Duplicate cards are counted by ``memory_id`` (the pilot originally read a
-    nonexistent ``card_id`` field and inflated duplicates).
-  * Graph unavailability is recorded as verdict ``BLOCKED`` with the cause in
-    ``blocked_paths``; it is never folded into a success rate.
+  * Graph scope is (project, version_key) where version_key is the stable
+    ``active_version_key`` looked up at runtime from
+    pi_project_version_registry. The value is used only as a query parameter
+    and is never written to the result or stdout.
+  * Duplicate graph rows are counted by node_id / edge_id respectively;
+    duplicate cards by memory_id.
+  * Graph metrics have no baseline yet (the previous baseline measured the
+    retired Neo4j paths), so they are reported as ``new_metrics`` and listed
+    as incomparable against such baselines instead of being silently compared.
+    list_context_cards metrics keep the previous baseline comparison.
   * Sample drift is detected with a set digest (``sample_fingerprint``) of the
     (project, session) sample. Raw session hashes are never written to the
-    result; only the digest and aggregate counts are stored. When a baseline
-    result is supplied and the sample changed (or the baseline predates
-    fingerprints), the affected metrics are listed in
-    ``comparison.incomparable_metrics`` instead of being silently compared.
-    The baseline's own ``pg_rows`` record is preserved verbatim (including the
-    legacy ``session_chunks`` key); current counts use the current table name
-    ``session_memory_chunks``.
+    result; only the digest and aggregate counts are stored. When the sample
+    changed (or the baseline predates fingerprints), the affected metrics are
+    listed in ``comparison.incomparable_metrics``. The baseline's own
+    ``pg_rows`` record is preserved verbatim (including the legacy
+    ``session_chunks`` key); current counts use ``session_memory_chunks``.
 
 Credentials arrive via a private payload file (path argument or env var);
 stdout and the result file contain aggregate counts only — no session hashes,
-card/memory IDs, fact/event IDs, or result bodies.
+version keys, card/memory IDs, node/edge IDs, or result bodies.
 
-No writes, no DDL, no migrations, no Job creation. This module only composes
-existing store/adapter read methods; it does not modify them.
+No writes, no DDL, no migrations, no Job creation. This module only issues
+SELECTs through existing store surfaces; it does not modify product adapters
+or stores.
 """
 from __future__ import annotations
 
@@ -67,11 +71,80 @@ LIMIT = 5
 STATEMENT_TIMEOUT = "5s"
 BEGIN_READONLY_SQL = "BEGIN READ ONLY"
 SET_TIMEOUT_SQL = f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"
+GRAPH_MAX_DEPTH = 3
 
-API_SEARCH = "search_context"
-API_BY_IDS = "get_episodes_by_ids"
 API_CARDS = "list_context_cards"
-APIS = (API_SEARCH, API_BY_IDS, API_CARDS)
+
+# (api, id column used for duplicate counting, (project, version_key) pairs,
+#  SQL). Markers /* ... */ identify each query for test fakes; PG ignores them.
+GRAPH_QUERIES: tuple[tuple[str, str, int, str], ...] = (
+    (
+        "graph_project_nodes", "node_id", 1,
+        "/* graph_project_nodes */ SELECT node_id FROM graph_nodes "
+        "WHERE project = %s AND version_key = %s ORDER BY node_id LIMIT 5",
+    ),
+    (
+        "graph_project_edges", "edge_id", 1,
+        "/* graph_project_edges */ SELECT edge_id FROM graph_edges "
+        "WHERE project = %s AND version_key = %s ORDER BY edge_id LIMIT 5",
+    ),
+    (
+        "graph_edges_by_rel_type", "edge_id", 1,
+        "/* graph_edges_by_rel_type */ SELECT edge_id FROM graph_edges "
+        "WHERE project = %s AND version_key = %s AND rel_type = 'RG_NEXT_TURN' "
+        "ORDER BY edge_id LIMIT 5",
+    ),
+    (
+        "graph_neighbors_1hop", "edge_id", 3,
+        "/* graph_neighbors_1hop */ SELECT e.edge_id FROM graph_edges e "
+        "WHERE e.project = %s AND e.version_key = %s AND ("
+        "e.src_id IN (SELECT node_id FROM graph_nodes "
+        "WHERE project = %s AND version_key = %s ORDER BY node_id LIMIT 5) OR "
+        "e.dst_id IN (SELECT node_id FROM graph_nodes "
+        "WHERE project = %s AND version_key = %s ORDER BY node_id LIMIT 5)) "
+        "ORDER BY e.edge_id LIMIT 5",
+    ),
+    (
+        "graph_neighbors_nhop", "node_id", 3,
+        "/* graph_neighbors_nhop */ WITH RECURSIVE walk(node_id, depth) AS ("
+        "SELECT node_id, 0 FROM graph_nodes "
+        "WHERE project = %s AND version_key = %s ORDER BY node_id LIMIT 5 "
+        "UNION ALL "
+        "SELECT nxt.node_id, w.depth + 1 FROM walk w JOIN LATERAL ("
+        "SELECT e.dst_id AS node_id FROM graph_edges e "
+        "WHERE e.src_id = w.node_id AND e.project = %s AND e.version_key = %s "
+        "UNION ALL "
+        "SELECT e.src_id FROM graph_edges e "
+        "WHERE e.dst_id = w.node_id AND e.project = %s AND e.version_key = %s"
+        ") nxt ON TRUE WHERE w.depth < 3"
+        ") CYCLE node_id SET is_cycle USING path_ids "
+        "SELECT node_id FROM walk ORDER BY depth, node_id LIMIT 5",
+    ),
+    (
+        "graph_session_timeline", "node_id", 6,
+        "/* graph_session_timeline */ WITH RECURSIVE walk(session_node_id, node_id, step) AS ("
+        "SELECT s.node_id, t.node_id, 0 FROM graph_nodes s "
+        "JOIN graph_edges he ON he.src_id = s.node_id AND he.rel_type = 'RG_HAS_TURN' "
+        "AND he.project = %s AND he.version_key = %s "
+        "JOIN graph_nodes t ON t.node_id = he.dst_id AND t.label = 'RgTurn' "
+        "AND t.project = %s AND t.version_key = %s "
+        "WHERE s.label = 'RgSession' AND s.project = %s AND s.version_key = %s "
+        "AND NOT EXISTS (SELECT 1 FROM graph_edges prev "
+        "WHERE prev.dst_id = t.node_id AND prev.rel_type = 'RG_NEXT_TURN' "
+        "AND prev.project = %s AND prev.version_key = %s) "
+        "UNION ALL "
+        "SELECT w.session_node_id, e.dst_id, w.step + 1 FROM walk w "
+        "JOIN graph_edges e ON e.src_id = w.node_id AND e.rel_type = 'RG_NEXT_TURN' "
+        "AND e.project = %s AND e.version_key = %s "
+        "JOIN graph_nodes nxt ON nxt.node_id = e.dst_id AND nxt.label = 'RgTurn' "
+        "AND nxt.project = %s AND nxt.version_key = %s "
+        "WHERE w.step < 1000"
+        ") CYCLE node_id SET is_cycle USING path_ids "
+        "SELECT node_id FROM walk ORDER BY step, node_id LIMIT 5",
+    ),
+)
+GRAPH_APIS = tuple(api for api, _key, _pairs, _sql in GRAPH_QUERIES)
+APIS = GRAPH_APIS + (API_CARDS,)
 _SUCCESS_STATUSES = frozenset({"ok", "available"})
 _COMPARED_METRICS = ("success_rate", "returned_total", "duplicate_entries", "p50_ms", "p95_ms")
 
@@ -82,28 +155,6 @@ def pct(values: Sequence[float], p: float) -> float | None:
     s = sorted(values)
     k = max(0, min(len(s) - 1, int(round((len(s) - 1) * p))))
     return round(s[k], 2)
-
-
-def graph_logical_id(episode: Any) -> str | None:
-    """Map an adapter episode to the id get_episodes_by_ids expects.
-
-    Adapter contract (PiNeo4jGraphMemoryAdapter.get_episodes_by_ids): fact
-    episodes are addressed by ``payload.fact_id`` verbatim; event episodes by
-    ``"pi_event:" + payload.event_id`` where the payload value is the bare
-    event id. The episode ``episode_id``/``event_id`` attributes are derived
-    digests and are deliberately not used.
-    """
-    payload = getattr(episode, "payload", None)
-    if not isinstance(payload, Mapping):
-        return None
-    fact_id = payload.get("fact_id")
-    if fact_id:
-        return str(fact_id)
-    event_id = payload.get("event_id")
-    if event_id:
-        text = str(event_id)
-        return text if text.startswith("pi_event:") else "pi_event:" + text
-    return None
 
 
 def _id_duplicates(ids: Sequence[str]) -> int:
@@ -121,6 +172,14 @@ def card_memory_id_duplicates(cards: Sequence[Any]) -> int:
             value = getattr(card, "memory_id", None)
         ids.append(str(value) if value else "")
     return _id_duplicates(ids)
+
+
+def _row_id(row: Any, key: str) -> str:
+    if isinstance(row, Mapping):
+        value = row.get(key)
+    else:
+        value = row[0]
+    return str(value) if value is not None else ""
 
 
 @contextmanager
@@ -151,9 +210,23 @@ def sample_fingerprint(sample: Mapping[str, Sequence[str]]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _metric_names(apis: Sequence[str]) -> list[str]:
+    return [f"{api}.{metric}" for api in apis for metric in _COMPARED_METRICS]
+
+
 def compare_to_baseline(sample_digest: str, baseline: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Judge metric comparability against a previous result, preserving it."""
-    all_metrics = [f"{api}.{metric}" for api in APIS for metric in _COMPARED_METRICS]
+    """Judge metric comparability against a previous result, preserving it.
+
+    list_context_cards keeps the historical baseline comparison. PG-graph
+    APIs are ``new_metrics`` whenever the baseline has no entry for them
+    (the previous baseline measured retired Neo4j paths); against a
+    PG-graph-era baseline they follow the same sample-drift rule as cards.
+    """
+    baseline_by_api: dict[str, Any] = {}
+    if baseline is not None and isinstance(baseline.get("by_api"), Mapping):
+        baseline_by_api = baseline["by_api"]
+    graph_new = [api for api in GRAPH_APIS if api not in baseline_by_api]
+
     if baseline is None:
         return {
             "baseline_provided": False,
@@ -162,6 +235,8 @@ def compare_to_baseline(sample_digest: str, baseline: Mapping[str, Any] | None) 
             "incomparable_reason": None,
             "incomparable_metrics": [],
             "preserved_baseline_pg_rows": None,
+            "new_metrics": graph_new,
+            "new_metrics_reason": "no_pg_graph_baseline",
         }
     preserved = baseline.get("pg_rows")
     sample_section = baseline.get("sample") if isinstance(baseline.get("sample"), Mapping) else {}
@@ -174,17 +249,24 @@ def compare_to_baseline(sample_digest: str, baseline: Mapping[str, Any] | None) 
             "sample_changed": None,
             "comparable": False,
             "incomparable_reason": "baseline_missing_sample_fingerprint",
-            "incomparable_metrics": all_metrics,
+            "incomparable_metrics": _metric_names((API_CARDS,)),
             "preserved_baseline_pg_rows": preserved,
+            "new_metrics": graph_new,
+            "new_metrics_reason": "no_pg_graph_baseline" if graph_new else None,
         }
     changed = str(baseline_digest) != sample_digest
+    graph_incomparable = (
+        [api for api in GRAPH_APIS if api in baseline_by_api] if changed else []
+    )
     return {
         "baseline_provided": True,
         "sample_changed": changed,
         "comparable": not changed,
         "incomparable_reason": "sample_changed" if changed else None,
-        "incomparable_metrics": all_metrics if changed else [],
+        "incomparable_metrics": _metric_names((API_CARDS, *graph_incomparable)) if changed else [],
         "preserved_baseline_pg_rows": preserved,
+        "new_metrics": graph_new,
+        "new_metrics_reason": "no_pg_graph_baseline" if graph_new else None,
     }
 
 
@@ -223,27 +305,35 @@ def _fetch_count(cur: Any, sql: str) -> int | None:
     return int(value) if value is not None else None
 
 
-def _select_projects(store: Any, inventory: Mapping[str, Sequence[str]]) -> tuple[list[str], dict[str, int | None]]:
-    """Select sampled projects and table counts in one read-only transaction."""
+def _select_projects(
+    store: Any, inventory: Mapping[str, Sequence[str]]
+) -> tuple[list[str], dict[str, int | None], dict[str, str]]:
+    """Select sampled projects, stable version keys, and counts (read-only)."""
     with readonly_transaction(store) as db:
         with db.cursor() as cur:
-            registered = _fetch_project_set(
-                cur,
-                "SELECT project FROM pi_project_version_registry WHERE transition_state='stable'",
+            cur.execute(
+                "SELECT project, active_version_key FROM pi_project_version_registry "
+                "WHERE transition_state='stable'"
             )
+            versions: dict[str, str] = {}
+            for row in cur.fetchall():
+                if isinstance(row, Mapping):
+                    project, version = row.get("project"), row.get("active_version_key")
+                else:
+                    project, version = row[0], row[1]
+                if project:
+                    versions[str(project)] = str(version) if version else ""
+            registered = set(versions)
             with_cards = _fetch_project_set(cur, "SELECT DISTINCT project FROM memory_cards")
             pg_rows = {
                 "memory_cards": _fetch_count(cur, "SELECT COUNT(*) FROM memory_cards"),
                 "session_memory_chunks": _fetch_count(cur, "SELECT COUNT(*) FROM session_memory_chunks"),
+                "graph_nodes": _fetch_count(cur, "SELECT COUNT(*) FROM graph_nodes"),
+                "graph_edges": _fetch_count(cur, "SELECT COUNT(*) FROM graph_edges"),
                 "registry": _fetch_count(cur, "SELECT COUNT(*) FROM pi_project_version_registry"),
             }
     selected = [p for p in inventory if p in registered and p in with_cards][:MAX_PROJECTS]
-    return selected, pg_rows
-
-
-def _graph_cause(result: Any, status: str) -> str:
-    details = [str(item) for item in (getattr(result, "details", ()) or ()) if str(item)]
-    return ",".join(sorted(set(details))) or status
+    return selected, pg_rows, versions
 
 
 def _aggregate(probes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -253,7 +343,7 @@ def _aggregate(probes: list[dict[str, Any]]) -> dict[str, Any]:
         if not rows:
             continue
         lat = [row["latency_ms"] for row in rows]
-        entry = {
+        by_api[api] = {
             "calls": len(rows),
             "success_rate": round(
                 sum(row["status"] in _SUCCESS_STATUSES for row in rows) / len(rows), 3
@@ -265,11 +355,6 @@ def _aggregate(probes: list[dict[str, Any]]) -> dict[str, Any]:
             "error_classes": dict(Counter(row["error"] for row in rows if row["error"])),
             "status_counts": dict(Counter(row["status"] for row in rows)),
         }
-        if api == API_BY_IDS:
-            entry["requested_ids_total"] = sum(row.get("requested_ids", 0) for row in rows)
-        if api == API_SEARCH:
-            entry["unmappable_ids_total"] = sum(row.get("unmappable_ids", 0) for row in rows)
-        by_api[api] = entry
     return by_api
 
 
@@ -279,95 +364,52 @@ def run_probe(
     inventory: Mapping[str, Sequence[str]],
     baseline: Mapping[str, Any] | None = None,
     store_binder: Any,
-    adapter_binder: Any,
-    graph_factory: Any,
     clock: Any = time.monotonic,
 ) -> dict[str, Any]:
-    """Run the fixed read-only probe against injected store/adapter factories.
+    """Run the fixed read-only probe against an injected PG store surface.
 
-    ``store_binder(connection)`` returns a PG store bound to the read-only
-    transaction connection; ``adapter_binder(graph, bound_store, projects)``
-    returns the graph adapter reading through that bound store;
-    ``graph_factory(projects)`` creates the graph store once selection is
-    known, because the store enforces its own per-project read allowlist
-    independently of the adapter's.
+    ``store`` provides ``_scope()`` (selection + graph SQL transactions);
+    ``store_binder(connection)`` returns a PG store bound to a read-only
+    transaction connection for list_context_cards.
     """
     normalized = {
         str(project): [str(session) for session in sessions]
         for project, sessions in inventory.items()
     }
-    selected, pg_rows = _select_projects(store, normalized)
+    selected, pg_rows, versions = _select_projects(store, normalized)
     sample = {project: normalized[project][:SAMPLE_N] for project in selected}
     digest = sample_fingerprint(sample)
     sessions_total = sum(len(sessions) for sessions in sample.values())
-    graph = graph_factory(tuple(selected)) if sessions_total else None
 
     probes: list[dict[str, Any]] = []
-    blocked_causes: dict[str, set[str]] = {}
 
-    def block(api: str, cause: str) -> None:
-        if cause:
-            blocked_causes.setdefault(api, set()).add(cause)
-
-    projects_tuple = tuple(selected)
+    # PG graph paths: one READ ONLY transaction per query. A failed statement
+    # aborts only its own transaction, never the next query's measurement.
     for project in selected:
-        for session_hash in sample[project]:
-            # One READ ONLY transaction per read path: a PG statement failure
-            # aborts only its own transaction, so search_context (incl. the
-            # adapter's internal PG verification), get_episodes_by_ids and
-            # list_context_cards measurements stay independent.
+        version_key = versions.get(project, "")
+        for api, id_key, scope_pairs, sql in GRAPH_QUERIES:
+            params = tuple([project, version_key] * scope_pairs)
             with readonly_transaction(store) as db:
-                adapter = adapter_binder(graph, store_binder(db), projects_tuple)
-                t0 = clock()
-                mapped_ids: list[str] = []
-                try:
-                    result = adapter.search_context(
-                        brain_id=project, query=FIXED_QUERY, limit=LIMIT,
-                        session_id_hash=session_hash,
-                    )
-                    status = str(getattr(result, "status", "") or "unknown")
-                    episodes = list(getattr(result, "episodes", ()) or ())
-                    mapped_ids = [
-                        logical
-                        for logical in (graph_logical_id(ep) for ep in episodes)
-                        if logical
-                    ]
-                    err = ""
-                    if status != "available":
-                        cause = _graph_cause(result, status)
-                        block(API_SEARCH, cause)
-                        block(API_BY_IDS, cause)
-                except Exception as exc:
-                    status, err = "exception", type(exc).__name__
-                    episodes = []
-                    block(API_SEARCH, err)
-                    block(API_BY_IDS, err)
-                probes.append({
-                    "api": API_SEARCH, "status": status,
-                    "returned": len(episodes),
-                    "duplicates": _id_duplicates(mapped_ids),
-                    "unmappable_ids": len(episodes) - len(mapped_ids),
-                    "latency_ms": round((clock() - t0) * 1000, 2), "error": err,
-                })
-
-            if mapped_ids:
-                with readonly_transaction(store) as db:
-                    adapter = adapter_binder(graph, store_binder(db), projects_tuple)
-                    wanted = mapped_ids[:LIMIT]
+                with db.cursor() as cur:
                     t0 = clock()
                     try:
-                        got = adapter.get_episodes_by_ids(wanted, brain_id=project)
-                        got_status, got_n, got_err = "ok", len(got or ()), ""
+                        cur.execute(sql, params)
+                        rows = cur.fetchall()
+                        status, err = "ok", ""
+                        ids = [_row_id(row, id_key) for row in rows]
+                        returned = len(rows)
                     except Exception as exc:
-                        got_status, got_n, got_err = "exception", 0, type(exc).__name__
-                        block(API_BY_IDS, got_err)
-                    probes.append({
-                        "api": API_BY_IDS, "status": got_status,
-                        "returned": got_n, "duplicates": 0,
-                        "requested_ids": len(wanted),
-                        "latency_ms": round((clock() - t0) * 1000, 2), "error": got_err,
-                    })
+                        status, err, ids, returned = "exception", type(exc).__name__, [], 0
+                    latency = round((clock() - t0) * 1000, 2)
+            probes.append({
+                "api": api, "status": status,
+                "returned": returned, "duplicates": _id_duplicates(ids),
+                "latency_ms": latency, "error": err,
+            })
 
+    # PG recall path: one READ ONLY transaction per sampled session.
+    for project in selected:
+        for _session_hash in sample[project]:
             with readonly_transaction(store) as db:
                 bound_store = store_binder(db)
                 t0 = clock()
@@ -380,34 +422,27 @@ def run_probe(
                     card_dup = card_memory_id_duplicates(cards)
                 except Exception as exc:
                     card_status, card_err, card_n, card_dup = "exception", type(exc).__name__, 0, 0
-                probes.append({
-                    "api": API_CARDS, "status": card_status,
-                    "returned": card_n, "duplicates": card_dup,
-                    "latency_ms": round((clock() - t0) * 1000, 2), "error": card_err,
-                })
+                latency = round((clock() - t0) * 1000, 2)
+            probes.append({
+                "api": API_CARDS, "status": card_status,
+                "returned": card_n, "duplicates": card_dup,
+                "latency_ms": latency, "error": card_err,
+            })
 
     by_api = _aggregate(probes)
-    blocked_paths = {
-        api: ",".join(sorted(causes)) for api, causes in blocked_causes.items() if causes
-    }
-    if blocked_paths:
-        graph_status = "BLOCKED"
-    elif any(probe["api"] == API_SEARCH for probe in probes):
-        graph_status = "available"
-    else:
-        graph_status = "not_attempted"
-
     comparison = compare_to_baseline(digest, baseline)
+
     flags: list[str] = []
     if sum(entry["duplicate_entries"] for entry in by_api.values()) > 0:
         flags.append("duplicate_entries_detected")
-    if by_api.get(API_SEARCH, {}).get("unmappable_ids_total", 0) > 0:
-        flags.append("unmappable_graph_ids")
+    if any(
+        by_api.get(api, {}).get("status_counts", {}).get("exception", 0) > 0
+        for api in GRAPH_APIS
+    ):
+        flags.append("graph_errors_detected")
 
     if sessions_total == 0:
         verdict = "empty_sample"
-    elif graph_status == "BLOCKED":
-        verdict = "BLOCKED"
     elif comparison["comparable"] is False:
         verdict = "incomparable_sample_changed" if comparison["sample_changed"] else "incomparable_baseline"
     else:
@@ -417,8 +452,6 @@ def run_probe(
         "kind": "query-quality-baseline-readonly",
         "built_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "verdict": verdict,
-        "graph_status": graph_status,
-        "blocked_paths": blocked_paths,
         "flags": flags,
         "read_only": True,
         "statement_timeout": STATEMENT_TIMEOUT,
@@ -450,7 +483,6 @@ def _print_summary(result: Mapping[str, Any]) -> None:
             f"p50={entry['p50_ms']} p95={entry['p95_ms']} errors={len(entry['error_classes'])}"
         )
     print("verdict", result.get("verdict"))
-    print("graph_status", result.get("graph_status"))
     print("projects_sampled", (result.get("sample") or {}).get("projects_sampled"))
 
 
@@ -466,7 +498,7 @@ def _write_result(path: str, result: Mapping[str, Any]) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Read-only query-quality probe (aggregate output only).")
     parser.add_argument("--payload", default=os.environ.get("QUALITY_PAYLOAD"),
-                        help="private JSON file with dsn/neo_uri/neo_user/neo_pw (env: QUALITY_PAYLOAD)")
+                        help="private JSON file with dsn (env: QUALITY_PAYLOAD)")
     parser.add_argument("--inventory", default=os.environ.get("QUALITY_INVENTORY"),
                         help="private JSON file with projects->session hashes (env: QUALITY_INVENTORY)")
     parser.add_argument("--result", default=os.environ.get("QUALITY_RESULT"),
@@ -491,33 +523,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         with open(args.baseline) as handle:
             baseline = json.load(handle)
 
-    # Lazy imports: importing this module (and its tests) needs no PG/Neo4j deps.
-    from agent_knowledge.llm_brain_core.pi_compact.adapter import PiNeo4jGraphMemoryAdapter
-    from agent_knowledge.llm_brain_core.pi_compact.neo4j_store import PiNeo4jStore
+    # Lazy imports: importing this module (and its tests) needs no live deps.
     from agent_knowledge.postgres_store.pgvector_store import PgVectorStore
 
     def store_binder(connection: Any) -> Any:
         return PgVectorStore(connection=connection)
 
-    def adapter_binder(graph: Any, bound_store: Any, projects: tuple[str, ...]) -> Any:
-        # The adapter is deny-all without an explicit read allowlist; the
-        # sampled projects are exactly the projects this probe may read.
-        return PiNeo4jGraphMemoryAdapter(graph, bound_store, read_allowlist=projects)
-
-    def graph_factory(projects: tuple[str, ...]) -> Any:
-        # PiNeo4jStore enforces its own read allowlist independently of the
-        # adapter's; both must name the selected projects or every graph
-        # read is denied before it starts.
-        return PiNeo4jStore(
-            uri=payload["neo_uri"], user=payload["neo_user"], password=payload["neo_pw"],
-            read_allowlist=projects,
-        )
-
     store = PgVectorStore(dsn=payload["dsn"])
     try:
         result = run_probe(
-            store=store, graph_factory=graph_factory, inventory=inventory, baseline=baseline,
-            store_binder=store_binder, adapter_binder=adapter_binder,
+            store=store, inventory=inventory, baseline=baseline,
+            store_binder=store_binder,
         )
         exit_code = 0
     except Exception as exc:
@@ -525,7 +541,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "kind": "query-quality-baseline-readonly",
             "built_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "verdict": "BLOCKED",
-            "graph_status": "not_attempted",
             "blocked_paths": {"postgres": type(exc).__name__},
             "flags": [],
             "read_only": True,
@@ -536,7 +551,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "max_projects": MAX_PROJECTS,
             "sample": {"projects_sampled": 0, "sessions_total": 0,
                        "sessions_per_project_counts": [], "sample_fingerprint": None},
-            "pg_rows": {"memory_cards": None, "session_memory_chunks": None, "registry": None},
+            "pg_rows": {"memory_cards": None, "session_memory_chunks": None,
+                        "graph_nodes": None, "graph_edges": None, "registry": None},
             "by_api": {},
             "comparison": compare_to_baseline("", baseline),
         }
