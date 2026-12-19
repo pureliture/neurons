@@ -492,8 +492,7 @@ class TestComparabilityContract(unittest.TestCase):
             ("fixed_query", lambda b: b.update(fixed_query="other query")),
             ("limit", lambda b: b.update(limit=99)),
             ("call_unit", lambda b: b.update(call_unit="per_session")),
-            ("api", lambda b: b.update(
-                api="search_context", measured_api="search_context")),
+            ("api", lambda b: b.update(measured_api="search_context")),
         ]
         for field, mutate in cases:
             with self.subTest(field=field):
@@ -513,6 +512,42 @@ class TestComparabilityContract(unittest.TestCase):
                 )
                 self.assertIn(field, result["comparison"]["contract_mismatches"])
                 self.assertEqual(result["verdict"], "not_comparable")
+
+    def test_invalid_baseline_measurement_is_not_comparable(self):
+        # A stored result whose own measurement was invalid must never
+        # become a baseline, even with matching fingerprint/contract.
+        _c1, store1, bound1, _inv1 = _setup(
+            {"proj-a": [{"project": "proj-a"}]},  # missing memory_id
+            inventory_projects=["proj-a"],
+        )
+        invalid_first = _run(store1, bound1, {"proj-a": ["sesshash-1"]})
+        self.assertFalse(invalid_first["measurement_valid"])
+        self.assertFalse(invalid_first["baseline_eligible"])
+        _c2, store2, bound2, _inv = _setup(
+            {"proj-a": _cards("mem-1")}, inventory_projects=["proj-a"]
+        )
+        result = _run(
+            store2, bound2, {"proj-a": ["sesshash-1"]}, baseline=invalid_first
+        )
+        self.assertEqual(result["comparison"]["status"], "not_comparable")
+        self.assertEqual(
+            result["comparison"]["reason"], "baseline_measurement_invalid"
+        )
+        self.assertFalse(result["comparison"]["comparable"])
+        self.assertEqual(result["verdict"], "not_comparable")
+
+    def test_count_only_failed_baseline_keeps_cards_comparable(self):
+        # measurement_valid=true but baseline_eligible=false (count
+        # failure only) must not block card comparison.
+        _c1, store1, bound1, inventory = _setup({"proj-a": _cards("mem-1")})
+        first = _run(store1, bound1, inventory)
+        baseline = json.loads(json.dumps(first))
+        baseline["baseline_eligible"] = False
+        baseline["pg_rows"]["session_memory_chunks"] = None
+        _c2, store2, bound2, _inv = _setup({"proj-a": _cards("mem-1")})
+        result = _run(store2, bound2, inventory, baseline=baseline)
+        self.assertEqual(result["comparison"]["status"], "comparable")
+        self.assertTrue(result["comparison"]["comparable"])
 
     def test_empty_sample_is_not_comparable_and_not_baseline_eligible(self):
         _conn, store, bound, _inv = _setup({}, inventory_projects=[])
@@ -626,6 +661,7 @@ class TestResultFilePermissions(unittest.TestCase):
         handle_source = inspect.getsource(probe._write_result)
         self.assertIn("os.O_CREAT", handle_source)
         self.assertIn("os.O_EXCL", handle_source)
+        self.assertIn("dir_fd", handle_source)
         self.assertIn("0o600", handle_source)
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp) / "result.json"

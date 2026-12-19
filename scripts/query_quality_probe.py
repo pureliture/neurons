@@ -336,9 +336,11 @@ def _contract_mismatches(
         mismatches.append("limit")
     if _baseline_call_unit(baseline, api) != call_unit:
         mismatches.append("call_unit")
-    baseline_api = baseline.get("api") or baseline.get("measured_api")
-    if baseline_api:
-        if str(baseline_api) != api:
+    api_aliases = [
+        baseline[key] for key in ("api", "measured_api") if baseline.get(key)
+    ]
+    if api_aliases:
+        if any(str(alias) != api for alias in api_aliases):
             mismatches.append("api")
     else:
         by_api = baseline.get("by_api")
@@ -447,6 +449,16 @@ def compare_to_baseline(
             "reason": None,
             "incomparable_metrics": _dedup(count_failure_metrics),
         }
+    if baseline.get("measurement_valid") is False:
+        # A stored result whose own measurement was invalid (missing
+        # required keys, probe failure) must never become a baseline,
+        # even when its project fingerprint and contract match. Gated
+        # on measurement_valid only: a count-only failure
+        # (baseline_eligible=false, measurement_valid=true) keeps card
+        # metrics comparable. Legacy baselines lack the key entirely.
+        return _incomparable(
+            "baseline_measurement_invalid", card_metrics + tail_metrics
+        )
     baseline_digest = _baseline_project_fingerprint(baseline)
     if not baseline_digest:
         return _incomparable(
@@ -681,18 +693,30 @@ def _write_result(path: str, result: Mapping[str, Any]) -> None:
     # after the caller's collision check) is never overwritten and its
     # bytes are preserved. Restrict to 0600 before any result bytes are
     # written; a plain open("w") under a 022 umask would briefly expose
-    # the file at 0644.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # the file at 0644. Creation and failure cleanup are anchored to a
+    # pinned parent directory descriptor, so a replaced ancestor path
+    # cannot redirect cleanup onto an unrelated file; cleanup also
+    # verifies the entry still is the file created here (same inode).
+    parent = os.path.dirname(os.path.abspath(path))
+    name = os.path.basename(path)
+    dir_fd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        with os.fdopen(fd, "w") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            json.dump(result, handle, ensure_ascii=True, separators=(",", ":"))
-    except BaseException:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+        created = os.fstat(fd)
         try:
-            os.unlink(path)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, "w") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                json.dump(result, handle, ensure_ascii=True, separators=(",", ":"))
+        except BaseException:
+            try:
+                current = os.stat(name, dir_fd=dir_fd)
+                if (current.st_dev, current.st_ino) == (created.st_dev, created.st_ino):
+                    os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(dir_fd)
 
 
 def _print_summary(result: Mapping[str, Any], *, file: Any = None) -> None:
