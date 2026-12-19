@@ -24,6 +24,7 @@ from agent_knowledge.llm_brain_core.pi_compact.query_quality_probe import (
     GRAPH_APIS,
     GRAPH_QUERIES,
     LIMIT,
+    _resolve_version_key,
     _select_projects,
     _write_result,
     main,
@@ -37,7 +38,7 @@ _SESSIONS_A = ["sesshash-ALPHA-1", "sesshash-ALPHA-2"]
 _SESSIONS_B = ["sesshash-BETA-1"]
 _VER_A = "sha256:" + "a" * 64
 _VER_B = "sha256:" + "b" * 64
-_VER_B_GRAPH = "sha256:" + "c" * 64
+_VER_EXPLICIT = "sha256:" + "e" * 64
 
 _MARKERS = tuple(f"/* {api.upper()} */" for api in GRAPH_APIS)
 _DEFAULT_GRAPH_ROWS = {
@@ -48,12 +49,13 @@ _DEFAULT_GRAPH_ROWS = {
     "/* GRAPH_NEIGHBORS_NHOP */": [("nodeid-BETA-1",), ("nodeid-BETA-2",)],
     "/* GRAPH_SESSION_TIMELINE */": [("nodeid-TURN-1",), ("nodeid-TURN-2",)],
 }
+# Synthetic fixture values only (never operational measurements).
 _COUNTS = {
-    "memory_cards": 4178,
-    "session_memory_chunks": 159182,
-    "graph_nodes": 7724,
-    "graph_edges": 16943,
-    "registry": 464,
+    "memory_cards": 900,
+    "session_memory_chunks": 5000,
+    "graph_nodes": 120,
+    "graph_edges": 340,
+    "registry": 17,
 }
 
 
@@ -84,12 +86,11 @@ class _FakeConnection:
 
     def __init__(self, *, versions, with_cards, counts,
                  graph_rows=None, fail_markers=(), fail_count_table=None,
-                 graph_pairs=(), graph_modes=None) -> None:
+                 dict_rows=False) -> None:
         self.versions = versions
         self.with_cards = with_cards
         self.counts = counts
-        self.graph_pairs = set(graph_pairs)
-        self.graph_modes = dict(graph_modes or {})
+        self.dict_rows = dict_rows
         self.graph_rows = {**_DEFAULT_GRAPH_ROWS, **(graph_rows or {})}
         self.fail_markers = set(fail_markers)
         self.fail_count_table = fail_count_table
@@ -124,12 +125,10 @@ class _FakeConnection:
         for marker, rows in self.graph_rows.items():
             if marker in sql_up:
                 return list(rows)
-        if "ROW_NUMBER()" in sql_up:
-            return [(p, self.graph_modes[p]) for p in sorted(self.graph_modes)]
-        if "DISTINCT PROJECT, VERSION_KEY FROM GRAPH_NODES" in sql_up:
-            return [(p, v) for p, v in sorted(self.graph_pairs)]
-        if "ACTIVE_VERSION_KEY" in sql_up:
-            return [(project, self.versions[project]) for project in sorted(self.versions)]
+        if "TRANSITION_STATE='STABLE'" in sql_up:
+            if self.dict_rows:
+                return [{"project": p} for p in sorted(self.versions)]
+            return [(p,) for p in sorted(self.versions)]
         if "SELECT DISTINCT PROJECT FROM MEMORY_CARDS" in sql_up:
             return [(project,) for project in sorted(self.with_cards)]
         if "COUNT(*) FROM SESSION_MEMORY_CHUNKS" in sql_up:
@@ -179,7 +178,8 @@ class _BoundStore:
 
 def _setup(*, cards=(), bound_error=None,
            versions=None, with_cards=("proj-a", "proj-b"),
-           graph_rows=None, fail_markers=(), fail_count_table=None):
+           graph_rows=None, fail_markers=(), fail_count_table=None,
+           dict_rows=False):
     if versions is None:
         versions = {"proj-a": _VER_A, "proj-b": _VER_B}
     conn = _FakeConnection(
@@ -189,10 +189,7 @@ def _setup(*, cards=(), bound_error=None,
         graph_rows=graph_rows,
         fail_markers=fail_markers,
         fail_count_table=fail_count_table,
-        # proj-a: registry stable key has graph rows (preferred);
-        # proj-b: registry key has none, dominant graph version wins.
-        graph_pairs={("proj-a", _VER_A), ("proj-b", _VER_B_GRAPH)},
-        graph_modes={"proj-a": _VER_A, "proj-b": _VER_B_GRAPH},
+        dict_rows=dict_rows,
     )
     store = _FakeStore(conn)
     bound = _BoundStore(conn, cards, error=bound_error)
@@ -203,11 +200,12 @@ def _inventory() -> dict:
     return {"proj-a": list(_SESSIONS_A), "proj-b": list(_SESSIONS_B), "proj-c": ["sesshash-GAMMA-1"]}
 
 
-def _run(store, bound, inventory, baseline=None):
+def _run(store, bound, inventory, baseline=None, version_key=""):
     return run_probe(
         store=store,
         inventory=inventory,
         baseline=baseline,
+        version_key=version_key,
         store_binder=lambda conn: bound,
     )
 
@@ -250,25 +248,45 @@ def test_every_pg_query_runs_in_readonly_txn_with_timeout_and_no_writes():
     assert result["pg_rows"] == _COUNTS
 
 
-def test_graph_queries_scoped_by_project_and_stable_version():
-    conn, store, bound = _setup(cards=[])
-    _run(store, bound, _inventory())
+def test_graph_queries_scoped_by_project_and_version():
+    # Official RG projection version (schema defaults) for every project;
+    # exercised with both tuple rows and dict rows from the cursor (P2:
+    # named-column reads must not fall back to position 0 on tuple rows).
+    from agent_knowledge.relationship_graph.schema import compute_relationship_version_key
 
+    expected_version = compute_relationship_version_key()
     pairs_by_api = {api: pairs for api, _key, pairs, _sql in GRAPH_QUERIES}
-    graph_executes = [
-        (sql, params) for sql, params in conn.executed
-        if any(marker in sql.upper() for marker in _MARKERS)
-    ]
-    assert len(graph_executes) == 2 * len(GRAPH_APIS)
-    effective = {"proj-a": _VER_A, "proj-b": _VER_B_GRAPH}
-    for sql, params in graph_executes:
-        api = next(a for a in GRAPH_APIS if f"/* {a.upper()} */" in sql.upper())
-        project = params[0]
-        assert project in {"proj-a", "proj-b"}
-        assert params == tuple([project, effective[project]] * pairs_by_api[api])
-        sql_up = " ".join(sql.split()).upper()
-        assert "PROJECT = %S" in sql_up and "VERSION_KEY = %S" in sql_up
-        assert "LIMIT 5" in sql_up
+    for dict_rows in (False, True):
+        conn, store, bound = _setup(cards=[], dict_rows=dict_rows)
+        _run(store, bound, _inventory())
+        graph_executes = [
+            (sql, params) for sql, params in conn.executed
+            if any(marker in sql.upper() for marker in _MARKERS)
+        ]
+        assert len(graph_executes) == 2 * len(GRAPH_APIS)
+        for sql, params in graph_executes:
+            api = next(a for a in GRAPH_APIS if f"/* {a.upper()} */" in sql.upper())
+            project = params[0]
+            assert project in {"proj-a", "proj-b"}
+            assert params == tuple([project, expected_version] * pairs_by_api[api])
+            sql_up = " ".join(sql.split()).upper()
+            assert "PROJECT = %S" in sql_up and "VERSION_KEY = %S" in sql_up
+            assert "LIMIT 5" in sql_up
+
+
+def test_explicit_version_used_and_folded_into_fingerprint():
+    conn, store, bound = _setup(cards=[])
+    default_run = _run(store, bound, _inventory())
+
+    conn2, store2, bound2 = _setup(cards=[])
+    explicit_run = _run(store2, bound2, _inventory(), version_key=_VER_EXPLICIT)
+    for sql, params in conn2.executed:
+        if any(marker in sql.upper() for marker in _MARKERS):
+            assert _VER_EXPLICIT in params
+    # Same sample, different measured version -> different fingerprint, so
+    # cross-version metrics are marked incomparable, never silently compared.
+    assert explicit_run["sample"]["sample_fingerprint"] != default_run["sample"]["sample_fingerprint"]
+    assert _VER_EXPLICIT not in json.dumps(explicit_run)
 
 
 def test_graph_metrics_and_duplicate_counting_by_node_and_edge_id():
@@ -431,7 +449,7 @@ def test_legacy_neo4j_baseline_graph_metrics_are_new_but_pg_rows_preserved():
         "kind": "query-quality-baseline-readonly",
         "verdict": "baseline/trend_only_not_final",
         "projects_sampled": 5,
-        "pg_rows": {"memory_cards": 4178, "session_chunks": 159182, "registry": 464},
+        "pg_rows": {"memory_cards": 800, "session_chunks": 4000, "registry": 15},
         "by_api": {
             "search_context": {"calls": 54},
             "get_episodes_by_ids": {"calls": 30},
@@ -460,7 +478,7 @@ def test_result_contains_no_raw_ids_version_keys_or_bodies():
 
     dumped = json.dumps(result)
     for secret in (
-        *_SESSIONS_A, *_SESSIONS_B, _VER_A, _VER_B, _VER_B_GRAPH,
+        *_SESSIONS_A, *_SESSIONS_B, _VER_A, _VER_B, _VER_EXPLICIT,
         "memid-ALPHA-1", "nodeid-ALPHA-1", "nodeid-BETA-1", "nodeid-TURN-1",
         "card-body-must-not-leak",
     ):
@@ -517,15 +535,18 @@ def test_graph_queries_execute_on_live_pg_readonly():
                     conn.rollback()
 
         inventory = {project: ["live-check"] for project, _v in stable}
-        selected, _pg_rows, versions = _select_projects(_Store(), inventory)
+        selected, _pg_rows = _select_projects(_Store(), inventory)
+        measured_version = _resolve_version_key(
+            os.environ.get("QUALITY_PROBE_LIVE_VERSION_KEY", "")
+        )
         chosen = None
         edges_sql = next(
             sql for api, _k, _p, sql in GRAPH_QUERIES if api == "graph_project_edges"
         )
         with conn.cursor() as cur:
             for project in selected:
-                if run_readonly(cur, edges_sql, (project, versions[project])):
-                    chosen = (project, versions[project])
+                if run_readonly(cur, edges_sql, (project, measured_version)):
+                    chosen = (project, measured_version)
                     break
         if chosen is None:
             pytest.skip("no selected project with graph edges in live DB")

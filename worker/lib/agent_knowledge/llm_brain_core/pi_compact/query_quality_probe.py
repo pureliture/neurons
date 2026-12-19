@@ -24,15 +24,19 @@ Hardening:
     independently. Within project selection, each table count additionally
     runs under a SAVEPOINT so one failed count (e.g. a timeout) cannot abort
     the selection transaction for the remaining counts.
-  * Graph scope is (project, version_key). The stable
-    ``active_version_key`` from pi_project_version_registry is preferred;
-    when no graph rows exist under it, the project's dominant graph
-    version_key is discovered at runtime from graph_nodes instead (live
-    diagnostic 2026-12-19: stable-key scope matched only 52/7744 nodes and
-    0 edges, because graph rows live under their own corpus versions —
-    PgGraphStore likewise takes an explicit caller version scope). The
+  * Graph scope is (project, version_key). The measured version is resolved
+    authoritatively: the caller-explicit ``--version-key`` /
+    ``QUALITY_VERSION_KEY`` value when supplied (the PgGraphStore explicit
+    caller-scope contract), otherwise the official relationship-graph
+    projection version from
+    ``relationship_graph.schema.compute_relationship_version_key`` with its
+    defaults. No data-driven heuristic (such as picking the most common
+    version present in the tables) is used: a heuristic scope would not
+    guarantee the current corpus version and could silently drift. The
     resolved value is used only as a query parameter and is never written
-    to the result or stdout.
+    to the result or stdout; a digest of it is folded into
+    ``sample_fingerprint`` so a version change marks metrics incomparable
+    instead of silently comparing across versions.
   * Duplicate graph rows are counted by node_id / edge_id respectively;
     duplicate cards by memory_id.
   * Graph metrics have no baseline yet (the previous baseline measured the
@@ -184,11 +188,24 @@ def card_memory_id_duplicates(cards: Sequence[Any]) -> int:
     return _id_duplicates(ids)
 
 
-def _row_id(row: Any, key: str) -> str:
+def _row_at(row: Any, index: int, key: str | None = None) -> Any:
+    """Read one column from a dict-row or tuple-row alike.
+
+    Dict rows are read by key when available (falling back to position);
+    sequence rows are read by position. This is the single row-shape
+    adapter for every query in this module: reading a named column from a
+    tuple row by position-0 fallback silently returns the wrong column.
+    """
     if isinstance(row, Mapping):
-        value = row.get(key)
-    else:
-        value = row[0]
+        if key is not None and key in row:
+            return row[key]
+        values = list(row.values())
+        return values[index] if index < len(values) else None
+    return row[index]
+
+
+def _row_id(row: Any, key: str) -> str:
+    value = _row_at(row, 0, key)
     return str(value) if value is not None else ""
 
 
@@ -206,16 +223,38 @@ def readonly_transaction(store: Any) -> Iterator[Any]:
         yield db
 
 
-def sample_fingerprint(sample: Mapping[str, Sequence[str]]) -> str:
-    """Digest of the (project, session) sample *set* for drift detection.
+def _resolve_version_key(explicit: str = "") -> str:
+    """Authoritative measured version for graph scope.
 
-    Only this digest is persisted; raw session hashes never leave the
-    inventory file / caller memory.
+    Caller-explicit value wins (PgGraphStore contract); otherwise the
+    official relationship-graph projection version with schema defaults.
+    The returned value must never be printed or persisted directly.
     """
-    canonical = [
-        [str(project), sorted(str(session) for session in sessions)]
-        for project, sessions in sorted(sample.items())
-    ]
+    explicit = str(explicit or "").strip()
+    if explicit:
+        return explicit
+    from ...relationship_graph.schema import compute_relationship_version_key
+
+    return compute_relationship_version_key()
+
+
+def sample_fingerprint(sample: Mapping[str, Sequence[str]], version_key: str = "") -> str:
+    """Digest of the (project, session) sample *set* plus measured version.
+
+    Only this digest is persisted; raw session hashes and the version value
+    itself never leave the inventory file / caller memory. Folding the
+    version digest in means a measured-version change alone marks the
+    sample changed (metrics incomparable) instead of comparing across
+    versions.
+    """
+    version_digest = hashlib.sha256(str(version_key or "").encode("utf-8")).hexdigest()
+    canonical = {
+        "sample": [
+            [str(project), sorted(str(session) for session in sessions)]
+            for project, sessions in sorted(sample.items())
+        ],
+        "version_digest": version_digest,
+    }
     encoded = json.dumps(canonical, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -281,11 +320,7 @@ def compare_to_baseline(sample_digest: str, baseline: Mapping[str, Any] | None) 
 
 
 def _row_value(row: Any, key: str | None = None) -> Any:
-    if isinstance(row, Mapping):
-        if key is not None and key in row:
-            return row[key]
-        return next(iter(row.values()), None)
-    return row[0]
+    return _row_at(row, 0, key)
 
 
 def _fetch_project_set(cur: Any, sql: str) -> set[str]:
@@ -317,52 +352,21 @@ def _fetch_count(cur: Any, sql: str) -> int | None:
 
 def _select_projects(
     store: Any, inventory: Mapping[str, Sequence[str]]
-) -> tuple[list[str], dict[str, int | None], dict[str, str]]:
-    """Select sampled projects, stable version keys, and counts (read-only)."""
+) -> tuple[list[str], dict[str, int | None]]:
+    """Select sampled projects and table counts (read-only).
+
+    Registry membership (stable transition) is project eligibility only;
+    the measured graph version is resolved separately by
+    ``_resolve_version_key`` and never read back from table contents.
+    """
     with readonly_transaction(store) as db:
         with db.cursor() as cur:
-            cur.execute(
-                "SELECT project, active_version_key FROM pi_project_version_registry "
-                "WHERE transition_state='stable'"
+            registered = _fetch_project_set(
+                cur,
+                "SELECT project FROM pi_project_version_registry "
+                "WHERE transition_state='stable'",
             )
-            versions: dict[str, str] = {}
-            for row in cur.fetchall():
-                if isinstance(row, Mapping):
-                    project, version = row.get("project"), row.get("active_version_key")
-                else:
-                    project, version = row[0], row[1]
-                if project:
-                    versions[str(project)] = str(version) if version else ""
-            registered = set(versions)
             with_cards = _fetch_project_set(cur, "SELECT DISTINCT project FROM memory_cards")
-            # Graph version resolution inputs: which (project, version_key)
-            # pairs exist in graph_nodes, and each project's dominant one.
-            cur.execute(
-                "SELECT DISTINCT project, version_key FROM graph_nodes "
-                "WHERE project = ANY(%s)",
-                (sorted(inventory),),
-            )
-            graph_pairs = {
-                (str(_row_value(row, "project")), str(_row_value(row, "version_key")))
-                for row in cur.fetchall()
-            }
-            cur.execute(
-                "SELECT project, version_key FROM ("
-                "SELECT project, version_key, ROW_NUMBER() OVER ("
-                "PARTITION BY project ORDER BY COUNT(*) DESC, version_key"
-                ") AS rn FROM graph_nodes WHERE project = ANY(%s) "
-                "GROUP BY project, version_key"
-                ") dominant WHERE rn = 1",
-                (sorted(inventory),),
-            )
-            dominant: dict[str, str] = {}
-            for row in cur.fetchall():
-                if isinstance(row, Mapping):
-                    d_project, d_version = row.get("project"), row.get("version_key")
-                else:
-                    d_project, d_version = row[0], row[1]
-                if d_project:
-                    dominant[str(d_project)] = str(d_version) if d_version else ""
             pg_rows = {
                 "memory_cards": _fetch_count(cur, "SELECT COUNT(*) FROM memory_cards"),
                 "session_memory_chunks": _fetch_count(cur, "SELECT COUNT(*) FROM session_memory_chunks"),
@@ -371,17 +375,7 @@ def _select_projects(
                 "registry": _fetch_count(cur, "SELECT COUNT(*) FROM pi_project_version_registry"),
             }
     selected = [p for p in inventory if p in registered and p in with_cards][:MAX_PROJECTS]
-    # Prefer the registry stable key; fall back to the dominant graph
-    # version when the stable key scopes no graph rows (see module docstring).
-    effective = {
-        project: (
-            versions.get(project, "")
-            if (project, versions.get(project, "")) in graph_pairs
-            else dominant.get(project, "")
-        )
-        for project in selected
-    }
-    return selected, pg_rows, effective
+    return selected, pg_rows
 
 
 def _aggregate(probes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -411,6 +405,7 @@ def run_probe(
     store: Any,
     inventory: Mapping[str, Sequence[str]],
     baseline: Mapping[str, Any] | None = None,
+    version_key: str = "",
     store_binder: Any,
     clock: Any = time.monotonic,
 ) -> dict[str, Any]:
@@ -424,9 +419,10 @@ def run_probe(
         str(project): [str(session) for session in sessions]
         for project, sessions in inventory.items()
     }
-    selected, pg_rows, versions = _select_projects(store, normalized)
+    selected, pg_rows = _select_projects(store, normalized)
+    measured_version = _resolve_version_key(version_key)
     sample = {project: normalized[project][:SAMPLE_N] for project in selected}
-    digest = sample_fingerprint(sample)
+    digest = sample_fingerprint(sample, measured_version)
     sessions_total = sum(len(sessions) for sessions in sample.values())
 
     probes: list[dict[str, Any]] = []
@@ -434,9 +430,8 @@ def run_probe(
     # PG graph paths: one READ ONLY transaction per query. A failed statement
     # aborts only its own transaction, never the next query's measurement.
     for project in selected:
-        version_key = versions.get(project, "")
         for api, id_key, scope_pairs, sql in GRAPH_QUERIES:
-            params = tuple([project, version_key] * scope_pairs)
+            params = tuple([project, measured_version] * scope_pairs)
             with readonly_transaction(store) as db:
                 with db.cursor() as cur:
                     t0 = clock()
@@ -553,6 +548,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="result JSON path, written 0600 (env: QUALITY_RESULT); stdout is the default")
     parser.add_argument("--baseline", default=os.environ.get("QUALITY_BASELINE"),
                         help="previous result JSON for drift comparison (env: QUALITY_BASELINE); never overwritten")
+    parser.add_argument("--version-key", default=os.environ.get("QUALITY_VERSION_KEY"),
+                        help="explicit measured graph version_key (env: QUALITY_VERSION_KEY); never printed")
     args = parser.parse_args(argv)
 
     if not args.payload or not args.inventory:
@@ -581,6 +578,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result = run_probe(
             store=store, inventory=inventory, baseline=baseline,
+            version_key=args.version_key or "",
             store_binder=store_binder,
         )
         exit_code = 0
