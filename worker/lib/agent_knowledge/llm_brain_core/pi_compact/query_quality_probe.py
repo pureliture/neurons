@@ -148,10 +148,14 @@ GRAPH_QUERIES: tuple[tuple[str, str, int, str], ...] = (
     (
         "graph_session_timeline", "node_id", 6,
         "/* graph_session_timeline */ WITH RECURSIVE walk(session_node_id, node_id, step) AS ("
-        # Single-session anchor: anchoring every session's head turn would
-        # fill LIMIT 5 with step-0 rows whenever several sessions exist and
-        # never measure consecutive RG_NEXT_TURN traversal.
-        "SELECT s.node_id, t.node_id, 0 FROM ("
+        # Single-session, single-head-turn anchor: a session can hold
+        # several disconnected RG_NEXT_TURN chains (the builder splits
+        # chains on missing turn index / branch changes), so anchoring
+        # every head turn would fill LIMIT 5 with step-0 rows whenever
+        # several heads exist and never measure consecutive traversal.
+        # Anchor exactly one head turn and follow its chain.
+        "SELECT anchor.session_node_id, anchor.node_id, 0 FROM ("
+        "SELECT s.node_id AS session_node_id, t.node_id AS node_id FROM ("
         "SELECT node_id FROM graph_nodes WHERE label = 'RgSession' "
         "AND project = %s AND version_key = %s ORDER BY node_id LIMIT 1"
         ") s "
@@ -162,6 +166,8 @@ GRAPH_QUERIES: tuple[tuple[str, str, int, str], ...] = (
         "WHERE NOT EXISTS (SELECT 1 FROM graph_edges prev "
         "WHERE prev.dst_id = t.node_id AND prev.rel_type = 'RG_NEXT_TURN' "
         "AND prev.project = %s AND prev.version_key = %s) "
+        "ORDER BY t.node_id LIMIT 1"
+        ") anchor "
         "UNION ALL "
         "SELECT w.session_node_id, e.dst_id, w.step + 1 FROM walk w "
         "JOIN graph_edges e ON e.src_id = w.node_id AND e.rel_type = 'RG_NEXT_TURN' "

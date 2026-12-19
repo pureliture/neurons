@@ -647,12 +647,17 @@ def test_nhop_sql_parenthesized_single_seed_accumulates_depths():
 
 def test_timeline_sql_anchors_single_session_chain():
     """Regression: anchoring every session's head turn fills LIMIT 5 with
-    step-0 rows when sessions are many; the chain must start from one
-    session and follow RG_NEXT_TURN consecutively."""
+    step-0 rows when sessions are many; and within one session the builder
+    can split chains (missing turn index / branch change), so anchoring
+    every head turn of the single session would again fill LIMIT 5 with
+    step-0 rows. Both anchors must be limited to one: one session, one
+    head turn, then consecutive RG_NEXT_TURN traversal."""
     sql = next(s for api, _k, _p, s in GRAPH_QUERIES if api == "graph_session_timeline")
     up = " ".join(sql.split()).upper()
     assert "LABEL = 'RGSESSION'" in up
     assert "ORDER BY NODE_ID LIMIT 1" in up
+    assert "ORDER BY T.NODE_ID LIMIT 1" in up
+    assert up.count("LIMIT 1") == 2
     assert "RG_NEXT_TURN" in up and "STEP + 1" in up
     assert "ORDER BY STEP, NODE_ID LIMIT 5" in up
 
