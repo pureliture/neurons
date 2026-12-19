@@ -24,10 +24,15 @@ Hardening:
     independently. Within project selection, each table count additionally
     runs under a SAVEPOINT so one failed count (e.g. a timeout) cannot abort
     the selection transaction for the remaining counts.
-  * Graph scope is (project, version_key) where version_key is the stable
-    ``active_version_key`` looked up at runtime from
-    pi_project_version_registry. The value is used only as a query parameter
-    and is never written to the result or stdout.
+  * Graph scope is (project, version_key). The stable
+    ``active_version_key`` from pi_project_version_registry is preferred;
+    when no graph rows exist under it, the project's dominant graph
+    version_key is discovered at runtime from graph_nodes instead (live
+    diagnostic 2026-12-19: stable-key scope matched only 52/7744 nodes and
+    0 edges, because graph rows live under their own corpus versions —
+    PgGraphStore likewise takes an explicit caller version scope). The
+    resolved value is used only as a query parameter and is never written
+    to the result or stdout.
   * Duplicate graph rows are counted by node_id / edge_id respectively;
     duplicate cards by memory_id.
   * Graph metrics have no baseline yet (the previous baseline measured the
@@ -107,8 +112,8 @@ GRAPH_QUERIES: tuple[tuple[str, str, int, str], ...] = (
     (
         "graph_neighbors_nhop", "node_id", 3,
         "/* graph_neighbors_nhop */ WITH RECURSIVE walk(node_id, depth) AS ("
-        "SELECT node_id, 0 FROM graph_nodes "
-        "WHERE project = %s AND version_key = %s ORDER BY node_id LIMIT 5 "
+        "(SELECT node_id, 0 FROM graph_nodes "
+        "WHERE project = %s AND version_key = %s ORDER BY node_id LIMIT 1) "
         "UNION ALL "
         "SELECT nxt.node_id, w.depth + 1 FROM walk w JOIN LATERAL ("
         "SELECT e.dst_id AS node_id FROM graph_edges e "
@@ -118,7 +123,12 @@ GRAPH_QUERIES: tuple[tuple[str, str, int, str], ...] = (
         "WHERE e.dst_id = w.node_id AND e.project = %s AND e.version_key = %s"
         ") nxt ON TRUE WHERE w.depth < 3"
         ") CYCLE node_id SET is_cycle USING path_ids "
-        "SELECT node_id FROM walk ORDER BY depth, node_id LIMIT 5",
+        # Accumulate distinct nodes across all depths (min depth per node)
+        # before limiting: with a single seed, depth-0 is one row and cannot
+        # monopolise LIMIT 5 the way five seeds did.
+        "SELECT node_id FROM ("
+        "SELECT node_id, MIN(depth) AS depth FROM walk GROUP BY node_id"
+        ") accumulated ORDER BY depth, node_id LIMIT 5",
     ),
     (
         "graph_session_timeline", "node_id", 6,
@@ -325,6 +335,34 @@ def _select_projects(
                     versions[str(project)] = str(version) if version else ""
             registered = set(versions)
             with_cards = _fetch_project_set(cur, "SELECT DISTINCT project FROM memory_cards")
+            # Graph version resolution inputs: which (project, version_key)
+            # pairs exist in graph_nodes, and each project's dominant one.
+            cur.execute(
+                "SELECT DISTINCT project, version_key FROM graph_nodes "
+                "WHERE project = ANY(%s)",
+                (sorted(inventory),),
+            )
+            graph_pairs = {
+                (str(_row_value(row, "project")), str(_row_value(row, "version_key")))
+                for row in cur.fetchall()
+            }
+            cur.execute(
+                "SELECT project, version_key FROM ("
+                "SELECT project, version_key, ROW_NUMBER() OVER ("
+                "PARTITION BY project ORDER BY COUNT(*) DESC, version_key"
+                ") AS rn FROM graph_nodes WHERE project = ANY(%s) "
+                "GROUP BY project, version_key"
+                ") dominant WHERE rn = 1",
+                (sorted(inventory),),
+            )
+            dominant: dict[str, str] = {}
+            for row in cur.fetchall():
+                if isinstance(row, Mapping):
+                    d_project, d_version = row.get("project"), row.get("version_key")
+                else:
+                    d_project, d_version = row[0], row[1]
+                if d_project:
+                    dominant[str(d_project)] = str(d_version) if d_version else ""
             pg_rows = {
                 "memory_cards": _fetch_count(cur, "SELECT COUNT(*) FROM memory_cards"),
                 "session_memory_chunks": _fetch_count(cur, "SELECT COUNT(*) FROM session_memory_chunks"),
@@ -333,7 +371,17 @@ def _select_projects(
                 "registry": _fetch_count(cur, "SELECT COUNT(*) FROM pi_project_version_registry"),
             }
     selected = [p for p in inventory if p in registered and p in with_cards][:MAX_PROJECTS]
-    return selected, pg_rows, versions
+    # Prefer the registry stable key; fall back to the dominant graph
+    # version when the stable key scopes no graph rows (see module docstring).
+    effective = {
+        project: (
+            versions.get(project, "")
+            if (project, versions.get(project, "")) in graph_pairs
+            else dominant.get(project, "")
+        )
+        for project in selected
+    }
+    return selected, pg_rows, effective
 
 
 def _aggregate(probes: list[dict[str, Any]]) -> dict[str, Any]:

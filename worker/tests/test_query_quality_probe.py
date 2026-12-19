@@ -11,6 +11,7 @@ new_metrics against the retired-Neo4j baseline, and aggregate-only output.
 from __future__ import annotations
 
 import json
+import os
 import re
 import stat
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from agent_knowledge.llm_brain_core.pi_compact.query_quality_probe import (
     GRAPH_APIS,
     GRAPH_QUERIES,
     LIMIT,
+    _select_projects,
     _write_result,
     main,
     readonly_transaction,
@@ -35,6 +37,7 @@ _SESSIONS_A = ["sesshash-ALPHA-1", "sesshash-ALPHA-2"]
 _SESSIONS_B = ["sesshash-BETA-1"]
 _VER_A = "sha256:" + "a" * 64
 _VER_B = "sha256:" + "b" * 64
+_VER_B_GRAPH = "sha256:" + "c" * 64
 
 _MARKERS = tuple(f"/* {api.upper()} */" for api in GRAPH_APIS)
 _DEFAULT_GRAPH_ROWS = {
@@ -80,10 +83,13 @@ class _FakeConnection:
     """Records executed SQL grouped by BEGIN-led transactions."""
 
     def __init__(self, *, versions, with_cards, counts,
-                 graph_rows=None, fail_markers=(), fail_count_table=None) -> None:
+                 graph_rows=None, fail_markers=(), fail_count_table=None,
+                 graph_pairs=(), graph_modes=None) -> None:
         self.versions = versions
         self.with_cards = with_cards
         self.counts = counts
+        self.graph_pairs = set(graph_pairs)
+        self.graph_modes = dict(graph_modes or {})
         self.graph_rows = {**_DEFAULT_GRAPH_ROWS, **(graph_rows or {})}
         self.fail_markers = set(fail_markers)
         self.fail_count_table = fail_count_table
@@ -118,6 +124,10 @@ class _FakeConnection:
         for marker, rows in self.graph_rows.items():
             if marker in sql_up:
                 return list(rows)
+        if "ROW_NUMBER()" in sql_up:
+            return [(p, self.graph_modes[p]) for p in sorted(self.graph_modes)]
+        if "DISTINCT PROJECT, VERSION_KEY FROM GRAPH_NODES" in sql_up:
+            return [(p, v) for p, v in sorted(self.graph_pairs)]
         if "ACTIVE_VERSION_KEY" in sql_up:
             return [(project, self.versions[project]) for project in sorted(self.versions)]
         if "SELECT DISTINCT PROJECT FROM MEMORY_CARDS" in sql_up:
@@ -179,6 +189,10 @@ def _setup(*, cards=(), bound_error=None,
         graph_rows=graph_rows,
         fail_markers=fail_markers,
         fail_count_table=fail_count_table,
+        # proj-a: registry stable key has graph rows (preferred);
+        # proj-b: registry key has none, dominant graph version wins.
+        graph_pairs={("proj-a", _VER_A), ("proj-b", _VER_B_GRAPH)},
+        graph_modes={"proj-a": _VER_A, "proj-b": _VER_B_GRAPH},
     )
     store = _FakeStore(conn)
     bound = _BoundStore(conn, cards, error=bound_error)
@@ -246,11 +260,12 @@ def test_graph_queries_scoped_by_project_and_stable_version():
         if any(marker in sql.upper() for marker in _MARKERS)
     ]
     assert len(graph_executes) == 2 * len(GRAPH_APIS)
+    effective = {"proj-a": _VER_A, "proj-b": _VER_B_GRAPH}
     for sql, params in graph_executes:
         api = next(a for a in GRAPH_APIS if f"/* {a.upper()} */" in sql.upper())
         project = params[0]
         assert project in {"proj-a", "proj-b"}
-        assert params == tuple([project, conn.versions[project]] * pairs_by_api[api])
+        assert params == tuple([project, effective[project]] * pairs_by_api[api])
         sql_up = " ".join(sql.split()).upper()
         assert "PROJECT = %S" in sql_up and "VERSION_KEY = %S" in sql_up
         assert "LIMIT 5" in sql_up
@@ -445,13 +460,80 @@ def test_result_contains_no_raw_ids_version_keys_or_bodies():
 
     dumped = json.dumps(result)
     for secret in (
-        *_SESSIONS_A, *_SESSIONS_B, _VER_A, _VER_B,
+        *_SESSIONS_A, *_SESSIONS_B, _VER_A, _VER_B, _VER_B_GRAPH,
         "memid-ALPHA-1", "nodeid-ALPHA-1", "nodeid-BETA-1", "nodeid-TURN-1",
         "card-body-must-not-leak",
     ):
         assert secret not in dumped
     assert "search_context" not in dumped
     assert "get_episodes_by_ids" not in dumped
+
+
+def test_nhop_sql_parenthesized_single_seed_accumulates_depths():
+    """Regression for the N-hop P1: UNION branch ORDER BY/LIMIT needs parens,
+    and five depth-0 seeds must not monopolise the final LIMIT 5."""
+    sql = next(s for api, _k, _p, s in GRAPH_QUERIES if api == "graph_neighbors_nhop")
+    up = " ".join(sql.split()).upper()
+    assert "(SELECT NODE_ID, 0 FROM GRAPH_NODES" in up
+    assert "ORDER BY NODE_ID LIMIT 1" in up
+    assert "MIN(DEPTH)" in up and "GROUP BY NODE_ID" in up
+    assert "ORDER BY DEPTH, NODE_ID LIMIT 5" in up
+    assert "CYCLE NODE_ID" in up and "DEPTH < 3" in up
+
+
+def test_graph_queries_execute_on_live_pg_readonly():
+    """Live syntax/semantics guard: runs only when QUALITY_PROBE_LIVE_PAYLOAD
+    points at a private payload file with a PG dsn; skipped in CI otherwise."""
+    payload_path = os.environ.get("QUALITY_PROBE_LIVE_PAYLOAD", "")
+    if not payload_path:
+        pytest.skip("QUALITY_PROBE_LIVE_PAYLOAD unset (live PG gate)")
+    psycopg = pytest.importorskip("psycopg")
+    with open(payload_path) as handle:
+        dsn = json.load(handle)["dsn"]
+
+    def run_readonly(cur, sql, params=()):
+        cur.execute("BEGIN READ ONLY")
+        cur.execute("SET LOCAL statement_timeout = '5s'")
+        try:
+            cur.execute(sql, params)
+            return cur.fetchall()
+        finally:
+            cur.execute("ROLLBACK")
+
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            stable = run_readonly(
+                cur,
+                "SELECT project, active_version_key FROM pi_project_version_registry "
+                "WHERE transition_state = 'stable' ORDER BY project LIMIT 200",
+            )
+
+        class _Store:
+            @contextmanager
+            def _scope(self):
+                try:
+                    yield conn
+                finally:
+                    conn.rollback()
+
+        inventory = {project: ["live-check"] for project, _v in stable}
+        selected, _pg_rows, versions = _select_projects(_Store(), inventory)
+        chosen = None
+        edges_sql = next(
+            sql for api, _k, _p, sql in GRAPH_QUERIES if api == "graph_project_edges"
+        )
+        with conn.cursor() as cur:
+            for project in selected:
+                if run_readonly(cur, edges_sql, (project, versions[project])):
+                    chosen = (project, versions[project])
+                    break
+        if chosen is None:
+            pytest.skip("no selected project with graph edges in live DB")
+        project, version_key = chosen
+        with conn.cursor() as cur:
+            for _api, _key, pairs, sql in GRAPH_QUERIES:
+                rows = run_readonly(cur, sql, tuple([project, version_key] * pairs))
+                assert len(rows) <= LIMIT
 
 
 def test_cli_refuses_to_overwrite_baseline(tmp_path):
