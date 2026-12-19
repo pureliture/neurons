@@ -162,14 +162,29 @@ FOR SHARE
 """
 
 # ILIKE over jsonb text keeps this readable without an expression index.
+# The same per-term coverage the caller scores in memory orders the rows,
+# so the LIMIT cut keeps the best candidates instead of arbitrary node_ids.
 _SEARCH_NODES_SQL = """
 SELECT node_id, label, project, version_key, props
 FROM graph_nodes
 WHERE project = %s
   AND version_key = %s
   AND (label ILIKE ANY(%s) OR props::text ILIKE ANY(%s))
-ORDER BY node_id
+ORDER BY (
+    SELECT COUNT(*)::int
+    FROM unnest(%s::text[]) AS terms(pattern)
+    WHERE label ILIKE terms.pattern
+       OR props::text ILIKE terms.pattern
+) DESC, node_id
 LIMIT %s
+"""
+
+_COUNT_NODES_BY_VERSION_KEY_SQL = """
+SELECT version_key, COUNT(*)::int AS count
+FROM graph_nodes
+WHERE project = %s
+GROUP BY version_key
+ORDER BY version_key
 """
 
 
@@ -582,7 +597,7 @@ class PgGraphStore:
                 with db.cursor() as cur:
                     cur.execute(
                         _SEARCH_NODES_SQL,
-                        (project, version_key, patterns, patterns, bounded),
+                        (project, version_key, patterns, patterns, patterns, bounded),
                     )
                     rows = cur.fetchall() or []
             result: list[dict[str, Any]] = []
@@ -889,6 +904,38 @@ WHERE {' AND '.join(clauses)}
 
         _validate_scope(project, version_key, allow_unversioned)
         return self._count_nodes_by_label(project, version_key, conn)
+
+    def count_nodes_by_version_key(
+        self,
+        *,
+        project: str,
+        conn: Any | None = None,
+    ) -> dict[str, int]:
+        """Node counts per version_key inside one project scope.
+
+        Keys are in-process only; callers must reduce them to aggregate
+        numbers before anything reaches a report or log.
+        """
+
+        _require_non_empty_str(project, "project")
+        try:
+            with self._scope(conn=conn, write=False) as db:
+                with db.cursor() as cur:
+                    cur.execute(_COUNT_NODES_BY_VERSION_KEY_SQL, (project,))
+                    rows = cur.fetchall() or []
+            counts: dict[str, int] = {}
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    raise GraphStoreError("pg graph store operation failed")
+                version_key = row.get("version_key")
+                if not isinstance(version_key, str) or not version_key:
+                    raise GraphStoreError("pg graph store operation failed")
+                counts[version_key] = int(row.get("count"))
+        except GraphStoreError:
+            raise
+        except Exception as exc:
+            raise GraphStoreError("pg graph store operation failed") from exc
+        return counts
 
     def read_node(
         self,

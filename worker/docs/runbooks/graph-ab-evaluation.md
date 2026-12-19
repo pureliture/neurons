@@ -13,8 +13,24 @@
 읽는다. 질의의 `/project/<project>`를 스코프로 쓰고, `version_key`는
 `NEURON_LBRAIN_PG_GRAPH_VERSION_KEY`로 명시한다. 어댑터 기본값은 빈 문자열
 (운영 행과 매칭되지 않는 fail-closed sentinel)이며, 이 값으로는 CLI가
-fail-fast 한다. 키워드는 `label` / `props::text` `ILIKE`로 매칭하고 상위 k
-노드와 양방향 1홉 이웃을 점수·`node_id` 순으로 반환한다.
+fail-fast 한다. `NEURON_LBRAIN_PG_GRAPH_VERSION_KEY=auto`는 질의 스코프 안
+에서 노드가 가장 많은 version_key로 해소한다 — 한 프로젝트의 그래프 행이
+여러 projection 버전으로 나뉘어 있어 단일 pin이 스코프를 비울 때 쓴다.
+키워드는 `label` / `props::text` `ILIKE`로 매칭하고 상위 k 노드와 양방향
+1홉 이웃을 점수·`node_id` 순으로 반환한다.
+
+실행 보고서의 `diagnostics.pg_graph_lane`은 그래프 레인 판정용 집계다.
+`store`(어댑터가 수집): `candidates`(스코어링·top-k 절단 전 후보 수),
+`scored_positive`, `score`(매칭 점수 count/min/p50/max), `scope_nodes`
+(유효 version_key 아래 노드 수), `scope_nodes_any_version`, `scope_version_keys`,
+`empty_scope_queries`, `zero_candidate_queries`, `pre_top_k`,
+`neighbor_added`, `hits`, `version_key_resolution`. `merge`(하니스가 계산):
+treatment 목록 안 `source=pg_graph` 히트의 수(`hits`), top-k 안으로 살아남은
+수(`in_top_k`), base top-k와 겹친 수(`overlap_base`, 네임스페이스 분리로
+0이 정상), 그래프 히트 점수 분포(`score`). `scope_nodes`가 0이고
+`scope_nodes_any_version`이 양수면 version_key 불일치, `scope_nodes`가
+양수인데 `candidates`가 0이면 term 매칭 미스, `candidates`가 양수인데
+`in_top_k`가 0이면 정렬·절단 문제로 해석한다.
 
 이 문서는 클러스터 내 일회성 실행(Job) 예시다. **적용하지 않는다** — 제출은 운영자 결정.
 

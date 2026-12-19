@@ -98,7 +98,11 @@ def build_search_fns_from_env(
     configs: tuple[str, ...],
     ledger_path: str,
     environ: Mapping[str, str] | None = None,
-) -> tuple[dict[str, SearchFn], dict[str, dict[str, bool]]]:
+) -> tuple[
+    dict[str, SearchFn],
+    dict[str, dict[str, bool]],
+    dict[str, Any],
+]:
     """Build real search functions mirroring ``agent_knowledge.cli`` wiring.
 
     ``pg_only`` binds no graph adapter; ``pg_plus_graph`` binds the env Pi
@@ -106,7 +110,9 @@ def build_search_fns_from_env(
     ``pg_plus_pg_graph`` merges PG hits with read-only graph-table hits. Fails
     fast when the graph config is requested but no usable adapter exists,
     so a silent pg==pg comparison can never be reported as an A/B result.
-    Returns (search_fns, lanes_bound) where lanes_bound carries booleans only.
+    Returns (search_fns, lanes_bound, diagnostics_providers) where lanes_bound
+    carries booleans only and diagnostics_providers maps a config name to a
+    zero-arg callable producing aggregate-only lane diagnostics.
     """
     env = os.environ if environ is None else environ
     from ..knowledge_search_service import KnowledgeSearchService, build_index_client
@@ -199,7 +205,10 @@ def build_search_fns_from_env(
             "graph": name == "pg_plus_graph" or is_pg_graph_lane,
             "pg_graph_tables": is_pg_graph_lane,
         }
-    return fns, lanes
+    diagnostics_providers: dict[str, Any] = {}
+    if pg_graph_adapter is not None:
+        diagnostics_providers[DEFAULT_PG_GRAPH_CONFIG] = pg_graph_adapter.diagnostics
+    return fns, lanes, diagnostics_providers
 
 
 def build_model_judge_from_env(
@@ -320,7 +329,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             if not args.ledger:
                 raise EvaluationError("--ledger is required with --no-dry-run")
-            fns, lanes = build_search_fns_from_env(configs=configs, ledger_path=args.ledger)
+            fns, lanes, diagnostics_providers = build_search_fns_from_env(
+                configs=configs, ledger_path=args.ledger
+            )
             graded_judge = (
                 build_model_judge_from_env(model=args.judge_model) if args.judge == "model" else None
             )
@@ -339,6 +350,10 @@ def main(argv: list[str] | None = None) -> int:
                 fusions=fusion_specs,
             )
             report["lanes_bound"] = lanes
+            if DEFAULT_PG_GRAPH_CONFIG in diagnostics_providers:
+                report.setdefault("diagnostics", {}).setdefault("pg_graph_lane", {})[
+                    "store"
+                ] = diagnostics_providers[DEFAULT_PG_GRAPH_CONFIG]()
             assert_aggregate_only(report)
     except (EvaluationError, OSError, ValueError) as exc:
         print(f"graph-ab-evaluation: {type(exc).__name__}: {exc}", file=sys.stderr)

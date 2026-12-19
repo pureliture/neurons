@@ -591,8 +591,33 @@ class _FakeGraphCursor:
 
     def fetchall(self) -> list[dict]:
         sql, params = self._conn.executed[-1]
+        if "GROUP BY version_key" in sql:
+            return [
+                {"version_key": key, "count": count}
+                for key, count in sorted(self._conn.version_counts.items())
+            ]
         if "ILIKE ANY" in sql:
-            return list(self._conn.candidates)
+            # Params: (project, version_key, patterns, patterns, patterns, limit)
+            scope = (params or (None, None))[:2]
+            terms = [
+                str(pattern).strip("%")
+                for pattern in ((params or (None, None, ()))[2] or ())
+            ]
+            bounded = int((params or ())[-1]) if params else 50
+            matched = []
+            for row in self._conn.candidates:
+                if self._conn.filter_scope and (
+                    row.get("project") != scope[0]
+                    or row.get("version_key") != scope[1]
+                ):
+                    continue
+                text = (
+                    f"{row.get('label') or ''} "
+                    f"{json.dumps(row.get('props') or {}, ensure_ascii=False)}"
+                ).lower()
+                if any(term in text for term in terms):
+                    matched.append(dict(row))
+            return matched[:bounded]
         if "FROM graph_edges e" in sql:
             anchor = str((params or ())[0])
             return list(self._conn.neighbors_by_anchor.get(anchor, ()))
@@ -605,9 +630,17 @@ class _FakeGraphConnection:
         *,
         candidates: list[dict] | None = None,
         neighbors_by_anchor: dict[str, list[dict]] | None = None,
+        version_counts: dict[str, int] | None = None,
+        filter_scope: bool = True,
     ) -> None:
         self.candidates = candidates or []
         self.neighbors_by_anchor = neighbors_by_anchor or {}
+        self.filter_scope = filter_scope
+        self.version_counts = (
+            {_PG_GRAPH_VERSION: len(self.candidates)}
+            if version_counts is None
+            else dict(version_counts)
+        )
         self.executed: list[tuple[str, object]] = []
 
     def cursor(self) -> _FakeGraphCursor:
@@ -623,12 +656,18 @@ class _FakeGraphConnection:
         raise AssertionError("read-only graph lane must not close injected connection")
 
 
-def _graph_node(node_id: str, label: str, props: dict, project: str = "demo") -> dict:
+def _graph_node(
+    node_id: str,
+    label: str,
+    props: dict,
+    project: str = "demo",
+    version_key: str = _PG_GRAPH_VERSION,
+) -> dict:
     return {
         "node_id": node_id,
         "label": label,
         "project": project,
-        "version_key": _PG_GRAPH_VERSION,
+        "version_key": version_key,
         "props": props,
     }
 
@@ -671,16 +710,21 @@ def test_pg_graph_adapter_matches_scopes_and_includes_one_hop_deterministically(
     ]
     assert [hit["score"] for hit in hits] == [1.0, 0.5, 0.5, 0.25]
 
-    search_sql, search_params = conn.executed[0]
+    count_sql, count_params = conn.executed[0]
+    assert "GROUP BY version_key" in count_sql
+    assert count_params == ("demo",)
+    search_sql, search_params = conn.executed[1]
     assert "props::text ILIKE ANY" in search_sql
+    assert "ORDER BY (" in search_sql
     assert search_params == (
         "demo",
         _PG_GRAPH_VERSION,
         ["%alpha%", "%topic%"],
         ["%alpha%", "%topic%"],
+        ["%alpha%", "%topic%"],
         50,
     )
-    neighbor_params = [params for sql, params in conn.executed[1:] if "graph_edges e" in sql]
+    neighbor_params = [params for sql, params in conn.executed[2:] if "graph_edges e" in sql]
     assert neighbor_params == [
         ("n-z", "demo", _PG_GRAPH_VERSION, "n-z", "demo", _PG_GRAPH_VERSION),
         ("n-a", "demo", _PG_GRAPH_VERSION, "n-a", "demo", _PG_GRAPH_VERSION),
@@ -708,7 +752,8 @@ def test_pg_graph_adapter_rejects_empty_project_and_default_version_key():
 
 def test_pg_graph_adapter_rejects_cross_scope_rows_without_leaking_values():
     conn = _FakeGraphConnection(
-        candidates=[_graph_node("n-other", "PiFact", {"name": "alpha"}, project="other")]
+        candidates=[_graph_node("n-other", "PiFact", {"name": "alpha"}, project="other")],
+        filter_scope=False,
     )
     with pytest.raises(EvaluationError) as excinfo:
         _pg_graph_search(conn).search("alpha", "/project/demo", 5)
@@ -824,7 +869,9 @@ def _cli_tables(configs):
     return tables
 
 
-def _install_cli_search_fakes(monkeypatch, tables, *, judge_completion=None):
+def _install_cli_search_fakes(
+    monkeypatch, tables, *, judge_completion=None, diagnostics_providers=None
+):
     stores = {name: _FakeStore(table) for name, table in tables.items()}
 
     def fake_build_search_fns(*, configs, ledger_path, environ=None):
@@ -840,6 +887,7 @@ def _install_cli_search_fakes(monkeypatch, tables, *, judge_completion=None):
                 }
                 for name in configs
             },
+            dict(diagnostics_providers or {}),
         )
 
     monkeypatch.setattr(
@@ -865,10 +913,14 @@ def _run_cli_execute(
     fusion=None,
     judge=None,
     judge_completion=None,
+    diagnostics_providers=None,
     out_name="report.json",
 ):
     _install_cli_search_fakes(
-        monkeypatch, _cli_tables(configs), judge_completion=judge_completion
+        monkeypatch,
+        _cli_tables(configs),
+        judge_completion=judge_completion,
+        diagnostics_providers=diagnostics_providers,
     )
     out = tmp_path / out_name
     args = [
@@ -1118,3 +1170,194 @@ def test_execute_fusion_spec_json_roundtrip(tmp_path, monkeypatch, fusion_arg):
         spec.name: spec for spec in parse_fusion_specs(fusion_arg)
     }
     _assert_clean_aggregate_report(reloaded)
+
+
+_OTHER_PG_GRAPH_VERSION = "sha256:" + "b" * 64
+_STALE_PG_GRAPH_VERSION = "sha256:" + "c" * 64
+
+
+def test_pg_graph_adapter_diagnostics_are_aggregate_and_accurate():
+    candidates = [
+        _graph_node("n-a", "PiFact", {"name": "alpha"}),
+        _graph_node("n-z", "PiFact", {"name": "alpha topic", "body": SECRET_BODY}),
+        _graph_node("n-m", "PiFact", {"name": "unrelated"}),
+    ]
+    neighbors = {"n-z": [_neighbor_row("n-n1", "PiEntity")]}
+    conn = _FakeGraphConnection(candidates=candidates, neighbors_by_anchor=neighbors)
+    adapter = _pg_graph_search(conn)
+
+    hits = adapter.search("alpha topic", "/project/demo", 4)
+    assert [hit["memory_id"] for hit in hits] == [
+        "pggraph:n-z",
+        "pggraph:n-a",
+        "pggraph:n-n1",
+    ]
+
+    diag = adapter.diagnostics()
+    assert diag["queries_evaluated"] == 1
+    assert diag["candidates"] == {"count": 1, "mean": 2.0, "p50": 2.0, "max": 2.0}
+    assert diag["scored_positive"] == {"count": 1, "mean": 2.0, "p50": 2.0, "max": 2.0}
+    assert diag["score"] == {"count": 2, "min": 0.5, "p50": 0.75, "max": 1.0}
+    assert diag["scope_nodes"] == {"count": 1, "mean": 3.0, "p50": 3.0, "max": 3.0}
+    assert diag["scope_nodes_any_version"]["max"] == 3.0
+    assert diag["scope_version_keys"]["max"] == 1.0
+    assert diag["empty_scope_queries"] == 0
+    assert diag["zero_candidate_queries"] == 0
+    assert diag["pre_top_k"]["max"] == 3.0
+    assert diag["neighbor_added"]["max"] == 1.0
+    assert diag["hits"]["max"] == 3.0
+    assert diag["version_key_resolution"] == {
+        "pinned": 1,
+        "auto_resolved": 0,
+        "auto_unresolved": 0,
+    }
+    serialized = json.dumps(diag, ensure_ascii=False)
+    assert SECRET_BODY not in serialized
+    assert "n-z" not in serialized
+    assert _PG_GRAPH_VERSION not in serialized
+    assert_aggregate_only(diag)
+
+
+def test_pg_graph_adapter_auto_version_key_resolves_dominant_scope():
+    candidates = [
+        _graph_node("n-old", "PiFact", {"name": "alpha"}),
+        _graph_node("n-g1", "PiFact", {"name": "alpha"}, version_key=_OTHER_PG_GRAPH_VERSION),
+        _graph_node(
+            "n-g2", "PiFact", {"name": "alpha topic"}, version_key=_OTHER_PG_GRAPH_VERSION
+        ),
+    ]
+    version_counts = {_PG_GRAPH_VERSION: 1, _OTHER_PG_GRAPH_VERSION: 2}
+    conn = _FakeGraphConnection(candidates=candidates, version_counts=version_counts)
+
+    # Pinned to a stale key: scope has data but the pinned slice is empty.
+    pinned = _pg_graph_search(conn, version_key=_STALE_PG_GRAPH_VERSION)
+    assert pinned.search("alpha", "/project/demo", 5) == []
+    diag = pinned.diagnostics()
+    assert diag["scope_nodes"]["max"] == 0.0
+    assert diag["scope_nodes_any_version"]["max"] == 3.0
+    assert diag["scope_version_keys"]["max"] == 2.0
+    assert diag["empty_scope_queries"] == 1
+    assert diag["zero_candidate_queries"] == 1
+    assert diag["version_key_resolution"]["pinned"] == 1
+
+    # auto resolves the dominant version_key inside the query scope.
+    auto = _pg_graph_search(conn, version_key="auto")
+    hits = auto.search("alpha topic", "/project/demo", 5)
+    assert [hit["memory_id"] for hit in hits] == ["pggraph:n-g2", "pggraph:n-g1"]
+    assert [hit["source"] for hit in hits] == ["pg_graph", "pg_graph"]
+    diag = auto.diagnostics()
+    assert diag["version_key_resolution"] == {
+        "pinned": 0,
+        "auto_resolved": 1,
+        "auto_unresolved": 0,
+    }
+    assert diag["scope_nodes"]["max"] == 2.0
+
+
+def test_pg_graph_adapter_auto_version_key_empty_scope_returns_empty():
+    conn = _FakeGraphConnection(version_counts={})
+    adapter = _pg_graph_search(conn, version_key="auto")
+    assert adapter.search("alpha", "/project/demo", 5) == []
+    diag = adapter.diagnostics()
+    assert diag["version_key_resolution"] == {
+        "pinned": 0,
+        "auto_resolved": 0,
+        "auto_unresolved": 1,
+    }
+    assert diag["empty_scope_queries"] == 1
+    assert diag["zero_candidate_queries"] == 1
+    assert not [sql for sql, _ in conn.executed if "ILIKE ANY" in sql]
+
+
+def test_pg_graph_lane_auto_unique_hits_reach_comparison():
+    candidates = [
+        _graph_node("n-g", "PiFact", {"name": "alpha"}, version_key=_OTHER_PG_GRAPH_VERSION)
+    ]
+    conn = _FakeGraphConnection(
+        candidates=candidates, version_counts={_OTHER_PG_GRAPH_VERSION: 1}
+    )
+    base = _FakeStore({"alpha": [_hit("pg-a", 0.9)]})
+    adapter = _pg_graph_search(conn, version_key="auto")
+    report = run_evaluation(
+        _queries("alpha"),
+        {"pg_only": base.search, "pg_plus_pg_graph": adapter.search},
+        limit_k=5,
+        treatment="pg_plus_pg_graph",
+    )
+    assert report["comparison"]["treatment_only_total"] == 1
+    merge = report["diagnostics"]["pg_graph_lane"]["merge"]
+    assert merge["queries_compared"] == 1
+    assert merge["hits"]["total"] == 1
+    assert merge["in_top_k"]["total"] == 1
+    assert merge["overlap_base"]["total"] == 0
+    assert merge["score"] == {"count": 1, "min": 1.0, "p50": 1.0, "max": 1.0}
+    assert_aggregate_only(report)
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert "n-g" not in serialized
+    assert _OTHER_PG_GRAPH_VERSION not in serialized
+
+
+def test_pg_graph_lane_merge_diagnostics_track_top_k_and_base_overlap():
+    def treatment(query, brain_id, limit_k):
+        return [
+            {"memory_id": "pg-a", "score": 0.9, "summary": SECRET_BODY},
+            {
+                "memory_id": "pggraph:g1",
+                "score": 0.8,
+                "source": "pg_graph",
+                "summary": SECRET_BODY,
+            },
+            {"memory_id": "pg-b", "score": 0.7, "summary": SECRET_BODY},
+            {
+                "memory_id": "pggraph:g2",
+                "score": 0.1,
+                "source": "pg_graph",
+                "summary": SECRET_BODY,
+            },
+        ]
+
+    base = _FakeStore({"q": [_hit("pg-a", 0.9), _hit("pg-b", 0.7)]})
+    report = run_evaluation(
+        _queries("q"),
+        {"pg_only": base.search, "pg_plus_pg_graph": treatment},
+        limit_k=2,
+        treatment="pg_plus_pg_graph",
+    )
+    merge = report["diagnostics"]["pg_graph_lane"]["merge"]
+    assert merge["queries_compared"] == 1
+    assert merge["hits"] == {"count": 1, "mean": 2.0, "p50": 2.0, "max": 2.0, "total": 2}
+    assert merge["in_top_k"]["total"] == 1  # only pggraph:g1 survives the top-2 cut
+    assert merge["overlap_base"]["total"] == 0
+    assert merge["score"] == {"count": 2, "min": 0.1, "p50": 0.45, "max": 0.8}
+    assert report["comparison"]["treatment_only_total"] == 1
+    assert_aggregate_only(report)
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert "pggraph:g1" not in serialized
+    assert SECRET_BODY not in serialized
+
+
+def test_non_pg_graph_runs_emit_empty_diagnostics():
+    store = _FakeStore({"q": [_hit("a", 1.0)]})
+    report = run_evaluation(_queries("q"), {"pg_only": store.search}, limit_k=5)
+    assert report["diagnostics"] == {}
+    assert_aggregate_only(report)
+
+
+def test_cli_execute_merges_pg_graph_lane_store_diagnostics(tmp_path, monkeypatch):
+    providers = {
+        "pg_plus_pg_graph": lambda: {
+            "queries_evaluated": 1,
+            "candidates": {"count": 1, "mean": 2.0, "p50": 2.0, "max": 2.0},
+        }
+    }
+    rc, report = _run_cli_execute(
+        tmp_path,
+        monkeypatch,
+        configs=("pg_only", "pg_plus_pg_graph"),
+        diagnostics_providers=providers,
+    )
+    assert rc == 0
+    lane = report["diagnostics"]["pg_graph_lane"]
+    assert lane["store"]["queries_evaluated"] == 1
+    assert lane["merge"]["queries_compared"] == 1
+    _assert_clean_aggregate_report(report)
