@@ -15,6 +15,9 @@ project, the version_key covering the most scoped nodes — needed when a
 project's graph rows are fragmented across several projection versions and a
 single pinned key would miss them. Keyword matching uses ``ILIKE`` over
 ``label`` and ``props::text`` and therefore needs no expression index.
+``NEURON_LBRAIN_PG_GRAPH_MATCH_MODE=embedding`` is an explicit opt-in that
+ranks bounded scoped semantic labels through transient pgvector arguments;
+the default remains keyword matching and no embedding endpoint is consulted.
 
 Every ``search`` call feeds :class:`PgGraphLaneDiagnostics`, an
 aggregate-only accumulator (counts and score distributions — no node ids,
@@ -24,21 +27,30 @@ props text, or version_key values survive) exposed via ``diagnostics()``.
 from __future__ import annotations
 
 import json
+import math
 import re
-from collections.abc import Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from ..llm_brain_core.context_builder import project_from_brain_id
 from ..postgres_store.pg_graph_store import PgGraphStore
+from ..rag_ingress.pg_embedding_privacy import assert_pg_embedding_egress_safe
 from .core import PG_GRAPH_HIT_SOURCE, EvaluationError
 
 DEFAULT_PG_GRAPH_VERSION_KEY = ""
 AUTO_PG_GRAPH_VERSION_KEY = "auto"
 PG_GRAPH_VERSION_KEY_ENV = "NEURON_LBRAIN_PG_GRAPH_VERSION_KEY"
+PG_GRAPH_MATCH_MODE_ENV = "NEURON_LBRAIN_PG_GRAPH_MATCH_MODE"
 
 _MAX_QUERY_TERMS = 8
 _MAX_LIMIT_K = 50
 _NEIGHBOR_SCORE_FACTOR = 0.5
+_EMBEDDING_CANDIDATE_LIMIT = 512
+_EMBEDDING_CACHE_LIMIT = 2048
+_EMBEDDING_TEXT_LIMIT = 2000
+_EMBEDDING_FIELDS = {"PiEntity": ("name", "summary"), "PiFact": ("fact_text", "predicate")}
+_EMBEDDING_IDENTIFIER_RE = re.compile(r"(?:sha256:)?\b[0-9a-f]{64}\b", re.IGNORECASE)
 _TERM_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 # Only known graph labels may appear in the in-memory judge text.
@@ -84,6 +96,42 @@ def _node_text(row: Mapping[str, Any]) -> str:
 def _score(row: Mapping[str, Any], terms: Sequence[str]) -> float:
     text = _node_text(row)
     return sum(1 for term in terms if term in text) / len(terms)
+
+
+def _embedding_text(row: Mapping[str, Any]) -> str:
+    """허용된 semantic props만 연결하고 식별자 모양 문자열은 제거한다."""
+    props = row.get("props")
+    if isinstance(props, str):
+        props = json.loads(props)
+    if not isinstance(props, Mapping):
+        return ""
+    values = (props.get(key) for key in _EMBEDDING_FIELDS.get(row.get("label"), ()))
+    return _EMBEDDING_IDENTIFIER_RE.sub(
+        " ",
+        "\n".join(
+            value.strip() for value in values if isinstance(value, str) and value.strip()
+        ),
+    ).strip()
+
+
+def build_pg_graph_search_adapter_from_env(
+    store: PgGraphStore, *, version_key: str, environ: Mapping[str, str]
+) -> PgGraphSearchAdapter:
+    """env의 opt-in match mode에 따라 그래프 검색 adapter를 만든다."""
+    mode = str(environ.get(PG_GRAPH_MATCH_MODE_ENV, "keyword")).strip()
+    if mode == "keyword":
+        return PgGraphSearchAdapter(store, version_key=version_key)
+    if mode != "embedding":
+        raise EvaluationError("pg graph match mode must be keyword or embedding")
+    from ..rag_ingress.embedding_provider import build_openai_embedding_provider
+
+    if not str(environ.get("LLM_BRAIN_EMBEDDING_BASE_URL") or "").strip():
+        raise EvaluationError("pg graph embedding requires a configured embedding endpoint")
+    try:
+        provider = build_openai_embedding_provider(environ=environ)
+    except Exception:
+        raise EvaluationError("pg graph embedding requires a configured embedding endpoint") from None
+    return PgGraphSearchAdapter(store, version_key=version_key, embed=provider.embed)
 
 
 def _safe_summary(label: Any) -> str:
@@ -213,15 +261,26 @@ class PgGraphSearchAdapter:
         store: PgGraphStore,
         *,
         version_key: str = DEFAULT_PG_GRAPH_VERSION_KEY,
+        embed: Callable[[str], Sequence[float]] | None = None,
     ) -> None:
         self._store = store
         self._version_key = str(version_key or "")
+        self._embed = embed
+        self._embedding_cache: OrderedDict[str, tuple[float, ...]] = OrderedDict()
+        self._truncated_embedding_queries = 0
         self._diagnostics = PgGraphLaneDiagnostics()
         self._resolved_version_keys: dict[str, str | None] = {}
 
     def diagnostics(self) -> dict[str, Any]:
         """Aggregate-only counters collected by this adapter's searches."""
-        return self._diagnostics.aggregate()
+        aggregate = self._diagnostics.aggregate()
+        if self._embed is None:
+            return aggregate
+        return aggregate | {
+            "match_mode": "embedding",
+            "embedding_candidate_cap": _EMBEDDING_CANDIDATE_LIMIT,
+            "embedding_candidate_truncated_queries": self._truncated_embedding_queries,
+        }
 
     def _resolve_version_key(
         self,
@@ -247,11 +306,70 @@ class PgGraphSearchAdapter:
         resolved = self._resolved_version_keys[project]
         return resolved, "auto_resolved" if resolved is not None else "auto_unresolved"
 
+    def _vector(self, text: str, *, cache: bool = False) -> tuple[float, ...]:
+        """embedding vector를 정규화하고 semantic 입력만 bounded LRU에 보관한다."""
+        assert self._embed is not None
+        assert_pg_embedding_egress_safe(text)
+        text = text[:_EMBEDDING_TEXT_LIMIT]
+        if cache and text in self._embedding_cache:
+            self._embedding_cache.move_to_end(text)
+            return self._embedding_cache[text]
+        values = tuple(float(value) for value in self._embed(text))
+        length = math.hypot(*values)
+        if not math.isfinite(length) or length <= 0:
+            raise EvaluationError("pg graph embedding returned an invalid vector")
+        normalized = tuple(value / length for value in values)
+        if cache:
+            self._embedding_cache[text] = normalized
+            if len(self._embedding_cache) > _EMBEDDING_CACHE_LIMIT:
+                self._embedding_cache.popitem(last=False)
+        return normalized
+
+    def _prepare_embeddings(
+        self, query: str, rows: Sequence[Mapping[str, Any]]
+    ) -> tuple[list[Mapping[str, Any]], tuple[float, ...], list[tuple[float, ...]]]:
+        """DB 트랜잭션 밖에서 제한된 노드와 질의를 벡터화한다."""
+        if len(rows) > _EMBEDDING_CANDIDATE_LIMIT:
+            self._truncated_embedding_queries += 1
+        candidates = [
+            (row, _embedding_text(row))
+            for row in rows[:_EMBEDDING_CANDIDATE_LIMIT]
+            if row.get("node_id")
+        ]
+        candidates = [(row, text) for row, text in candidates if text]
+        if not candidates:
+            return [], (), []
+        query_vector = self._vector(query.strip())
+        vectors = [self._vector(text, cache=True) for _, text in candidates]
+        if any(len(vector) != len(query_vector) for vector in vectors):
+            raise EvaluationError("pg graph embedding dimensions do not match")
+        return [row for row, _ in candidates], query_vector, vectors
+
+    def _rank_embedding_matches(
+        self,
+        candidates: list[Mapping[str, Any]],
+        query_vector: tuple[float, ...],
+        vectors: list[tuple[float, ...]],
+        *,
+        limit: int,
+        conn: Any,
+    ) -> tuple[int, list[tuple[str, float, str]]]:
+        if not candidates:
+            return 0, []
+        nearest = self._store.rank_embeddings(query_vector, vectors, limit=limit, conn=conn)
+        matches = []
+        for item in nearest:
+            row = candidates[int(item["ordinal"]) - 1]
+            matches.append((str(row["node_id"]), min(1.0, float(item["score"])), str(row["label"])))
+        return len(candidates), matches
+
     def search(
         self,
         query: str,
         brain_id: str,
         limit_k: int,
+        *,
+        include_relations: bool = False,
     ) -> list[Mapping[str, Any]]:
         """Return at most ``limit_k`` hits ordered by score then node_id."""
 
@@ -262,18 +380,41 @@ class PgGraphSearchAdapter:
             raise EvaluationError("pg graph lane requires an explicit version_key")
 
         limit = max(1, min(int(limit_k), _MAX_LIMIT_K))
-        terms = _query_terms(query)
-        if not terms:
+        terms = _query_terms(query) if self._embed is None else []
+        if not query.strip() or (self._embed is None and not terms):
             return []
 
+        outgoing: dict[str, list[tuple[str, str]]] = {}
         try:
+            embedded = None
+            if self._embed is not None:
+                with self._store.transaction() as conn:
+                    version_counts = self._store.count_nodes_by_version_key(
+                        project=project, conn=conn
+                    )
+                    version_key, version_key_mode = self._resolve_version_key(
+                        project, version_counts
+                    )
+                    rows = (
+                        self._store.embedding_nodes(
+                            project=project,
+                            version_key=version_key,
+                            labels=sorted(_EMBEDDING_FIELDS),
+                            limit=_EMBEDDING_CANDIDATE_LIMIT + 1,
+                            conn=conn,
+                        )
+                        if version_key is not None
+                        else []
+                    )
+                embedded = self._prepare_embeddings(query, rows)
             with self._store.transaction() as conn:
-                version_counts = self._store.count_nodes_by_version_key(
-                    project=project, conn=conn
-                )
-                version_key, version_key_mode = self._resolve_version_key(
-                    project, version_counts
-                )
+                if embedded is None:
+                    version_counts = self._store.count_nodes_by_version_key(
+                        project=project, conn=conn
+                    )
+                    version_key, version_key_mode = self._resolve_version_key(
+                        project, version_counts
+                    )
                 scope_nodes_any = sum(version_counts.values())
                 if version_key is None:
                     self._diagnostics.record(
@@ -289,23 +430,31 @@ class PgGraphSearchAdapter:
                         version_key_mode=version_key_mode,
                     )
                     return []
-                rows = self._store.search_nodes(
-                    terms,
-                    project=project,
-                    version_key=version_key,
-                    limit=max(limit * 4, 50),
-                    conn=conn,
-                )
-                scored: list[tuple[str, float, str]] = []
-                for row in rows:
-                    if not isinstance(row, Mapping):
-                        continue
-                    node_id = str(row.get("node_id") or "")
-                    if not node_id:
-                        continue
-                    value = _score(row, terms)
-                    if value > 0:
-                        scored.append((node_id, value, str(row.get("label") or "")))
+                if embedded is not None:
+                    candidates, scored = self._rank_embedding_matches(
+                        *embedded,
+                        limit=max(limit * 4, 50),
+                        conn=conn,
+                    )
+                else:
+                    rows = self._store.search_nodes(
+                        terms,
+                        project=project,
+                        version_key=version_key,
+                        limit=max(limit * 4, 50),
+                        conn=conn,
+                    )
+                    candidates = len(rows)
+                    scored = []
+                    for row in rows:
+                        if not isinstance(row, Mapping):
+                            continue
+                        node_id = str(row.get("node_id") or "")
+                        if not node_id:
+                            continue
+                        value = _score(row, terms)
+                        if value > 0:
+                            scored.append((node_id, value, str(row.get("label") or "")))
                 scored.sort(key=lambda item: (-item[1], item[0]))
 
                 ranked: dict[str, tuple[float, str]] = {
@@ -338,8 +487,19 @@ class PgGraphSearchAdapter:
                 ordered = sorted(
                     ranked.items(), key=lambda item: (-item[1][0], item[0])
                 )[:limit]
+                if include_relations:
+                    edges = self._store.edges_between_nodes(
+                        [node_id for node_id, _ in ordered],
+                        project=project,
+                        version_key=version_key,
+                        conn=conn,
+                    )
+                    for edge in edges:
+                        outgoing.setdefault(edge["src_id"], []).append(
+                            (edge["rel_type"], f"pggraph:{edge['dst_id']}")
+                        )
                 self._diagnostics.record(
-                    candidates=len(rows),
+                    candidates=candidates,
                     scored_positive=len(scored),
                     scores=[value for _id, value, _label in scored],
                     scope_nodes=version_counts.get(version_key, 0),
@@ -352,9 +512,9 @@ class PgGraphSearchAdapter:
                 )
         except EvaluationError:
             raise
-        except Exception as exc:
+        except Exception:
             # No store error, query, project or version_key reaches the report.
-            raise EvaluationError("pg graph lane search failed") from exc
+            raise EvaluationError("pg graph lane search failed") from None
 
         return [
             {
@@ -362,6 +522,14 @@ class PgGraphSearchAdapter:
                 "score": round(value, 6),
                 "source": PG_GRAPH_HIT_SOURCE,
                 "summary": _safe_summary(label),
+                **(
+                    {
+                        "_graph_label": label if label in _SAFE_LABELS else "",
+                        "_graph_edges": tuple(outgoing.get(node_id, ())),
+                    }
+                    if include_relations
+                    else {}
+                ),
             }
             for node_id, (value, label) in ordered
         ]

@@ -16,8 +16,21 @@
 fail-fast 한다. `NEURON_LBRAIN_PG_GRAPH_VERSION_KEY=auto`는 질의 스코프 안
 에서 노드가 가장 많은 version_key로 해소한다 — 한 프로젝트의 그래프 행이
 여러 projection 버전으로 나뉘어 있어 단일 pin이 스코프를 비울 때 쓴다.
-키워드는 `label` / `props::text` `ILIKE`로 매칭하고 상위 k 노드와 양방향
-1홉 이웃을 점수·`node_id` 순으로 반환한다.
+기본값 `NEURON_LBRAIN_PG_GRAPH_MATCH_MODE=keyword`는 기존 `label` /
+`props::text` 키워드 매칭을 유지한다. `embedding`은 질의와 노드 `props`의
+의미 텍스트(`PiEntity` 이름·요약, `PiFact` 사실 텍스트·술어)를 기존 설정의
+임베딩 모델로 벡터화하고, pgvector 코사인 유사도가 양수인 후보를 점수순으로
+선택한다. 원본 이벤트 본문과 식별자 필드는 임베딩하지 않는다. 노드 벡터는
+프로세스 안에서만 캐시하고, DB에 벡터나 새 스키마를 쓰지 않는다. 두 모드
+모두 상위 k 노드에서 양방향 1홉을 확장하고 점수·`node_id`로 정렬한다.
+
+임베딩 모드를 켜려면 `LLM_BRAIN_EMBEDDING_BASE_URL`에 승인된 내부 임베딩
+엔드포인트를 명시한다. 공용 `OPENAI_BASE_URL`만으로는 실행되지 않는다.
+검색 스코프 안에서 `node_id` 순으로 최대 512개 `PiEntity` /
+`PiFact` 후보를 검사하므로 전체 그래프 최근접 이웃 검색은 아니다.
+스캔 범위를 넘은 질의가 있으면 `embedding_candidate_truncated_queries`가
+증가한다. 큰 스코프의 낮은 커버리지는 이 수치와 함께 해석한다. 첫 질의의
+캐시 준비 비용과 이후 질의의 지연을 구분하고, Job 실행 시간도 별도로 제한한다.
 
 실행 보고서의 `diagnostics.pg_graph_lane`은 그래프 레인 판정용 집계다.
 `store`(어댑터가 수집): `candidates`(스코어링·top-k 절단 전 후보 수),
@@ -29,7 +42,8 @@ treatment 목록 안 `source=pg_graph` 히트의 수(`hits`), top-k 안으로 �
 수(`in_top_k`), base top-k와 겹친 수(`overlap_base`, 네임스페이스 분리로
 0이 정상), 그래프 히트 점수 분포(`score`). `scope_nodes`가 0이고
 `scope_nodes_any_version`이 양수면 version_key 불일치, `scope_nodes`가
-양수인데 `candidates`가 0이면 term 매칭 미스, `candidates`가 양수인데
+양수인데 `candidates`가 0이면 매칭 가능한 입력이 없다는 신호이며,
+`candidates`가 양수인데
 `in_top_k`가 0이면 정렬·절단 문제로 해석한다.
 
 이 문서는 클러스터 내 일회성 실행(Job) 예시다. **적용하지 않는다** — 제출은 운영자 결정.
@@ -40,7 +54,8 @@ treatment 목록 안 `source=pg_graph` 히트의 수(`hits`), top-k 안으로 �
 - 접속은 기존 env 경로만 사용한다: `NEURON_LBRAIN_PGVECTOR_DSN` /
   `LLM_BRAIN_PGVECTOR_DSN` / `NEURON_LEDGER_PG_DSN`, Pi 그래프 env
   (`build_graph_adapter_from_env`가 읽는 기존 키들). 코드가 새 접속 방식을 만들지 않는다.
-- 기본 `--judge none`에서는 외부 전송이 없다. 관련성 판정(`--judge model`)은
+- 기본 `--judge none`에서는 judge로 전송하지 않는다. 임베딩 호출은 검색
+  프로바이더 설정과 위 매칭 모드를 따르는 별도 경로다. 관련성 판정(`--judge model`)은
   **운영자가 명시적으로 켤 때만** 동작하며, 이 경우 히트 본문은 메모리에서만
   다루어져 기존 설정된 모델 엔드포인트(`LLM_BRAIN_LLM_BASE_URL`/`OPENAI_BASE_URL`
   + `LLM_BRAIN_LLM_MODEL`, `build_openai_compat_completion_fn` 경로)로 전송된다.
@@ -65,7 +80,65 @@ treatment 목록 안 `source=pg_graph` 히트의 수(`hits`), top-k 안으로 �
    - Pi 그래프 접속 env (Neo4j URI 등 기존 `runtime_graph` 키)
    - ledger 파일 경로 (`--ledger`, read-only open)
 3. 예상 소요: 질의 50개 × 구성 2 × (PG 1~2초 + 그래프 경로) ≈ 수 분 이내.
-   `statement_timeout=30s` 기준 최악치여도 수십 분을 넘기지 않는다.
+   이 추정은 기존 키워드·그래프 경로 기준이다. DB의 `statement_timeout`은
+   임베딩과 judge의 호출이나 Job 전체 시간을 제한하지 않는다.
+
+## 관계형 평가
+
+`--relational`은 `graph_relational_queries.v1` JSON을 받는다. 기본 비교는
+`pg_only,pg_plus_pg_graph`다. 기존 `pg_plus_graph`는 이 경로의 구조화된 간선을
+노출하지 않으므로 관계형 평가에서는 지원하지 않는다.
+
+- 최상위 필드는 `schema`와 `queries`다. 각 질의는 `query`, `project` 또는
+  `brain_id`(`--project`로 대체 가능), `path`를 갖는다.
+- `path.node_ids`에는 같은 프로젝트·투영 버전의 실제 노드 ID를 출발점부터
+  순서대로 넣는다. `path.relations`에는 인접한 두 노드를 잇는 **방향 있는**
+  간선 타입을 넣는다. 경로는 중복 노드 없이 1~5홉이다. `path.description`은
+  ID를 섞지 않은, 사람이 확인한 정답 경로 설명이다.
+- `answers`는 선택 사항이며 실행 구성 이름을 키로 실제 실행에서 얻은 답변을
+  넣는다. 동일 질의에 답변을 여러 구성에서 얻었다면 구성별로 따로 넣는다.
+  평가기가 답변이나 추출 결과를 새로 생성하지는 않는다. 입력은 승인된
+  비공개 저장소의 파일로만 관리하며, 답변·질의·경로 설명에 민감정보나
+  식별자를 포함하지 않는다.
+- `path_exists`: 검색에 성공한 질의 중, 최종 top-k에 모든 노드와 정확한
+  방향·타입의 간선이 있는 비율. DB 전체 경로 존재율이나 단어 동시 출현율이
+  아니다. `pg_only`는 간선을 제공하지 않으므로 성공한 질의의 경로 지표는 0이다.
+- `connected_fact_precision`: 검증된 경로 위의 고유 `PiFact` 히트 수를
+  top-k 내 전체 고유 `PiFact` 히트 수로 나눈 micro precision. 집계 단위는
+  질의·구성이며, 분모가 없으면 `null`이다.
+- `path_used_by_answer`: 검증된 경로와 구성별 답변이 있을 때만 기존
+  `--judge model` 경로로 판정한다. 유효 판정 중 전체 경로를 사용한 답변의
+  비율이며, 미판정·오류는 별도 개수로 남는다. 답변이 경로를 활용하는지에
+  대한 판정이지 모델의 인과적 출처를 증명하는 지표는 아니다. 이 모드에서는
+  별도 히트 관련성 판정을 하지 않는다.
+
+관계 지표는 실행 구성별로만 계산한다. 보고서는 비율과 분모·오류 개수만
+남기며 질의, 답변, 경로 설명, 간선 타입, ID와 해시는 기록하지 않는다.
+두 매칭 방식을 비교할 때는 같은 private fixture, `--limit-k`, 읽기 전용
+스냅샷 및 고정 투영 버전을 사용한다. 다음은 운영자가 승인 후 실행할
+재측정 예시이며, `RELATIONAL_QUERIES`, `READ_ONLY_LEDGER`, `REPORT_DIR`,
+`NEURON_LBRAIN_PG_GRAPH_VERSION_KEY`와 PG/임베딩 환경은 사전에 설정돼
+있어야 한다.
+
+```bash
+cd worker
+uv run --group dev python -m agent_knowledge.evaluation.cli \
+  --relational --queries "$RELATIONAL_QUERIES" --out "$REPORT_DIR/relational-plan.json"
+
+for mode in keyword embedding; do
+  PGOPTIONS="${PGOPTIONS:+$PGOPTIONS }-c default_transaction_read_only=on -c statement_timeout=30000" \
+  NEURON_LBRAIN_PG_GRAPH_MATCH_MODE="$mode" \
+  uv run --group dev python -m agent_knowledge.evaluation.cli \
+    --relational --queries "$RELATIONAL_QUERIES" \
+    --out "$REPORT_DIR/relational-$mode.json" --limit-k 5 \
+    --ledger "$READ_ONLY_LEDGER" --no-dry-run
+done
+```
+
+답변이 실제로 준비됐을 때만 `--judge model`을 추가한다. 임베딩 모드와
+키워드 모드의 답변이 다르면 해당 모드에서 얻은 답변을 넣은 입력 파일을
+각각 쓴다. 승인된 judge 엔드포인트에 판정용 텍스트만 넘기고, 히트 원문과
+구조적 식별자는 판정 프롬프트에 넣지 않는다.
 
 ## 로컬/클러스터 실행 순서
 

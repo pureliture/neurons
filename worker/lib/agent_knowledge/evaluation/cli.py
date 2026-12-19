@@ -17,6 +17,9 @@ in-process ``judge=`` injection in ``core.run_evaluation`` is unchanged.
 ``--fusion`` adds per-strategy aggregate sections over the two paired
 result lists (default: ``concat``). Merge rules are in-memory and covered
 in ``worker/docs/runbooks/graph-ab-evaluation.md``.
+
+``--relational``은 검증된 top-k 경로와 사실 정밀도를 추가하고,
+``--judge model``을 사용하면 입력 파일에 있는 답변의 경로 사용을 판정한다.
 """
 
 from __future__ import annotations
@@ -31,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from .core import (
+    DEFAULT_BASE_CONFIG,
     DEFAULT_FUSION,
     DEFAULT_PG_GRAPH_CONFIG,
     DEFAULT_TREATMENT_CONFIG,
@@ -48,6 +52,7 @@ from .core import (
     parse_fusion_specs,
     run_evaluation,
 )
+from .relational import RELATIONAL_CONFIGS, RELATIONAL_SCHEMA, load_relational_queries
 
 _PG_DSN_ENVS = ("NEURON_LBRAIN_PGVECTOR_DSN", "LLM_BRAIN_PGVECTOR_DSN", "NEURON_LEDGER_PG_DSN")
 
@@ -98,6 +103,7 @@ def build_search_fns_from_env(
     configs: tuple[str, ...],
     ledger_path: str,
     environ: Mapping[str, str] | None = None,
+    include_relations: bool = False,
 ) -> tuple[
     dict[str, SearchFn],
     dict[str, dict[str, bool]],
@@ -154,7 +160,7 @@ def build_search_fns_from_env(
     pg_graph_adapter = None
     if DEFAULT_PG_GRAPH_CONFIG in configs:
         from ..postgres_store.pg_graph_store import PgGraphStore
-        from .pg_graph_adapter import PG_GRAPH_VERSION_KEY_ENV, PgGraphSearchAdapter
+        from .pg_graph_adapter import PG_GRAPH_VERSION_KEY_ENV, build_pg_graph_search_adapter_from_env
 
         dsn = _pg_dsn(env)
         version_key = str(env.get(PG_GRAPH_VERSION_KEY_ENV) or "").strip()
@@ -163,8 +169,8 @@ def build_search_fns_from_env(
                 "pg_plus_pg_graph requires a PG DSN and "
                 f"{PG_GRAPH_VERSION_KEY_ENV}; see the runbook"
             )
-        pg_graph_adapter = PgGraphSearchAdapter(
-            PgGraphStore(dsn=dsn), version_key=version_key
+        pg_graph_adapter = build_pg_graph_search_adapter_from_env(
+            PgGraphStore(dsn=dsn), version_key=version_key, environ=env
         )
 
     def make_service(adapter: Any) -> KnowledgeSearchService:
@@ -197,7 +203,9 @@ def build_search_fns_from_env(
             pg_hits = _response_hits(response)
             if _graph is None:
                 return pg_hits
-            return _ordered_mixed_hits(pg_hits, _graph.search(query, brain_id, limit_k))
+            return _ordered_mixed_hits(
+                pg_hits, _graph.search(query, brain_id, limit_k, include_relations=include_relations)
+            )
 
         fns[name] = _search
         lanes[name] = {
@@ -227,6 +235,13 @@ def build_model_judge_from_env(
     """
     if completion_fn is not None:
         return make_model_graded_judge(completion_fn)
+    return make_model_graded_judge(build_model_completion_from_env(model=model, environ=environ))
+
+
+def build_model_completion_from_env(
+    *, model: str = "", environ: Mapping[str, str] | None = None
+) -> CompletionFn:
+    """관련성 판정과 경로 판정이 같은 모델 연결을 사용한다."""
     env = os.environ if environ is None else environ
     from ..model_connectors.env import resolve_model_connection_config
     from ..session_memory.llm_judge import DEFAULT_JUDGE_MODEL
@@ -241,10 +256,9 @@ def build_model_judge_from_env(
     api_key = str(env.get("LLM_BRAIN_LLM_API_KEY") or env.get("OPENAI_API_KEY") or "")
     from ..session_memory.extraction_llm import build_openai_compat_completion_fn
 
-    completion = build_openai_compat_completion_fn(
+    return build_openai_compat_completion_fn(
         config.llm.base_url, chosen_model, api_key=api_key
     )
-    return make_model_graded_judge(completion)
 
 
 def _parse_configs(raw: str) -> tuple[str, ...]:
@@ -268,9 +282,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", required=True, help="aggregate report JSON output path")
     parser.add_argument(
         "--configs",
-        default="pg_only,pg_plus_graph",
-        help=f"comma-separated subset of: {','.join(SUPPORTED_CONFIGS)}",
+        help=(
+            f"comma-separated subset of: {','.join(SUPPORTED_CONFIGS)} "
+            "(relational default: pg_only,pg_plus_pg_graph; otherwise pg_only,pg_plus_graph)"
+        ),
     )
+    parser.add_argument("--relational", action="store_true", help="evaluate directed top-k paths")
     parser.add_argument("--limit-k", type=int, default=5)
     parser.add_argument("--project", default="", help="default /project/<project> for queries without one")
     parser.add_argument("--ledger", default="", help="ledger path (required for --no-dry-run)")
@@ -285,9 +302,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("none", "model"),
         default="none",
         help=(
-            "relevance judging: 'none' (default, no judging) or 'model' — send hit text "
-            "in memory to the already-configured internal model endpoint (existing env) "
-            "and score each top-k hit 0~3; report carries aggregates only"
+            "'none' (default) or 'model' using the configured internal model endpoint: "
+            "score hits 0~3, or judge supplied answers under --relational; aggregates only"
         ),
     )
     parser.add_argument(
@@ -310,10 +326,24 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        configs = _parse_configs(args.configs)
+        default_configs = (
+            RELATIONAL_CONFIGS if args.relational else (DEFAULT_BASE_CONFIG, DEFAULT_TREATMENT_CONFIG)
+        )
+        configs = _parse_configs(",".join(default_configs) if args.configs is None else args.configs)
+        if args.relational and set(configs) - set(RELATIONAL_CONFIGS):
+            raise EvaluationError("relational evaluation supports pg_only and pg_plus_pg_graph")
+        if args.relational and not 1 <= args.limit_k <= 50:
+            raise EvaluationError("limit_k must be within 1..50")
         fusion_specs: tuple[FusionSpec, ...] = parse_fusion_specs(args.fusion)
         raw_queries = json.loads(Path(args.queries).read_text(encoding="utf-8"))
-        queries: list[QueryInput] = load_queries(raw_queries, default_project=args.project)
+        cases = (
+            load_relational_queries(raw_queries, default_project=args.project)
+            if args.relational else None
+        )
+        queries: list[QueryInput] = (
+            [case.input for case in cases] if cases is not None
+            else load_queries(raw_queries, default_project=args.project)
+        )
 
         if args.dry_run:
             report: dict[str, Any] = {
@@ -325,15 +355,23 @@ def main(argv: list[str] | None = None) -> int:
                 "fusion_requested": [spec.as_arg() for spec in fusion_specs],
                 "judge": None if args.judge == "none" else "model",
             }
+            if cases is not None:
+                report["relational"] = {"schema": RELATIONAL_SCHEMA}
             assert_aggregate_only(report)
         else:
             if not args.ledger:
                 raise EvaluationError("--ledger is required with --no-dry-run")
+            search_options = {"include_relations": True} if cases is not None else {}
             fns, lanes, diagnostics_providers = build_search_fns_from_env(
-                configs=configs, ledger_path=args.ledger
+                configs=configs, ledger_path=args.ledger, **search_options
             )
             graded_judge = (
-                build_model_judge_from_env(model=args.judge_model) if args.judge == "model" else None
+                build_model_judge_from_env(model=args.judge_model)
+                if args.judge == "model" and cases is None else None
+            )
+            path_judge = (
+                build_model_completion_from_env(model=args.judge_model)
+                if args.judge == "model" and cases is not None else None
             )
             treatment = (
                 DEFAULT_PG_GRAPH_CONFIG
@@ -348,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
                 treatment=treatment,
                 graded_judge=graded_judge,
                 fusions=fusion_specs,
+                relational_queries=cases,
+                path_judge=path_judge,
             )
             report["lanes_bound"] = lanes
             if DEFAULT_PG_GRAPH_CONFIG in diagnostics_providers:
@@ -355,14 +395,19 @@ def main(argv: list[str] | None = None) -> int:
                     "store"
                 ] = diagnostics_providers[DEFAULT_PG_GRAPH_CONFIG]()
             assert_aggregate_only(report)
-    except (EvaluationError, OSError, ValueError) as exc:
-        print(f"graph-ab-evaluation: {type(exc).__name__}: {exc}", file=sys.stderr)
+        Path(args.out).write_text(
+            json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        if not args.relational and not isinstance(exc, (OSError, ValueError)):
+            raise
+        reason = (
+            "invalid input or unavailable evaluation dependency"
+            if args.relational or isinstance(exc, OSError) else f"{type(exc).__name__}: {exc}"
+        )
+        print(f"graph-ab-evaluation: {reason}", file=sys.stderr)
         return 2
-
-    Path(args.out).write_text(
-        json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
     return 0
 
 
