@@ -148,13 +148,18 @@ GRAPH_QUERIES: tuple[tuple[str, str, int, str], ...] = (
     (
         "graph_session_timeline", "node_id", 6,
         "/* graph_session_timeline */ WITH RECURSIVE walk(session_node_id, node_id, step) AS ("
-        "SELECT s.node_id, t.node_id, 0 FROM graph_nodes s "
+        # Single-session anchor: anchoring every session's head turn would
+        # fill LIMIT 5 with step-0 rows whenever several sessions exist and
+        # never measure consecutive RG_NEXT_TURN traversal.
+        "SELECT s.node_id, t.node_id, 0 FROM ("
+        "SELECT node_id FROM graph_nodes WHERE label = 'RgSession' "
+        "AND project = %s AND version_key = %s ORDER BY node_id LIMIT 1"
+        ") s "
         "JOIN graph_edges he ON he.src_id = s.node_id AND he.rel_type = 'RG_HAS_TURN' "
         "AND he.project = %s AND he.version_key = %s "
         "JOIN graph_nodes t ON t.node_id = he.dst_id AND t.label = 'RgTurn' "
         "AND t.project = %s AND t.version_key = %s "
-        "WHERE s.label = 'RgSession' AND s.project = %s AND s.version_key = %s "
-        "AND NOT EXISTS (SELECT 1 FROM graph_edges prev "
+        "WHERE NOT EXISTS (SELECT 1 FROM graph_edges prev "
         "WHERE prev.dst_id = t.node_id AND prev.rel_type = 'RG_NEXT_TURN' "
         "AND prev.project = %s AND prev.version_key = %s) "
         "UNION ALL "
@@ -220,6 +225,17 @@ def _row_id(row: Any, key: str) -> str:
     return str(value) if value is not None else ""
 
 
+class CallerTransactionActiveError(RuntimeError):
+    """Injected connection already carries a caller-owned transaction.
+
+    The probe refuses to run inside it: a SAVEPOINT segment inside a
+    caller transaction that was begun read-write would not be genuinely
+    READ ONLY, and ending that transaction (rollback/commit) would
+    destroy caller work. Raised before any statement is executed on the
+    connection, so the caller's transaction is preserved untouched.
+    """
+
+
 def _connection_in_transaction(db: Any) -> bool:
     """True when the connection already carries a caller-owned transaction."""
     info = getattr(db, "info", None)
@@ -243,29 +259,28 @@ def readonly_transaction(store: Any) -> Iterator[Any]:
       the probe begins its own transaction and always ends it with
       rollback in ``finally`` — a failed query that put the transaction
       into PostgreSQL's aborted state cannot leak into the next path.
-    * Connection already in a caller-owned transaction: the probe must
-      never roll back (that would discard the caller's uncommitted work)
-      nor BEGIN (already in one). It isolates only its own segment with a
-      SAVEPOINT, applies ``statement_timeout`` via SET LOCAL inside it,
-      and in ``finally`` rolls back to the savepoint and releases it,
-      which also restores the caller's previous timeout setting while
-      leaving the caller's transaction untouched and usable.
+    * Connection already in a caller-owned transaction: refuse to run.
+      A SAVEPOINT segment inside a transaction begun read-write is not
+      genuinely READ ONLY, and rolling back / committing would discard
+      caller work. ``CallerTransactionActiveError`` is raised before any
+      statement executes on the connection, leaving the caller's
+      transaction exactly as found.
     """
     with store._scope() as db:
-        in_caller_txn = _connection_in_transaction(db)
+        if _connection_in_transaction(db):
+            raise CallerTransactionActiveError(
+                "injected connection already has an active transaction; "
+                "refusing to run probe queries inside a caller-owned "
+                "transaction (pass an idle or store-owned connection)"
+            )
         try:
             with db.cursor() as cur:
-                cur.execute("SAVEPOINT probe_readonly" if in_caller_txn else BEGIN_READONLY_SQL)
+                cur.execute(BEGIN_READONLY_SQL)
                 cur.execute(SET_TIMEOUT_SQL)
             yield db
         finally:
             try:
-                if in_caller_txn:
-                    with db.cursor() as cur:
-                        cur.execute("ROLLBACK TO SAVEPOINT probe_readonly")
-                        cur.execute("RELEASE SAVEPOINT probe_readonly")
-                else:
-                    db.rollback()
+                db.rollback()
             except Exception:
                 pass
 
@@ -313,6 +328,7 @@ def compare_to_baseline(sample_digest: str, baseline: Mapping[str, Any] | None) 
     if baseline is not None and isinstance(baseline.get("by_api"), Mapping):
         baseline_by_api = baseline["by_api"]
     graph_new = [api for api in GRAPH_APIS if api not in baseline_by_api]
+    graph_existing = [api for api in GRAPH_APIS if api in baseline_by_api]
 
     if baseline is None:
         return {
@@ -331,19 +347,18 @@ def compare_to_baseline(sample_digest: str, baseline: Mapping[str, Any] | None) 
     if not baseline_digest:
         # Legacy baselines (pre-fingerprint, e.g. session_chunks era) cannot
         # prove the sample is unchanged: say so instead of comparing anyway.
-        # PG-graph metrics are likewise all classified new_metrics here even
-        # when the baseline happens to carry graph entries: without a
-        # fingerprint there is no proof the measured sample/version matches,
-        # so none of them may be treated as comparable.
+        # Graph metrics already present in such a baseline are therefore
+        # incomparable (not new — they were measured before); only metrics
+        # absent from the baseline are new_metrics.
         return {
             "baseline_provided": True,
             "sample_changed": None,
             "comparable": False,
             "incomparable_reason": "baseline_missing_sample_fingerprint",
-            "incomparable_metrics": _metric_names((API_CARDS,)),
+            "incomparable_metrics": _metric_names((API_CARDS, *graph_existing)),
             "preserved_baseline_pg_rows": preserved,
-            "new_metrics": list(GRAPH_APIS),
-            "new_metrics_reason": "no_pg_graph_baseline",
+            "new_metrics": graph_new,
+            "new_metrics_reason": "no_pg_graph_baseline" if graph_new else None,
         }
     changed = str(baseline_digest) != sample_digest
     graph_incomparable = (

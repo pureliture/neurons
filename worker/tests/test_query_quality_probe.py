@@ -25,6 +25,7 @@ from agent_knowledge.llm_brain_core.pi_compact.query_quality_probe import (
     GRAPH_APIS,
     GRAPH_QUERIES,
     LIMIT,
+    CallerTransactionActiveError,
     _select_projects,
     _write_result,
     main,
@@ -644,6 +645,18 @@ def test_nhop_sql_parenthesized_single_seed_accumulates_depths():
     assert "CYCLE NODE_ID" in up and "DEPTH < 3" in up
 
 
+def test_timeline_sql_anchors_single_session_chain():
+    """Regression: anchoring every session's head turn fills LIMIT 5 with
+    step-0 rows when sessions are many; the chain must start from one
+    session and follow RG_NEXT_TURN consecutively."""
+    sql = next(s for api, _k, _p, s in GRAPH_QUERIES if api == "graph_session_timeline")
+    up = " ".join(sql.split()).upper()
+    assert "LABEL = 'RGSESSION'" in up
+    assert "ORDER BY NODE_ID LIMIT 1" in up
+    assert "RG_NEXT_TURN" in up and "STEP + 1" in up
+    assert "ORDER BY STEP, NODE_ID LIMIT 5" in up
+
+
 def test_graph_queries_execute_on_live_pg_readonly():
     """Live syntax/semantics guard: runs only when QUALITY_PROBE_LIVE_PAYLOAD
     points at a private payload file with a PG dsn; skipped in CI otherwise."""
@@ -711,41 +724,36 @@ def test_graph_queries_execute_on_live_pg_readonly():
                 assert len(rows) <= LIMIT
 
 
-def test_caller_transaction_preserved_with_savepoint_isolation():
-    conn, store, bound = _setup(cards=[{"memory_id": "memid-1"}], injected=True)
+def test_readonly_transaction_refuses_active_caller_transaction():
+    conn, store, bound = _setup(injected=True)
     conn.info.transaction_status = "INTRANS"
     conn._current = []
     conn.record("SELECT caller_work")
-    result = _run(store, bound, _inventory())
-
-    # Caller transaction untouched: still open, never rolled back at
-    # connection level, probe segments isolated via SAVEPOINT only.
-    assert conn.info.transaction_status == "INTRANS"
-    assert conn.rollback_calls == 0
-    assert "SELECT caller_work" in conn.all_sql
-    assert "BEGIN READ ONLY" not in conn.all_sql
-    assert any(sql.startswith("SAVEPOINT") for sql in conn.all_sql)
-    assert result["by_api"][API_CARDS]["success_rate"] == 1.0
-    assert result["by_api"]["graph_project_nodes"]["success_rate"] == 1.0
-
-
-def test_readonly_transaction_recovers_caller_txn_after_inner_failure():
-    conn, store, bound = _setup(
-        injected=True, fail_markers={"/* GRAPH_PROJECT_NODES */"},
-    )
-    conn.info.transaction_status = "INTRANS"
-    conn._current = []
-    conn.record("SELECT caller_work")
-    with pytest.raises(RuntimeError):
-        with readonly_transaction(store) as db:
-            with db.cursor() as cur:
-                cur.execute("/* graph_project_nodes */ SELECT node_id FROM graph_nodes")
+    executed_before = list(conn.all_sql)
+    with pytest.raises(CallerTransactionActiveError):
+        with readonly_transaction(store):
+            pass
+    # Refusal happens before any statement executes: caller transaction
+    # preserved exactly (no rollback/commit, no BEGIN/SAVEPOINT issued).
+    assert conn.all_sql == executed_before
     assert conn.info.transaction_status == "INTRANS"
     assert conn._current is not None and "SELECT caller_work" in conn._current
     assert conn.rollback_calls == 0
 
 
-def test_fingerprintless_baseline_graph_metrics_all_new():
+def test_run_probe_refuses_active_caller_transaction_preserving_it():
+    conn, store, bound = _setup(cards=[{"memory_id": "memid-1"}], injected=True)
+    conn.info.transaction_status = "INTRANS"
+    conn._current = []
+    conn.record("SELECT caller_work")
+    with pytest.raises(CallerTransactionActiveError):
+        _run(store, bound, _inventory())
+    assert conn.info.transaction_status == "INTRANS"
+    assert conn.rollback_calls == 0
+    assert conn.all_sql == ["SELECT caller_work"]
+
+
+def test_fingerprintless_baseline_existing_graph_metrics_incomparable():
     conn, store, bound = _setup(cards=[{"memory_id": "memid-1"}])
     legacy = {
         "kind": "query-quality-baseline-readonly",
@@ -757,8 +765,12 @@ def test_fingerprintless_baseline_graph_metrics_all_new():
     }
     result = _run(store, bound, _inventory(), baseline=legacy)
 
-    assert result["comparison"]["new_metrics"] == list(GRAPH_APIS)
-    assert result["comparison"]["new_metrics_reason"] == "no_pg_graph_baseline"
+    # Graph metrics already present in the baseline were measured before:
+    # incomparable (no fingerprint proof), NOT new_metrics.
+    assert result["comparison"]["new_metrics"] == []
+    assert result["comparison"]["new_metrics_reason"] is None
+    assert "graph_project_nodes.success_rate" in result["comparison"]["incomparable_metrics"]
+    assert "list_context_cards.success_rate" in result["comparison"]["incomparable_metrics"]
     assert result["comparison"]["incomparable_reason"] == "baseline_missing_sample_fingerprint"
     assert result["comparison"]["preserved_baseline_pg_rows"] == legacy["pg_rows"]
 
