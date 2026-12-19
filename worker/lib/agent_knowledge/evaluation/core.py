@@ -43,6 +43,11 @@ SUPPORTED_CONFIGS = (
 )
 REPORT_SCHEMA = "graph_ab_evaluation.v1"
 
+# ``source`` tag marking hits produced by the pg graph-table lane
+# (``pg_graph_adapter``). Kept here so merge diagnostics can identify the
+# lane without importing the adapter module.
+PG_GRAPH_HIT_SOURCE = "pg_graph"
+
 DEFAULT_FUSION = "concat"
 FUSION_NAMES = ("concat", "rrf", "min-score", "graph-weight")
 DEFAULT_RRF_K = 60
@@ -741,6 +746,61 @@ def _comparison(
     }
 
 
+def _score_stats(values: Sequence[float]) -> dict[str, Any]:
+    """count/min/p50/max distribution; ``None`` fields when empty."""
+    if not values:
+        return {"count": 0, "min": None, "p50": None, "max": None}
+    return {
+        "count": len(values),
+        "min": _round(min(values)),
+        "p50": _round(_percentile(values, 50)),
+        "max": _round(max(values)),
+    }
+
+
+def _pg_graph_lane_diagnostics(
+    base_fps: Mapping[int, list[str]],
+    treatment_pairs: Mapping[int, list[tuple[str, Mapping[str, Any]]]],
+    *,
+    limit_k: int,
+) -> dict[str, Any]:
+    """Per-query pg-graph-lane merge diagnostics; aggregate numbers only.
+
+    Splits the treatment lane by ``source == PG_GRAPH_HIT_SOURCE`` and
+    reports: graph hits before the treatment top-k cut, how many of those
+    fingerprints survive into the top-k, how many collide with the base
+    top-k set (expected zero — the lane is ``pggraph:``-namespaced), and the
+    graph hit score distribution. All values are counts or score stats.
+    """
+    paired = sorted(set(base_fps) & set(treatment_pairs))
+    graph_hits: list[float] = []
+    graph_in_top_k: list[float] = []
+    graph_overlap_base: list[float] = []
+    graph_scores: list[float] = []
+    for index in paired:
+        pairs = treatment_pairs[index]
+        graph_pairs = [
+            (fp, hit) for fp, hit in pairs if hit.get("source") == PG_GRAPH_HIT_SOURCE
+        ]
+        graph_fps = {fp for fp, _ in graph_pairs}
+        top_k_fps = {fp for fp, _ in pairs[:limit_k]}
+        base_top_k = set(base_fps[index][:limit_k])
+        graph_hits.append(float(len(graph_pairs)))
+        graph_in_top_k.append(float(len(graph_fps & top_k_fps)))
+        graph_overlap_base.append(float(len(graph_fps & base_top_k)))
+        for _, hit in graph_pairs:
+            score = _hit_score(hit)
+            if score is not None:
+                graph_scores.append(score)
+    return {
+        "queries_compared": len(paired),
+        "hits": _stats(graph_hits) | {"total": int(sum(graph_hits))},
+        "in_top_k": _stats(graph_in_top_k) | {"total": int(sum(graph_in_top_k))},
+        "overlap_base": _stats(graph_overlap_base) | {"total": int(sum(graph_overlap_base))},
+        "score": _score_stats(graph_scores),
+    }
+
+
 def run_evaluation(
     queries: Sequence[QueryInput],
     configs: Mapping[str, SearchFn],
@@ -887,6 +947,20 @@ def run_evaluation(
                     },
                 }
 
+    diagnostics: dict[str, Any] = {}
+    if (
+        treatment == DEFAULT_PG_GRAPH_CONFIG
+        and base in hit_pairs_by_config
+        and treatment in hit_pairs_by_config
+    ):
+        diagnostics["pg_graph_lane"] = {
+            "merge": _pg_graph_lane_diagnostics(
+                per_query[base],
+                hit_pairs_by_config[treatment],
+                limit_k=int(limit_k),
+            )
+        }
+
     report: dict[str, Any] = {
         "schema": REPORT_SCHEMA,
         "mode": "execute",
@@ -896,6 +970,7 @@ def run_evaluation(
         "comparison": comparison,
         "judge": "model" if graded_judge is not None else ("internal" if judge is not None else None),
         "fusion": fusion_sections,
+        "diagnostics": diagnostics,
     }
     assert_aggregate_only(report)
     return report
