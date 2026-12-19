@@ -548,6 +548,42 @@ class TestComparabilityContract(unittest.TestCase):
         result = _run(store2, bound2, inventory, baseline=baseline)
         self.assertEqual(result["comparison"]["status"], "comparable")
         self.assertTrue(result["comparison"]["comparable"])
+        # The baseline itself has no chunk-count value, so that count
+        # stays incomparable even though the current count succeeded.
+        self.assertIn(
+            "pg_rows.session_memory_chunks",
+            result["comparison"]["incomparable_metrics"],
+        )
+        self.assertIn(
+            "pg_rows.session_memory_chunks",
+            result["comparison"]["baseline_count_failure_metrics"],
+        )
+        self.assertNotIn(
+            f"{probe.API_CARDS}.returned_total",
+            result["comparison"]["incomparable_metrics"],
+        )
+
+    def test_baseline_count_failure_from_real_run_marks_only_that_count(self):
+        counts = {
+            "memory_cards": 4178,
+            "session_memory_chunks": None,
+            "session_chunks": 159182,
+            "pi_project_version_registry": 464,
+        }
+        _c1, store1, bound1, inventory = _setup(
+            {"proj-a": _cards("mem-1")}, counts=counts
+        )
+        first = _run(store1, bound1, inventory)
+        self.assertTrue(first["measurement_valid"])
+        self.assertFalse(first["baseline_eligible"])
+        self.assertIsNone(first["pg_rows"]["session_memory_chunks"])
+        _c2, store2, bound2, _inv = _setup({"proj-a": _cards("mem-1")})
+        result = _run(store2, bound2, inventory, baseline=first)
+        self.assertTrue(result["comparison"]["comparable"])
+        self.assertEqual(
+            result["comparison"]["incomparable_metrics"],
+            ["pg_rows.session_memory_chunks"],
+        )
 
     def test_empty_sample_is_not_comparable_and_not_baseline_eligible(self):
         _conn, store, bound, _inv = _setup({}, inventory_projects=[])

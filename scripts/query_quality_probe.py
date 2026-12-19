@@ -406,6 +406,15 @@ def compare_to_baseline(
         for table, value in sorted((current_pg_rows or {}).items())
         if value is None
     ]
+    # Symmetric: a count that failed in the *baseline* has no baseline
+    # value to compare against, even when the current count succeeded.
+    # The changed chunk table is already represented by chunk_metric.
+    baseline_pg_rows = baseline.get("pg_rows") if isinstance(baseline, Mapping) else None
+    baseline_count_failure_metrics = [
+        f"pg_rows.{table}"
+        for table, value in sorted(baseline_pg_rows.items())
+        if value is None and not (chunk_changed and table == baseline_chunk)
+    ] if isinstance(baseline_pg_rows, Mapping) else []
 
     def _dedup(metrics: Sequence[str]) -> list[str]:
         seen: list[str] = []
@@ -434,9 +443,14 @@ def compare_to_baseline(
         ),
         "contract_mismatches": [],
         "count_failure_metrics": count_failure_metrics,
+        "baseline_count_failure_metrics": baseline_count_failure_metrics,
         "incomparable_metrics": [],
     }
-    tail_metrics = ([chunk_metric] if chunk_changed else []) + count_failure_metrics
+    tail_metrics = (
+        ([chunk_metric] if chunk_changed else [])
+        + count_failure_metrics
+        + baseline_count_failure_metrics
+    )
     if empty_sample:
         return _incomparable("empty_sample", card_metrics + tail_metrics)
     if measurement_error:
