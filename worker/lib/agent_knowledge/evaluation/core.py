@@ -31,7 +31,10 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .relational import RelationalQuery
 
 DEFAULT_BASE_CONFIG = "pg_only"
 DEFAULT_TREATMENT_CONFIG = "pg_plus_graph"
@@ -812,6 +815,8 @@ def run_evaluation(
     graded_judge: GradedJudge | None = None,
     clock: Callable[[], float] = time.perf_counter,
     fusions: Sequence[FusionSpec | str] | FusionSpec | str | None = None,
+    relational_queries: Sequence[RelationalQuery] | None = None,
+    path_judge: CompletionFn | None = None,
 ) -> dict[str, Any]:
     if judge is not None and graded_judge is not None:
         raise EvaluationError("judge and graded_judge are mutually exclusive")
@@ -824,6 +829,15 @@ def run_evaluation(
     unknown = set(configs) - set(SUPPORTED_CONFIGS)
     if unknown:
         raise EvaluationError(f"unsupported config(s): {sorted(unknown)}")
+    if relational_queries is not None:
+        from .relational import RELATIONAL_CONFIGS
+
+        if [case.input for case in relational_queries] != list(queries):
+            raise EvaluationError("relational cases must match the evaluation query sequence")
+        if set(configs) - set(RELATIONAL_CONFIGS):
+            raise EvaluationError("relational evaluation supports pg_only and pg_plus_pg_graph")
+    elif path_judge is not None:
+        raise EvaluationError("path judge requires relational cases")
 
     fusion_specs = parse_fusion_specs(fusions)
 
@@ -968,10 +982,19 @@ def run_evaluation(
         "limit_k": int(limit_k),
         "configs": aggregates,
         "comparison": comparison,
-        "judge": "model" if graded_judge is not None else ("internal" if judge is not None else None),
+        "judge": (
+            "model" if graded_judge is not None or path_judge is not None
+            else ("internal" if judge is not None else None)
+        ),
         "fusion": fusion_sections,
         "diagnostics": diagnostics,
     }
+    if relational_queries is not None:
+        from .relational import summarize_relational
+
+        report["relational"] = summarize_relational(
+            relational_queries, hit_pairs_by_config, limit_k=int(limit_k), completion=path_judge
+        )
     assert_aggregate_only(report)
     return report
 
