@@ -104,7 +104,12 @@ class _FakeStore:
 
     @contextmanager
     def _scope(self):
-        yield self._conn
+        try:
+            yield self._conn
+        finally:
+            # Scope exit ends the transaction (rollback+close on the real
+            # store), so in_transaction is only true inside a path's txn.
+            self._conn._current = None
 
 
 class _BoundStore:
@@ -191,21 +196,27 @@ def _setup(*, cards=(), bound_error=None, registered=("proj-a", "proj-b", "proj-
         adapter.binder_projects = projects
         return adapter
 
-    return conn, store, bound, adapter, adapter_binder
+    factory_calls: list[tuple[str, ...]] = []
+
+    def graph_factory(projects):
+        factory_calls.append(projects)
+        return object()
+
+    return conn, store, bound, adapter, adapter_binder, graph_factory, factory_calls
 
 
 def _inventory() -> dict:
     return {"proj-a": list(_SESSIONS_A), "proj-b": list(_SESSIONS_B), "proj-c": ["sesshash-GAMMA-1"]}
 
 
-def _run(store, bound, adapter_binder, inventory, baseline=None):
+def _run(store, bound, adapter_binder, inventory, baseline=None, graph_factory=None):
     return run_probe(
         store=store,
-        graph=object(),
         inventory=inventory,
         baseline=baseline,
         store_binder=lambda conn: bound,
         adapter_binder=adapter_binder,
+        graph_factory=graph_factory or (lambda projects: object()),
     )
 
 
@@ -220,13 +231,14 @@ def test_readonly_transaction_sets_read_only_and_timeout_first():
 
 def test_every_pg_query_runs_in_readonly_txn_with_timeout_and_no_writes():
     cards = [{"memory_id": "memid-ALPHA-1"}]
-    conn, store, bound, adapter, binder = _setup(cards=cards)
+    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=cards)
     result = _run(store, bound, binder, _inventory())
 
     assert result["read_only"] is True
     assert result["statement_timeout"] == "5s"
-    # Selection txn + one txn per sampled session (3 sessions total).
-    assert len(conn.transactions) == 4
+    # Selection txn + one READ ONLY txn per read path per sampled session
+    # (3 sessions x search/by-ids/cards).
+    assert len(conn.transactions) == 10
     for txn in conn.transactions:
         assert txn[0] == "BEGIN READ ONLY"
         assert txn[1] == "SET LOCAL statement_timeout = '5s'"
@@ -247,9 +259,12 @@ def test_every_pg_query_runs_in_readonly_txn_with_timeout_and_no_writes():
 
 
 def test_graph_exact_id_requery_uses_payload_contract_not_episode_id():
-    conn, store, bound, adapter, binder = _setup(cards=[{"memory_id": "memid-1"}])
-    result = _run(store, bound, binder, _inventory())
+    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=[{"memory_id": "memid-1"}])
+    result = _run(store, bound, binder, _inventory(), graph_factory=graph_factory)
 
+    # Graph store is created with the selected projects (its own allowlist
+    # gate, independent of the adapter's) exactly once per run.
+    assert factory_calls == [("proj-a", "proj-b")]
     assert adapter.binder_projects == ("proj-a", "proj-b")
     expected = [_FACT_ID, "pi_event:" + _EVENT_ID]
     assert adapter.by_ids_calls
@@ -279,7 +294,7 @@ def test_graph_logical_id_mapping():
 ])
 def test_graph_unavailable_records_blocked_with_cause(adapter_kwargs, cause):
     adapter = _FakeAdapter(episodes=[], **adapter_kwargs)
-    conn, store, bound, _, binder = _setup(cards=[{"memory_id": "memid-1"}], adapter=adapter)
+    conn, store, bound, _, binder, graph_factory, factory_calls = _setup(cards=[{"memory_id": "memid-1"}], adapter=adapter)
     result = _run(store, bound, binder, _inventory())
 
     assert result["verdict"] == "BLOCKED"
@@ -287,24 +302,58 @@ def test_graph_unavailable_records_blocked_with_cause(adapter_kwargs, cause):
     assert result["blocked_paths"][API_SEARCH] == cause
     assert result["blocked_paths"][API_BY_IDS] == cause
     # PG path still measured and reported; BLOCKED is not folded into success.
+    # The graph path's failure (incl. its aborted PG txn) must not contaminate
+    # the independent card path transaction.
     assert result["by_api"][API_CARDS]["calls"] == 3
+    assert result["by_api"][API_CARDS]["success_rate"] == 1.0
     assert result["by_api"][API_SEARCH]["success_rate"] == 0.0
+    # Selection + 3 sessions x (search + cards); no by-ids path without ids.
+    assert len(conn.transactions) == 7
+    for txn in conn.transactions:
+        assert txn[0] == "BEGIN READ ONLY"
+        assert txn[1] == "SET LOCAL statement_timeout = '5s'"
 
 
 def test_get_episodes_by_ids_failure_records_blocked_cause():
     adapter = _FakeAdapter(
         episodes=[_fact_episode()], by_ids_error=RuntimeError("pi graph unavailable"),
     )
-    conn, store, bound, _, binder = _setup(cards=[], adapter=adapter)
+    conn, store, bound, _, binder, graph_factory, factory_calls = _setup(cards=[], adapter=adapter)
     result = _run(store, bound, binder, _inventory())
 
     assert result["verdict"] == "BLOCKED"
     assert result["blocked_paths"][API_BY_IDS] == "RuntimeError"
     assert result["by_api"][API_SEARCH]["success_rate"] == 1.0
+    assert result["by_api"][API_CARDS]["success_rate"] == 1.0
+
+
+def test_cards_failure_does_not_contaminate_graph_paths():
+    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(
+        bound_error=RuntimeError("cards boom"),
+    )
+    result = _run(store, bound, binder, _inventory(), graph_factory=graph_factory)
+
+    # Graph paths measured normally despite every PG card query failing in
+    # its own transaction.
+    assert result["graph_status"] == "available"
+    assert result["verdict"] == "baseline/trend_only_not_final"
+    assert result["by_api"][API_SEARCH]["success_rate"] == 1.0
+    by_ids = result["by_api"][API_BY_IDS]
+    assert by_ids["returned_total"] == by_ids["requested_ids_total"] == 6
+    cards_entry = result["by_api"][API_CARDS]
+    assert cards_entry["success_rate"] == 0.0
+    assert cards_entry["error_classes"] == {"RuntimeError": 3}
+    # Selection + 3 sessions x 3 paths, every txn read-only with timeout,
+    # and every card call executed inside its own open transaction.
+    assert len(conn.transactions) == 10
+    for txn in conn.transactions:
+        assert txn[0] == "BEGIN READ ONLY"
+        assert txn[1] == "SET LOCAL statement_timeout = '5s'"
+    assert bound.calls and all(call[3] for call in bound.calls)
 
 
 def test_empty_sample_is_explicit_not_success():
-    conn, store, bound, adapter, binder = _setup(registered=(), with_cards=())
+    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(registered=(), with_cards=())
     result = _run(store, bound, binder, _inventory())
 
     assert result["verdict"] == "empty_sample"
@@ -313,6 +362,7 @@ def test_empty_sample_is_explicit_not_success():
     assert result["sample"]["projects_sampled"] == 0
     assert result["sample"]["sessions_total"] == 0
     assert adapter.search_calls == []
+    assert len(conn.transactions) == 1  # selection only
 
 
 def test_duplicate_cards_counted_by_memory_id_not_card_id():
@@ -321,7 +371,7 @@ def test_duplicate_cards_counted_by_memory_id_not_card_id():
         {"memory_id": "memid-ALPHA-1", "card_id": "card-2"},
         {"memory_id": "memid-ALPHA-2", "card_id": "card-1"},
     ]
-    conn, store, bound, adapter, binder = _setup(cards=cards)
+    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=cards)
     result = _run(store, bound, binder, _inventory())
 
     entry = result["by_api"][API_CARDS]
@@ -332,7 +382,7 @@ def test_duplicate_cards_counted_by_memory_id_not_card_id():
 
 
 def test_sample_change_marks_metrics_incomparable_and_preserves_baseline_rows():
-    conn, store, bound, adapter, binder = _setup(cards=[{"memory_id": "memid-1"}])
+    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=[{"memory_id": "memid-1"}])
     first = _run(store, bound, binder, _inventory())
 
     same = _run(store, bound, binder, _inventory(), baseline=first)
@@ -355,7 +405,7 @@ def test_sample_change_marks_metrics_incomparable_and_preserves_baseline_rows():
 
 
 def test_legacy_baseline_without_fingerprint_is_incomparable_but_preserved():
-    conn, store, bound, adapter, binder = _setup(cards=[{"memory_id": "memid-1"}])
+    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=[{"memory_id": "memid-1"}])
     legacy = {
         "kind": "query-quality-baseline-readonly",
         "verdict": "baseline/trend_only_not_final",
@@ -375,7 +425,7 @@ def test_legacy_baseline_without_fingerprint_is_incomparable_but_preserved():
 
 def test_result_contains_no_raw_session_card_or_fact_ids():
     cards = [{"memory_id": "memid-ALPHA-1", "summary": "card-body-must-not-leak"}]
-    conn, store, bound, adapter, binder = _setup(cards=cards)
+    conn, store, bound, adapter, binder, graph_factory, factory_calls = _setup(cards=cards)
     result = _run(store, bound, binder, _inventory())
 
     dumped = json.dumps(result)

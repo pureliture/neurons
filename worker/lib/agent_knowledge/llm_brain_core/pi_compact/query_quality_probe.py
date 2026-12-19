@@ -11,10 +11,13 @@ inventory, then run the real read paths:
 Hardening over the original pilot probe:
 
   * Every PostgreSQL query runs inside ``BEGIN READ ONLY`` with
-    ``statement_timeout=5s``. The store handed to list_context_cards and to
-    the graph adapter is bound to that same connection, so adapter-internal
-    verification reads share the read-only transaction instead of opening a
-    separate writable session.
+    ``statement_timeout=5s``. Each read path (project selection,
+    search_context incl. adapter-internal PG verification,
+    get_episodes_by_ids, list_context_cards) runs in its *own* read-only
+    transaction with a store bound to that connection, so a failed statement
+    that puts one transaction into PostgreSQL's aborted state cannot
+    contaminate the remaining paths' measurements; each path rolls back
+    independently.
   * Graph exact-ID re-query follows the adapter contract: fact episodes are
     re-queried by ``payload.fact_id`` verbatim and event episodes by
     ``"pi_event:" + payload.event_id``. The ``episode_id`` attribute is a
@@ -261,18 +264,21 @@ def _aggregate(probes: list[dict[str, Any]]) -> dict[str, Any]:
 def run_probe(
     *,
     store: Any,
-    graph: Any,
     inventory: Mapping[str, Sequence[str]],
     baseline: Mapping[str, Any] | None = None,
     store_binder: Any,
     adapter_binder: Any,
+    graph_factory: Any,
     clock: Any = time.monotonic,
 ) -> dict[str, Any]:
     """Run the fixed read-only probe against injected store/adapter factories.
 
     ``store_binder(connection)`` returns a PG store bound to the read-only
     transaction connection; ``adapter_binder(graph, bound_store, projects)``
-    returns the graph adapter reading through that bound store.
+    returns the graph adapter reading through that bound store;
+    ``graph_factory(projects)`` creates the graph store once selection is
+    known, because the store enforces its own per-project read allowlist
+    independently of the adapter's.
     """
     normalized = {
         str(project): [str(session) for session in sessions]
@@ -282,6 +288,7 @@ def run_probe(
     sample = {project: normalized[project][:SAMPLE_N] for project in selected}
     digest = sample_fingerprint(sample)
     sessions_total = sum(len(sessions) for sessions in sample.values())
+    graph = graph_factory(tuple(selected)) if sessions_total else None
 
     probes: list[dict[str, Any]] = []
     blocked_causes: dict[str, set[str]] = {}
@@ -290,12 +297,15 @@ def run_probe(
         if cause:
             blocked_causes.setdefault(api, set()).add(cause)
 
+    projects_tuple = tuple(selected)
     for project in selected:
         for session_hash in sample[project]:
+            # One READ ONLY transaction per read path: a PG statement failure
+            # aborts only its own transaction, so search_context (incl. the
+            # adapter's internal PG verification), get_episodes_by_ids and
+            # list_context_cards measurements stay independent.
             with readonly_transaction(store) as db:
-                bound_store = store_binder(db)
-                adapter = adapter_binder(graph, bound_store, tuple(selected))
-
+                adapter = adapter_binder(graph, store_binder(db), projects_tuple)
                 t0 = clock()
                 mapped_ids: list[str] = []
                 try:
@@ -328,7 +338,9 @@ def run_probe(
                     "latency_ms": round((clock() - t0) * 1000, 2), "error": err,
                 })
 
-                if mapped_ids:
+            if mapped_ids:
+                with readonly_transaction(store) as db:
+                    adapter = adapter_binder(graph, store_binder(db), projects_tuple)
                     wanted = mapped_ids[:LIMIT]
                     t0 = clock()
                     try:
@@ -344,6 +356,8 @@ def run_probe(
                         "latency_ms": round((clock() - t0) * 1000, 2), "error": got_err,
                     })
 
+            with readonly_transaction(store) as db:
+                bound_store = store_binder(db)
                 t0 = clock()
                 try:
                     cards = bound_store.list_context_cards(
@@ -475,11 +489,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         # sampled projects are exactly the projects this probe may read.
         return PiNeo4jGraphMemoryAdapter(graph, bound_store, read_allowlist=projects)
 
+    def graph_factory(projects: tuple[str, ...]) -> Any:
+        # PiNeo4jStore enforces its own read allowlist independently of the
+        # adapter's; both must name the selected projects or every graph
+        # read is denied before it starts.
+        return PiNeo4jStore(
+            uri=payload["neo_uri"], user=payload["neo_user"], password=payload["neo_pw"],
+            read_allowlist=projects,
+        )
+
     store = PgVectorStore(dsn=payload["dsn"])
-    graph = PiNeo4jStore(uri=payload["neo_uri"], user=payload["neo_user"], password=payload["neo_pw"])
     try:
         result = run_probe(
-            store=store, graph=graph, inventory=inventory, baseline=baseline,
+            store=store, graph_factory=graph_factory, inventory=inventory, baseline=baseline,
             store_binder=store_binder, adapter_binder=adapter_binder,
         )
         exit_code = 0

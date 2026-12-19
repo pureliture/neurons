@@ -126,6 +126,7 @@ PI_COMPACT_SUBPACKAGE_MODULES = frozenset({
     "pg_pi_store",
     "pilot_fakes",
     "pilot_runner",
+    "query_quality_probe",
     "report",
     "slicer",
     "timeline",
