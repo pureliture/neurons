@@ -112,6 +112,19 @@ def readonly_transaction(store: Any) -> Iterator[Any]:
                 "injected connection already has an active transaction; "
                 "refusing to run probe queries inside a caller-owned transaction"
             )
+        # psycopg opens a transaction implicitly before the first command,
+        # which would turn an explicit BEGIN READ ONLY into a no-op warning
+        # on a read-write transaction. Setting the connection-level
+        # read_only characteristic first makes the implicit BEGIN genuinely
+        # READ ONLY. The previous value is restored afterwards (injected
+        # connections keep their caller's session characteristics).
+        has_read_only = hasattr(db, "read_only")
+        previous_read_only = getattr(db, "read_only", None) if has_read_only else None
+        if has_read_only and previous_read_only is not True:
+            try:
+                db.read_only = True
+            except Exception:
+                pass
         try:
             with db.cursor() as cur:
                 cur.execute(BEGIN_READONLY_SQL)
@@ -122,6 +135,11 @@ def readonly_transaction(store: Any) -> Iterator[Any]:
                 db.rollback()
             except Exception:
                 pass
+            if has_read_only and previous_read_only is not True:
+                try:
+                    db.read_only = bool(previous_read_only)
+                except Exception:
+                    pass
 
 
 def sample_fingerprint(sample: Mapping[str, Sequence[str]]) -> str:
@@ -277,15 +295,23 @@ def compare_to_baseline(
     change marks only that count metric incomparable; the card metrics
     stay comparable.
     """
+    if baseline is not None and not isinstance(baseline, Mapping):
+        # A non-object baseline (e.g. a JSON list) carries no fingerprint or
+        # chunk source; treat it as an empty record instead of crashing.
+        baseline = {}
+    baseline_chunk = _baseline_chunk_source_table(baseline)
+    chunk_changed = bool(baseline_chunk and baseline_chunk != chunk_source_table)
+    chunk_metric = f"pg_rows.{chunk_source_table}"
     base: dict[str, Any] = {
         "baseline_provided": baseline is not None,
         "preserved_baseline_pg_rows": baseline.get("pg_rows") if baseline else None,
-        "chunk_source_table_baseline": _baseline_chunk_source_table(baseline),
-        "chunk_source_changed": False,
+        "chunk_source_table_baseline": baseline_chunk,
+        "chunk_source_changed": chunk_changed,
         "incomparable_metrics": [],
     }
     if baseline is None:
         return {**base, "status": "new_baseline", "comparable": None, "reason": None}
+    card_metrics = [f"{API_CARDS}.{m}" for m in _COMPARED_METRICS]
     baseline_digest = _baseline_fingerprint(baseline)
     if not baseline_digest:
         return {
@@ -293,7 +319,7 @@ def compare_to_baseline(
             "status": "not_comparable",
             "comparable": False,
             "reason": "baseline_missing_sample_fingerprint",
-            "incomparable_metrics": [f"{API_CARDS}.{m}" for m in _COMPARED_METRICS],
+            "incomparable_metrics": card_metrics + ([chunk_metric] if chunk_changed else []),
         }
     if str(baseline_digest) != sample_digest:
         return {
@@ -301,12 +327,10 @@ def compare_to_baseline(
             "status": "not_comparable",
             "comparable": False,
             "reason": "sample_changed",
-            "incomparable_metrics": [f"{API_CARDS}.{m}" for m in _COMPARED_METRICS],
+            "incomparable_metrics": card_metrics + ([chunk_metric] if chunk_changed else []),
         }
-    baseline_chunk = _baseline_chunk_source_table(baseline)
-    if baseline_chunk and baseline_chunk != chunk_source_table:
-        base["chunk_source_changed"] = True
-        base["incomparable_metrics"] = [f"pg_rows.{chunk_source_table}"]
+    if chunk_changed:
+        base["incomparable_metrics"] = [chunk_metric]
     return {**base, "status": "comparable", "comparable": True, "reason": None}
 
 
@@ -331,6 +355,41 @@ def _aggregate_cards(probes: list[dict[str, Any]], digest: str) -> dict[str, Any
     }
 
 
+def _normalize_sessions(sessions: Sequence[Any]) -> list[str]:
+    """Session hashes newest-first, capped by the caller at SAMPLE_N.
+
+    Plain string entries keep the inventory (producer-resolved) order.
+    Mapping entries carrying a hash plus an observed timestamp
+    (``observed_at_start``/``observed_at``) are sorted by that timestamp
+    descending, so sample selection never depends on file position alone
+    when recency information is present.
+    """
+    plain: list[str] = []
+    timed: list[tuple[str, str]] = []
+    for entry in sessions:
+        if isinstance(entry, Mapping):
+            session_hash = ""
+            for key in ("session_id_hash", "session_hash", "hash"):
+                if entry.get(key):
+                    session_hash = str(entry[key])
+                    break
+            if not session_hash:
+                raise MissingRequiredKeyError(
+                    "session entry missing required key: session_id_hash"
+                )
+            observed = entry.get("observed_at_start") or entry.get("observed_at") or ""
+            if observed:
+                timed.append((str(observed), session_hash))
+            else:
+                plain.append(session_hash)
+        else:
+            plain.append(str(entry))
+    if timed and not plain:
+        timed.sort(key=lambda item: item[0], reverse=True)
+        return [session_hash for _observed, session_hash in timed]
+    return [*plain, *(h for _o, h in sorted(timed, key=lambda i: i[0], reverse=True))]
+
+
 def run_probe(
     *,
     store: Any,
@@ -351,7 +410,7 @@ def run_probe(
     """
     chunk_source_table = _validate_chunk_source_table(str(chunk_source_table))
     normalized = {
-        str(project): [str(session) for session in sessions]
+        str(project): _normalize_sessions(sessions)
         for project, sessions in inventory.items()
     }
     selected, pg_rows = _select_projects(store, normalized, chunk_source_table)
@@ -364,12 +423,22 @@ def run_probe(
         with readonly_transaction(store) as db:
             bound_store = store_binder(db)
             t0 = clock()
+            rows: list[Any] = []
             try:
-                cards = bound_store.list_context_cards(
-                    project=project, query=FIXED_QUERY, limit=LIMIT
+                rows = list(
+                    bound_store.list_context_cards(
+                        project=project, query=FIXED_QUERY, limit=LIMIT
+                    )
                 )
-                returned, duplicates = validate_cards(list(cards))
+                returned, duplicates = validate_cards(rows)
                 status, err = "ok", ""
+            except MeasurementError as exc:
+                # Malformed rows are a measurement error, not an empty
+                # result: keep the rows the store actually returned and
+                # mark the status distinctly from a store exception.
+                status, err, returned, duplicates = (
+                    "measurement_error", type(exc).__name__, len(rows), 0,
+                )
             except Exception as exc:
                 status, err, returned, duplicates = "exception", type(exc).__name__, 0, 0
             latency = round((clock() - t0) * 1000, 2)
@@ -437,20 +506,32 @@ def _write_result(path: str, result: Mapping[str, Any]) -> None:
         json.dump(result, handle, ensure_ascii=True, separators=(",", ":"))
 
 
-def _print_summary(result: Mapping[str, Any]) -> None:
+def _print_summary(result: Mapping[str, Any], *, file: Any = None) -> None:
+    out = file if file is not None else sys.stdout
     entry = (result.get("by_api") or {}).get(API_CARDS)
     if entry:
         print(
             f"{API_CARDS} calls={entry['calls']} success={entry['success_rate']} "
             f"returned={entry['returned_total']} dup={entry['duplicate_entries']} "
-            f"p50={entry['p50_ms']} p95={entry['p95_ms']} errors={len(entry['error_classes'])}"
+            f"p50={entry['p50_ms']} p95={entry['p95_ms']} errors={len(entry['error_classes'])}",
+            file=out,
         )
     graph = result.get("graph") or {}
-    print(f"graph status={graph.get('status', NA)} metrics={NA}")
-    print("verdict", result.get("verdict"))
-    print("comparison", (result.get("comparison") or {}).get("status"))
-    print("chunk_source_table", result.get("chunk_source_table"))
-    print("projects_sampled", (result.get("sample") or {}).get("projects_sampled"))
+    print(f"graph status={graph.get('status', NA)} metrics={NA}", file=out)
+    print("verdict", result.get("verdict"), file=out)
+    print("comparison", (result.get("comparison") or {}).get("status"), file=out)
+    print("chunk_source_table", result.get("chunk_source_table"), file=out)
+    print("projects_sampled", (result.get("sample") or {}).get("projects_sampled"), file=out)
+
+
+def _paths_collide(first: str, second: str) -> bool:
+    if Path(first).resolve() == Path(second).resolve():
+        return True
+    return (
+        os.path.exists(first)
+        and os.path.exists(second)
+        and os.path.samefile(first, second)
+    )
 
 
 def _blocked_result(baseline: Mapping[str, Any] | None, error: str) -> dict[str, Any]:
@@ -533,17 +614,17 @@ def main(
     if not args.payload or not args.inventory:
         parser.error("--payload and --inventory are required "
                      "(argument or QUALITY_PAYLOAD/QUALITY_INVENTORY env)")
-    if args.result and args.baseline and (
-        Path(args.result).resolve() == Path(args.baseline).resolve()
-    ):
-        parser.error("--result must differ from --baseline: the baseline record is preserved, never overwritten")
-    if (
-        args.result and args.baseline
-        and os.path.exists(args.result) and os.path.exists(args.baseline)
-        and os.path.samefile(args.result, args.baseline)
-    ):
-        parser.error("--result and --baseline are the same file (hard link): "
-                     "the baseline record is preserved, never overwritten")
+    if args.result:
+        for label, other in (
+            ("--baseline", args.baseline),
+            ("--payload", args.payload),
+            ("--inventory", args.inventory),
+        ):
+            if other and _paths_collide(args.result, other):
+                parser.error(
+                    f"--result must differ from {label}: the result would "
+                    "overwrite that input file (same path or hard link)"
+                )
 
     _extend_sys_path(env)
     baseline = None
@@ -560,7 +641,10 @@ def main(
             raise MeasurementError("inventory missing required key: projects")
         if args.baseline:
             with open(args.baseline) as handle:
-                baseline = json.load(handle)
+                parsed_baseline = json.load(handle)
+            if not isinstance(parsed_baseline, dict):
+                raise MeasurementError("baseline must be a JSON object")
+            baseline = parsed_baseline
         chunk_source_table = (
             args.chunk_source_table
             or payload.get("chunk_source_table")
@@ -578,12 +662,23 @@ def main(
         )
         exit_code = 0
     except Exception as exc:
-        result = _blocked_result(baseline, type(exc).__name__)
+        safe_baseline = baseline if isinstance(baseline, Mapping) else None
+        result = _blocked_result(safe_baseline, type(exc).__name__)
         exit_code = 2
 
     if args.result:
-        _write_result(args.result, result)
-    _print_summary(result)
+        try:
+            _write_result(args.result, result)
+        except Exception as exc:
+            # Never surface the private result path in a traceback.
+            print(f"error: result_write_failed ({type(exc).__name__})", file=sys.stderr)
+            return 2
+        _print_summary(result)
+    else:
+        # No result path: stdout carries the full result JSON (usable as the
+        # next run's --baseline); the human-readable summary goes to stderr.
+        print(json.dumps(result, ensure_ascii=True, separators=(",", ":")))
+        _print_summary(result, file=sys.stderr)
     return exit_code
 
 

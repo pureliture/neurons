@@ -12,6 +12,8 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -65,6 +67,17 @@ class _FakeConnection:
         self.all_sql: list[str] = []
         self.rollback_calls = 0
         self.info = _Info()
+        self._read_only = False
+        self.read_only_sets: list[bool] = []
+
+    @property
+    def read_only(self) -> bool:
+        return self._read_only
+
+    @read_only.setter
+    def read_only(self, value: bool) -> None:
+        self._read_only = bool(value)
+        self.read_only_sets.append(bool(value))
 
     def record(self, sql: str) -> None:
         if sql == probe.BEGIN_READONLY_SQL:
@@ -165,6 +178,10 @@ class TestReadonlyTransactions(unittest.TestCase):
         _assert_all_txns_readonly(self, conn)
         # 1 selection txn + 1 card txn per selected project.
         self.assertEqual(len(conn.transactions), 1 + 3)
+        # Connection-level read_only is set (psycopg implicit BEGIN would
+        # otherwise swallow BEGIN READ ONLY) and restored afterwards.
+        self.assertEqual(conn.read_only_sets.count(True), 4)
+        self.assertFalse(conn.read_only)
 
     def test_no_write_sql_is_issued(self):
         _conn, store, bound, inventory = _setup({"proj-a": _cards("mem-1")})
@@ -233,7 +250,10 @@ class TestCardValidation(unittest.TestCase):
         self.assertEqual(entry["calls"], 1)
         self.assertEqual(entry["success_rate"], 0.0)
         self.assertEqual(entry["error_classes"], {"MissingRequiredKeyError": 1})
-        self.assertEqual(entry["status_counts"], {"exception": 1})
+        # Measurement error is distinct from a store exception, and the
+        # returned row count is preserved instead of being zeroed.
+        self.assertEqual(entry["status_counts"], {"measurement_error": 1})
+        self.assertEqual(entry["returned_total"], 1)
 
     def test_missing_project_key_is_measurement_error(self):
         _conn, store, bound, inventory = _setup(
@@ -367,6 +387,39 @@ class TestResultShapeAndComparison(unittest.TestCase):
         )
 
 
+class TestReviewFixes(unittest.TestCase):
+    def test_chunk_change_reported_even_without_baseline_fingerprint(self):
+        _conn, store, bound, inventory = _setup({"proj-a": _cards("mem-1")})
+        legacy = {"pg_rows": {"session_chunks": 10}, "by_api": {}}
+        result = _run(store, bound, inventory, baseline=legacy)
+        self.assertTrue(result["comparison"]["chunk_source_changed"])
+        self.assertIn(
+            "pg_rows.session_memory_chunks",
+            result["comparison"]["incomparable_metrics"],
+        )
+
+    def test_timed_sessions_selected_by_recency_not_position(self):
+        entries = [
+            {"session_id_hash": f"sess-{n:02d}", "observed_at_start": f"2026-01-{n:02d}"}
+            for n in range(1, 26)
+        ]
+        shuffled = list(reversed(entries))  # oldest last in recency terms is first in file
+        _conn, store, bound, _inv = _setup(
+            {"proj-a": _cards("mem-1")}, inventory_projects=["proj-a"]
+        )
+        result = _run(store, bound, {"proj-a": shuffled})
+        newest20 = [f"sess-{n:02d}" for n in range(6, 26)]
+        self.assertEqual(
+            result["sample"]["sample_fingerprint"],
+            probe.sample_fingerprint({"proj-a": newest20}),
+        )
+
+    def test_non_object_baseline_does_not_crash_compare(self):
+        outcome = probe.compare_to_baseline("digest", [1, 2], "session_memory_chunks")  # type: ignore[arg-type]
+        self.assertEqual(outcome["status"], "not_comparable")
+        self.assertEqual(outcome["reason"], "baseline_missing_sample_fingerprint")
+
+
 class TestResultFilePermissions(unittest.TestCase):
     def test_result_file_is_0600_from_creation(self):
         handle_source = inspect.getsource(probe._write_result)
@@ -463,6 +516,72 @@ class TestDocAndEnvWiring(unittest.TestCase):
             self.assertEqual(
                 result["by_api"][probe.API_CARDS]["calls"], 1
             )
+
+    def _main_env(self, tmp_path: Path, *, baseline_text=None, result_name="result.json"):
+        payload = tmp_path / "payload.json"
+        payload.write_text(json.dumps({"dsn": "postgres://fake.invalid/db"}))
+        inventory_path = tmp_path / "inventory.json"
+        inventory_path.write_text(json.dumps({"projects": {"proj-a": ["s1"]}}))
+        env = {
+            "QUALITY_PAYLOAD": str(payload),
+            "QUALITY_INVENTORY": str(inventory_path),
+        }
+        if result_name is not None:
+            env["QUALITY_RESULT"] = str(tmp_path / result_name)
+        if baseline_text is not None:
+            baseline_path = tmp_path / "baseline.json"
+            baseline_path.write_text(baseline_text)
+            env["QUALITY_BASELINE"] = str(baseline_path)
+        return env
+
+    def test_main_without_result_path_prints_full_json_to_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _c, store, bound, _i = _setup({"proj-a": _cards("mem-1")},
+                                          inventory_projects=["proj-a"])
+            env = self._main_env(Path(tmp), result_name=None)
+            out, err = StringIO(), StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = probe.main([], env=env, store_factory=lambda _d: store,
+                                  store_binder=lambda _db: bound)
+            self.assertEqual(code, 0)
+            parsed = json.loads(out.getvalue())
+            self.assertEqual(parsed["measurement_version"], probe.MEASUREMENT_VERSION)
+            self.assertIn("list_context_cards", out.getvalue())
+
+    def test_main_refuses_result_overwriting_inventory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._main_env(Path(tmp), result_name="inventory.json")
+            with redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit):
+                    probe.main([], env=env, store_factory=lambda _d: None,
+                               store_binder=lambda _db: None)
+
+    def test_main_non_object_baseline_is_blocked_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _c, store, bound, _i = _setup({"proj-a": _cards("mem-1")},
+                                          inventory_projects=["proj-a"])
+            env = self._main_env(tmp_path, baseline_text="[]")
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                code = probe.main([], env=env, store_factory=lambda _d: store,
+                                  store_binder=lambda _db: bound)
+            self.assertEqual(code, 2)
+            result = json.loads((tmp_path / "result.json").read_text())
+            self.assertEqual(result["verdict"], "BLOCKED")
+
+    def test_main_result_write_failure_hides_private_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            _c, store, bound, _i = _setup({"proj-a": _cards("mem-1")},
+                                          inventory_projects=["proj-a"])
+            env = self._main_env(tmp_path, result_name="nope/result.json")
+            err = StringIO()
+            with redirect_stdout(StringIO()), redirect_stderr(err):
+                code = probe.main([], env=env, store_factory=lambda _d: store,
+                                  store_binder=lambda _db: bound)
+            self.assertEqual(code, 2)
+            self.assertIn("result_write_failed", err.getvalue())
+            self.assertNotIn("nope", err.getvalue())
 
 
 if __name__ == "__main__":

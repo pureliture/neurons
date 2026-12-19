@@ -21,7 +21,9 @@ python3 scripts/query_quality_probe.py
 - `QUALITY_DEPS`: PostgreSQL 드라이버 등 의존성을 담은 비공개 디렉터리.
 - `QUALITY_PAYLOAD`, `QUALITY_INVENTORY`: 아래 형식의 비공개 입력 파일.
 - `QUALITY_RESULT`: 결과를 쓸 경로. 생성 시점에 `0600` 권한으로 만들고,
-  기존 파일도 `0600`으로 조인다. stdout에는 집계만 출력한다.
+  기존 파일도 `0600`으로 조인다. `--payload`/`--inventory`/`--baseline`과
+  같은 경로는 거부한다(입력 파일 덮어쓰기 방지). 생략하면 전체 결과 JSON을
+  stdout에 출력하고 요약은 stderr로 분리한다.
 - 선택: 이전 결과와 비교하려면 `--baseline <previous-result.json>`(또는
   `QUALITY_BASELINE`)를 지정한다. 기준선 파일은 절대 덮어쓰지 않으므로
   `--result`와 `--baseline`은 서로 다른 경로여야 한다.
@@ -47,6 +49,10 @@ python3 scripts/query_quality_probe.py
 ```json
 {"projects": {"<project>": ["<session-hash>", "..."]}}
 ```
+
+문자열 목록은 생산자(해석기)가 최신순으로 정렬한 것으로 간주한다. 항목이
+`{"session_id_hash": "...", "observed_at_start": "<ISO8601>"}` 형태면
+관측 시각 내림차순으로 정렬한 뒤 최신 20개를 표본으로 삼는다.
 
 세션 해시·프로젝트의 원시 식별자는 비공개 파일에만 둔다. 저장소에 커밋하지 않는다.
 
