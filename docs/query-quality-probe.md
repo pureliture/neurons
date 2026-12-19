@@ -124,8 +124,11 @@ python3 scripts/query_quality_probe.py
   호출 단위(`per_project`), 실제 프로젝트 표본 지문.
 - 기준선 없음 → `new_baseline`. 새 기준선을 시작한다.
 - 지문 없는 기존 기준선, 측정 계약 불일치, 프로젝트 표본 교체, 빈 표본,
-  유효하지 않은 현재 측정(필수 키 누락 등) → `not_comparable`.
-  카드 비교 지표 전체를 비교 불가로 표시한다.
+  유효하지 않은 현재 측정(필수 키 누락 등), 유효하지 않은 기준선 측정
+  (`measurement_valid=false`인 저장 결과) → `not_comparable`.
+  카드 비교 지표 전체를 비교 불가로 표시한다. 계수만 실패한 기준선
+  (`measurement_valid=true`, `baseline_eligible=false`)은 카드 지표를
+  계속 비교할 수 있다.
 - 같은 프로젝트·다른 세션 구성은 세션 지문만 달라지므로 PG 카드 비교는
   가능하다. 프로젝트가 교체되면 프로젝트 지문이 달라져 비교 불가다.
 - 청크 원본 테이블 변경 또는 현재 계수 실패 → 해당 계수
