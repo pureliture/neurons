@@ -42,7 +42,12 @@ Hardening:
     instead of silently comparing across versions. When no graph rows
     exist under a project's resolved (project, version) scope, that
     project's graph paths are reported as ``scope_mismatch`` rather than
-    as normal empty results.
+    as normal empty results. A DB failure during that scope resolution is
+    instead reported as status ``error`` with the exception class — a
+    database outage must never be misreported as a version mismatch.
+    Queries that were not executed (``scope_mismatch``/``error``) carry no
+    latency sample and are excluded from ``calls`` and p50/p95 (counted
+    separately as ``not_executed``), so they cannot distort percentiles.
   * Duplicate graph rows are counted by node_id / edge_id respectively;
     duplicate cards by memory_id.
   * Graph metrics have no baseline yet (the previous baseline measured the
@@ -219,14 +224,24 @@ def _row_id(row: Any, key: str) -> str:
 def readonly_transaction(store: Any) -> Iterator[Any]:
     """Yield a connection inside BEGIN READ ONLY + statement_timeout=5s.
 
-    The store's own scope owns rollback/close for connections it opened, so
-    exiting the block ends the read-only transaction without any write path.
+    Always terminated by rollback in ``finally`` before leaving the block.
+    For store-owned connections the scope's own rollback/close is then a
+    no-op; for caller-owned injected connections (whose scope performs no
+    cleanup) this rollback is what ends the transaction, so a failed query
+    that put the transaction into PostgreSQL's aborted state cannot leak
+    into the next path's measurement on the same connection.
     """
     with store._scope() as db:
-        with db.cursor() as cur:
-            cur.execute(BEGIN_READONLY_SQL)
-            cur.execute(SET_TIMEOUT_SQL)
-        yield db
+        try:
+            with db.cursor() as cur:
+                cur.execute(BEGIN_READONLY_SQL)
+                cur.execute(SET_TIMEOUT_SQL)
+            yield db
+        finally:
+            try:
+                db.rollback()
+            except Exception:
+                pass
 
 
 def sample_fingerprint(
@@ -351,7 +366,7 @@ def _select_projects(
     store: Any,
     inventory: Mapping[str, Sequence[str]],
     version_keys: Mapping[str, str] | None = None,
-) -> tuple[list[str], dict[str, int | None], dict[str, str], dict[str, bool]]:
+) -> tuple[list[str], dict[str, int | None], dict[str, str], dict[str, bool | None], dict[str, str]]:
     """Select sampled projects, per-project corpus versions/scopes, counts.
 
     Registry membership (stable transition) is project eligibility only.
@@ -385,10 +400,14 @@ def _select_projects(
             }
             selected = [p for p in inventory if p in registered and p in with_cards][:MAX_PROJECTS]
             versions: dict[str, str] = {}
-            scoped: dict[str, bool] = {}
+            # True: rows exist under scope. False: resolved scope has no
+            # rows (scope_mismatch). None: scope resolution itself failed
+            # (DB error, reported downstream as status ``error``).
+            scoped: dict[str, bool | None] = {}
+            scope_errors: dict[str, str] = {}
             for project in selected:
                 resolved = explicit.get(project, "")
-                found = False
+                found: bool | None = None
                 try:
                     cur.execute("SAVEPOINT probe_scope")
                     try:
@@ -412,15 +431,17 @@ def _select_projects(
                         )
                         exists_row = cur.fetchone()
                         found = bool(_row_at(exists_row, 0)) if exists_row is not None else False
-                    except Exception:
+                    except Exception as exc:
                         cur.execute("ROLLBACK TO SAVEPOINT probe_scope")
-                        resolved, found = explicit.get(project, ""), False
+                        resolved, found = explicit.get(project, ""), None
+                        scope_errors[project] = type(exc).__name__
                     cur.execute("RELEASE SAVEPOINT probe_scope")
-                except Exception:
-                    resolved, found = explicit.get(project, ""), False
+                except Exception as exc:
+                    resolved, found = explicit.get(project, ""), None
+                    scope_errors[project] = type(exc).__name__
                 versions[project] = resolved
-                scoped[project] = found if resolved else False
-    return selected, pg_rows, versions, scoped
+                scoped[project] = (found if resolved else False) if found is not None else None
+    return selected, pg_rows, versions, scoped, scope_errors
 
 
 def _aggregate(probes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -429,11 +450,19 @@ def _aggregate(probes: list[dict[str, Any]]) -> dict[str, Any]:
         rows = [probe for probe in probes if probe["api"] == api]
         if not rows:
             continue
-        lat = [row["latency_ms"] for row in rows]
+        # Only executed queries count as calls and feed p50/p95. Rows for
+        # queries that never ran (scope_mismatch / scope error) carry
+        # latency None and are aggregated separately as not_executed.
+        executed = [row for row in rows if row["latency_ms"] is not None]
+        lat = [row["latency_ms"] for row in executed]
         by_api[api] = {
-            "calls": len(rows),
-            "success_rate": round(
-                sum(row["status"] in _SUCCESS_STATUSES for row in rows) / len(rows), 3
+            "calls": len(executed),
+            "not_executed": len(rows) - len(executed),
+            "success_rate": (
+                round(
+                    sum(row["status"] in _SUCCESS_STATUSES for row in executed) / len(executed), 3
+                )
+                if executed else None
             ),
             "returned_total": sum(row["returned"] for row in rows),
             "duplicate_entries": sum(row["duplicates"] for row in rows),
@@ -464,7 +493,9 @@ def run_probe(
         str(project): [str(session) for session in sessions]
         for project, sessions in inventory.items()
     }
-    selected, pg_rows, versions, scoped = _select_projects(store, normalized, version_keys)
+    selected, pg_rows, versions, scoped, scope_errors = _select_projects(
+        store, normalized, version_keys
+    )
     sample = {project: normalized[project][:SAMPLE_N] for project in selected}
     digest = sample_fingerprint(sample, versions)
     sessions_total = sum(len(sessions) for sessions in sample.values())
@@ -474,15 +505,18 @@ def run_probe(
     # PG graph paths: one READ ONLY transaction per query. A failed statement
     # aborts only its own transaction, never the next query's measurement.
     for project in selected:
-        if not scoped.get(project, False):
-            # No graph rows under this project's resolved version scope:
-            # report scope_mismatch instead of executing queries that would
-            # misleadingly aggregate as successful empty results.
+        scope_state = scoped.get(project, False)
+        if scope_state is not True:
+            # Not executed: no rows under the resolved scope (scope_mismatch)
+            # or scope resolution itself failed (error, a DB failure). Both
+            # carry latency None so percentiles only reflect executed queries.
+            not_status = "error" if scope_state is None else "scope_mismatch"
+            not_error = scope_errors.get(project, "") if scope_state is None else ""
             for api, _id_key, _pairs, _sql in GRAPH_QUERIES:
                 probes.append({
-                    "api": api, "status": "scope_mismatch",
+                    "api": api, "status": not_status,
                     "returned": 0, "duplicates": 0,
-                    "latency_ms": 0.0, "error": "",
+                    "latency_ms": None, "error": not_error,
                 })
             continue
         for api, id_key, scope_pairs, sql in GRAPH_QUERIES:
@@ -534,11 +568,11 @@ def run_probe(
     if sum(entry["duplicate_entries"] for entry in by_api.values()) > 0:
         flags.append("duplicate_entries_detected")
     if any(
-        by_api.get(api, {}).get("status_counts", {}).get("exception", 0) > 0
+        set(by_api.get(api, {}).get("status_counts", {})) & {"exception", "error"}
         for api in GRAPH_APIS
     ):
         flags.append("graph_errors_detected")
-    if any(not scoped.get(project, False) for project in selected):
+    if any(scoped.get(project) is False for project in selected):
         flags.append("scope_mismatch_detected")
 
     if sessions_total == 0:

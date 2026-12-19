@@ -85,19 +85,22 @@ class _FakeConnection:
 
     def __init__(self, *, versions, with_cards, counts,
                  graph_rows=None, fail_markers=(), fail_count_table=None,
-                 dict_rows=False, marker_versions=None, scoped=None) -> None:
+                 dict_rows=False, marker_versions=None, scoped=None,
+                 fail_scope_for=()) -> None:
         self.versions = versions
         self.with_cards = with_cards
         self.counts = counts
         self.dict_rows = dict_rows
         self.marker_versions = dict(marker_versions or {})
         self.scoped = dict(scoped or {})
+        self.fail_scope_for = set(fail_scope_for)
         self.graph_rows = {**_DEFAULT_GRAPH_ROWS, **(graph_rows or {})}
         self.fail_markers = set(fail_markers)
         self.fail_count_table = fail_count_table
         self.transactions: list[list[str]] = []
         self.all_sql: list[str] = []
         self.executed: list[tuple[str, object]] = []
+        self.rollback_calls = 0
         self._current: list[str] | None = None
 
     def cursor(self) -> _FakeCursor:
@@ -117,7 +120,18 @@ class _FakeConnection:
     def in_transaction(self) -> bool:
         return self._current is not None
 
+    def rollback(self) -> None:
+        self.rollback_calls += 1
+        self.executed.append(("ROLLBACK", None))
+        self._current = None
+
     def route(self, sql_up: str, params: object = None) -> list:
+        if (
+            params
+            and params[0] in self.fail_scope_for
+            and ("LABEL = 'RGPROJECT'" in sql_up or "EXISTS(SELECT 1 FROM GRAPH_NODES" in sql_up)
+        ):
+            raise RuntimeError("scope boom")
         if "LABEL = 'RGPROJECT'" in sql_up:
             project = params[0] if params else None
             version = self.marker_versions.get(project)
@@ -166,6 +180,33 @@ class _FakeStore:
             self._conn._current = None
 
 
+class _InjectedStore(_FakeStore):
+    """Caller-owned connection scope: yields conn with NO cleanup, mirroring
+    PgVectorStore(connection=...) whose _scope never commits/rolls back."""
+
+    @contextmanager
+    def _scope(self):
+        yield self._conn
+
+
+class _FakeClock:
+    """Deterministic clock: each call pair yields the next latency delta."""
+
+    def __init__(self, deltas_ms) -> None:
+        self._values: list[float] = []
+        t = 0.0
+        for delta in deltas_ms:
+            self._values.append(t)
+            t += delta / 1000.0
+            self._values.append(t)
+        self._idx = 0
+
+    def __call__(self) -> float:
+        value = self._values[self._idx]
+        self._idx += 1
+        return value
+
+
 class _BoundStore:
     """Stands in for PgVectorStore(connection=...) in tests."""
 
@@ -187,7 +228,8 @@ class _BoundStore:
 def _setup(*, cards=(), bound_error=None,
            versions=None, with_cards=("proj-a", "proj-b"),
            graph_rows=None, fail_markers=(), fail_count_table=None,
-           dict_rows=False, marker_versions=None, scoped=None):
+           dict_rows=False, marker_versions=None, scoped=None,
+           injected=False, fail_scope_for=()):
     if versions is None:
         versions = {"proj-a": _VER_A, "proj-b": _VER_B}
     conn = _FakeConnection(
@@ -204,8 +246,9 @@ def _setup(*, cards=(), bound_error=None,
             else {"proj-a": _VER_A, "proj-b": _VER_B}
         ),
         scoped=scoped if scoped is not None else {"proj-a": True, "proj-b": True},
+        fail_scope_for=fail_scope_for,
     )
-    store = _FakeStore(conn)
+    store = _InjectedStore(conn) if injected else _FakeStore(conn)
     bound = _BoundStore(conn, cards, error=bound_error)
     return conn, store, bound
 
@@ -214,13 +257,15 @@ def _inventory() -> dict:
     return {"proj-a": list(_SESSIONS_A), "proj-b": list(_SESSIONS_B), "proj-c": ["sesshash-GAMMA-1"]}
 
 
-def _run(store, bound, inventory, baseline=None, version_keys=None):
+def _run(store, bound, inventory, baseline=None, version_keys=None, clock=None):
+    kwargs = {"clock": clock} if clock is not None else {}
     return run_probe(
         store=store,
         inventory=inventory,
         baseline=baseline,
         version_keys=version_keys,
         store_binder=lambda conn: bound,
+        **kwargs,
     )
 
 
@@ -314,9 +359,10 @@ def test_scope_mismatch_distinguished_from_empty_results():
     result = _run(store, bound, _inventory())
 
     nodes = result["by_api"]["graph_project_nodes"]
-    assert nodes["calls"] == 2
+    assert nodes["calls"] == 1
+    assert nodes["not_executed"] == 1
     assert nodes["status_counts"] == {"ok": 1, "scope_mismatch": 1}
-    assert nodes["success_rate"] == 0.5
+    assert nodes["success_rate"] == 1.0
     assert "scope_mismatch_detected" in result["flags"]
     # Mismatched project's graph queries are not executed at all.
     graph_executes = [
@@ -326,6 +372,61 @@ def test_scope_mismatch_distinguished_from_empty_results():
     assert len(graph_executes) == len(GRAPH_APIS)
     assert all(params[0] == "proj-a" for params in graph_executes)
     assert result["by_api"][API_CARDS]["success_rate"] == 1.0
+
+
+def test_injected_connection_rollback_after_failure_next_paths_ok():
+    conn, store, bound = _setup(
+        cards=[{"memory_id": "memid-1"}],
+        injected=True,
+        fail_markers={"/* GRAPH_NEIGHBORS_NHOP */"},
+    )
+    result = _run(store, bound, _inventory())
+
+    # Every path's transaction was terminated by rollback even though the
+    # injected-connection scope performs no cleanup itself, so the aborted
+    # N-hop transaction cannot poison later measurements.
+    assert conn.rollback_calls == len(conn.transactions)
+    assert not conn.in_transaction
+    assert result["by_api"][API_CARDS]["success_rate"] == 1.0
+    assert result["by_api"]["graph_neighbors_nhop"]["status_counts"] == {"exception": 2}
+    for api in GRAPH_APIS:
+        if api != "graph_neighbors_nhop":
+            assert result["by_api"][api]["success_rate"] == 1.0, api
+
+
+def test_scope_lookup_failure_is_error_not_mismatch():
+    conn, store, bound = _setup(
+        cards=[{"memory_id": "memid-1"}],
+        fail_scope_for={"proj-b"},
+    )
+    result = _run(store, bound, _inventory())
+
+    nodes = result["by_api"]["graph_project_nodes"]
+    assert nodes["status_counts"] == {"ok": 1, "error": 1}
+    assert nodes["error_classes"] == {"RuntimeError": 1}
+    assert nodes["calls"] == 1
+    assert nodes["not_executed"] == 1
+    assert "graph_errors_detected" in result["flags"]
+    assert "scope_mismatch_detected" not in result["flags"]
+    assert result["by_api"][API_CARDS]["success_rate"] == 1.0
+
+
+def test_not_executed_queries_excluded_from_calls_and_percentiles():
+    conn, store, bound = _setup(
+        cards=[{"memory_id": "memid-1"}],
+        scoped={"proj-a": True, "proj-b": False},
+    )
+    # Executed order: proj-a graph queries (6), then 3 card sessions.
+    # proj-b graph queries are not executed and consume no clock samples.
+    clock = _FakeClock([10, 20, 30, 40, 50, 60, 70, 80, 90])
+    result = _run(store, bound, _inventory(), clock=clock)
+
+    nodes = result["by_api"]["graph_project_nodes"]
+    assert nodes["calls"] == 1
+    assert nodes["not_executed"] == 1
+    assert nodes["p50_ms"] == 10.0
+    assert nodes["p95_ms"] == 10.0
+    assert result["by_api"][API_CARDS]["p50_ms"] == 80.0
 
 
 def test_graph_metrics_and_duplicate_counting_by_node_and_edge_id():
@@ -582,7 +683,7 @@ def test_graph_queries_execute_on_live_pg_readonly():
                 explicit_versions = {
                     str(k): str(v) for k, v in parsed.items() if isinstance(v, str)
                 }
-        selected, _pg_rows, versions, scoped = _select_projects(
+        selected, _pg_rows, versions, scoped, _scope_errors = _select_projects(
             _Store(), inventory, explicit_versions
         )
         chosen = None
@@ -591,7 +692,7 @@ def test_graph_queries_execute_on_live_pg_readonly():
         )
         with conn.cursor() as cur:
             for project in selected:
-                if not scoped.get(project, False):
+                if scoped.get(project) is not True:
                     continue
                 if run_readonly(cur, edges_sql, (project, versions[project])):
                     chosen = (project, versions[project])
