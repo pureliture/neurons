@@ -42,6 +42,7 @@ DEFAULT_PG_GRAPH_VERSION_KEY = ""
 AUTO_PG_GRAPH_VERSION_KEY = "auto"
 PG_GRAPH_VERSION_KEY_ENV = "NEURON_LBRAIN_PG_GRAPH_VERSION_KEY"
 PG_GRAPH_MATCH_MODE_ENV = "NEURON_LBRAIN_PG_GRAPH_MATCH_MODE"
+PG_GRAPH_MIN_SCORE_ENV = "NEURON_LBRAIN_PG_GRAPH_MIN_SCORE"
 
 _MAX_QUERY_TERMS = 8
 _MAX_LIMIT_K = 50
@@ -114,13 +115,30 @@ def _embedding_text(row: Mapping[str, Any]) -> str:
     ).strip()
 
 
+def _min_score_from_env(environ: Mapping[str, str]) -> float:
+    """Parse the optional minimum score; invalid values are content-free errors."""
+    raw = environ.get(PG_GRAPH_MIN_SCORE_ENV)
+    if raw is None or not str(raw).strip():
+        return 0.0
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        raise EvaluationError(
+            "pg graph min score must be a finite non-negative number"
+        ) from None
+    if not math.isfinite(value) or value < 0:
+        raise EvaluationError("pg graph min score must be a finite non-negative number")
+    return value
+
+
 def build_pg_graph_search_adapter_from_env(
     store: PgGraphStore, *, version_key: str, environ: Mapping[str, str]
 ) -> PgGraphSearchAdapter:
     """env의 opt-in match mode에 따라 그래프 검색 adapter를 만든다."""
+    min_score = _min_score_from_env(environ)
     mode = str(environ.get(PG_GRAPH_MATCH_MODE_ENV, "keyword")).strip()
     if mode == "keyword":
-        return PgGraphSearchAdapter(store, version_key=version_key)
+        return PgGraphSearchAdapter(store, version_key=version_key, min_score=min_score)
     if mode != "embedding":
         raise EvaluationError("pg graph match mode must be keyword or embedding")
     from ..rag_ingress.embedding_provider import build_openai_embedding_provider
@@ -131,7 +149,9 @@ def build_pg_graph_search_adapter_from_env(
         provider = build_openai_embedding_provider(environ=environ)
     except Exception:
         raise EvaluationError("pg graph embedding requires a configured embedding endpoint") from None
-    return PgGraphSearchAdapter(store, version_key=version_key, embed=provider.embed)
+    return PgGraphSearchAdapter(
+        store, version_key=version_key, embed=provider.embed, min_score=min_score
+    )
 
 
 def _safe_summary(label: Any) -> str:
@@ -262,14 +282,35 @@ class PgGraphSearchAdapter:
         *,
         version_key: str = DEFAULT_PG_GRAPH_VERSION_KEY,
         embed: Callable[[str], Sequence[float]] | None = None,
+        min_score: float = 0.0,
     ) -> None:
+        if (
+            isinstance(min_score, bool)
+            or not isinstance(min_score, (int, float))
+            or not math.isfinite(float(min_score))
+            or float(min_score) < 0
+        ):
+            raise EvaluationError("pg graph min score must be a finite non-negative number")
         self._store = store
         self._version_key = str(version_key or "")
         self._embed = embed
+        self._min_score = float(min_score)
+        self._dropped_candidates: list[dict[str, Any]] = []
         self._embedding_cache: OrderedDict[str, tuple[float, ...]] = OrderedDict()
         self._truncated_embedding_queries = 0
         self._diagnostics = PgGraphLaneDiagnostics()
         self._resolved_version_keys: dict[str, str | None] = {}
+
+    def consume_last_dropped_candidates(self) -> list[dict[str, Any]]:
+        """Return and clear this adapter's last search's dropped candidates.
+
+        In-memory only: entries carry ``memory_id``, ``score``,
+        ``_graph_label`` and ``reason``; nothing here reaches ``diagnostics``
+        or any report.
+        """
+        dropped = self._dropped_candidates
+        self._dropped_candidates = []
+        return dropped
 
     def diagnostics(self) -> dict[str, Any]:
         """Aggregate-only counters collected by this adapter's searches."""
@@ -353,15 +394,54 @@ class PgGraphSearchAdapter:
         *,
         limit: int,
         conn: Any,
-    ) -> tuple[int, list[tuple[str, float, str]]]:
+    ) -> tuple[int, list[tuple[str, float, str]], list[dict[str, Any]]]:
         if not candidates:
-            return 0, []
+            return 0, [], []
         nearest = self._store.rank_embeddings(query_vector, vectors, limit=limit, conn=conn)
-        matches = []
-        for item in nearest:
-            row = candidates[int(item["ordinal"]) - 1]
-            matches.append((str(row["node_id"]), min(1.0, float(item["score"])), str(row["label"])))
-        return len(candidates), matches
+        nearest_by_ordinal = {
+            int(item["ordinal"]): float(item["score"]) for item in nearest
+        }
+        matches: list[tuple[str, float, str]] = []
+        dropped: list[dict[str, Any]] = []
+        for ordinal, (row, vector) in enumerate(
+            zip(candidates, vectors, strict=True), start=1
+        ):
+            node_id = str(row["node_id"])
+            label = str(row["label"] or "")
+            nearest_score = nearest_by_ordinal.get(ordinal)
+            if nearest_score is None:
+                # Both vectors are normalized, so their dot product is the
+                # cosine similarity: no additional SQL is needed to explain
+                # a candidate the SQL limit (or the positivity filter) cut.
+                dot = sum(
+                    left * right
+                    for left, right in zip(query_vector, vector, strict=True)
+                )
+                dropped.append(
+                    {
+                        "memory_id": f"pggraph:{node_id}",
+                        "score": round(float(dot), 6),
+                        "_graph_label": label,
+                        "reason": (
+                            "score_threshold"
+                            if dot <= 0 or dot < self._min_score
+                            else "top_k_cutoff"
+                        ),
+                    }
+                )
+                continue
+            if nearest_score <= 0 or nearest_score < self._min_score:
+                dropped.append(
+                    {
+                        "memory_id": f"pggraph:{node_id}",
+                        "score": round(float(nearest_score), 6),
+                        "_graph_label": label,
+                        "reason": "score_threshold",
+                    }
+                )
+                continue
+            matches.append((node_id, min(1.0, nearest_score), label))
+        return len(candidates), matches, dropped
 
     def search(
         self,
@@ -373,6 +453,8 @@ class PgGraphSearchAdapter:
     ) -> list[Mapping[str, Any]]:
         """Return at most ``limit_k`` hits ordered by score then node_id."""
 
+        self._dropped_candidates = []
+        dropped: list[dict[str, Any]] = []
         project = project_from_brain_id(brain_id)
         if not project.strip():
             raise EvaluationError("pg graph lane requires a non-empty project")
@@ -431,11 +513,12 @@ class PgGraphSearchAdapter:
                     )
                     return []
                 if embedded is not None:
-                    candidates, scored = self._rank_embedding_matches(
+                    candidates, scored, threshold_dropped = self._rank_embedding_matches(
                         *embedded,
                         limit=max(limit * 4, 50),
                         conn=conn,
                     )
+                    dropped.extend(threshold_dropped)
                 else:
                     rows = self._store.search_nodes(
                         terms,
@@ -453,8 +536,17 @@ class PgGraphSearchAdapter:
                         if not node_id:
                             continue
                         value = _score(row, terms)
-                        if value > 0:
-                            scored.append((node_id, value, str(row.get("label") or "")))
+                        if value <= 0 or value < self._min_score:
+                            dropped.append(
+                                {
+                                    "memory_id": f"pggraph:{node_id}",
+                                    "score": round(float(value), 6),
+                                    "_graph_label": str(row.get("label") or ""),
+                                    "reason": "score_threshold",
+                                }
+                            )
+                            continue
+                        scored.append((node_id, value, str(row.get("label") or "")))
                 scored.sort(key=lambda item: (-item[1], item[0]))
 
                 ranked: dict[str, tuple[float, str]] = {
@@ -462,6 +554,7 @@ class PgGraphSearchAdapter:
                     for node_id, value, label in scored[:limit]
                 }
                 neighbor_added = 0
+                neighbor_threshold: dict[str, tuple[float, str]] = {}
                 for node_id, value, _label in scored[:limit]:
                     neighborhood = self._store.neighbors(
                         node_id,
@@ -475,18 +568,58 @@ class PgGraphSearchAdapter:
                         neighbor_id = str(neighbor.get("node_id") or "")
                         if not neighbor_id:
                             continue
+                        neighbor_label = str(neighbor.get("label") or "")
+                        if self._min_score > 0 and neighbor_value < self._min_score:
+                            if neighbor_id in ranked:
+                                continue
+                            previous = neighbor_threshold.get(neighbor_id)
+                            if previous is None or neighbor_value > previous[0]:
+                                neighbor_threshold[neighbor_id] = (
+                                    neighbor_value,
+                                    neighbor_label,
+                                )
+                            continue
+                        neighbor_threshold.pop(neighbor_id, None)
                         current = ranked.get(neighbor_id)
                         if current is None or neighbor_value > current[0]:
-                            ranked[neighbor_id] = (
-                                neighbor_value,
-                                str(neighbor.get("label") or ""),
-                            )
+                            ranked[neighbor_id] = (neighbor_value, neighbor_label)
                             if current is None:
                                 neighbor_added += 1
+                for neighbor_id in sorted(neighbor_threshold):
+                    neighbor_value, neighbor_label = neighbor_threshold[neighbor_id]
+                    dropped.append(
+                        {
+                            "memory_id": f"pggraph:{neighbor_id}",
+                            "score": round(float(neighbor_value), 6),
+                            "_graph_label": neighbor_label,
+                            "reason": "score_threshold",
+                        }
+                    )
 
                 ordered = sorted(
                     ranked.items(), key=lambda item: (-item[1][0], item[0])
                 )[:limit]
+                ordered_ids = {node_id for node_id, _ in ordered}
+                cutoff: dict[str, tuple[float, str]] = {}
+                for node_id, value, label in scored[limit:]:
+                    if node_id not in ordered_ids:
+                        cutoff[node_id] = (value, label)
+                for node_id, (value, label) in ranked.items():
+                    if node_id in ordered_ids:
+                        continue
+                    current = cutoff.get(node_id)
+                    if current is None or value > current[0]:
+                        cutoff[node_id] = (value, label)
+                for node_id in sorted(cutoff):
+                    value, label = cutoff[node_id]
+                    dropped.append(
+                        {
+                            "memory_id": f"pggraph:{node_id}",
+                            "score": round(float(value), 6),
+                            "_graph_label": label,
+                            "reason": "top_k_cutoff",
+                        }
+                    )
                 if include_relations:
                     edges = self._store.edges_between_nodes(
                         [node_id for node_id, _ in ordered],
@@ -516,6 +649,27 @@ class PgGraphSearchAdapter:
             # No store error, query, project or version_key reaches the report.
             raise EvaluationError("pg graph lane search failed") from None
 
+        surviving = {f"pggraph:{node_id}" for node_id in ordered_ids}
+        merged_dropped: dict[str, dict[str, Any]] = {}
+        for entry in dropped:
+            memory_id = str(entry.get("memory_id") or "")
+            if not memory_id or memory_id in surviving:
+                continue
+            current = merged_dropped.get(memory_id)
+            if current is None:
+                merged_dropped[memory_id] = entry
+                continue
+            new_score = float(entry["score"])
+            old_score = float(current["score"])
+            if new_score > old_score:
+                current["score"] = new_score
+            if current["reason"] != "score_threshold":
+                current["reason"] = entry["reason"]
+        self._dropped_candidates = (
+            [merged_dropped[key] for key in sorted(merged_dropped)]
+            if include_relations
+            else []
+        )
         return [
             {
                 "memory_id": f"pggraph:{node_id}",
