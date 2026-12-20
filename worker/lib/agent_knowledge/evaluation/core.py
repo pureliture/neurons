@@ -31,6 +31,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -539,6 +540,20 @@ def fuse_hits(
     return fused
 
 
+def validate_min_score(value: Any) -> float | None:
+    """Validate an optional relational score threshold without echoing it."""
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) < 0
+    ):
+        raise EvaluationError("min_score must be a finite non-negative number")
+    return float(value)
+
+
 def _run_one_config(
     name: str,
     search: SearchFn,
@@ -548,8 +563,14 @@ def _run_one_config(
     judge: RelevanceJudge | None,
     graded_judge: GradedJudge | None,
     clock: Callable[[], float],
+    dropped_out: dict[int, list[Mapping[str, Any]]] | None = None,
 ) -> ConfigRun:
-    """Run one configuration; hits stay in-process (see :data:`ConfigRun`)."""
+    """Run one configuration; hits stay in-process (see :data:`ConfigRun`).
+
+    When ``dropped_out`` is supplied, a search function carrying the private
+    ``_consume_dropped_candidates`` attribute has its per-query dropped
+    candidates moved into it in memory and cleared from the adapter.
+    """
     returned: list[float] = []
     scores: list[float] = []
     latencies_ms: list[float] = []
@@ -563,6 +584,19 @@ def _run_one_config(
     errors = 0
     fingerprints: dict[int, list[str]] = {}
 
+    def collect_dropped(index: int) -> None:
+        if dropped_out is None:
+            return
+        consumer = getattr(search, "_consume_dropped_candidates", None)
+        if not callable(consumer):
+            return
+        try:
+            entries = list(consumer())
+        except Exception:  # dropped evidence is best-effort, never a search failure
+            entries = []
+        if entries:
+            dropped_out[index] = entries
+
     for index, item in enumerate(queries):
         start = clock()
         try:
@@ -570,9 +604,13 @@ def _run_one_config(
         except Exception as exc:  # aggregate-only: exception type name, never message
             errors += 1
             error_types[type(exc).__name__] += 1
-            latencies_ms.append((clock() - start) * 1000.0)
+            elapsed_ms = (clock() - start) * 1000.0
+            collect_dropped(index)
+            latencies_ms.append(elapsed_ms)
             continue
-        latencies_ms.append((clock() - start) * 1000.0)
+        elapsed_ms = (clock() - start) * 1000.0
+        collect_dropped(index)
+        latencies_ms.append(elapsed_ms)
         latency_by_query[index] = latencies_ms[-1]
         returned.append(float(len(hits)))
         fps: list[str] = []
@@ -817,7 +855,18 @@ def run_evaluation(
     fusions: Sequence[FusionSpec | str] | FusionSpec | str | None = None,
     relational_queries: Sequence[RelationalQuery] | None = None,
     path_judge: CompletionFn | None = None,
+    preserve_evidence_dir: str | Path | None = None,
+    min_score: float | None = None,
+    dropped_candidates_by_config: (
+        Mapping[str, Mapping[int, Sequence[Mapping[str, Any]]]] | None
+    ) = None,
 ) -> dict[str, Any]:
+    min_score = validate_min_score(min_score)
+    if preserve_evidence_dir is not None:
+        if relational_queries is None:
+            raise EvaluationError("evidence preservation requires relational cases")
+        if not str(preserve_evidence_dir).strip():
+            raise EvaluationError("evidence directory must be a non-empty path")
     if judge is not None and graded_judge is not None:
         raise EvaluationError("judge and graded_judge are mutually exclusive")
     if not (1 <= int(limit_k) <= _MAX_LIMIT_K):
@@ -846,6 +895,9 @@ def run_evaluation(
     per_query_graded: dict[str, dict[int, dict[str, int]]] = {}
     hit_pairs_by_config: dict[str, dict[int, list[tuple[str, Mapping[str, Any]]]]] = {}
     latency_by_config: dict[str, dict[int, float]] = {}
+    collected_dropped: dict[str, dict[int, list[Mapping[str, Any]]]] = {
+        name: {} for name in configs
+    }
     for name, search in configs.items():
         aggregate, fps, graded, hit_pairs, latencies = _run_one_config(
             name,
@@ -855,12 +907,18 @@ def run_evaluation(
             judge=judge,
             graded_judge=graded_judge,
             clock=clock,
+            dropped_out=collected_dropped[name],
         )
         aggregates[name] = aggregate
         per_query[name] = fps
         per_query_graded[name] = graded
         hit_pairs_by_config[name] = hit_pairs
         latency_by_config[name] = latencies
+    if dropped_candidates_by_config:
+        for name, per_query_dropped in dropped_candidates_by_config.items():
+            target = collected_dropped.setdefault(name, {})
+            for index, entries in per_query_dropped.items():
+                target.setdefault(int(index), []).extend(entries)
 
     comparison = None
     if base in per_query and treatment in per_query:
@@ -993,7 +1051,13 @@ def run_evaluation(
         from .relational import summarize_relational
 
         report["relational"] = summarize_relational(
-            relational_queries, hit_pairs_by_config, limit_k=int(limit_k), completion=path_judge
+            relational_queries,
+            hit_pairs_by_config,
+            limit_k=int(limit_k),
+            completion=path_judge,
+            preserve_evidence_dir=preserve_evidence_dir,
+            min_score=min_score,
+            dropped_candidates_by_config=collected_dropped,
         )
     assert_aggregate_only(report)
     return report

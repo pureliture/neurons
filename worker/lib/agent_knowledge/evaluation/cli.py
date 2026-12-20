@@ -51,6 +51,7 @@ from .core import (
     make_model_graded_judge,
     parse_fusion_specs,
     run_evaluation,
+    validate_min_score,
 )
 from .relational import RELATIONAL_CONFIGS, RELATIONAL_SCHEMA, load_relational_queries
 
@@ -207,6 +208,10 @@ def build_search_fns_from_env(
                 pg_hits, _graph.search(query, brain_id, limit_k, include_relations=include_relations)
             )
 
+        if _graph is not None:
+            # Private attribute: the 3-tuple return contract is unchanged,
+            # while core can move per-query dropped candidates in memory.
+            setattr(_search, "_consume_dropped_candidates", _graph.consume_last_dropped_candidates)
         fns[name] = _search
         lanes[name] = {
             "pg_recall": pg_search is not None,
@@ -288,6 +293,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--relational", action="store_true", help="evaluate directed top-k paths")
+    parser.add_argument(
+        "--preserve-evidence",
+        default=None,
+        help=(
+            "private directory for per-query relational evidence "
+            "(requires --relational; created 0700 with a 0600 JSONL file)"
+        ),
+    )
+    parser.add_argument(
+        "--min-score",
+        type=float,
+        default=None,
+        help="drop pg graph hits below this finite non-negative score (--relational)",
+    )
     parser.add_argument("--limit-k", type=int, default=5)
     parser.add_argument("--project", default="", help="default /project/<project> for queries without one")
     parser.add_argument("--ledger", default="", help="ledger path (required for --no-dry-run)")
@@ -326,6 +345,12 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.preserve_evidence is not None:
+            if not args.relational:
+                raise EvaluationError("--preserve-evidence requires --relational")
+            if not str(args.preserve_evidence).strip():
+                raise EvaluationError("--preserve-evidence requires a non-empty directory")
+        min_score = validate_min_score(args.min_score)
         default_configs = (
             RELATIONAL_CONFIGS if args.relational else (DEFAULT_BASE_CONFIG, DEFAULT_TREATMENT_CONFIG)
         )
@@ -388,6 +413,8 @@ def main(argv: list[str] | None = None) -> int:
                 fusions=fusion_specs,
                 relational_queries=cases,
                 path_judge=path_judge,
+                preserve_evidence_dir=args.preserve_evidence,
+                min_score=min_score,
             )
             report["lanes_bound"] = lanes
             if DEFAULT_PG_GRAPH_CONFIG in diagnostics_providers:

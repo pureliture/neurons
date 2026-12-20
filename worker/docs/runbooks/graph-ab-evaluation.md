@@ -140,6 +140,44 @@ done
 각각 쓴다. 승인된 judge 엔드포인트에 판정용 텍스트만 넘기고, 히트 원문과
 구조적 식별자는 판정 프롬프트에 넣지 않는다.
 
+### 증거 보존과 블라인드 감사
+
+`--preserve-evidence <dir>`(`--relational` 필요)는 질의별 증거를 비공개로
+보존한다. 디렉토리는 사용 시점에 `0700`으로 조이고, `<dir>/relational_evidence.jsonl`은
+`O_CREAT|O_EXCL|O_NOFOLLOW`와 `0600`으로 생성 시점부터 제한하며 기존 파일은
+덮어쓰지 않는다(실패 시 `--out` 보고서를 쓰지 않고 exit 2). 레코드 스키마는
+`graph_relational_evidence.v1`이며 config·질의 순번·기대 경로 유형(관계/방향/
+시그니처)·반환 경로(임시 슬롯, 허용 라벨, 관계)·탈락 후보 집계·경로/정밀도/judge
+상태만 담는다. 질의, 경로 설명, 답변, 히트 본문, 노드 ID/해시, 세션 ID는 기록 전
+fail-closed 검증에서 거부되고 공개 `--out`/stdout에는 비공개 경로나 질의별
+레코드가 들어가지 않는다. `--dry-run`은 옵션만 검증하고 아무것도 만들지 않는다.
+
+`--min-score <float>`(유한한 `>= 0.0`)는 `pg_plus_pg_graph` 히트 중 점수가
+없거나 임계값 미만인 후보를 탈락으로 기록한 뒤 상위 `--limit-k`를 고른다.
+환경변수 `NEURON_LBRAIN_PG_GRAPH_MIN_SCORE`는 어댑터의 키워드/임베딩 후보
+필터에 같은 임계값을 적용한다(기본 `0.0`은 기존 동작과 동일).
+
+감사 스크립트는 표준 라이브러리만 사용한다. `--sample-csv`는 기대 경로 유형·
+하니스 판정·config·질의 순번을 숨긴 블라인드 채점 CSV(`0600`)이고, stdout은
+허용 목록 집계 JSON(`relational_evidence_audit.v1`)만 출력한다.
+
+```bash
+# worker 디렉토리에서
+cd worker
+uv run --group dev python -m agent_knowledge.evaluation.cli \
+  --relational --queries "$RELATIONAL_QUERIES" \
+  --out "$REPORT_DIR/relational.json" --limit-k 5 --min-score 0.5 \
+  --preserve-evidence "$PRIVATE_EVIDENCE_DIR" \
+  --ledger "$READ_ONLY_LEDGER" --no-dry-run
+
+# 저장소 루트에서
+cd ..
+python scripts/audit_relational_evidence.py \
+  --evidence "$PRIVATE_EVIDENCE_DIR" \
+  --sample-csv "$PRIVATE_AUDIT_DIR/samples.csv" --sample-size 20 --seed 42 \
+  --out "$REPORT_DIR/relational-audit.json"
+```
+
 ## 로컬/클러스터 실행 순서
 
 ```bash
