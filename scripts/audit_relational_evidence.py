@@ -36,6 +36,7 @@ FAILURE_REASONS = (
 DROP_REASONS = ("score_threshold", "top_k_cutoff")
 CONFIG_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 SAFE_RELATION = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+SAFE_SLOT = re.compile(r"n[0-9]+")
 
 FORBIDDEN_PATTERNS = (
     re.compile(r"sha256:[0-9a-f]{64}", re.IGNORECASE),
@@ -204,11 +205,17 @@ def _classify(path: Mapping[str, Any], expected: Mapping[str, Any]) -> str | Non
     ):
         return "invalid_chain"
     slots: list[str] = []
-    for position, node in enumerate(nodes):
+    for node in nodes:
         if not isinstance(node, Mapping):
             return "invalid_chain"
-        slot = node.get("slot")
-        if not isinstance(slot, str) or slot != f"n{position}" or slot in slots:
+        slot, label = node.get("slot"), node.get("label")
+        if (
+            not isinstance(slot, str)
+            or not SAFE_SLOT.fullmatch(slot)
+            or slot in slots
+            or not isinstance(label, str)
+            or not label.strip()
+        ):
             return "invalid_chain"
         slots.append(slot)
     relations: list[str] = []
@@ -428,11 +435,9 @@ def assert_audit_summary_aggregate_only(summary: Any) -> None:
 # -- (iii) blind sample CSV ---------------------------------------------------
 
 
-def _chain(row: Mapping[str, Any]) -> tuple[str, str]:
-    paths = row.get("returned_paths")
-    if not isinstance(paths, list) or not paths or not isinstance(paths[0], Mapping):
+def _path_chains(path: Any) -> tuple[str, str]:
+    if not isinstance(path, Mapping):
         return "", ""
-    path = paths[0]
     nodes = path.get("nodes")
     labels = (
         [
@@ -459,20 +464,29 @@ def _chain(row: Mapping[str, Any]) -> tuple[str, str]:
 def _sample_rows(
     records: Sequence[Mapping[str, Any]], *, sample_size: int, seed: int
 ) -> list[list[str]]:
-    ordered = sorted(
-        records,
-        key=lambda record: (str(record["config"]), int(record["query_index"])),
-    )
-    random.Random(seed).shuffle(ordered)
+    # One unit per returned path (an empty unit when there is none), sorted
+    # deterministically and then shuffled. ``expected_path_type`` is never read.
+    pool: list[tuple[str, int, int, Any, Mapping[str, Any]]] = []
+    for record in records:
+        config, index = str(record["config"]), int(record["query_index"])
+        paths = record.get("returned_paths")
+        if isinstance(paths, list) and paths:
+            for path_index, path in enumerate(paths):
+                pool.append((config, index, path_index, path, record))
+        else:
+            pool.append((config, index, 0, None, record))
+    pool.sort(key=lambda item: item[:3])
+    random.Random(seed).shuffle(pool)
     rows: list[list[str]] = []
-    for position, record in enumerate(ordered[:sample_size], start=1):
-        label_chain, edge_chain = _chain(record)
+    for position, (_config, _index, _path_index, path, record) in enumerate(
+        pool[:sample_size], start=1
+    ):
+        label_chain, edge_chain = _path_chains(path)
         labels = record.get("returned_node_labels")
         dropped = record.get("dropped_candidates")
-        expected = record.get("expected_path_type")
         row = [
             f"S{position:04d}",
-            str(expected.get("hop_count")) if isinstance(expected, Mapping) else "",
+            str(_int(path.get("hop_count")) if isinstance(path, Mapping) else 0),
             label_chain,
             edge_chain,
             str(len(labels)) if isinstance(labels, list) else "0",

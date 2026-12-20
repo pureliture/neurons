@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import importlib.util
 import json
+import math
 import os
 import random
 import stat
@@ -26,6 +28,8 @@ from agent_knowledge.evaluation.evidence import (
     EVIDENCE_FILENAME,
     EVIDENCE_SCHEMA,
     assert_evidence_record_safe,
+    extract_returned_paths,
+    summarize_dropped_candidates,
     write_relational_evidence,
 )
 from agent_knowledge.evaluation.pg_graph_adapter import (
@@ -372,8 +376,6 @@ def test_would_complete_expected_path_is_none_without_adapter_edge_info(
 
 
 def test_mixed_direction_path_is_preserved_for_direction_mismatch() -> None:
-    from agent_knowledge.evaluation.evidence import extract_returned_paths
-
     hits = [
         _hit(1, "PiEvent", ("HAS_SUPPORT", 2)),
         _hit(2, "PiSupport"),
@@ -404,6 +406,7 @@ class KeywordStore:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
         self.neighbor_calls: list[str] = []
+        self.neighbor_nodes: list[dict[str, Any]] = []
 
     @contextmanager
     def transaction(self) -> Iterator[object]:
@@ -434,7 +437,7 @@ class KeywordStore:
         conn: object,
     ) -> dict[str, list[dict[str, Any]]]:
         self.neighbor_calls.append(node_id)
-        return {"nodes": [], "edges": []}
+        return {"nodes": list(self.neighbor_nodes), "edges": []}
 
     def edges_between_nodes(
         self,
@@ -466,7 +469,7 @@ def test_keyword_adapter_tracks_threshold_and_top_k_drops() -> None:
         _fact("node-e", "alpha beta"),
     ]
     adapter = PgGraphSearchAdapter(KeywordStore(rows), version_key=_V)  # type: ignore[arg-type]
-    baseline = adapter.search("alpha beta", _BRAIN_ID, 1)
+    baseline = adapter.search("alpha beta", _BRAIN_ID, 1, include_relations=True)
     baseline_dropped = adapter.consume_last_dropped_candidates()
     assert [entry["reason"] for entry in baseline_dropped].count("top_k_cutoff") == 3
     assert [entry["reason"] for entry in baseline_dropped].count("score_threshold") == 1
@@ -474,7 +477,7 @@ def test_keyword_adapter_tracks_threshold_and_top_k_drops() -> None:
     adapter = PgGraphSearchAdapter(  # type: ignore[arg-type]
         KeywordStore(rows), version_key=_V, min_score=0.6
     )
-    hits = adapter.search("alpha beta", _BRAIN_ID, 1)
+    hits = adapter.search("alpha beta", _BRAIN_ID, 1, include_relations=True)
     dropped = adapter.consume_last_dropped_candidates()
     assert [hit["memory_id"] for hit in hits] == ["pggraph:node-a"]
     reasons = {entry["memory_id"]: entry["reason"] for entry in dropped}
@@ -572,7 +575,7 @@ def test_embedding_adapter_tracks_threshold_and_top_k_without_extra_sql() -> Non
         [_entity("node-a", "alpha"), _entity("node-b", "beta"), _entity("node-c", "gamma")]
     )
     adapter = PgGraphSearchAdapter(store, version_key=_V, embed=_vectors)  # type: ignore[arg-type]
-    hits = adapter.search("query", _BRAIN_ID, 1)
+    hits = adapter.search("query", _BRAIN_ID, 1, include_relations=True)
     assert [hit["memory_id"] for hit in hits] == ["pggraph:node-a"]
     dropped = adapter.consume_last_dropped_candidates()
     assert {entry["memory_id"]: entry["reason"] for entry in dropped} == {
@@ -589,7 +592,7 @@ def test_embedding_adapter_tracks_threshold_and_top_k_without_extra_sql() -> Non
     adapter = PgGraphSearchAdapter(  # type: ignore[arg-type]
         store, version_key=_V, embed=_vectors, min_score=0.7
     )
-    adapter.search("query", _BRAIN_ID, 1)
+    adapter.search("query", _BRAIN_ID, 1, include_relations=True)
     dropped = adapter.consume_last_dropped_candidates()
     assert {entry["memory_id"]: entry["reason"] for entry in dropped} == {
         "pggraph:node-b": "score_threshold",
@@ -1112,3 +1115,207 @@ def test_cli_evidence_failure_prevents_public_report(
     assert target.read_text(encoding="utf-8") == "existing"
     captured = capsys.readouterr()
     assert str(private_dir) not in captured.err + captured.out
+
+
+# -- review regressions ------------------------------------------------------
+
+
+def _csv_rows(path: Path) -> list[dict[str, str]]:
+    with path.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def test_audit_classify_accepts_slots_not_matching_node_position(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    expected = {
+        "hop_count": 2,
+        "relations": ["HAS_SUPPORT", "SUPPORTS"],
+        "directions": ["out", "out"],
+    }
+    forward = {
+        "hop_count": 2,
+        "nodes": [
+            {"slot": "n1", "label": "PiEvent"},
+            {"slot": "n2", "label": "PiSupport"},
+            {"slot": "n3", "label": "PiFact"},
+        ],
+        "edges": [
+            {"from_slot": "n1", "to_slot": "n2", "relation": "HAS_SUPPORT", "direction": "out"},
+            {"from_slot": "n2", "to_slot": "n3", "relation": "SUPPORTS", "direction": "out"},
+        ],
+    }
+    assert audit._classify(forward, expected) is None
+    reranked = {
+        "hop_count": 2,
+        "nodes": [
+            {"slot": "n2", "label": "PiEvent"},
+            {"slot": "n0", "label": "PiSupport"},
+            {"slot": "n1", "label": "PiFact"},
+        ],
+        "edges": [
+            {"from_slot": "n2", "to_slot": "n0", "relation": "HAS_SUPPORT", "direction": "out"},
+            {"from_slot": "n0", "to_slot": "n1", "relation": "SUPPORTS", "direction": "out"},
+        ],
+    }
+    assert audit._classify(reranked, expected) is None
+    duplicate = json.loads(json.dumps(forward))
+    duplicate["nodes"][2]["slot"] = "n2"
+    assert audit._classify(duplicate, expected) == "invalid_chain"
+    empty_label = json.loads(json.dumps(forward))
+    empty_label["nodes"][0]["label"] = " "
+    assert audit._classify(empty_label, expected) == "invalid_chain"
+
+    evidence_dir = tmp_path / "evidence"
+    write_relational_evidence(str(evidence_dir), [_audit_record(paths=[forward])])
+    assert audit.main(["--evidence", str(evidence_dir)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["configs"][GRAPH]["returned_paths_matched"] == 1
+    assert summary["configs"][GRAPH]["failure_reasons"]["invalid_chain"] == 0
+
+
+def test_audit_sample_hop_count_comes_from_returned_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    evidence_dir = tmp_path / "evidence"
+    write_relational_evidence(
+        str(evidence_dir),
+        [
+            _audit_record(
+                expected=("HAS_SUPPORT", "SUPPORTS"),
+                paths=[_path(["PiEvent", "PiSupport"], [("HAS_SUPPORT", "out")])],
+            )
+        ],
+    )
+    sample = tmp_path / "sample.csv"
+    assert audit.main(
+        ["--evidence", str(evidence_dir), "--sample-csv", str(sample), "--sample-size", "5"]
+    ) == 0
+    rows = _csv_rows(sample)
+    assert len(rows) == 1
+    assert rows[0]["hop_count"] == "1"
+    assert rows[0]["hop_count"] != "2"
+    capsys.readouterr()
+
+
+def test_audit_sample_expands_each_returned_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    evidence_dir = tmp_path / "evidence"
+    write_relational_evidence(
+        str(evidence_dir),
+        [
+            _audit_record(
+                paths=[
+                    _path(["PiEvent"], []),
+                    _path(["PiFact", "PiSupport"], [("SUPPORTS", "in")]),
+                ]
+            )
+        ],
+    )
+    sample = tmp_path / "sample.csv"
+    assert audit.main(
+        ["--evidence", str(evidence_dir), "--sample-csv", str(sample), "--sample-size", "2"]
+    ) == 0
+    rows = _csv_rows(sample)
+    assert len(rows) == 2
+    assert {row["node_label_chain"] for row in rows} == {
+        "PiEvent",
+        "PiFact -> PiSupport",
+    }
+    capsys.readouterr()
+
+
+def test_embedding_rank_limit_cut_is_dropped_not_matched() -> None:
+    adapter = PgGraphSearchAdapter(  # type: ignore[arg-type]
+        EmbeddingStore([]), version_key=_V, embed=_vectors
+    )
+    candidates = [
+        {"node_id": "node-a", "label": "PiEntity"},
+        {"node_id": "node-b", "label": "PiEntity"},
+    ]
+    _count, matches, dropped = adapter._rank_embedding_matches(
+        candidates, (1.0, 0.0), [(1.0, 0.0), (0.5, math.sqrt(0.75))], limit=1, conn=object()
+    )
+    assert [match[0] for match in matches] == ["node-a"]
+    assert dropped == [
+        {
+            "memory_id": "pggraph:node-b",
+            "score": 0.5,
+            "_graph_label": "PiEntity",
+            "reason": "top_k_cutoff",
+        }
+    ]
+
+
+def test_neighbor_below_min_score_is_not_ranked_and_is_recorded() -> None:
+    store = KeywordStore([_fact("node-a", "alpha beta")])
+    store.neighbor_nodes = [{"node_id": "node-z", "label": "PiFact"}]
+    adapter = PgGraphSearchAdapter(store, version_key=_V, min_score=0.6)  # type: ignore[arg-type]
+    hits = adapter.search("alpha beta", _BRAIN_ID, 2, include_relations=True)
+    assert [hit["memory_id"] for hit in hits] == ["pggraph:node-a"]
+    assert {
+        "memory_id": "pggraph:node-z",
+        "score": 0.5,
+        "_graph_label": "PiFact",
+        "reason": "score_threshold",
+    } in adapter.consume_last_dropped_candidates()
+
+
+def test_non_relational_search_leaves_no_dropped_memory_ids() -> None:
+    rows = [_fact("node-a", "alpha beta"), _fact("node-b", "alpha")]
+    adapter = PgGraphSearchAdapter(  # type: ignore[arg-type]
+        KeywordStore(rows), version_key=_V, min_score=0.6
+    )
+    adapter.search("alpha beta", _BRAIN_ID, 1)
+    assert adapter.consume_last_dropped_candidates() == []
+
+
+def test_dropped_path_completion_is_false_when_path_already_exists() -> None:
+    summary = summarize_dropped_candidates(
+        [
+            {
+                "memory_id": "pggraph:x",
+                "score": 0.1,
+                "_graph_label": "PiFact",
+                "reason": "top_k_cutoff",
+            }
+        ],
+        expected_nodes=("pggraph:x",),
+        expected_edges=(),
+        kept_nodes={"pggraph:x"},
+        kept_edges=set(),
+        path_found=True,
+        threshold=None,
+    )
+    assert summary["would_complete_expected_nodes"] is False
+    assert summary["would_complete_expected_path"] is False
+
+
+def test_reverse_edge_orientation_survives_and_audits_as_direction_mismatch() -> None:
+    from agent_knowledge.evaluation.evidence import _path_sort_key, _slot_order
+
+    hits = [
+        _hit(3, "PiFact", ("SUPPORTS", 2)),
+        _hit(2, "PiSupport"),
+        _hit(1, "PiEvent", ("HAS_SUPPORT", 2)),
+    ]
+    paths, labels = extract_returned_paths(hits, expected_hop_count=2)
+    assert labels == ["PiFact", "PiSupport", "PiEvent"]
+    # The desired orientation starts at the higher slot (n2 -> n1 <- n0);
+    # string-slot canonicalization used to discard exactly this view.
+    wanted = [
+        path
+        for path in paths
+        if [f"{edge['relation']}:{edge['direction']}" for edge in path["edges"]]
+        == ["HAS_SUPPORT:out", "SUPPORTS:in"]
+    ]
+    assert wanted
+    expected = {
+        "hop_count": 2,
+        "relations": ["HAS_SUPPORT", "SUPPORTS"],
+        "directions": ["out", "out"],
+    }
+    assert audit._classify(wanted[0], expected) == "direction_mismatch"
+    assert _slot_order("n2") < _slot_order("n10")
+    assert _path_sort_key((("n2",), ())) < _path_sort_key((("n10",), ()))

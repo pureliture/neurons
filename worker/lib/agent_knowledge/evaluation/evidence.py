@@ -233,14 +233,17 @@ def _directed_paths(
     return results
 
 
-def _reversed_path(
-    nodes: tuple[str, ...], path: tuple[tuple[str, str], ...]
-) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
-    flipped = tuple(
-        (relation, "in" if direction == "out" else "out")
-        for relation, direction in reversed(path)
-    )
-    return tuple(reversed(nodes)), flipped
+def _slot_order(slot: str) -> int:
+    """Numeric slot order: ``n2`` before ``n10``, unlike string order."""
+    match = re.fullmatch(r"n([0-9]+)", slot)
+    return int(match.group(1)) if match else -1
+
+
+def _path_sort_key(
+    entry: tuple[tuple[str, ...], tuple[tuple[str, str], ...]],
+) -> tuple[tuple[int, ...], tuple[tuple[str, str], ...]]:
+    nodes, path = entry
+    return tuple(_slot_order(node) for node in nodes), path
 
 
 def _mixed_paths(
@@ -262,10 +265,13 @@ def _mixed_paths(
         if len(results) >= _MAX_GENERATED_PATHS:
             return
         if len(path) >= 2 and has_in:
-            canonical = min((nodes, path), _reversed_path(nodes, path))
-            if canonical == (nodes, path) and canonical not in seen:
-                seen.add(canonical)
-                results.append(canonical)
+            # Both orientations are kept: the reverse view is what exposes a
+            # direction mismatch to the auditor, and slot numbers must not
+            # decide which one survives.
+            key = (nodes, path)
+            if key not in seen:
+                seen.add(key)
+                results.append(key)
         if len(path) == MAX_PATH_HOPS:
             return
         for target, relation, direction in adjacency.get(nodes[-1], ()):
@@ -311,12 +317,14 @@ def extract_returned_paths(
     slots, labels, order = _slot_map(hits)
     slot_labels = {slots[memory_id]: label for memory_id, label in labels.items()}
     edges = _edge_set(hits, slots)
-    directed = sorted(_directed_paths(sorted(edges), expected_hop_count))
+    directed = sorted(
+        _directed_paths(sorted(edges), expected_hop_count), key=_path_sort_key
+    )
     combined: list[tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = list(
         directed
     )
     directed_keys = set(directed)
-    for entry in sorted(_mixed_paths(sorted(edges))):
+    for entry in sorted(_mixed_paths(sorted(edges)), key=_path_sort_key):
         if entry not in directed_keys:
             combined.append(entry)
         if len(combined) >= MAX_RETURNED_PATHS:
@@ -405,8 +413,12 @@ def summarize_dropped_candidates(
                 known_edges.add((source, edge[0], edge[1]))
     nodes_complete = expected <= available_nodes
     edges_complete = nodes_complete and all(edge in known_edges for edge in expected_edges)
-    if edges_complete:
-        would_complete_path: bool | None = True
+    if path_found:
+        # A path that already exists cannot be "completed" by dropped hits;
+        # keep this consistent with would_complete_expected_nodes.
+        would_complete_path: bool | None = False
+    elif edges_complete:
+        would_complete_path = True
     elif not nodes_complete:
         would_complete_path = False
     elif any(

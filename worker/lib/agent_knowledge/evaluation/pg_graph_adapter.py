@@ -408,27 +408,39 @@ class PgGraphSearchAdapter:
         ):
             node_id = str(row["node_id"])
             label = str(row["label"] or "")
-            score = nearest_by_ordinal.get(ordinal)
-            if score is None or score < self._min_score:
+            nearest_score = nearest_by_ordinal.get(ordinal)
+            if nearest_score is None:
                 # Both vectors are normalized, so their dot product is the
-                # cosine similarity: no additional SQL is needed to decide
-                # whether this candidate was cut by the threshold.
+                # cosine similarity: no additional SQL is needed to explain
+                # a candidate the SQL limit (or the positivity filter) cut.
                 dot = sum(
                     left * right
                     for left, right in zip(query_vector, vector, strict=True)
                 )
-                if dot <= 0 or dot < self._min_score:
-                    dropped.append(
-                        {
-                            "memory_id": f"pggraph:{node_id}",
-                            "score": round(float(dot), 6),
-                            "_graph_label": label,
-                            "reason": "score_threshold",
-                        }
-                    )
-                    continue
-                score = max(0.0, min(1.0, dot)) if score is None else min(1.0, score)
-            matches.append((node_id, min(1.0, score), label))
+                dropped.append(
+                    {
+                        "memory_id": f"pggraph:{node_id}",
+                        "score": round(float(dot), 6),
+                        "_graph_label": label,
+                        "reason": (
+                            "score_threshold"
+                            if dot <= 0 or dot < self._min_score
+                            else "top_k_cutoff"
+                        ),
+                    }
+                )
+                continue
+            if nearest_score <= 0 or nearest_score < self._min_score:
+                dropped.append(
+                    {
+                        "memory_id": f"pggraph:{node_id}",
+                        "score": round(float(nearest_score), 6),
+                        "_graph_label": label,
+                        "reason": "score_threshold",
+                    }
+                )
+                continue
+            matches.append((node_id, min(1.0, nearest_score), label))
         return len(candidates), matches, dropped
 
     def search(
@@ -542,6 +554,7 @@ class PgGraphSearchAdapter:
                     for node_id, value, label in scored[:limit]
                 }
                 neighbor_added = 0
+                neighbor_threshold: dict[str, tuple[float, str]] = {}
                 for node_id, value, _label in scored[:limit]:
                     neighborhood = self._store.neighbors(
                         node_id,
@@ -555,14 +568,33 @@ class PgGraphSearchAdapter:
                         neighbor_id = str(neighbor.get("node_id") or "")
                         if not neighbor_id:
                             continue
+                        neighbor_label = str(neighbor.get("label") or "")
+                        if self._min_score > 0 and neighbor_value < self._min_score:
+                            if neighbor_id in ranked:
+                                continue
+                            previous = neighbor_threshold.get(neighbor_id)
+                            if previous is None or neighbor_value > previous[0]:
+                                neighbor_threshold[neighbor_id] = (
+                                    neighbor_value,
+                                    neighbor_label,
+                                )
+                            continue
+                        neighbor_threshold.pop(neighbor_id, None)
                         current = ranked.get(neighbor_id)
                         if current is None or neighbor_value > current[0]:
-                            ranked[neighbor_id] = (
-                                neighbor_value,
-                                str(neighbor.get("label") or ""),
-                            )
+                            ranked[neighbor_id] = (neighbor_value, neighbor_label)
                             if current is None:
                                 neighbor_added += 1
+                for neighbor_id in sorted(neighbor_threshold):
+                    neighbor_value, neighbor_label = neighbor_threshold[neighbor_id]
+                    dropped.append(
+                        {
+                            "memory_id": f"pggraph:{neighbor_id}",
+                            "score": round(float(neighbor_value), 6),
+                            "_graph_label": neighbor_label,
+                            "reason": "score_threshold",
+                        }
+                    )
 
                 ordered = sorted(
                     ranked.items(), key=lambda item: (-item[1][0], item[0])
@@ -633,7 +665,11 @@ class PgGraphSearchAdapter:
                 current["score"] = new_score
             if current["reason"] != "score_threshold":
                 current["reason"] = entry["reason"]
-        self._dropped_candidates = [merged_dropped[key] for key in sorted(merged_dropped)]
+        self._dropped_candidates = (
+            [merged_dropped[key] for key in sorted(merged_dropped)]
+            if include_relations
+            else []
+        )
         return [
             {
                 "memory_id": f"pggraph:{node_id}",
