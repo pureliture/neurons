@@ -273,6 +273,42 @@ def test_evidence_record_schema_paths_dropped_and_judge(tmp_path: Path) -> None:
     assert len(prompts) == 1
 
 
+def test_judge_status_enum_records_missing_skipped_and_error(tmp_path: Path) -> None:
+    cases = _cases(
+        _case("missing", answers={}),
+        _case("no-path"),
+        _case("error"),
+    )
+    rows = {
+        "missing": [_hit(1, "PiEvent", ("HAS_SUPPORT", 2)), _hit(2, "PiSupport", ("SUPPORTS", 3)), _hit(3, "PiFact")],
+        "no-path": [_hit(1, "PiEvent")],
+        "error": [_hit(1, "PiEvent", ("HAS_SUPPORT", 2)), _hit(2, "PiSupport", ("SUPPORTS", 3)), _hit(3, "PiFact")],
+    }
+
+    def judge(messages: Any) -> str:
+        question = json.loads(messages[1]["content"])["question"]
+        if question == "error":
+            raise RuntimeError("synthetic judge failure")
+        return '{"used": false}'
+
+    run_evaluation(
+        [case.input for case in cases],
+        {GRAPH: lambda query, _brain, _limit: rows[query]},
+        treatment=GRAPH,
+        limit_k=5,
+        relational_queries=cases,
+        path_judge=judge,
+        preserve_evidence_dir=str(tmp_path / "private"),
+    )
+    by_index = {
+        record["query_index"]: record["metrics"]["judge"]
+        for record in _read_evidence(tmp_path / "private")
+    }
+    assert by_index[0] == {"status": "missing_answer", "path_used": None, "score": None}
+    assert by_index[1] == {"status": "skipped_no_path", "path_used": None, "score": None}
+    assert by_index[2] == {"status": "error", "path_used": None, "score": None}
+
+
 def test_min_score_tracks_threshold_drops_and_expected_overlap(tmp_path: Path) -> None:
     cases = _cases(_case())
     rows = [
