@@ -208,10 +208,14 @@ def build_search_fns_from_env(
                 pg_hits, _graph.search(query, brain_id, limit_k, include_relations=include_relations)
             )
 
-        if _graph is not None:
+        if is_pg_graph_lane and pg_graph_adapter is not None:
             # Private attribute: the 3-tuple return contract is unchanged,
             # while core can move per-query dropped candidates in memory.
-            setattr(_search, "_consume_dropped_candidates", _graph.consume_last_dropped_candidates)
+            setattr(
+                _search,
+                "_consume_dropped_candidates",
+                pg_graph_adapter.consume_last_dropped_candidates,
+            )
         fns[name] = _search
         lanes[name] = {
             "pg_recall": pg_search is not None,

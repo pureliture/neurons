@@ -1361,3 +1361,69 @@ def test_cli_execute_merges_pg_graph_lane_store_diagnostics(tmp_path, monkeypatc
     assert lane["store"]["queries_evaluated"] == 1
     assert lane["merge"]["queries_compared"] == 1
     _assert_clean_aggregate_report(report)
+
+
+def test_build_search_fns_from_env_pg_graph_lane_wires_without_name_error(monkeypatch):
+    import agent_knowledge.evaluation.cli as cli
+    import agent_knowledge.evaluation.pg_graph_adapter as pga
+    import agent_knowledge.knowledge_search_service as kss
+    import agent_knowledge.ledger as ledger_mod
+    import agent_knowledge.postgres_store.pg_graph_store as pgs
+    import agent_knowledge.postgres_store.pgvector_store as pv
+    import agent_knowledge.rag_ingress.pg_recall as recall
+
+    class _Adapter:
+        def __init__(self) -> None:
+            self.consumed = 0
+
+        def search(self, query, brain_id, limit_k, include_relations=False):
+            return []
+
+        def consume_last_dropped_candidates(self):
+            self.consumed += 1
+            return []
+
+        def diagnostics(self):
+            return {}
+
+    class _Service:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+
+        def brain_query(self, *, brain_id, query, limit):
+            return {"results": []}
+
+    monkeypatch.setattr(
+        ledger_mod.Ledger, "open_read_only", staticmethod(lambda path: object())
+    )
+    monkeypatch.setattr(kss, "KnowledgeSearchService", _Service)
+    monkeypatch.setattr(kss, "build_index_client", lambda: object())
+    monkeypatch.setattr(pv, "PgVectorStore", lambda **kwargs: object())
+    monkeypatch.setattr(
+        recall, "build_pg_brain_query_search_from_env", lambda env: (lambda *a, **k: [])
+    )
+    monkeypatch.setattr(pgs, "PgGraphStore", lambda **kwargs: object())
+    adapter = _Adapter()
+    monkeypatch.setattr(
+        pga,
+        "build_pg_graph_search_adapter_from_env",
+        lambda store, *, version_key, environ: adapter,
+    )
+
+    env = {
+        "NEURON_LBRAIN_PGVECTOR_DSN": "postgresql://fake/db",
+        "LLM_BRAIN_PGVECTOR_DSN": "postgresql://fake/db",
+        "NEURON_LBRAIN_PG_GRAPH_VERSION_KEY": "sha256:" + "a" * 64,
+    }
+    fns, lanes, diagnostics = cli.build_search_fns_from_env(
+        configs=("pg_only", "pg_plus_pg_graph"), ledger_path="unused.sqlite", environ=env
+    )
+
+    assert set(fns) == {"pg_only", "pg_plus_pg_graph"}
+    assert lanes["pg_plus_pg_graph"]["pg_graph_tables"] is True
+    assert (
+        getattr(fns["pg_plus_pg_graph"], "_consume_dropped_candidates")
+        == adapter.consume_last_dropped_candidates
+    )
+    assert fns["pg_plus_pg_graph"]("q", "/project/demo", 3) == []
+    assert diagnostics == {"pg_plus_pg_graph": adapter.diagnostics}
