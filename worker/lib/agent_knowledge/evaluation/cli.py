@@ -6,7 +6,7 @@ services from existing env wiring (``NEURON_LBRAIN_PGVECTOR_DSN`` /
 ``LLM_BRAIN_PGVECTOR_DSN`` / ``NEURON_LEDGER_PG_DSN``, Pi graph env) and
 executes both configurations. Output contains aggregate numbers only.
 
-``--judge model`` is the single opt-in exception: hit text (memory only)
+``--judge model`` and ``--answer model`` are opt-in: prompt text (memory only)
 is sent to the already-configured internal model endpoint built from the
 existing model env (``resolve_model_connection_config`` +
 ``build_openai_compat_completion_fn``). No endpoint is configured for you
@@ -19,7 +19,8 @@ result lists (default: ``concat``). Merge rules are in-memory and covered
 in ``worker/docs/runbooks/graph-ab-evaluation.md``.
 
 ``--relational``은 검증된 top-k 경로와 사실 정밀도를 추가하고,
-``--judge model``을 사용하면 입력 파일에 있는 답변의 경로 사용을 판정한다.
+``--answer model``은 검색 결과로 답변을 생성한다. ``--judge model``은
+생성된 답변 또는 입력 파일에 있는 답변의 경로 사용을 판정한다.
 """
 
 from __future__ import annotations
@@ -248,15 +249,23 @@ def build_model_judge_from_env(
 
 
 def build_model_completion_from_env(
-    *, model: str = "", environ: Mapping[str, str] | None = None
+    *,
+    model: str = "",
+    environ: Mapping[str, str] | None = None,
+    allow_empty_text: bool = False,
 ) -> CompletionFn:
-    """관련성 판정과 경로 판정이 같은 모델 연결을 사용한다."""
+    """답변 생성과 판정에 사용하는 공통 모델 연결을 구성한다."""
     env = os.environ if environ is None else environ
     from ..model_connectors.env import resolve_model_connection_config
     from ..session_memory.llm_judge import DEFAULT_JUDGE_MODEL
 
     config = resolve_model_connection_config(env)
     if not config.llm.base_url:
+        if allow_empty_text:
+            raise EvaluationError(
+                "--answer model requires a configured model endpoint "
+                "(LLM_BRAIN_LLM_BASE_URL or OPENAI_BASE_URL)"
+            )
         raise EvaluationError(
             "--judge model requires a configured model endpoint "
             "(LLM_BRAIN_LLM_BASE_URL or OPENAI_BASE_URL); refusing to skip judging"
@@ -266,7 +275,7 @@ def build_model_completion_from_env(
     from ..session_memory.extraction_llm import build_openai_compat_completion_fn
 
     return build_openai_compat_completion_fn(
-        config.llm.base_url, chosen_model, api_key=api_key
+        config.llm.base_url, chosen_model, api_key=api_key, allow_empty_text=allow_empty_text
     )
 
 
@@ -326,13 +335,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="none",
         help=(
             "'none' (default) or 'model' using the configured internal model endpoint: "
-            "score hits 0~3, or judge supplied answers under --relational; aggregates only"
+            "score hits 0~3, or judge answers under --relational; aggregates only"
         ),
+    )
+    parser.add_argument(
+        "--answer",
+        choices=("model",),
+        help="generate answers from selected top-k hit text (requires --relational)",
     )
     parser.add_argument(
         "--judge-model",
         default="",
-        help="override the judge model for --judge model (default: LLM_BRAIN_LLM_MODEL, then the llm_judge default)",
+        help="override the model for judge and answer (default: LLM_BRAIN_LLM_MODEL, then the llm_judge default)",
     )
     parser.add_argument(
         "--fusion",
@@ -349,6 +363,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        if args.answer is not None and not args.relational:
+            raise EvaluationError("--answer requires --relational")
         if args.preserve_evidence is not None:
             if not args.relational:
                 raise EvaluationError("--preserve-evidence requires --relational")
@@ -386,10 +402,16 @@ def main(argv: list[str] | None = None) -> int:
             }
             if cases is not None:
                 report["relational"] = {"schema": RELATIONAL_SCHEMA}
+            if args.answer == "model":
+                report["answer_generation"] = "model"
             assert_aggregate_only(report)
         else:
             if not args.ledger:
                 raise EvaluationError("--ledger is required with --no-dry-run")
+            answer_completion = (
+                build_model_completion_from_env(model=args.judge_model, allow_empty_text=True)
+                if args.answer == "model" else None
+            )
             search_options = {"include_relations": True} if cases is not None else {}
             fns, lanes, diagnostics_providers = build_search_fns_from_env(
                 configs=configs, ledger_path=args.ledger, **search_options
@@ -398,10 +420,12 @@ def main(argv: list[str] | None = None) -> int:
                 build_model_judge_from_env(model=args.judge_model)
                 if args.judge == "model" and cases is None else None
             )
-            path_judge = (
-                build_model_completion_from_env(model=args.judge_model)
-                if args.judge == "model" and cases is not None else None
-            )
+            path_judge = None
+            if args.judge == "model" and cases is not None:
+                path_judge = (
+                    answer_completion if answer_completion is not None
+                    else build_model_completion_from_env(model=args.judge_model)
+                )
             treatment = (
                 DEFAULT_PG_GRAPH_CONFIG
                 if DEFAULT_PG_GRAPH_CONFIG in configs
@@ -417,6 +441,7 @@ def main(argv: list[str] | None = None) -> int:
                 fusions=fusion_specs,
                 relational_queries=cases,
                 path_judge=path_judge,
+                answer_completion=answer_completion,
                 preserve_evidence_dir=args.preserve_evidence,
                 min_score=min_score,
             )

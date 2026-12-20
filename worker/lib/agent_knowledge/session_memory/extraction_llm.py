@@ -46,6 +46,7 @@ def build_openai_compat_completion_fn(
     temperature: float = 0.0,
     post_fn: Callable[..., str] = _urllib_post,
     extra_headers: Mapping[str, str] | None = None,
+    allow_empty_text: bool = False,
 ) -> Callable[[list[dict]], str]:
     """An OpenAI-compatible /chat/completions completion_fn: messages -> assistant content."""
 
@@ -77,7 +78,7 @@ def build_openai_compat_completion_fn(
             content = data["choices"][0]["message"]["content"]
         except (ValueError, TypeError, KeyError, IndexError):
             raise ExtractionResponseError("extraction response is invalid") from None
-        if not isinstance(content, str) or not content.strip():
+        if not isinstance(content, str) or (not allow_empty_text and not content.strip()):
             raise ExtractionResponseError("extraction response requires non-empty assistant text")
         return content
 

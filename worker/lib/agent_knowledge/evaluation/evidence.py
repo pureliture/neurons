@@ -118,6 +118,28 @@ def _stats(values: Sequence[float]) -> dict[str, Any]:
 
 def assert_evidence_record_safe(record: Any) -> None:
     """Fail closed on forbidden keys or identifier-like evidence values."""
+    metrics = record.get("metrics") if isinstance(record, Mapping) else None
+    if isinstance(metrics, Mapping) and "answer_generation" in metrics:
+        metadata = metrics["answer_generation"]
+        if not isinstance(metadata, Mapping) or set(metadata) != {"status", "length", "sha256"}:
+            raise EvaluationError("invalid answer generation evidence")
+        status, length, digest = metadata["status"], metadata["length"], metadata["sha256"]
+        if status == "answered":
+            if (
+                type(length) is not int
+                or length <= 0
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            ):
+                raise EvaluationError("invalid answer generation evidence")
+            # Exempt only this validated digest; raw hashes anywhere else still fail closed.
+            record = dict(record, metrics=dict(metrics, answer_generation=dict(metadata, sha256=None)))
+        elif status == "answer_empty":
+            if type(length) is not int or length != 0 or digest is not None:
+                raise EvaluationError("invalid answer generation evidence")
+        elif status not in ("answer_error", "skipped_search_error") or length is not None or digest is not None:
+            raise EvaluationError("invalid answer generation evidence")
+
     stack: list[Any] = [record]
     while stack:
         node = stack.pop()
