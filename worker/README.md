@@ -93,20 +93,25 @@ vendored (`lib/agent_knowledge/`):
   lifecycle, transcript/session-memory state, memory cards, index projection
   audit, scheduler/GC evidence, and legacy-retirement gates. This is not a
   dendrite/client dependency.
-- `rag_ingress/shadow_worker.py` — NATS JetStream pull-consume worker 엔트리포인트
-- `rag_ingress/server_runtime.py` — `apply_server_redaction` / `normalize_ingest_job_payload` / `document_from_ingress_payload` / `public_ingress_leak_violations`
+- `rag_ingress/shadow_worker.py` — NATS JetStream pull-consume worker 엔트리포인트.
+  기본은 isolated shadow stream이고, live stream consume은 explicit opt-in에서
+  기존 durable consumer bind만 허용한다.
+- `rag_ingress/server_runtime.py` — loopback health/enqueue runtime과
+  `apply_server_redaction` / `normalize_ingest_job_payload` /
+  `document_from_ingress_payload` / `public_ingress_leak_violations`.
+  `drain_one_ingress_job`은 internal helper이지 HTTP route가 아니다.
 - `rag_ingress/index_adapter.py` — backend-neutral `IndexAdapter` 계약 (`IndexStatus`, natural-key 규칙). 현재 구현은 `couchdb_index_adapter.py`다.
 - `rag_ingress/rag_ready_document.py` — backend-neutral 문서 모델 + content_hash/idempotency_key 빌더
 - `rag_ingress/idempotency.py` / `state_db.py` / `domain_state.py` / `ingress_journal.py`
   — server-owned durable ingress state primitives and byte-faithful replay
-  journal. These are now owned here even when the live worker still uses the
-  smaller `shadow_ingest_log` path.
+  journal. CouchDB delivery uses canonical `RAGIngressStateDB`; the legacy
+  `shadow_ingest_log` remains an observer/mirror rather than retry authority.
 - `rag_ingress/delivery_executor.py` / `delivery_payload_gate.py` /
   `delivery_reconcile.py` / `delivery_drain.py` / `backfill.py` /
   `backfill_apply.py` / `state_sink.py` — server delivery/backfill primitives
   plus the state-DB ingress accept seam. `DeliveryExecutor` is wired by the
-  explicit CouchDB branch of `shadow_worker`; delivery/backfill CLIs remain
-  approval-gated and default-off.
+  explicit CouchDB branch of `shadow_worker`. Replay, backfill, and reconcile
+  CLI live paths are fail-closed/blocked.
 - `rag_ingress/product_surface_switch_plan.py` /
   `state_shadow_readiness.py` / `retirement_readiness.py` — read-only
   server-side readiness and legacy-retirement planning gates. These produce
@@ -116,11 +121,12 @@ vendored (`lib/agent_knowledge/`):
   selection, convergence-faithful payload reconstruction, byte-faithful journal
   replay, candidate-set digest gating, and redacted reporting. It uses an
   injected ingress client plus a local replay payload validator, and deliberately
-  does not import client `outbox_client` or monolith CLI wiring.
-- `rag_ingress/state_cli.py` — dry-run/fail-closed `rag-ingress-state`
-  compatibility command for replay delivery planning, queue backfill planning,
-  delivery drain dry-run, and delivery reconcile dry-run. Live approval-execute
-  wiring and RetiredIndexBridge/ingress POST clients remain excluded.
+  does not import client `outbox_client` or monolith CLI wiring. The current
+  state CLI exposes replay dry-run/probe only; its non-dry-run path is blocked.
+- `rag_ingress/state_cli.py` — fail-closed `rag-ingress-state` compatibility
+  command. Replay delivery, queue backfill, and delivery reconcile non-dry-run
+  paths are currently blocked; RetiredIndexBridge/ingress POST clients remain
+  excluded. `drain-deliveries` uses separate CouchDB wiring.
 - `session_memory/memory_card.py` / `session_memory/transcript_model.py` —
   server/brain-side MemoryCard candidate, envelope validation, redaction, and
   text-bound helpers used by `ledger.py`. Import via
@@ -255,30 +261,28 @@ vendored (`lib/agent_knowledge/`):
   해당 receipt 행의 본문을 별도로 읽는다.
 - 이 도구는 dry-run 전용이며 execute/delete 옵션이 없고, 보고서에는 raw ID나 project 이름을 넣지 않는다.
 
-## redelivery dedup (under-dedup 갭 수정)
+## redelivery dedup / canonical retry ownership
 
-라이브 worker는 lease가 없어 JetStream 재배달 시 동일 메시지를 재처리할 수 있고,
-기존 코드의 `submit_document`는 무조건 upload→metadata→parse 했다(중복문서 위험,
-은퇴한 Java worker보다 약함). 이를 닫기 위해 은퇴한 Java worker의 2계층 dedup을 복원했다:
+현재 CouchDB delivery 경로는 legacy direct `submit_document` dedup 대신 canonical state를 통과한다.
+`StateDBIngressSink`가 검증된 wire payload를 `RAGIngressStateDB`에 accept하고,
+`DeliveryExecutor`가 lease를 잡은 뒤 backend submit과 evidence 기록을 수행한다.
+JetStream 재배달이 발생해도 같은 idempotency key는 같은 canonical delivery row로 수렴하며,
+terminal `succeeded`/`quarantined` row는 다시 실행하지 않는다. 불확실하거나 재시도 가능한 결과는
+추측하지 않고 canonical retry deadline과 상태로 기록한다.
 
-1. **로컬 계층** — worker 자신의 durable `shadow_ingest_log`(idempotency_key→delivered+document_ref)를
-   submit 전에 조회. 이미 delivered면 재업로드하지 않고 기존 ref 재사용. 재시작 안전.
-2. **RetiredIndexBridge 폴백** — 로컬 row가 없으면 `find_by_natural_key`로 RetiredIndexBridge에서 동일
-   content_hash/idempotency_key 문서를 찾아 재사용. 첫 시도가 업로드 후 기록 전에
-   죽었거나 로컬 볼륨이 소실된 경우를 커버.
-
-폴백이 실제로 매칭되도록 `submit_document`가 `content_hash`+`idempotency_key`를
-업로드 메타데이터에 주입한다(Java worker의 contentHash 기록과 동등 parity).
+`shadow_ingest_log`는 legacy observer/mirror로 남아 있지만 retry authority는 아니다.
+RetiredIndexBridge natural-key fallback은 historical Java/legacy adapter 경로 설명이며
+active CouchDB runtime backend가 아니다.
 
 ## 실행
 
 - 이미지 기본값은 안전(격리 shadow 스트림, delivery off). compose `ingress-worker-py`
   서비스도 라이브 consume/deliver를 **opt-in**으로 둬서 `compose up`(ubuntu-smoke)은
-  안전하다. 라이브 배포는 env-file로 주입한다:
-  `RAG_INGRESS_STREAM=RAG_INGRESS_QUEUE`, `RAG_INGRESS_SUBJECT=rag.ingress.>`,
-  `RAG_INGRESS_DURABLE=rag_target_delivery_worker`, `RAG_INGRESS_ALLOW_LIVE_QUEUE=1`,
-  `RAG_INGRESS_DELIVER=1`, 7개 `RETIRED_INDEX_BRIDGE_*_DATASET_ID`(profile별 라우팅),
-  `RETIRED_INDEX_BRIDGE_BASE_URL`/`RETIRED_INDEX_BRIDGE_API_KEY`, `RAG_INGRESS_PRESSURE_URL`.
+  안전하다. 라이브 배포 env는 deployment-owned env file이 공급하며, active backend는
+  CouchDB다. worker는 live stream/consumer를 생성하거나 수정하지 않고, 명시 opt-in 시
+  기존 durable consumer 구성을 검증한 뒤 bind만 한다. retired external index bridge 변수는
+  active CouchDB delivery wiring이 아니며, `RAG_INGRESS_PRESSURE_URL`도 CouchDB backend에서는
+  effective delivery gate를 만들지 않는다.
 - 라이브 재배포 자체는 이 작업 범위 밖(별도 goal).
 
 ## 로컬 Model2Vec 임베딩 서비스 (`local-embedding`)

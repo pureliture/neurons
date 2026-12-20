@@ -1,13 +1,16 @@
-"""M6 backfill-apply seam: seed/sync a production state DB candidate.
+"""State DB backfill/accept apply seam.
 
 The M4 ``backfill.plan_backfill_from_payloads`` is a pure dry-run planner (no DB
-write). This seam adds the approval-gated LIVE counterpart: it applies the planned
-rows to a ``RAGIngressStateDB`` candidate so an operator-approved state DB can be
-created and then parity-checked with ``rag-ingress-state shadow-readiness``.
+write). This module applies planned rows to a ``RAGIngressStateDB`` when
+``dry_run=False``. It has two distinct call paths: ``StateDBIngressSink`` uses it
+as the live canonical accept path for validated ingress payloads, while the
+standalone ``rag-ingress-state backfill-apply`` command currently exposes dry-run
+planning only because its non-dry-run path is fail-closed. The historical M6
+operator-approved migration framing does not describe every current caller.
 
 Scope and safety:
-- It writes ONLY to the new state DB candidate. It never mutates the legacy ledger,
-  the source file queue, or RetiredIndexBridge.
+- It writes ONLY to the selected ``RAGIngressStateDB``. It never mutates the legacy
+  ledger, the source file queue, or RetiredIndexBridge.
 - It is idempotent for identical canonical envelopes: an existing command with
   the same ``idempotencyKey`` and envelope fingerprint is skipped, while a
   mutated envelope re-using the key is reported as a conflict.

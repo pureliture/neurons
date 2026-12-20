@@ -1,4 +1,15 @@
-"""Fake-only delivery reconcile scaffolding for M3."""
+"""Backend-aware delivery reconciliation helpers.
+
+``DeliveryReconciler`` compares a canonical delivery row with backend evidence. It
+uses source-aware natural-key evidence first without letting an ``unknown`` generic
+status refute a verified natural-key success, then records succeeded, replayable,
+failed_retryable, or quarantined transitions in ``RAGIngressStateDB``.
+
+Current wiring is limited: production runtime does not call this class, and
+``rag-ingress-state reconcile-deliveries`` exposes dry-run selection only; its
+non-dry-run path is fail-closed. Treat this as a reconciliation implementation and
+test seam, not an active live recovery service.
+"""
 
 from __future__ import annotations
 

@@ -88,8 +88,9 @@ services:
 
   ingress-worker-py:
     # G2 live delivery worker, co-located (Python). Replaces the retired Java
-    # ingress-worker above. Consumes the live RAG_INGRESS_QUEUE WorkQueue and
-    # delivers to RetiredIndexBridge. WorkQueue allows ONE consumer of this durable — do not
+    # ingress-worker above. When explicitly opted in it consumes the live
+    # RAG_INGRESS_QUEUE WorkQueue and delivers through the configured backend
+    # (currently CouchDB only). WorkQueue allows ONE consumer of this durable — do not
     # run this alongside another consumer of rag_target_delivery_worker (e.g. a
     # separate live compose project). Live re-deploy is a separate goal.
     build:

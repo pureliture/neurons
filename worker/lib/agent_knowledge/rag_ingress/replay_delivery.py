@@ -1,11 +1,14 @@
-"""M6 replay-delivery seam: genuinely re-enqueue replay_requested rows.
+"""Replay-delivery seam: genuinely re-enqueue replay_requested rows.
 
 Unlike the M5 replay disposition (``mark_replay_requested_if_queued``, which only
 re-armed the ledger row and recorded a ``replay_requested`` marker without causing
 any re-delivery), this seam reconstructs an ingress enqueue payload from the local
-ledger and re-POSTs it to the rag-ingress-queue, creating a NEW queue job so the
-existing delivery worker re-delivers the document to RetiredIndexBridge. This is the resolution
-of the M5 system-manager BLOCKING-1 follow-up.
+ledger and re-POSTs it to the rag-ingress-queue, creating a NEW queue job for the
+current ingress delivery path. The historical M6 target was RetiredIndexBridge;
+that external bridge is retired and is not the active runtime backend. In current
+wiring the non-dry-run ``rag-ingress-state replay-deliver`` path is fail-closed,
+so the CLI exposes dry-run/probe planning only even though this module keeps an
+injected-client live seam.
 
 Reconstruction fidelity (honest scope):
 - For enqueues that predate the M7 ``IngressJournal``, the original wire payload body
@@ -33,10 +36,11 @@ re-POST is not suppressed as a duplicate of the original (never-delivered) job. 
 same (row, attempt) always produces the same key, so a re-run after a CAS race is
 idempotent at the ingress (existing job file) under that same assumption.
 
-dry-run and probe modes perform no POST and no ledger mutation. Live execution is
-candidate-set-digest bound and per-row CAS-guarded, exactly like the M5 seams. The
-report contains only counts, booleans, and a digest -- never raw body, text,
-knowledge ids, chunk ids, or job ids.
+dry-run and probe modes perform no POST and no ledger mutation. The library live
+execution path is candidate-set-digest bound and per-row CAS-guarded, exactly like
+the M5 seams, but the current state CLI blocks non-dry-run execution before any
+POST or ledger mutation. The report contains only counts, booleans, and a digest --
+never raw body, text, knowledge ids, chunk ids, or job ids.
 """
 
 from __future__ import annotations

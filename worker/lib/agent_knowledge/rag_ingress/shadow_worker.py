@@ -1,24 +1,28 @@
-"""G1 shadow worker — server-side consume→deliver→state, reusing agent-knowledge.
+"""Server-side consume→deliver→state worker, reusing agent-knowledge.
 
-This is the Phase G1 (R2-full + C) artifact: a Python worker that reuses the
-existing agent-knowledge ingest pipeline (``document_from_ingress_payload`` +
-``IndexAdapter``) and owns a server-volume IngestStateStore SQLite,
-driven by a NATS JetStream consumer.
+This Python worker reuses the existing agent-knowledge ingest pipeline
+(``document_from_ingress_payload`` + ``IndexAdapter``) and owns server-volume
+state, driven by a NATS JetStream consumer.
 
 SAFETY (critical): the live stream ``RAG_INGRESS_QUEUE`` uses ``WorkQueue``
-retention, which forbids a second overlapping consumer (a parallel consumer would
-steal/delete the live Java worker's messages). Therefore the shadow worker NEVER
-attaches to ``RAG_INGRESS_QUEUE``; it consumes an isolated shadow stream
-(``RAG_INGRESS_SHADOW`` / subject ``rag.shadow.>``) fed by synthetic events. The
-live ingress-api, ``rag_target_delivery_worker``, stream, and production
-delivery are untouched.
+retention, which forbids a second overlapping consumer. The default mode is
+therefore the isolated shadow stream (``RAG_INGRESS_SHADOW`` / subject
+``rag.shadow.>``). Consuming the live stream is an explicit opt-in: selecting
+``RAG_INGRESS_QUEUE`` must be paired with ``allow_live`` (or
+``ALLOW_LIVE_QUEUE=1`` for the CLI), and the worker then only binds to the
+existing durable consumer after validating stream, subject, ack policy, and
+``max_deliver`` configuration. It never creates or modifies the live stream or
+consumer; missing permissions, a missing consumer, or configuration drift fail
+closed.
 
 Modes:
   - ``process`` : process one in-memory payload (used by the local dry-run / smoke).
-  - ``consume`` : async NATS JetStream loop over the shadow stream (Ubuntu shadow).
+  - ``consume`` : async NATS JetStream loop; isolated shadow by default, live only
+    through the opt-in described above.
 
 Delivery is gated by ``deliver``: in shadow/parallel observation it is False
-(record state only); the isolated smoke sets it True and cleans up the doc.
+(record state only). Live delivery additionally requires the deployment's
+explicit delivery opt-in and uses the canonical CouchDB delivery path.
 """
 from __future__ import annotations
 
