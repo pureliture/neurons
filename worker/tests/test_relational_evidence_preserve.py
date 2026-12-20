@@ -775,6 +775,20 @@ def test_assert_evidence_record_safe_fails_closed(record: dict[str, Any]) -> Non
     }
 
 
+def test_evidence_exempts_only_the_validated_answer_digest() -> None:
+    record = _safe_record()
+    digest = "a" * 64
+    metadata = {"status": "answered", "length": 8, "sha256": digest}
+    record["metrics"]["answer_generation"] = metadata
+    assert_evidence_record_safe(record)
+    assert metadata["sha256"] == digest
+    with pytest.raises(EvaluationError, match="identifier-like"):
+        assert_evidence_record_safe(dict(record, note=digest))
+    metadata["sha256"] = "raw model answer"
+    with pytest.raises(EvaluationError, match="invalid answer generation evidence"):
+        assert_evidence_record_safe(record)
+
+
 def test_unsafe_labels_and_relations_are_masked_and_private_text_never_serialized(
     tmp_path: Path,
 ) -> None:

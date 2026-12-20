@@ -855,6 +855,7 @@ def run_evaluation(
     fusions: Sequence[FusionSpec | str] | FusionSpec | str | None = None,
     relational_queries: Sequence[RelationalQuery] | None = None,
     path_judge: CompletionFn | None = None,
+    answer_completion: CompletionFn | None = None,
     preserve_evidence_dir: str | Path | None = None,
     min_score: float | None = None,
     dropped_candidates_by_config: (
@@ -885,8 +886,11 @@ def run_evaluation(
             raise EvaluationError("relational cases must match the evaluation query sequence")
         if set(configs) - set(RELATIONAL_CONFIGS):
             raise EvaluationError("relational evaluation supports pg_only and pg_plus_pg_graph")
-    elif path_judge is not None:
-        raise EvaluationError("path judge requires relational cases")
+    else:
+        if path_judge is not None:
+            raise EvaluationError("path judge requires relational cases")
+        if answer_completion is not None:
+            raise EvaluationError("answer generation requires relational cases")
 
     fusion_specs = parse_fusion_specs(fusions)
 
@@ -1055,10 +1059,13 @@ def run_evaluation(
             hit_pairs_by_config,
             limit_k=int(limit_k),
             completion=path_judge,
+            answer_completion=answer_completion,
             preserve_evidence_dir=preserve_evidence_dir,
             min_score=min_score,
             dropped_candidates_by_config=collected_dropped,
         )
+    if answer_completion is not None:
+        report["answer_generation"] = "model"
     assert_aggregate_only(report)
     return report
 
