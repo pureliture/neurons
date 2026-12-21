@@ -9,7 +9,6 @@ from __future__ import annotations
 import contextlib
 import io
 import os
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -376,19 +375,19 @@ def test_exhausted_release_rotates_across_cycles(monkeypatch) -> None:
         build_cli, "time", SimpleNamespace(monotonic=lambda: next(ticks))
     )
 
-    cursor, released = build_cli._release_changed_exhausted(
+    cursor, released, _capped = build_cli._release_changed_exhausted(
         object(), exhausted, attempts
     )
     assert (cursor, released) == ("sha256:aa", [])
-    cursor, released = build_cli._release_changed_exhausted(
+    cursor, released, _capped = build_cli._release_changed_exhausted(
         object(), exhausted, attempts, after=cursor
     )
     assert (cursor, released) == ("sha256:bb", [])
-    cursor, released = build_cli._release_changed_exhausted(
+    cursor, released, _capped = build_cli._release_changed_exhausted(
         object(), exhausted, attempts, after=cursor
     )
     assert (cursor, released) == ("sha256:cc", [])
-    cursor, released = build_cli._release_changed_exhausted(
+    cursor, released, _capped = build_cli._release_changed_exhausted(
         object(), exhausted, attempts, after=cursor
     )
     assert (cursor, released) == ("sha256:aa", [])
@@ -644,11 +643,17 @@ def test_release_cursor_is_checkpointed_and_resumed(
     )
     monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
     monkeypatch.setattr(build_cli, "_EXHAUSTED_RELEASE_BUDGET_SECONDS", 0.001)
+    clock = {"now": 0.0}
+    monkeypatch.setattr(
+        build_cli, "time", SimpleNamespace(monotonic=lambda: clock["now"])
+    )
     probes: list[str] = []
 
     def slow_pointer(_store, identity):
         probes.append(identity)
-        time.sleep(0.005)
+        # Controlled clock: the next loop check is deterministically over
+        # budget, with no sleep-based race before the probe.
+        clock["now"] += 1.0
         return True, settled
 
     monkeypatch.setattr(build_cli, "_pointer_identity", slow_pointer)
@@ -659,6 +664,7 @@ def test_release_cursor_is_checkpointed_and_resumed(
     assert state.get("exhausted_release_cursor") == first
 
     probes.clear()
+    clock["now"] += 1.0
     _cycle(store, checkpoint)
     assert probes[0] == second
 
@@ -822,14 +828,14 @@ def test_capped_release_probe_retries_with_a_larger_cap(monkeypatch) -> None:
     attempts = {identity: 6}
     calls: list[int | None] = []
 
-    def fake_hash(_store, _sid, *, max_rows=None, report_capped=False):
+    def fake_hash(_store, _sid, *, max_rows=None, deadline=None, report_capped=False):
         calls.append(max_rows)
         return "sha256:" + "b" * 64, len(calls) == 1
 
     monkeypatch.setattr(build_cli, "_recorded_source_hash", fake_hash)
     monkeypatch.setattr(build_cli, "_pointer_identity", lambda *_a, **_k: (True, ""))
 
-    _cursor, released = build_cli._release_changed_exhausted(
+    _cursor, released, _capped = build_cli._release_changed_exhausted(
         object(), exhausted, attempts, remaining_seconds=1000
     )
 
@@ -848,14 +854,14 @@ def test_capped_release_probe_keeps_suppression_without_budget(
     attempts = {identity: 6}
     calls: list[int | None] = []
 
-    def fake_hash(_store, _sid, *, max_rows=None, report_capped=False):
+    def fake_hash(_store, _sid, *, max_rows=None, deadline=None, report_capped=False):
         calls.append(max_rows)
         return "sha256:" + "e" * 64, True
 
     monkeypatch.setattr(build_cli, "_recorded_source_hash", fake_hash)
     monkeypatch.setattr(build_cli, "_pointer_identity", lambda *_a, **_k: (True, ""))
 
-    cursor, released = build_cli._release_changed_exhausted(
+    cursor, released, _capped = build_cli._release_changed_exhausted(
         object(), exhausted, attempts, remaining_seconds=0
     )
 
@@ -892,3 +898,85 @@ def test_capped_deferred_probe_keeps_attempts(tmp_path: Path, monkeypatch) -> No
     assert state["pending_session_attempts"][identity] == 6
     assert state.get("deferred_release_session_ids") == [identity]
     assert identity not in build_cli._pending_session_ids(state)
+
+
+def test_large_release_retry_rotates_with_its_own_cursor(monkeypatch) -> None:
+    first = "sha256:" + "a" * 64
+    second = "sha256:" + "b" * 64
+    exhausted = {first: "sha256:" + "c" * 64, second: "sha256:" + "c" * 64}
+    attempts = {first: 6, second: 6}
+    calls: list[tuple[str, int | None, float | None]] = []
+
+    def fake_hash(_store, sid, *, max_rows=None, deadline=None, report_capped=False):
+        calls.append((sid, max_rows, deadline))
+        return "sha256:" + "d" * 64, True
+
+    monkeypatch.setattr(build_cli, "_recorded_source_hash", fake_hash)
+    monkeypatch.setattr(build_cli, "_pointer_identity", lambda *_a, **_k: (True, ""))
+
+    _cursor, _released, capped = build_cli._release_changed_exhausted(
+        object(), exhausted, attempts, capped_after=second, remaining_seconds=1000
+    )
+    assert capped == first
+    large = [call for call in calls if call[1] == build_cli._CAPPED_RELEASE_RETRY_MAX_ROWS]
+    assert [call[0] for call in large] == [first]
+    assert large[0][2] is not None
+
+    calls.clear()
+    _cursor, _released, capped = build_cli._release_changed_exhausted(
+        object(), exhausted, attempts, capped_after=first, remaining_seconds=1000
+    )
+    assert capped == second
+    large = [call for call in calls if call[1] == build_cli._CAPPED_RELEASE_RETRY_MAX_ROWS]
+    assert [call[0] for call in large] == [second]
+
+
+def test_deferred_queue_rotates_across_cycles(tmp_path: Path, monkeypatch) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    first = "sha256:" + "1" * 64
+    second = "sha256:" + "2" * 64
+    recorded = "sha256:" + "3" * 64
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        exhausted_session_ids={first: recorded, second: recorded},
+        pending_attempts={first: 6, second: 6},
+        deferred_release_session_ids=[first, second],
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(build_cli, "_DEFERRED_RELEASE_BUDGET_SECONDS", 0.001)
+    monkeypatch.setattr(build_cli, "_EXHAUSTED_RELEASE_BUDGET_SECONDS", 0.0)
+    clock = {"now": 0.0}
+    monkeypatch.setattr(
+        build_cli, "time", SimpleNamespace(monotonic=lambda: clock["now"])
+    )
+
+    def blocked_pointer(_store, identity):
+        clock["now"] += 1.0
+        return False, ""
+
+    monkeypatch.setattr(build_cli, "_pointer_identity", blocked_pointer)
+
+    _cycle(store, checkpoint)
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    # The tail the budget did not reach goes first next cycle.
+    assert state.get("deferred_release_session_ids") == [second, first]
+
+
+def test_explicit_row_cap_is_the_effective_limit() -> None:
+    from agent_knowledge.couchdb_source.source_revision import (
+        SourceRevisionCurrentnessLimitError,
+        _consume_currentness_row,
+    )
+
+    # Above the default guard, an explicit cap is honored.
+    _consume_currentness_row({"rows": 9000, "compact_bytes": 0, "max_rows": 100_000})
+
+    try:
+        _consume_currentness_row({"rows": 9000, "compact_bytes": 0})
+    except SourceRevisionCurrentnessLimitError:
+        pass
+    else:  # pragma: no cover - the default guard must still apply
+        raise AssertionError("default guard did not apply")

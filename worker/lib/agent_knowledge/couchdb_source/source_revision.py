@@ -2283,18 +2283,26 @@ def _consume_currentness_compact_bytes(budget: dict[str, int], compact: object) 
 def _consume_currentness_row(budget: dict[str, int], *, compact: object | None = None) -> None:
     budget["rows"] += 1
     # Callers that only need a cheap identity probe (exhausted-session release
-    # checks) set a much smaller per-budget cap; exceeding it is a limit error
-    # the caller handles, not a contract failure.
+    # checks) set a per-budget cap; exceeding it is a limit error the caller
+    # handles, not a contract failure. An explicit cap is the effective limit
+    # (a dedicated large retry may intentionally exceed the default guard).
     max_rows = budget.get("max_rows")
-    if max_rows is not None and budget["rows"] > max_rows:
-        raise SourceRevisionCurrentnessLimitError(
-            "source revision currentness read budget exceeded; session remains pending",
-            reason_code="source_revision_row_limit_exceeded",
-        )
-    if budget["rows"] > SOURCE_CURRENTNESS_MAX_ROWS:
+    if max_rows is not None:
+        if budget["rows"] > max_rows:
+            raise SourceRevisionCurrentnessLimitError(
+                "source revision currentness read budget exceeded; session remains pending",
+                reason_code="source_revision_row_limit_exceeded",
+            )
+    elif budget["rows"] > SOURCE_CURRENTNESS_MAX_ROWS:
         raise SourceRevisionCurrentnessLimitError(
             "source revision currentness row limit exceeded; session remains pending",
             reason_code="source_revision_row_limit_exceeded",
+        )
+    deadline = budget.get("deadline")
+    if deadline is not None and time.monotonic() >= float(deadline):
+        raise SourceRevisionCurrentnessLimitError(
+            "source revision currentness deadline exceeded; session remains pending",
+            reason_code="source_revision_deadline_exceeded",
         )
     if compact is not None:
         _consume_currentness_compact_bytes(budget, compact)
@@ -3356,19 +3364,24 @@ def source_hash_from_active_pointer(
         return None
 
 
-def _currentness_budget(max_rows: int | None = None) -> dict[str, int]:
+def _currentness_budget(
+    max_rows: int | None = None, deadline: float | None = None
+) -> dict[str, int]:
     budget = {"rows": 0, "compact_bytes": 0}
     if max_rows is not None:
         budget["max_rows"] = int(max_rows)
+    if deadline is not None:
+        budget["deadline"] = float(deadline)
     return budget
 
 
 def _child_currentness_budget(parent: dict[str, int]) -> dict[str, int]:
-    """A per-collection budget that keeps the parent's row cap and bytes."""
+    """A per-collection budget that keeps the parent's caps and deadline."""
     child = {"rows": 0, "compact_bytes": int(parent.get("compact_bytes", 0))}
-    max_rows = parent.get("max_rows")
-    if max_rows is not None:
-        child["max_rows"] = int(max_rows)
+    for key in ("max_rows", "deadline"):
+        value = parent.get(key)
+        if value is not None:
+            child[key] = value
     return child
 
 
@@ -3377,6 +3390,7 @@ def resolve_source_hash_for_currentness(
     session_id_hash: str,
     store: CouchDBSourceStore,
     max_rows: int | None = None,
+    deadline: float | None = None,
 ) -> str:
     """Resolve one source hash using bounded pages and a drift-fenced snapshot.
 
@@ -3396,7 +3410,7 @@ def resolve_source_hash_for_currentness(
     dm.assert_hash_like("session_id_hash", session_id_hash)
     activation_in_flight = False
     for attempt in range(SOURCE_CURRENTNESS_MAX_RETRIES + 1):
-        budget = _currentness_budget(max_rows)
+        budget = _currentness_budget(max_rows, deadline)
         try:
             pointer, parsed_pointer = _read_currentness_pointer(
                 store=store,
@@ -3413,14 +3427,14 @@ def resolve_source_hash_for_currentness(
                 _legacy_currentness_components(
                     store=store,
                     session_id_hash=session_id_hash,
-                    budget=_currentness_budget(max_rows),
+                    budget=_currentness_budget(max_rows, deadline),
                 )
             )
             second_hash = _source_hash_from_currentness_components(
                 _legacy_currentness_components(
                     store=store,
                     session_id_hash=session_id_hash,
-                    budget=_currentness_budget(max_rows),
+                    budget=_currentness_budget(max_rows, deadline),
                 )
             )
             if first_hash == second_hash:

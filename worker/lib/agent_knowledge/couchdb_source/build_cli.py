@@ -123,6 +123,7 @@ _EXHAUSTED_RELEASE_MAX_ROWS = 5000
 # pinned forever on the state fallback.
 _CAPPED_RELEASE_RETRY_MAX_ROWS = 100_000
 _CAPPED_RELEASE_MIN_REMAINING_SECONDS = 120.0
+_CAPPED_RELEASE_RESERVE_SECONDS = 5.0
 # Re-verifying a postponed exhausted session can itself be a legacy hash walk.
 # Bound it per cycle and carry the rest over instead of spending the whole
 # selection budget before the checkpoint is written.
@@ -942,6 +943,7 @@ def _write_selection_checkpoint(
     pending_attempts: dict[str, int] | None = None,
     exhausted_session_ids: dict[str, str] | None = None,
     exhausted_release_cursor: str = "",
+    capped_release_cursor: str = "",
     deferred_release_session_ids: list[str] | tuple[str, ...] = (),
 ) -> None:
     import datetime
@@ -974,6 +976,8 @@ def _write_selection_checkpoint(
         }
     if exhausted_release_cursor:
         payload["exhausted_release_cursor"] = str(exhausted_release_cursor)
+    if capped_release_cursor and exhausted_session_ids:
+        payload["capped_release_cursor"] = str(capped_release_cursor)
     deferred = [
         value
         for value in dict.fromkeys(str(v) for v in deferred_release_session_ids)
@@ -1527,6 +1531,7 @@ def _recorded_source_hash(
     session_id_hash: str,
     *,
     max_rows: int | None = None,
+    deadline: float | None = None,
     report_capped: bool = False,
 ):
     """Current active source hash for exhausted recording/release checks.
@@ -1553,6 +1558,7 @@ def _recorded_source_hash(
             session_id_hash=session_id_hash,
             store=store,
             **({"max_rows": max_rows} if max_rows is not None else {}),
+            **({"deadline": deadline} if deadline is not None else {}),
         )
         if resolved:
             if report_capped:
@@ -1610,8 +1616,9 @@ def _release_changed_exhausted(
     pending_attempts: dict[str, int],
     *,
     after: str = "",
+    capped_after: str = "",
     remaining_seconds: float = 0.0,
-) -> tuple[str, list[str]]:
+) -> tuple[str, list[str], str]:
     """Release exhausted identities only when their source identity moved.
 
     The active pointer is the authority the exhausted record was settled
@@ -1629,8 +1636,17 @@ def _release_changed_exhausted(
         items = [item for item in items if item[0] > after] + [
             item for item in items if item[0] <= after
         ]
+    # The large retry has its own rotation: the first capped identity would
+    # otherwise consume the slot every cycle and starve the rest.
+    capped_order = sorted(exhausted)
+    if capped_after:
+        capped_order = [i for i in capped_order if i > capped_after] + [
+            i for i in capped_order if i <= capped_after
+        ]
+    capped_head = capped_order[0] if capped_order else ""
     started = time.monotonic()
     cursor = after
+    capped_cursor = capped_after
     released: list[str] = []
     large_retry_used = False
     for identity, recorded_hash in items:
@@ -1650,19 +1666,21 @@ def _release_changed_exhausted(
                 max_rows=_EXHAUSTED_RELEASE_MAX_ROWS,
                 report_capped=True,
             )
-            if (
-                capped
-                and not large_retry_used
-                and remaining_seconds - (time.monotonic() - started)
-                >= _CAPPED_RELEASE_MIN_REMAINING_SECONDS
-            ):
+            if capped and not large_retry_used and identity == capped_head:
                 large_retry_used = True
-                current_hash, capped = _recorded_source_hash(
-                    store,
-                    identity,
-                    max_rows=_CAPPED_RELEASE_RETRY_MAX_ROWS,
-                    report_capped=True,
-                )
+                # Rotate the capped slot even when the budget cannot pay for
+                # the larger probe: otherwise one huge session retries forever.
+                capped_cursor = identity
+                available = remaining_seconds - (time.monotonic() - started)
+                if available >= _CAPPED_RELEASE_MIN_REMAINING_SECONDS:
+                    current_hash, capped = _recorded_source_hash(
+                        store,
+                        identity,
+                        max_rows=_CAPPED_RELEASE_RETRY_MAX_ROWS,
+                        deadline=time.monotonic()
+                        + max(1.0, available - _CAPPED_RELEASE_RESERVE_SECONDS),
+                        report_capped=True,
+                    )
             if capped:
                 # The state fallback is not evidence of a change: keep the
                 # suppression; the cursor already advanced so a later cycle
@@ -1672,7 +1690,7 @@ def _release_changed_exhausted(
             exhausted.pop(identity, None)
             pending_attempts.pop(identity, None)
             released.append(identity)
-    return cursor, released
+    return cursor, released, capped_cursor
 
 
 def _pg_ready_row_missing(
@@ -2336,12 +2354,12 @@ def _select_sessions_for_cycle(
         if _session_in_shard(sid, shard_index, shard_count)
     ]
     rescheduled: list[str] = []
+    carried: list[str] = []
+    tail: list[str] = []
     verification_started = time.monotonic()
     for position, identity in enumerate(deferred_release):
         if time.monotonic() - verification_started >= _DEFERRED_RELEASE_BUDGET_SECONDS:
-            # Out of time: keep the rest for the next cycle so this cycle still
-            # reaches the checkpoint write.
-            next_deferred_release.extend(deferred_release[position:])
+            tail = deferred_release[position:]
             break
         recorded = exhausted.get(identity)
         if recorded is None:
@@ -2350,7 +2368,7 @@ def _select_sessions_for_cycle(
             continue
         readable, current_hash = _pointer_identity(store, identity)
         if not readable:
-            next_deferred_release.append(identity)
+            carried.append(identity)
             continue
         if not current_hash:
             try:
@@ -2361,18 +2379,21 @@ def _select_sessions_for_cycle(
                     report_capped=True,
                 )
             except SelectionBudgetExceeded:
-                next_deferred_release.extend(deferred_release[position:])
+                tail = deferred_release[position:]
                 break
             if capped:
                 # The fallback state hash is not a source-change proof:
                 # keep the suppression and retry next cycle without touching
                 # the retry limit.
-                next_deferred_release.append(identity)
+                carried.append(identity)
                 continue
         if current_hash and current_hash != recorded:
             exhausted.pop(identity, None)
             pending_attempts.pop(identity, None)
             rescheduled.append(identity)
+    # Rotate the queue: whatever the budget did not reach goes first next
+    # cycle, so a slow head cannot starve the tail forever.
+    next_deferred_release = tail + carried + next_deferred_release
     pending_ids = list(dict.fromkeys([*pending_ids, *rescheduled]))
     pending_sessions = _resolve_pending_sessions(
         store,
@@ -2386,20 +2407,23 @@ def _select_sessions_for_cycle(
         allow_repair=persist,
     )
     if exhausted:
-        release_cursor, released = _release_changed_exhausted(
+        release_cursor, released, capped_release_cursor = _release_changed_exhausted(
             store,
             exhausted,
             pending_attempts,
             after=str(checkpoint.get("exhausted_release_cursor") or ""),
+            capped_after=str(checkpoint.get("capped_release_cursor") or ""),
             remaining_seconds=(
                 _selection_budget.remaining() if _selection_budget else 0.0
             ),
         )
     else:
-        release_cursor, released = "", []
+        release_cursor, released, capped_release_cursor = "", [], ""
     # A released identity has no pending work left, so re-schedule it next
     # cycle or a full walk that already passed its slice would never see it.
-    next_deferred_release = sorted(set(next_deferred_release) | set(released))
+    next_deferred_release = list(
+        dict.fromkeys([*next_deferred_release, *released])
+    )
     attempts_before = dict(pending_attempts)
     capped_candidates = {
         _session_identity(session) for session in pending_sessions
@@ -2493,8 +2517,8 @@ def _select_sessions_for_cycle(
                 for session in fresh
                 if _session_identity(session) not in exhausted
             ]
-            next_deferred_release = sorted(
-                set(next_deferred_release) | set(postponed)
+            next_deferred_release = list(
+                dict.fromkeys([*next_deferred_release, *postponed])
             )
             sessions = _dedupe_sessions(processed_pending + fresh)
             next_seq = str(new_checkpoint.get("last_seq") or last_seq)
@@ -2680,6 +2704,7 @@ def _select_sessions_for_cycle(
                 },
                 exhausted_session_ids=exhausted,
                 exhausted_release_cursor=release_cursor,
+                capped_release_cursor=capped_release_cursor,
                 deferred_release_session_ids=next_deferred_release,
             )
         except OSError:
@@ -2781,6 +2806,11 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
             exhausted_session_ids=exhausted,
             exhausted_release_cursor=(
                 str(checkpoint.get("exhausted_release_cursor") or "")
+                if exhausted
+                else ""
+            ),
+            capped_release_cursor=(
+                str(checkpoint.get("capped_release_cursor") or "")
                 if exhausted
                 else ""
             ),
