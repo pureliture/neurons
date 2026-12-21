@@ -147,6 +147,12 @@ def _begin_selection_budget() -> _SelectionBudget:
     return _SelectionBudget(_selection_budget_seconds())
 
 
+def _check_selection_budget() -> None:
+    budget = _selection_budget
+    if budget is not None:
+        budget.check()
+
+
 def _emit_selection_progress(done: int, total: int = 0) -> None:
     """Throttled ``selection`` progress event carrying real work counters."""
 
@@ -2158,6 +2164,11 @@ def _select_sessions_for_cycle(
             f"pending_recovered={len(processed_pending)} capped={str(capped).lower()}",
             file=sys.stderr,
         )
+
+    # Progress events are throttled, so the last emit can lag the last session:
+    # re-check before acknowledging anything. An exhausted budget must not
+    # persist a partial checkpoint or start projection.
+    _check_selection_budget()
 
     sessions = [
         session for session in sessions

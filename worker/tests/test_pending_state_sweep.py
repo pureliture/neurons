@@ -443,3 +443,42 @@ def test_full_walk_scan_loop_aborts_on_budget(tmp_path: Path, monkeypatch) -> No
 
     assert code == 3
     assert report["error"] == "selection_budget_exhausted"
+
+
+def test_budget_exhausted_after_last_session_does_not_persist_checkpoint(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = InMemoryCouchDBSourceStore()
+    # One projection state: the only progress emit happens in its scan, so the
+    # budget runs out after that emit and before the checkpoint write.
+    sid = dm.build_session_id_hash(PROVIDER, "late-budget")
+    store.put(
+        dm.build_projection_state_document(
+            session_id_hash=sid,
+            provider=PROVIDER,
+            project=PROJECT,
+            projection_status=dm.ProjectionStatus.PENDING,
+            active_content_hash=ACTIVE_HASH,
+        )
+    )
+    pg = _PgStore(ready_ids=set())
+    path = tmp_path / "selection-checkpoint.json"
+    _write_checkpoint(path)
+    before = build_cli._read_selection_checkpoint(str(path))
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(path))
+    monkeypatch.setattr(build_cli, "_selection_budget", None)
+    ticks = iter([0.0, 1.0, 10.0] + [10_000.0] * 64)
+    monkeypatch.setattr(
+        build_cli,
+        "_begin_selection_budget",
+        lambda: build_cli._SelectionBudget(5, monotonic=lambda: next(ticks, 10_000.0)),
+    )
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        code, report = _run_cli(
+            store, pg, path, env_overrides={"SESSION_MEMORY_SELECTION_MODE": "full"}
+        )
+
+    assert code == 3
+    assert report["error"] == "selection_budget_exhausted"
+    assert build_cli._read_selection_checkpoint(str(path)) == before
