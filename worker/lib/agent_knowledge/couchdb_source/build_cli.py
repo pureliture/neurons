@@ -395,9 +395,15 @@ def _select_sessions_needing_projection(
     probe_session = None
     if use_bulk_hashes:
         # Paged control scans replace a find_by_session query per session.
-        active_hashes, invalid_active = iter_active_source_hashes(store)
+        # Both scans are silent O(corpus) work, so they report real document
+        # counters through the same throttled selection progress channel.
+        active_hashes, invalid_active = iter_active_source_hashes(
+            store, progress_callback=_emit_selection_progress
+        )
         legacy_hashes = iter_legacy_source_hashes(
-            store, selector=dict(scope_selector) or None
+            store,
+            selector=dict(scope_selector) or None,
+            progress_callback=_emit_selection_progress,
         )
         for pointer in store.iter_by_type(
             SourceDocType.ACTIVE_SOURCE_REVISION,

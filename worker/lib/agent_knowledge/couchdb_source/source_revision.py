@@ -2874,6 +2874,7 @@ def iter_legacy_source_hashes(
     selector: dict | None = None,
     session_id_hashes: set[str] | None = None,
     max_sessions: int = 0,
+    progress_callback=None,
 ) -> dict[str, str]:
     """Fence-guarded legacy hash scan.
 
@@ -2892,6 +2893,7 @@ def iter_legacy_source_hashes(
             selector=selector,
             session_id_hashes=session_id_hashes,
             max_sessions=max_sessions,
+            progress_callback=progress_callback,
         )
         if not fence or SourceResolutionMemo._source_change_fence(store) == fence:
             return hashes
@@ -2905,6 +2907,7 @@ def _iter_legacy_source_hashes_once(
     selector: dict | None = None,
     session_id_hashes: set[str] | None = None,
     max_sessions: int = 0,
+    progress_callback=None,
 ) -> dict[str, str]:
     """Compute legacy currentness hashes with bounded, indexed reads.
 
@@ -2914,6 +2917,7 @@ def _iter_legacy_source_hashes_once(
     of all three document types. Sessions omitted by the cap, or with invalid
     control data, are left to the caller's fail-closed per-session resolver.
     """
+    progress_seen = 0
     components_by_session: dict[str, list[dict[str, str]]] = {}
     budgets: dict[str, dict[str, int]] = {}
     invalid: set[str] = set()
@@ -2933,7 +2937,12 @@ def _iter_legacy_source_hashes_once(
         scan_kwargs.update(use_index=use_index, allow_fallback=False)
 
     def _collect(document: dict, doc_type: str) -> None:
-        nonlocal total_compact_bytes
+        nonlocal total_compact_bytes, progress_seen
+        # Real documents examined, including ones that are skipped or fail
+        # closed below: the caller only needs to know the scan is advancing.
+        if progress_callback is not None:
+            progress_seen += 1
+            progress_callback(progress_seen, 0)
         session_id_hash = str(document.get("session_id_hash") or "")
         if not session_id_hash or session_id_hash in invalid:
             return
@@ -3133,7 +3142,7 @@ def _iter_legacy_source_hashes_once(
     return hashes
 
 def iter_active_source_hashes(
-    store: CouchDBSourceStore, *, page_size: int = 256
+    store: CouchDBSourceStore, *, page_size: int = 256, progress_callback=None
 ) -> tuple[dict[str, str], set[str]]:
     """Collect verified current source hashes with two paged control scans.
 
@@ -3156,6 +3165,7 @@ def iter_active_source_hashes(
 
     invalid: set[str] = set()
     pointers: dict[str, dict] = {}
+    scanned = 0
     try:
         for pointer in store.iter_by_type(
             dm.SourceDocType.ACTIVE_SOURCE_REVISION,
@@ -3170,6 +3180,9 @@ def iter_active_source_hashes(
             ],
             page_size=page_size,
         ):
+            scanned += 1
+            if progress_callback is not None:
+                progress_callback(scanned, 0)
             session_id_hash = str(pointer.get("session_id_hash") or "")
             if not session_id_hash:
                 continue
@@ -3203,6 +3216,9 @@ def iter_active_source_hashes(
             ],
             page_size=page_size,
         ):
+            scanned += 1
+            if progress_callback is not None:
+                progress_callback(scanned, 0)
             session_id_hash = str(manifest.get("session_id_hash") or "")
             if not session_id_hash:
                 continue

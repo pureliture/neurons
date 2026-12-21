@@ -406,3 +406,19 @@ def test_doc_type_index_rejects_partial_index() -> None:
     partial_def = {**base, "def": {**base["def"], "partial_filter_selector": {"doc_type": {"$eq": "transcript_session"}}}}
     assert sr._doc_type_index(_IndexListStore([partial_def])) == ""  # type: ignore[arg-type]
     assert sr._doc_type_index(_IndexListStore(["not-a-dict", base])) == ["legacy", "by_type"]  # type: ignore[arg-type]
+
+
+def test_legacy_scan_reports_document_progress() -> None:
+    inner = InMemoryCouchDBSourceStore()
+    for index in range(3):
+        _seed_session(inner, f"progress-{index}")
+
+    seen: list[tuple[int, int]] = []
+    hashes = sr.iter_legacy_source_hashes(
+        inner, progress_callback=lambda done, total: seen.append((done, total))
+    )
+
+    assert hashes
+    # One tick per document examined, monotonically increasing, no id payload.
+    assert [done for done, _ in seen] == list(range(1, len(seen) + 1))
+    assert all(total == 0 for _, total in seen)
