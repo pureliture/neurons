@@ -350,10 +350,6 @@ class PgPiStore:
         if node is None:
             return None
         props = self._props(node)
-        keys = (
-            "project", "operation_id", "window_id", "version_key", "generation",
-            "lease_epoch", "payload_hash",
-        )
         expected = {
             "project": require_non_empty(str(project or ""), "project"),
             "operation_id": require_opaque_id(operation_id, "operation_id"),
@@ -464,7 +460,7 @@ class PgPiStore:
         ))
         if not ids:
             return
-        scope = _version_scope(version_key, generation)
+        _version_scope(version_key, generation)
         project = require_non_empty(str(project or ""), "project")
         correction = require_non_empty(str(correction_id), "correction_id")
         rows = [self._read_node("support", item, project, version_key) for item in ids]
