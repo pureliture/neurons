@@ -3,8 +3,9 @@
 Unlike the M5 replay disposition (``mark_replay_requested_if_queued``, which only
 re-armed the ledger row and recorded a ``replay_requested`` marker without causing
 any re-delivery), this seam reconstructs an ingress enqueue payload from the local
-ledger and re-POSTs it to the rag-ingress-queue, creating a NEW queue job for the
-current ingress delivery path. The historical M6 target was RetiredIndexBridge;
+ledger and re-POSTs it through an injected enqueue client. The vendored HTTP
+endpoint writes a file-queue job; this is not the NATS-backed delivery worker's
+input and the default HTTP runtime has no delivery hook. The historical M6 target was RetiredIndexBridge;
 that external bridge is retired and is not the active runtime backend. In current
 wiring the non-dry-run ``rag-ingress-state replay-deliver`` path is fail-closed,
 so the CLI exposes dry-run/probe planning only even though this module keeps an
@@ -36,7 +37,8 @@ re-POST is not suppressed as a duplicate of the original (never-delivered) job. 
 same (row, attempt) always produces the same key, so a re-run after a CAS race is
 idempotent at the ingress (existing job file) under that same assumption.
 
-dry-run and probe modes perform no POST and no ledger mutation. The library live
+Dry-run performs no POST and no ledger mutation. Probe only limits selection to
+one row; it does not disable live execution. The library live
 execution path is candidate-set-digest bound and per-row CAS-guarded, exactly like
 the M5 seams, but the current state CLI blocks non-dry-run execution before any
 POST or ledger mutation. The report contains only counts, booleans, and a digest --
@@ -279,7 +281,8 @@ def replay_deliver_dispositions(
 ) -> dict:
     """Apply or dry-run replay-delivery for the replay_requested bucket.
 
-    dry-run/probe perform NO POST and NO ledger mutation. Live execution requires a
+    Dry-run performs no POST and no ledger mutation. Probe only limits selection to
+    one row. Live execution requires a
     matching candidate_set_digest, validates each payload before POST, and CAS-guards
     each ledger update. With ``journal`` (M7), a row whose knowledge_id has a journaled
     wire payload is re-flushed BYTE-FAITHFULLY; only journal misses fall back to the
