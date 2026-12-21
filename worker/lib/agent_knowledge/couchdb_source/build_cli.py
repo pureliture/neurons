@@ -117,6 +117,12 @@ _ID_SORT = [{"_id": "asc"}]
 # probe is best effort: on a limit it falls back to the recorded state hash.
 _EXHAUSTED_RELEASE_BUDGET_SECONDS = 30.0
 _EXHAUSTED_RELEASE_MAX_ROWS = 5000
+# A legacy session larger than the release row cap keeps its suppression, but
+# one such session per cycle may retry with a much larger cap when the
+# selection budget can afford it, so it is eventually released rather than
+# pinned forever on the state fallback.
+_CAPPED_RELEASE_RETRY_MAX_ROWS = 100_000
+_CAPPED_RELEASE_MIN_REMAINING_SECONDS = 120.0
 # Re-verifying a postponed exhausted session can itself be a legacy hash walk.
 # Bound it per cycle and carry the rest over instead of spending the whole
 # selection budget before the checkpoint is written.
@@ -145,6 +151,11 @@ class _SelectionBudget:
             raise SelectionBudgetExceeded(
                 f"selection budget of {self.seconds:g}s exhausted"
             )
+
+    def remaining(self) -> float:
+        if self._deadline is None:
+            return math.inf
+        return max(0.0, self._deadline - self._monotonic())
 
 
 _selection_budget: _SelectionBudget | None = None
@@ -1512,8 +1523,12 @@ def _repair_projected_source_hash(
 
 
 def _recorded_source_hash(
-    store, session_id_hash: str, *, max_rows: int | None = None
-) -> str:
+    store,
+    session_id_hash: str,
+    *,
+    max_rows: int | None = None,
+    report_capped: bool = False,
+):
     """Current active source hash for exhausted recording/release checks.
 
     ``projection_state.source_hash`` is only refreshed when a session reaches
@@ -1521,10 +1536,18 @@ def _recorded_source_hash(
     a new source revision. Resolve the real current hash and fall back to
     the recorded value only when resolution fails. ``max_rows`` bounds that
     resolve for callers that must not spend minutes on one session.
+
+    With ``report_capped`` the result is ``(hash, capped)``: ``capped`` means
+    the resolve hit the row cap and the hash is the state fallback, which is
+    not evidence of a source change.
     """
     from .document_model import projection_state_doc_id
-    from .source_revision import resolve_source_hash_for_currentness
+    from .source_revision import (
+        SourceRevisionCurrentnessLimitError,
+        resolve_source_hash_for_currentness,
+    )
 
+    capped = False
     try:
         resolved = resolve_source_hash_for_currentness(
             session_id_hash=session_id_hash,
@@ -1532,11 +1555,18 @@ def _recorded_source_hash(
             **({"max_rows": max_rows} if max_rows is not None else {}),
         )
         if resolved:
+            if report_capped:
+                return str(resolved), False
             return str(resolved)
+    except SourceRevisionCurrentnessLimitError:
+        capped = True
     except Exception:
         pass
     state = store.get(projection_state_doc_id(session_id_hash)) or {}
-    return str(state.get("source_hash") or "")
+    value = str(state.get("source_hash") or "")
+    if report_capped:
+        return value, capped
+    return value
 
 
 def _pointer_identity(store, session_id_hash: str) -> tuple[bool, str]:
@@ -1580,6 +1610,7 @@ def _release_changed_exhausted(
     pending_attempts: dict[str, int],
     *,
     after: str = "",
+    remaining_seconds: float = 0.0,
 ) -> tuple[str, list[str]]:
     """Release exhausted identities only when their source identity moved.
 
@@ -1601,6 +1632,7 @@ def _release_changed_exhausted(
     started = time.monotonic()
     cursor = after
     released: list[str] = []
+    large_retry_used = False
     for identity, recorded_hash in items:
         if time.monotonic() - started >= _EXHAUSTED_RELEASE_BUDGET_SECONDS:
             break
@@ -1612,9 +1644,30 @@ def _release_changed_exhausted(
             # Cannot prove a change: keep the suppression.
             continue
         if not current_hash:
-            current_hash = _recorded_source_hash(
-                store, identity, max_rows=_EXHAUSTED_RELEASE_MAX_ROWS
+            current_hash, capped = _recorded_source_hash(
+                store,
+                identity,
+                max_rows=_EXHAUSTED_RELEASE_MAX_ROWS,
+                report_capped=True,
             )
+            if (
+                capped
+                and not large_retry_used
+                and remaining_seconds - (time.monotonic() - started)
+                >= _CAPPED_RELEASE_MIN_REMAINING_SECONDS
+            ):
+                large_retry_used = True
+                current_hash, capped = _recorded_source_hash(
+                    store,
+                    identity,
+                    max_rows=_CAPPED_RELEASE_RETRY_MAX_ROWS,
+                    report_capped=True,
+                )
+            if capped:
+                # The state fallback is not evidence of a change: keep the
+                # suppression; the cursor already advanced so a later cycle
+                # continues the probe.
+                continue
         if current_hash and current_hash != recorded_hash:
             exhausted.pop(identity, None)
             pending_attempts.pop(identity, None)
@@ -2301,12 +2354,21 @@ def _select_sessions_for_cycle(
             continue
         if not current_hash:
             try:
-                current_hash = _recorded_source_hash(
-                    store, identity, max_rows=_DEFERRED_RELEASE_MAX_ROWS
+                current_hash, capped = _recorded_source_hash(
+                    store,
+                    identity,
+                    max_rows=_DEFERRED_RELEASE_MAX_ROWS,
+                    report_capped=True,
                 )
             except SelectionBudgetExceeded:
                 next_deferred_release.extend(deferred_release[position:])
                 break
+            if capped:
+                # The fallback state hash is not a source-change proof:
+                # keep the suppression and retry next cycle without touching
+                # the retry limit.
+                next_deferred_release.append(identity)
+                continue
         if current_hash and current_hash != recorded:
             exhausted.pop(identity, None)
             pending_attempts.pop(identity, None)
@@ -2329,6 +2391,9 @@ def _select_sessions_for_cycle(
             exhausted,
             pending_attempts,
             after=str(checkpoint.get("exhausted_release_cursor") or ""),
+            remaining_seconds=(
+                _selection_budget.remaining() if _selection_budget else 0.0
+            ),
         )
     else:
         release_cursor, released = "", []

@@ -813,3 +813,82 @@ def test_pointer_discovery_isolates_lookup_errors(
         )
         == []
     )
+
+
+def test_capped_release_probe_retries_with_a_larger_cap(monkeypatch) -> None:
+    identity = "sha256:" + "9" * 64
+    recorded = "sha256:" + "a" * 64
+    exhausted = {identity: recorded}
+    attempts = {identity: 6}
+    calls: list[int | None] = []
+
+    def fake_hash(_store, _sid, *, max_rows=None, report_capped=False):
+        calls.append(max_rows)
+        return "sha256:" + "b" * 64, len(calls) == 1
+
+    monkeypatch.setattr(build_cli, "_recorded_source_hash", fake_hash)
+    monkeypatch.setattr(build_cli, "_pointer_identity", lambda *_a, **_k: (True, ""))
+
+    _cursor, released = build_cli._release_changed_exhausted(
+        object(), exhausted, attempts, remaining_seconds=1000
+    )
+
+    assert calls == [
+        build_cli._EXHAUSTED_RELEASE_MAX_ROWS,
+        build_cli._CAPPED_RELEASE_RETRY_MAX_ROWS,
+    ]
+    assert released == [identity]
+
+
+def test_capped_release_probe_keeps_suppression_without_budget(
+    monkeypatch,
+) -> None:
+    identity = "sha256:" + "c" * 64
+    exhausted = {identity: "sha256:" + "d" * 64}
+    attempts = {identity: 6}
+    calls: list[int | None] = []
+
+    def fake_hash(_store, _sid, *, max_rows=None, report_capped=False):
+        calls.append(max_rows)
+        return "sha256:" + "e" * 64, True
+
+    monkeypatch.setattr(build_cli, "_recorded_source_hash", fake_hash)
+    monkeypatch.setattr(build_cli, "_pointer_identity", lambda *_a, **_k: (True, ""))
+
+    cursor, released = build_cli._release_changed_exhausted(
+        object(), exhausted, attempts, remaining_seconds=0
+    )
+
+    assert calls == [build_cli._EXHAUSTED_RELEASE_MAX_ROWS]
+    assert released == []
+    assert cursor == identity
+    assert identity in exhausted
+
+
+def test_capped_deferred_probe_keeps_attempts(tmp_path: Path, monkeypatch) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    identity = "sha256:" + "f" * 64
+    recorded = "sha256:" + "1" * 64
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        exhausted_session_ids={identity: recorded},
+        pending_attempts={identity: 6},
+        deferred_release_session_ids=[identity],
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(build_cli, "_pointer_identity", lambda *_a, **_k: (True, ""))
+    monkeypatch.setattr(
+        build_cli,
+        "_recorded_source_hash",
+        lambda *_a, **_k: ("sha256:" + "2" * 64, True),
+    )
+
+    _cycle(store, checkpoint)
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state["exhausted_session_ids"][identity] == recorded
+    assert state["pending_session_attempts"][identity] == 6
+    assert state.get("deferred_release_session_ids") == [identity]
+    assert identity not in build_cli._pending_session_ids(state)
