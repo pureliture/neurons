@@ -174,7 +174,9 @@ live write/GC(`--execute` + approval JSON + API key).
 ## 🏛️ 시스템 아키텍처
 
 > Producer가 RAG target을 직접 write하지 않는다. 모든 write는 `rag-ingress-queue`를 통과하고,
-> queue는 redacted RAG-ready payload만 받아 **backpressure가 허용할 때만** downstream으로 전달한다.
+> queue는 redacted RAG-ready payload만 받는다. 활성 CouchDB delivery 경로는 retired target
+> `/status` pressure 신호를 delivery gate로 사용하지 않지만, NATS queueing·bounded fetch/concurrency·
+> canonical retry/quarantine 같은 다른 제한·복구 장치는 그대로 유지된다.
 
 <p align="center">
   <img src="docs/images/system-architecture.svg" alt="System Architecture" width="100%" />
@@ -187,8 +189,9 @@ live write/GC(`--execute` + approval JSON + API key).
 > `profiles:["retired"]`) — WorkQueue가 같은 durable consumer를 둘로 두는 걸 금지하기 때문이다
 > (single-consumer invariant). 배달 backend는 `INGRESS_DELIVERY_BACKEND=couchdb` 하나뿐이다
 > (은퇴한 external index bridge는 runtime에서 제거됐다 — `docs/retired/ragflow-retirement.md`).
-> bare `compose up`은 **격리 shadow stream + delivery OFF**가 기본이고,
-> live consume은 별도 env(`RAG_INGRESS_ALLOW_LIVE_QUEUE=1` + `RAG_INGRESS_DELIVER=1`)가 필요하다.
+> bare `compose up`은 **격리 shadow stream + delivery OFF**가 기본이다.
+> live consume/deliver는 deployment-owned env의 명시 opt-in이 필요하며, worker는 live stream/consumer를
+> 생성·수정하지 않고 기존 durable consumer 설정을 검증한 뒤 bind만 한다.
 
 <br/>
 
@@ -201,19 +204,21 @@ live write/GC(`--execute` + approval JSON + API key).
 #### 🟦 Target-Neutral Core
 
 Core server는 RAG target을 모른다.<br/>
-`RagTargetAdapter` contract만 의존하고 RetiredIndexBridge-specific
-dataset id·parser status·credential은 adapter 안에 격리된다.
-새 backend는 adapter 추가만으로 붙는다 (Python worker는
-`INGRESS_DELIVERY_BACKEND=couchdb`로 sink를 바꾼다).
+`RagTargetAdapter` contract만 의존한다. RetiredIndexBridge-specific
+physical dataset id·parser status·credential은 active runtime wiring이 아니라
+historical adapter context다. logical profile/enum 이름은
+public contract compatibility로 남는다. Python worker는 현재
+`INGRESS_DELIVERY_BACKEND=couchdb`만 허용한다.
 
 </td>
 <td width="50%" valign="top">
 
-#### 🟩 Fail-Closed Backpressure
+#### 🟩 Bounded Delivery / Pressure Boundary
 
-worker는 target pressure가 `OPEN`일 때만 신규 delivery를 만든다.<br/>
-`THROTTLED`는 backlog를 늘리는 요청을 멈추고,
-`CLOSED`는 delivery를 중단·`nak`한다. MVP 기본값은 fail-closed.
+활성 CouchDB worker는 retired target `/status` pressure를 delivery gate로 사용하지 않는다.<br/>
+JetStream fetch batch·concurrency는 bounded이고, 일시 실패는 canonical retry deadline/`nak`,
+`max_deliver`를 넘긴 poison message는 quarantine으로 분리한다.
+retired adapter pressure 문서는 historical context로만 본다.
 
 </td>
 </tr>
@@ -243,7 +248,7 @@ root compose는 `nats-jetstream` · `ingress-api` · `ingress-worker-py`만
 
 > 💡 **상태는 절대 뭉개지 않는다.** `queued` → `delivered` → `indexed`는 queue/worker의 상태이고,
 > `authorized`(= ledger `authorization_status=active`)는 ledger 상태 권위가 소유한다.
-> JetStream publish ack는 큐 수용을 뜻할 뿐 RetiredIndexBridge indexed를 보장하지 않는다.
+> JetStream publish ack는 큐 수용을 뜻할 뿐 CouchDB source-plane write나 후속 projection을 보장하지 않는다.
 
 <br/>
 

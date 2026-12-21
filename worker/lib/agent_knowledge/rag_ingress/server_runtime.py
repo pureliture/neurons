@@ -1,3 +1,12 @@
+"""Loopback ingress queue runtime helpers.
+
+The HTTP server exposes health and enqueue operations only: ``GET /healthz``,
+``POST /v1/events``, and ``POST /v1/ingest/enqueue``. ``drain_one_ingress_job``
+is an internal helper for in-process callers, not an HTTP route. File-backed jobs
+move through ``pending``, ``processing``, ``acked``, and ``quarantine``
+directories.
+"""
+
 from __future__ import annotations
 
 import json

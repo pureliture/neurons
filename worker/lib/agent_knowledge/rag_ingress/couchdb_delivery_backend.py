@@ -481,10 +481,11 @@ class CouchDBDeliveryBackend:
     plane using the same document builders as the historical import path, so
     live-ingested docs are structurally identical to migration-built ones.
 
-    ``state_db`` is the same :class:`.RAGIngressStateDB` used by the RetiredIndexBridge
-    backend for payload resolution.  ``store`` is a :class:`CouchDBSourceStore`
-    (typically :class:`CouchDBHttpSourceStore` in production, the in-memory
-    fake in tests).
+    ``state_db`` is the canonical :class:`.RAGIngressStateDB` used for payload
+    resolution. The retired external index bridge is historical context only, not
+    an active runtime backend. ``store`` is a :class:`CouchDBSourceStore`
+    (typically :class:`CouchDBHttpSourceStore` in production, the in-memory fake
+    in tests).
     """
 
     def __init__(
