@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -375,22 +376,22 @@ def test_exhausted_release_rotates_across_cycles(monkeypatch) -> None:
         build_cli, "time", SimpleNamespace(monotonic=lambda: next(ticks))
     )
 
-    cursor = build_cli._release_changed_exhausted(
+    cursor, released = build_cli._release_changed_exhausted(
         object(), exhausted, attempts
     )
-    assert cursor == "sha256:aa"
-    cursor = build_cli._release_changed_exhausted(
+    assert (cursor, released) == ("sha256:aa", [])
+    cursor, released = build_cli._release_changed_exhausted(
         object(), exhausted, attempts, after=cursor
     )
-    assert cursor == "sha256:bb"
-    cursor = build_cli._release_changed_exhausted(
+    assert (cursor, released) == ("sha256:bb", [])
+    cursor, released = build_cli._release_changed_exhausted(
         object(), exhausted, attempts, after=cursor
     )
-    assert cursor == "sha256:cc"
-    cursor = build_cli._release_changed_exhausted(
+    assert (cursor, released) == ("sha256:cc", [])
+    cursor, released = build_cli._release_changed_exhausted(
         object(), exhausted, attempts, after=cursor
     )
-    assert cursor == "sha256:aa"
+    assert (cursor, released) == ("sha256:aa", [])
     assert probed == [
         "sha256:aa",
         "sha256:bb",
@@ -598,3 +599,158 @@ def test_active_snapshot_selector_stays_bounded_to_the_slice() -> None:
     )
 
     assert {row["session_id_hash"] for row in rows} == {first}
+
+
+def test_pointer_discovery_finds_snapshot_session_with_unknown_id_shape(
+    monkeypatch,
+) -> None:
+    store = InMemoryCouchDBSourceStore()
+    store.base_url = "http://couchdb.test"
+    sid = _seed(store, "detached-snapshot")
+    canonical = dm.session_doc_id(sid)
+    assert store.get(canonical) is not None
+    # Keep only the active snapshot copy and blind the id-prefix snapshot scan:
+    # discovery must come from the sliced active pointer.
+    store._docs.pop(canonical)
+    monkeypatch.setattr(
+        build_cli,
+        "_active_snapshot_selector",
+        lambda *_args, **_kwargs: {"_id": {"$eq": "transcript_session:__absent__"}},
+    )
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        backend="postgres_pgvector",
+        id_prefix=_hex(sid)[:2],
+    )
+
+    assert [row["session_id_hash"] for row in selected] == [sid]
+
+
+def test_release_cursor_is_checkpointed_and_resumed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    first = "sha256:" + "a" * 64
+    second = "sha256:" + "b" * 64
+    settled = "sha256:" + "e" * 64
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        pending_attempts={first: 6, second: 6},
+        exhausted_session_ids={first: settled, second: settled},
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(build_cli, "_EXHAUSTED_RELEASE_BUDGET_SECONDS", 0.001)
+    probes: list[str] = []
+
+    def slow_pointer(_store, identity):
+        probes.append(identity)
+        time.sleep(0.005)
+        return True, settled
+
+    monkeypatch.setattr(build_cli, "_pointer_identity", slow_pointer)
+
+    _cycle(store, checkpoint)
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert probes == [first]
+    assert state.get("exhausted_release_cursor") == first
+
+    probes.clear()
+    _cycle(store, checkpoint)
+    assert probes[0] == second
+
+
+def test_config_mismatch_clears_cursor_when_pending_fills_the_cap(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    pending = _session("pending-before-restart")
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        pending_session_ids=[pending["session_id_hash"]],
+        full_walk_in_progress=True,
+        full_walk_resume="80",
+        full_walk_start_seq="seq-old",
+        embedding_profile="old-profile",
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    resolved = [[pending]]
+    monkeypatch.setattr(
+        build_cli,
+        "_resolve_pending_sessions",
+        lambda *_a, **_k: resolved.pop(0) if resolved else [],
+    )
+    seen: list[str] = []
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        seen.append(id_prefix)
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint, limit=1, embedding_profile="new-profile")
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state.get("embedding_profile") == "new-profile"
+    assert "full_walk_resume" not in state
+    assert "full_walk_start_seq" not in state
+
+    _cycle(store, checkpoint, limit=1, embedding_profile="new-profile")
+    assert seen[0] == "00"
+
+
+def test_released_identity_is_rescheduled_next_cycle(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    sid = _seed(store, "released-then-rescheduled")
+    checkpoint = tmp_path / "selection.json"
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        exhausted_session_ids={sid: "sha256:" + "0" * 64},
+        pending_attempts={sid: 6},
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+
+    _cycle(store, checkpoint)
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert sid not in state.get("exhausted_session_ids", {})
+    assert state.get("deferred_release_session_ids") == [sid]
+
+    _cycle(store, checkpoint)
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert sid in build_cli._pending_session_ids(state)
+
+
+def test_deferred_release_without_source_change_keeps_attempts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    identity = "sha256:" + "2" * 64
+    recorded = "sha256:" + "3" * 64
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        exhausted_session_ids={identity: recorded},
+        pending_attempts={identity: 6},
+        deferred_release_session_ids=[identity],
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(
+        build_cli, "_pointer_identity", lambda *_a, **_k: (True, recorded)
+    )
+
+    _cycle(store, checkpoint)
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state["exhausted_session_ids"][identity] == recorded
+    assert state["pending_session_attempts"][identity] == 6
+    assert identity not in build_cli._pending_session_ids(state)
