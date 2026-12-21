@@ -42,7 +42,6 @@ from .schema import (
     OmissionRecord,
     RG_DICT_VERSION,
     RG_NORMALIZER_VERSION,
-    RG_RULE_VERSION,
     RelationshipGraphValidationError,
     SessionEvents,
     TurnMeta,
@@ -959,10 +958,6 @@ def _match_calls_and_results(
 
 
 # --- pair semantics ---------------------------------------------------------
-
-
-def _result_time(result: _Result) -> tuple[str | None, str]:
-    return result.observed_at, result.precision
 
 
 def _emit_error_and_diagnostics(
