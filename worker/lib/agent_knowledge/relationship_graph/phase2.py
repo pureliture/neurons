@@ -276,11 +276,6 @@ def _parse_utc(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
-def _gap_seconds(earlier_end: str, later_start: str) -> float:
-    delta = _parse_utc(later_start) - _parse_utc(earlier_end)
-    return delta.total_seconds()
-
-
 # --- natural keys -----------------------------------------------------------
 
 
@@ -1609,10 +1604,6 @@ class _Phase2Builder:
         self.referenced.setdefault(session_node_id, set()).add(
             (node_id, label, node.natural_key)
         )
-
-    def _node_by_natural_key(self, label: str, natural_key: str) -> str:
-        node_id = compute_node_id(label, self.project, self.version_key, natural_key)
-        return node_id
 
     # -- input validation --------------------------------------------------
 
