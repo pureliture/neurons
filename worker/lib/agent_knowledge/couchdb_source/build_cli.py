@@ -18,6 +18,7 @@ identity_conflicts_auto_resolved, projected, schema_version, selected, skipped.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import argparse
 import copy
 import base64
@@ -520,7 +521,7 @@ def _select_sessions_needing_projection(
     current_only_seen: set[str] = set()
     unresolved_skipped = 0
     last_unresolved_reason = ""
-    sessions = iter(
+    scans = [
         _with_selection_progress(
             _iter_by_type(
                 store,
@@ -534,7 +535,20 @@ def _select_sessions_needing_projection(
                 sort=_ID_SORT if id_prefix else None,
             )
         )
-    )
+    ]
+    if id_prefix:
+        scans.append(
+            _iter_by_type(
+                store,
+                SourceDocType.TRANSCRIPT_SESSION,
+                fields=["_id", "session_id_hash", "provider", "project"],
+                selector=_active_snapshot_selector(
+                    SourceDocType.TRANSCRIPT_SESSION, id_prefix
+                ),
+                page_size=_SELECTION_SCAN_PAGE_SIZE,
+            )
+        )
+    sessions = iter(itertools.chain.from_iterable(scans))
     while limit <= 0 or len(selected) < limit:
         try:
             session = next(sessions)
@@ -789,6 +803,39 @@ def _next_walk_slice(prefix: str) -> str:
     return f"{value:02x}" if value <= 0xFF else ""
 
 
+def _active_snapshot_selector(doc_type: str, prefix: str) -> dict:
+    """Snapshot/current copies of the sessions sharing ``prefix``.
+
+    Active snapshots are stored as ``<doc_type>:current:...`` or
+    ``<doc_type>:snapshot:...``, which sort outside the hex id range a sliced
+    walk scans. They carry ``session_id_hash``, so the session-leading index
+    still bounds this pass to the same slice; a session that only has a
+    snapshot copy therefore stays discoverable.
+    """
+    if not prefix:
+        return {}
+    return {
+        "session_id_hash": {
+            "$gte": f"sha256:{prefix}",
+            "$lt": f"sha256:{prefix}\uffff",
+        },
+        "$or": [
+            {
+                "_id": {
+                    "$gte": f"{doc_type}:current:",
+                    "$lt": f"{doc_type}:current:\uffff",
+                }
+            },
+            {
+                "_id": {
+                    "$gte": f"{doc_type}:snapshot:",
+                    "$lt": f"{doc_type}:snapshot:\uffff",
+                }
+            },
+        ],
+    }
+
+
 def _selection_checkpoint_path(shard_index: int = 0, shard_count: int = 1) -> str:
     base = os.environ.get(
         "SESSION_MEMORY_SELECTION_CHECKPOINT", _DEFAULT_SELECTION_CHECKPOINT
@@ -819,6 +866,7 @@ def _write_selection_checkpoint(
     full_walk_start_seq: str = "",
     pending_attempts: dict[str, int] | None = None,
     exhausted_session_ids: dict[str, str] | None = None,
+    exhausted_release_cursor: str = "",
 ) -> None:
     import datetime
 
@@ -848,6 +896,8 @@ def _write_selection_checkpoint(
         payload["exhausted_session_ids"] = {
             str(key): str(value) for key, value in exhausted_session_ids.items() if str(key)
         }
+    if exhausted_release_cursor:
+        payload["exhausted_release_cursor"] = str(exhausted_release_cursor)
     # A full walk that stopped at its cap has not examined the remaining tail.
     # Record that instead of claiming the database-wide sequence as seen, so the
     # next cycle repeats the full walk rather than switching to an incremental
@@ -1456,7 +1506,9 @@ def _release_changed_exhausted(
     store,
     exhausted: dict[str, str],
     pending_attempts: dict[str, int],
-) -> None:
+    *,
+    after: str = "",
+) -> str:
     """Release exhausted identities only when their source identity moved.
 
     The active pointer is the authority the exhausted record was settled
@@ -1464,11 +1516,24 @@ def _release_changed_exhausted(
     here would release a still-broken session on every cycle. Legacy sessions
     without a pointer need a bounded currentness probe, and the whole check is
     capped in wall time so it can never starve the selection walk.
+
+    The wall cap would otherwise always stop at the same sorted tail, leaving
+    later identities suppressed forever: ``after`` resumes the rotation where
+    the previous cycle stopped and the returned value is the next cursor.
     """
+    items = sorted(exhausted.items())
+    if after:
+        items = [item for item in items if item[0] > after] + [
+            item for item in items if item[0] <= after
+        ]
     started = time.monotonic()
-    for identity, recorded_hash in list(exhausted.items()):
+    cursor = after
+    for identity, recorded_hash in items:
         if time.monotonic() - started >= _EXHAUSTED_RELEASE_BUDGET_SECONDS:
             break
+        # Advance before the probe: even a probe that spends the whole budget
+        # must not pin the rotation on itself.
+        cursor = identity
         readable, current_hash = _pointer_identity(store, identity)
         if not readable:
             # Cannot prove a change: keep the suppression.
@@ -1480,6 +1545,7 @@ def _release_changed_exhausted(
         if current_hash and current_hash != recorded_hash:
             exhausted.pop(identity, None)
             pending_attempts.pop(identity, None)
+    return cursor
 
 
 def _pg_ready_row_missing(
@@ -2052,11 +2118,17 @@ def _select_sessions_for_cycle(
         raise ValueError("unsupported session-memory representation")
     last_seq = str(checkpoint.get("last_seq") or "")
     full_walk_pending = bool(checkpoint.get("full_walk_in_progress"))
+    # A changed projection configuration invalidates every earlier slice
+    # decision, so the walk restarts from the first slice and a fresh
+    # sequence instead of resuming behind the old configuration's cursor.
+    walk_config_mismatch = False
     if str(checkpoint.get("embedding_profile") or "") != str(embedding_profile or ""):
         full_walk_pending = True
+        walk_config_mismatch = True
     checkpoint_representation = str(checkpoint.get("representation") or "session_v1")
     if checkpoint_representation != representation:
         full_walk_pending = True
+        walk_config_mismatch = True
     pending_ids = [
         sid for sid in _pending_session_ids(checkpoint)
         if _session_in_shard(sid, shard_index, shard_count)
@@ -2125,7 +2197,16 @@ def _select_sessions_for_cycle(
     )
     pending_attempts = dict(checkpoint.get("pending_session_attempts") or {})
     exhausted = dict(checkpoint.get("exhausted_session_ids") or {})
-    _release_changed_exhausted(store, exhausted, pending_attempts)
+    release_cursor = (
+        _release_changed_exhausted(
+            store,
+            exhausted,
+            pending_attempts,
+            after=str(checkpoint.get("exhausted_release_cursor") or ""),
+        )
+        if exhausted
+        else ""
+    )
     attempts_before = set(pending_attempts)
     pending_sessions, pending_attempts, dropped_pending = _apply_pending_attempt_cap(
         pending_sessions, pending_attempts
@@ -2152,8 +2233,10 @@ def _select_sessions_for_cycle(
     next_seq = last_seq
     next_full_walk_pending = full_walk_pending
     budget_paused = False
-    resume_prefix = ""
-    resume_start_seq = ""
+    # A cycle that does not scan the walk must not erase its cursor: the
+    # pending-preserved path reruns later with the same checkpoint fields.
+    resume_prefix = str(checkpoint.get("full_walk_resume") or "")
+    resume_start_seq = str(checkpoint.get("full_walk_start_seq") or "")
 
     if normalized != "full" and last_seq and not full_walk_pending and fresh_limit != 0:
         try:
@@ -2236,6 +2319,9 @@ def _select_sessions_for_cycle(
             capped = fresh_limit is not None and fresh_limit > 0 and len(fresh) >= fresh_limit
             next_full_walk_pending = capped
             next_seq = "" if capped else sequence_before
+            if not capped:
+                resume_prefix = ""
+                resume_start_seq = ""
             print(
                 f"[selection] mode=full selected={len(fresh)} "
                 f"pending_recovered={len(processed_pending)} capped={str(capped).lower()}",
@@ -2244,13 +2330,17 @@ def _select_sessions_for_cycle(
         else:
             # Remote corpus: walk one id-prefix slice at a time and checkpoint
             # the cursor, so a budget stop is a resume point, not a failed job.
-            walk_start_seq = (
-                str(checkpoint.get("full_walk_start_seq") or "") or sequence_before
-            )
-            slice_prefix = (
-                str(checkpoint.get("full_walk_resume") or "")
-                or _FULL_WALK_SLICE_START
-            )
+            stored_resume = str(checkpoint.get("full_walk_resume") or "")
+            stored_start = str(checkpoint.get("full_walk_start_seq") or "")
+            if walk_config_mismatch:
+                stored_resume = ""
+                stored_start = ""
+            elif stored_resume and not stored_start:
+                # No proof of where the walk began: restarting is the only way
+                # to avoid missing changes to slices examined while paused.
+                stored_resume = ""
+            walk_start_seq = stored_start or sequence_before
+            slice_prefix = stored_resume or _FULL_WALK_SLICE_START
             collected: list[dict] = []
             walk_completed = False
             while True:
@@ -2299,6 +2389,9 @@ def _select_sessions_for_cycle(
             if not walk_completed:
                 resume_prefix = slice_prefix
                 resume_start_seq = walk_start_seq
+            else:
+                resume_prefix = ""
+                resume_start_seq = ""
             sessions = _dedupe_sessions(processed_pending + collected)
             next_full_walk_pending = not walk_completed
             next_seq = (
@@ -2345,6 +2438,7 @@ def _select_sessions_for_cycle(
                     if key in set(durable_pending) or key in exhausted
                 },
                 exhausted_session_ids=exhausted,
+                exhausted_release_cursor=release_cursor,
             )
         except OSError:
             pass
@@ -2443,9 +2537,16 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
             representation=str(checkpoint.get("representation") or "session_v1"),
             pending_attempts=attempts,
             exhausted_session_ids=exhausted,
+            exhausted_release_cursor=(
+                str(checkpoint.get("exhausted_release_cursor") or "")
+                if exhausted
+                else ""
+            ),
         )
     except OSError:
         pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="neuron-knowledge couchdb-session-memory-build",

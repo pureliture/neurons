@@ -10,6 +10,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 from agent_knowledge.couchdb_source import build_cli
 from agent_knowledge.couchdb_source import document_model as dm
@@ -37,7 +38,15 @@ def _remote_store() -> InMemoryCouchDBSourceStore:
     return store
 
 
-def _cycle(store, checkpoint: Path, *, limit: int = 10, mode: str = "auto"):
+def _cycle(
+    store,
+    checkpoint: Path,
+    *,
+    limit: int = 10,
+    mode: str = "auto",
+    embedding_profile: str = "",
+    representation: str = "session_v1",
+):
     with contextlib.redirect_stderr(io.StringIO()):
         return build_cli._select_sessions_for_cycle(
             store,
@@ -46,6 +55,8 @@ def _cycle(store, checkpoint: Path, *, limit: int = 10, mode: str = "auto"):
             provider="",
             backend="postgres_pgvector",
             mode=mode,
+            embedding_profile=embedding_profile,
+            representation=representation,
         )
 
 
@@ -220,3 +231,208 @@ def test_recorded_source_hash_bounds_currentness_probe(monkeypatch) -> None:
 
     assert build_cli._recorded_source_hash(store, sid, max_rows=17) == state_hash
     assert seen == [17]
+
+
+def test_no_scan_cycle_preserves_the_walk_cursor(tmp_path: Path, monkeypatch) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    pending = _session("pending-fills-cap")
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        pending_session_ids=[pending["session_id_hash"]],
+        full_walk_in_progress=True,
+        full_walk_resume="05",
+        full_walk_start_seq="seq-42",
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(
+        build_cli,
+        "_resolve_pending_sessions",
+        lambda *_args, **_kwargs: [pending],
+    )
+
+    def must_not_scan(*_args, **_kwargs):
+        raise AssertionError("walk must not run when pending fills the cap")
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", must_not_scan
+    )
+
+    assert _cycle(store, checkpoint, limit=1) == [pending]
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state.get("full_walk_resume") == "05"
+    assert state.get("full_walk_start_seq") == "seq-42"
+    assert state.get("full_walk_in_progress") is True
+
+
+def test_config_mismatch_restarts_the_walk_cursor(tmp_path: Path, monkeypatch) -> None:
+    store = _remote_store()
+    _seed(store, "config-seq")
+    checkpoint = tmp_path / "selection.json"
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        full_walk_in_progress=True,
+        full_walk_resume="80",
+        full_walk_start_seq="seq-old",
+        embedding_profile="old-profile",
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    seen: list[str] = []
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        seen.append(id_prefix)
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint, embedding_profile="new-profile")
+
+    assert seen[0] == "00"
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state.get("last_seq") == store.read_change_sequence()
+    assert "full_walk_resume" not in state
+
+
+def test_resume_without_start_sequence_restarts_the_walk(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    _seed(store, "resume-seq")
+    checkpoint = tmp_path / "selection.json"
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        full_walk_in_progress=True,
+        full_walk_resume="80",
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    seen: list[str] = []
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        seen.append(id_prefix)
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint)
+
+    assert seen[0] == "00"
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state.get("last_seq") == store.read_change_sequence()
+
+
+def test_resume_reuses_the_original_start_sequence(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    _seed(store, "original-seq")
+    checkpoint = tmp_path / "selection.json"
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        full_walk_in_progress=True,
+        full_walk_resume="fe",
+        full_walk_start_seq="seq-original",
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    seen: list[str] = []
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        seen.append(id_prefix)
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint)
+
+    assert seen == ["fe", "ff"]
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state.get("last_seq") == "seq-original"
+
+
+def test_exhausted_release_rotates_across_cycles(monkeypatch) -> None:
+    identities = ["sha256:aa", "sha256:bb", "sha256:cc"]
+    exhausted = {identity: "sha256:same" for identity in identities}
+    attempts = {identity: 6 for identity in identities}
+    probed: list[str] = []
+
+    def fake_pointer(_store, identity):
+        probed.append(identity)
+        return True, "sha256:same"
+
+    ticks = iter([0.0, 0.0, 100.0, 0.0, 0.0, 100.0, 0.0, 0.0, 100.0, 0.0, 0.0, 100.0])
+    monkeypatch.setattr(build_cli, "_pointer_identity", fake_pointer)
+    monkeypatch.setattr(
+        build_cli, "time", SimpleNamespace(monotonic=lambda: next(ticks))
+    )
+
+    cursor = build_cli._release_changed_exhausted(
+        object(), exhausted, attempts
+    )
+    assert cursor == "sha256:aa"
+    cursor = build_cli._release_changed_exhausted(
+        object(), exhausted, attempts, after=cursor
+    )
+    assert cursor == "sha256:bb"
+    cursor = build_cli._release_changed_exhausted(
+        object(), exhausted, attempts, after=cursor
+    )
+    assert cursor == "sha256:cc"
+    cursor = build_cli._release_changed_exhausted(
+        object(), exhausted, attempts, after=cursor
+    )
+    assert cursor == "sha256:aa"
+    assert probed == [
+        "sha256:aa",
+        "sha256:bb",
+        "sha256:cc",
+        "sha256:aa",
+    ]
+
+
+def test_active_snapshot_selector_stays_bounded_to_the_slice() -> None:
+    store = InMemoryCouchDBSourceStore()
+    first = second = ""
+    for index in range(8):
+        candidate = dm.build_session_id_hash(PROVIDER, f"snapshot-{index}")
+        if not first:
+            first = candidate
+        elif _hex(candidate)[:2] != _hex(first)[:2]:
+            second = candidate
+            break
+    assert second
+    store.put(
+        {
+            "_id": f"transcript_session:snapshot:{_hex(first)[-24:]}",
+            "doc_type": dm.SourceDocType.TRANSCRIPT_SESSION,
+            "session_id_hash": first,
+        }
+    )
+    store.put(
+        {
+            "_id": f"transcript_session:snapshot:{_hex(second)[-24:]}",
+            "doc_type": dm.SourceDocType.TRANSCRIPT_SESSION,
+            "session_id_hash": second,
+        }
+    )
+
+    rows = list(
+        build_cli._iter_by_type(
+            store,
+            dm.SourceDocType.TRANSCRIPT_SESSION,
+            fields=["_id", "session_id_hash"],
+            selector=build_cli._active_snapshot_selector(
+                dm.SourceDocType.TRANSCRIPT_SESSION, _hex(first)[:2]
+            ),
+        )
+    )
+
+    assert {row["session_id_hash"] for row in rows} == {first}
