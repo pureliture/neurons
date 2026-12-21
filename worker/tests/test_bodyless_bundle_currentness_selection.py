@@ -380,7 +380,11 @@ def test_bulk_hash_missing_fallback_preserves_projected_blocked_and_propagates_e
     )
     _attach_local_blocked_attempt(store, blocked_sid, blk_hash)
 
-    monkeypatch.setattr(sr, "iter_legacy_source_hashes", lambda store, selector=None: {})
+    monkeypatch.setattr(
+        sr,
+        "iter_legacy_source_hashes",
+        lambda store, selector=None, progress_callback=None: {},
+    )
 
     selected = _select_sessions_needing_projection(
         store,
@@ -393,7 +397,11 @@ def test_bulk_hash_missing_fallback_preserves_projected_blocked_and_propagates_e
     assert [row["session_id_hash"] for row in selected] == [target_sid]
 
     # invalid_active falls back to per-session resolver and preserves projected skip
-    monkeypatch.setattr(sr, "iter_active_source_hashes", lambda store: ({}, {projected_sid}))
+    monkeypatch.setattr(
+        sr,
+        "iter_active_source_hashes",
+        lambda store, progress_callback=None: ({}, {projected_sid}),
+    )
 
     def _boom(session_id_hash, store):
         if session_id_hash == blocked_sid:
