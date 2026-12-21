@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import re
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -94,6 +95,63 @@ _SELECTION_SCAN_PAGE_SIZE = 1000
 _SELECTION_PROGRESS_INTERVAL_SECONDS = 60.0
 _selection_progress_last_emit = 0.0
 
+# Selection can outrun the container's active deadline on a large corpus. The
+# budget makes the CLI stop itself with a reason code instead of being killed
+# mid-scan, and an interrupted cycle never advances the change-feed watermark
+# or drops pending ids (the checkpoint write happens after selection).
+SELECTION_BUDGET_ENV = "SESSION_MEMORY_SELECTION_BUDGET_SECONDS"
+DEFAULT_SELECTION_BUDGET_SECONDS = 1200.0
+
+
+class SelectionBudgetExceeded(RuntimeError):
+    """Selection ran past its internal time budget."""
+
+    reason_code = "selection_budget_exhausted"
+
+
+class _SelectionBudget:
+    def __init__(self, seconds: float | None, *, monotonic=time.monotonic) -> None:
+        self.seconds = seconds
+        self._deadline = None if seconds is None else monotonic() + float(seconds)
+        self._monotonic = monotonic
+        self.exhausted = False
+        self.done = 0
+        self.total = 0
+
+    def check(self) -> None:
+        if self._deadline is not None and self._monotonic() >= self._deadline:
+            self.exhausted = True
+            raise SelectionBudgetExceeded(
+                f"selection budget of {self.seconds:g}s exhausted"
+            )
+
+
+_selection_budget: _SelectionBudget | None = None
+
+
+def _selection_budget_seconds(environ=None) -> float | None:
+    env = os.environ if environ is None else environ
+    raw = str(env.get(SELECTION_BUDGET_ENV, "") or "").strip()
+    if not raw:
+        return DEFAULT_SELECTION_BUDGET_SECONDS
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return DEFAULT_SELECTION_BUDGET_SECONDS
+    if not math.isfinite(seconds):
+        return DEFAULT_SELECTION_BUDGET_SECONDS
+    return seconds if seconds > 0 else None
+
+
+def _begin_selection_budget() -> _SelectionBudget:
+    return _SelectionBudget(_selection_budget_seconds())
+
+
+def _check_selection_budget() -> None:
+    budget = _selection_budget
+    if budget is not None:
+        budget.check()
+
 
 def _emit_selection_progress(done: int, total: int = 0) -> None:
     """Throttled ``selection`` progress event carrying real work counters."""
@@ -102,6 +160,11 @@ def _emit_selection_progress(done: int, total: int = 0) -> None:
     done = int(done)
     if done <= 0:
         return
+    budget = _selection_budget
+    if budget is not None:
+        budget.done = done
+        budget.total = int(total) if int(total) >= done else 0
+        budget.check()
     now = time.monotonic()
     if (
         _selection_progress_last_emit
@@ -317,22 +380,27 @@ def _select_sessions_needing_projection(
 
     scope_selector = _scope_selector(project=project, provider=provider)
     hash_field = "backend_receipts" if backend == "postgres_pgvector" else "projected_source_hash"
-    raw_states = store.find_by_type(
-        SourceDocType.PROJECTION_STATE,
-        fields=[
-            "_id",
-            "session_id_hash",
-            "project",
-            "provider",
-            "projection_status",
-            "source_hash",
-            "active_content_hash",
-            "failure_reason",
-            "failure_source_hash",
-            "projection_attempt",
-            hash_field,
-        ],
-        selector=scope_selector if backend == "postgres_pgvector" else {"projection_status": ProjectionStatus.PROJECTED, **scope_selector},
+    raw_states = list(
+        _with_selection_progress(
+            _iter_by_type(
+                store,
+                SourceDocType.PROJECTION_STATE,
+                fields=[
+                    "_id",
+                    "session_id_hash",
+                    "project",
+                    "provider",
+                    "projection_status",
+                    "source_hash",
+                    "active_content_hash",
+                    "failure_reason",
+                    "failure_source_hash",
+                    "projection_attempt",
+                    hash_field,
+                ],
+                selector=scope_selector if backend == "postgres_pgvector" else {"projection_status": ProjectionStatus.PROJECTED, **scope_selector},
+            )
+        )
     )
     blocked_source_hashes: dict[str, str] = {}
     if backend == "postgres_pgvector":
@@ -893,12 +961,14 @@ def _legacy_ready_projection_sessions(
         and not str(state.get("projected_source_hash") or "")
     }
     result: set[tuple[str, str]] = set()
-    for document in _iter_by_type(
-        store,
-        SourceDocType.COVERAGE_MANIFEST,
-        fields=["session_id_hash", "source_hash", "conversation_chunk_count"],
-        selector={},
-        page_size=10000,
+    for document in _with_selection_progress(
+        _iter_by_type(
+            store,
+            SourceDocType.COVERAGE_MANIFEST,
+            fields=["session_id_hash", "source_hash", "conversation_chunk_count"],
+            selector={},
+            page_size=10000,
+        )
     ):
         session_id_hash = str(document.get("session_id_hash") or "")
         source_hash = str(document.get("source_hash") or "")
@@ -1805,6 +1875,17 @@ def _pending_state_session_ids(
     selected: list[str] = []
     scanned = 0
     chunked = 0
+    # A session-scoped existence probe must never reach Mango without a
+    # session-leading index: the by_type index post-filters session_id_hash
+    # after walking every chunk and bundle (see the child scans in
+    # source_revision), so an unindexed probe is one full-corpus walk per
+    # pending state and can outrun the whole job deadline. On an HTTP store
+    # without that index the sweep leaves the state to the per-session
+    # resolver instead of scanning the corpus.
+    from .source_revision import _session_first_index
+
+    session_index = _session_first_index(store)
+    http_store = bool(getattr(store, "base_url", ""))
     for state in states:
         sid = str(state.get("session_id_hash") or "")
         if not sid.startswith("sha256:") or sid in exhausted:
@@ -1813,12 +1894,24 @@ def _pending_state_session_ids(
             continue
         scanned += 1
         _emit_selection_progress(scanned, 0)
-        chunk_docs = store.find_by_type(
-            SourceDocType.CONVERSATION_CHUNK,
-            fields=["session_id_hash"],
-            selector={"session_id_hash": sid},
-            limit=1,
-        )
+        if session_index:
+            chunk_docs = store.find_by_type(
+                SourceDocType.CONVERSATION_CHUNK,
+                fields=["session_id_hash"],
+                selector={"session_id_hash": sid},
+                limit=1,
+                use_index=session_index,
+                allow_fallback=False,
+            )
+        elif http_store:
+            chunk_docs = [state]
+        else:
+            chunk_docs = store.find_by_type(
+                SourceDocType.CONVERSATION_CHUNK,
+                fields=["session_id_hash"],
+                selector={"session_id_hash": sid},
+                limit=1,
+            )
         if not chunk_docs:
             continue
         chunked += 1
@@ -1877,6 +1970,8 @@ def _select_sessions_for_cycle(
       on the next cycle instead of being hidden behind an incremental feed.
     """
 
+    global _selection_budget
+    _selection_budget = _begin_selection_budget()
     normalized = (mode or "auto").strip().lower()
     if normalized not in {"auto", "incremental", "full"}:
         normalized = "auto"
@@ -2003,6 +2098,10 @@ def _select_sessions_for_cycle(
                 shard_count=shard_count,
                 allow_repair=persist,
             )
+        except SelectionBudgetExceeded:
+            # The budget is a hard stop: never fall back to the full walk,
+            # which would restart the O(corpus) scans the budget just cut.
+            raise
         except ProjectionDeadLetterLookupError:
             raise
         except Exception as exc:  # noqa: BLE001 - fail-safe fallback to the full walk
@@ -2065,6 +2164,11 @@ def _select_sessions_for_cycle(
             f"pending_recovered={len(processed_pending)} capped={str(capped).lower()}",
             file=sys.stderr,
         )
+
+    # Progress events are throttled, so the last emit can lag the last session:
+    # re-check before acknowledging anything. An exhausted budget must not
+    # persist a partial checkpoint or start projection.
+    _check_selection_budget()
 
     sessions = [
         session for session in sessions
@@ -2455,6 +2559,31 @@ def main(argv: list[str] | None = None) -> int:
                 shard_index=shard_index,
                 shard_count=shard_count,
             )
+    except SelectionBudgetExceeded as exc:
+        budget = _selection_budget
+        emit_progress(
+            "selection",
+            budget.done if budget else 0,
+            budget.total if budget else 0,
+            reason_code=SelectionBudgetExceeded.reason_code,
+        )
+        print(
+            json.dumps(
+                {
+                    "schema_version": BUILD_CLI_SCHEMA_VERSION,
+                    "error": "selection_budget_exhausted",
+                    "reason": str(exc),
+                    "dry_run": bool(args.dry_run),
+                    "selected": 0,
+                    "projected": 0,
+                    "failed": 0,
+                    "skipped": 0,
+                    "sessions": [],
+                },
+                sort_keys=True,
+            )
+        )
+        return 3
     except ProjectionDeadLetterLookupError as exc:
         print(
             json.dumps(
