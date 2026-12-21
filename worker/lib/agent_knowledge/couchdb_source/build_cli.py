@@ -102,6 +102,21 @@ _selection_progress_last_emit = 0.0
 SELECTION_BUDGET_ENV = "SESSION_MEMORY_SELECTION_BUDGET_SECONDS"
 DEFAULT_SELECTION_BUDGET_SECONDS = 1200.0
 
+# A full walk rescans the whole corpus. On a large remote corpus one pass can
+# outrun the selection budget, and a capped walk that never reaches its tail
+# repeats the same scan forever. The walk is therefore processed in id-prefix
+# slices (one hex byte of the session id) whose cursor is checkpointed: a budget
+# stop becomes a resume point instead of a failed cycle.
+_FULL_WALK_SLICE_START = "00"
+_ID_SORT = [{"_id": "asc"}]
+
+# Releasing an exhausted identity resolves its current source hash. For a
+# legacy session without an active pointer that is a full per-session scan,
+# which can take minutes on a pathological session and starve selection. The
+# probe is best effort: on a limit it falls back to the recorded state hash.
+_EXHAUSTED_RELEASE_BUDGET_SECONDS = 30.0
+_EXHAUSTED_RELEASE_MAX_ROWS = 5000
+
 
 class SelectionBudgetExceeded(RuntimeError):
     """Selection ran past its internal time budget."""
@@ -356,6 +371,7 @@ def _select_sessions_needing_projection(
     shard_count: int = 1,
     excluded_session_ids: frozenset[str] = frozenset(),
     allow_repair: bool = True,
+    id_prefix: str = "",
 ) -> list[dict]:
     """Return sessions whose projected revision is not the current source revision.
 
@@ -380,6 +396,7 @@ def _select_sessions_needing_projection(
 
     scope_selector = _scope_selector(project=project, provider=provider)
     hash_field = "backend_receipts" if backend == "postgres_pgvector" else "projected_source_hash"
+    state_range = _walk_slice_selector(SourceDocType.PROJECTION_STATE, id_prefix)
     raw_states = list(
         _with_selection_progress(
             _iter_by_type(
@@ -398,7 +415,11 @@ def _select_sessions_needing_projection(
                     "projection_attempt",
                     hash_field,
                 ],
-                selector=scope_selector if backend == "postgres_pgvector" else {"projection_status": ProjectionStatus.PROJECTED, **scope_selector},
+                selector={
+                    **(scope_selector if backend == "postgres_pgvector" else {"projection_status": ProjectionStatus.PROJECTED, **scope_selector}),
+                    **state_range,
+                },
+                sort=_ID_SORT if id_prefix else None,
             )
         )
     )
@@ -451,6 +472,7 @@ def _select_sessions_needing_projection(
             ready_content_lookup=ready_content_lookup,
             project=project,
             provider=provider,
+            id_prefix=id_prefix,
         )
         if backend == "postgres_pgvector"
         else set()
@@ -466,16 +488,21 @@ def _select_sessions_needing_projection(
         # Both scans are silent O(corpus) work, so they report real document
         # counters through the same throttled selection progress channel.
         active_hashes, invalid_active = iter_active_source_hashes(
-            store, progress_callback=_emit_selection_progress
+            store,
+            progress_callback=_emit_selection_progress,
+            **({"id_prefix": id_prefix} if id_prefix else {}),
         )
         legacy_hashes = iter_legacy_source_hashes(
             store,
             selector=dict(scope_selector) or None,
             progress_callback=_emit_selection_progress,
+            **({"session_id_prefix": id_prefix} if id_prefix else {}),
         )
         for pointer in store.iter_by_type(
             SourceDocType.ACTIVE_SOURCE_REVISION,
             fields=["session_id_hash", "project", "provider"],
+            selector=_walk_slice_selector(SourceDocType.ACTIVE_SOURCE_REVISION, id_prefix),
+            sort=_ID_SORT if id_prefix else None,
             page_size=256,
         ):
             sid = str(pointer.get("session_id_hash") or "")
@@ -499,8 +526,12 @@ def _select_sessions_needing_projection(
                 store,
                 SourceDocType.TRANSCRIPT_SESSION,
                 fields=["_id", "session_id_hash", "provider", "project"],
-                selector=scope_selector,
+                selector={
+                    **scope_selector,
+                    **_walk_slice_selector(SourceDocType.TRANSCRIPT_SESSION, id_prefix),
+                },
                 page_size=_SELECTION_SCAN_PAGE_SIZE,
+                sort=_ID_SORT if id_prefix else None,
             )
         )
     )
@@ -745,6 +776,19 @@ _SELECTION_CHECKPOINT_SCHEMA = "session_memory_selection_checkpoint.v1"
 _DEFAULT_SELECTION_CHECKPOINT = "/app/state/session-memory-selection-checkpoint.json"
 
 
+def _walk_slice_selector(doc_type: str, prefix: str) -> dict:
+    """``_id`` range for one full-walk slice (see ``_FULL_WALK_SLICE_START``)."""
+    if not prefix:
+        return {}
+    return {"_id": {"$gte": f"{doc_type}:{prefix}", "$lt": f"{doc_type}:{prefix}\uffff"}}
+
+
+def _next_walk_slice(prefix: str) -> str:
+    """Next hex-prefix slice, or "" after the last one."""
+    value = int(prefix or _FULL_WALK_SLICE_START, 16) + 1
+    return f"{value:02x}" if value <= 0xFF else ""
+
+
 def _selection_checkpoint_path(shard_index: int = 0, shard_count: int = 1) -> str:
     base = os.environ.get(
         "SESSION_MEMORY_SELECTION_CHECKPOINT", _DEFAULT_SELECTION_CHECKPOINT
@@ -771,6 +815,8 @@ def _write_selection_checkpoint(
     representation: str = "session_v1",
     pending_session_ids: list[str] | tuple[str, ...] = (),
     full_walk_in_progress: bool = False,
+    full_walk_resume: str = "",
+    full_walk_start_seq: str = "",
     pending_attempts: dict[str, int] | None = None,
     exhausted_session_ids: dict[str, str] | None = None,
 ) -> None:
@@ -808,6 +854,14 @@ def _write_selection_checkpoint(
     # change feed that will never emit the untouched tail.
     if full_walk_in_progress:
         payload["full_walk_in_progress"] = True
+        # The walk cursor and the sequence it started from: a later cycle
+        # resumes the same id-range slice instead of restarting the whole
+        # corpus, and completion acknowledges only changes before the start
+        # (everything after is replayed from the change feed).
+        if full_walk_resume:
+            payload["full_walk_resume"] = str(full_walk_resume)
+        if full_walk_start_seq:
+            payload["full_walk_start_seq"] = str(full_walk_start_seq)
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, sort_keys=True)
 
@@ -940,6 +994,7 @@ def _legacy_ready_projection_sessions(
     ready_content_lookup=None,
     project: str = "",
     provider: str = "",
+    id_prefix: str = "",
 ) -> set[tuple[str, str]]:
     """Bulk variant of :func:`_has_legacy_ready_projection_evidence`."""
     from .document_model import SourceDocType
@@ -961,13 +1016,17 @@ def _legacy_ready_projection_sessions(
         and not str(state.get("projected_source_hash") or "")
     }
     result: set[tuple[str, str]] = set()
+    if not projected:
+        # Nothing to link: the manifest pass below can only skip every row.
+        return result
     for document in _with_selection_progress(
         _iter_by_type(
             store,
             SourceDocType.COVERAGE_MANIFEST,
             fields=["session_id_hash", "source_hash", "conversation_chunk_count"],
-            selector={},
+            selector=_walk_slice_selector(SourceDocType.COVERAGE_MANIFEST, id_prefix),
             page_size=10000,
+            sort=_ID_SORT if id_prefix else None,
         )
     ):
         session_id_hash = str(document.get("session_id_hash") or "")
@@ -1330,20 +1389,25 @@ def _repair_projected_source_hash(
         return False
 
 
-def _recorded_source_hash(store, session_id_hash: str) -> str:
+def _recorded_source_hash(
+    store, session_id_hash: str, *, max_rows: int | None = None
+) -> str:
     """Current active source hash for exhausted recording/release checks.
 
     ``projection_state.source_hash`` is only refreshed when a session reaches
     the materializer, which exhausted sessions never do, so it cannot detect
     a new source revision. Resolve the real current hash and fall back to
-    the recorded value only when resolution fails.
+    the recorded value only when resolution fails. ``max_rows`` bounds that
+    resolve for callers that must not spend minutes on one session.
     """
     from .document_model import projection_state_doc_id
     from .source_revision import resolve_source_hash_for_currentness
 
     try:
         resolved = resolve_source_hash_for_currentness(
-            session_id_hash=session_id_hash, store=store
+            session_id_hash=session_id_hash,
+            store=store,
+            **({"max_rows": max_rows} if max_rows is not None else {}),
         )
         if resolved:
             return str(resolved)
@@ -1397,15 +1461,22 @@ def _release_changed_exhausted(
 
     The active pointer is the authority the exhausted record was settled
     against. A projection_state hash can lag the active revision, so using it
-    here would release a still-broken session on every cycle.
+    here would release a still-broken session on every cycle. Legacy sessions
+    without a pointer need a bounded currentness probe, and the whole check is
+    capped in wall time so it can never starve the selection walk.
     """
+    started = time.monotonic()
     for identity, recorded_hash in list(exhausted.items()):
+        if time.monotonic() - started >= _EXHAUSTED_RELEASE_BUDGET_SECONDS:
+            break
         readable, current_hash = _pointer_identity(store, identity)
         if not readable:
             # Cannot prove a change: keep the suppression.
             continue
         if not current_hash:
-            current_hash = _recorded_source_hash(store, identity)
+            current_hash = _recorded_source_hash(
+                store, identity, max_rows=_EXHAUSTED_RELEASE_MAX_ROWS
+            )
         if current_hash and current_hash != recorded_hash:
             exhausted.pop(identity, None)
             pending_attempts.pop(identity, None)
@@ -2080,6 +2151,9 @@ def _select_sessions_for_cycle(
     sessions: list[dict] | None = None
     next_seq = last_seq
     next_full_walk_pending = full_walk_pending
+    budget_paused = False
+    resume_prefix = ""
+    resume_start_seq = ""
 
     if normalized != "full" and last_seq and not full_walk_pending and fresh_limit != 0:
         try:
@@ -2140,35 +2214,112 @@ def _select_sessions_for_cycle(
         except Exception:  # noqa: BLE001 - checkpoint is best-effort observability
             sequence_before = ""
         walk_limit = 0 if fresh_limit is None else fresh_limit
-        fresh = _select_sessions_needing_projection(
-            store,
-            limit=walk_limit,
-            project=project,
-            provider=provider,
-            backend=backend,
-            embedding_profile=embedding_profile,
-            representation=representation,
-            dead_letter_lookup=dead_letter_lookup,
-            ready_content_lookup=ready_content_lookup,
-            shard_index=shard_index,
-            shard_count=shard_count,
-            excluded_session_ids=frozenset(exhausted),
-            allow_repair=persist,
-        )
-        sessions = _dedupe_sessions(processed_pending + fresh)
-        capped = fresh_limit is not None and fresh_limit > 0 and len(fresh) >= fresh_limit
-        next_full_walk_pending = capped
-        next_seq = "" if capped else sequence_before
-        print(
-            f"[selection] mode=full selected={len(fresh)} "
-            f"pending_recovered={len(processed_pending)} capped={str(capped).lower()}",
-            file=sys.stderr,
-        )
+        if not getattr(store, "base_url", ""):
+            # Local stores finish a pass within any realistic budget; keep the
+            # single-pass behavior and its exact counters.
+            fresh = _select_sessions_needing_projection(
+                store,
+                limit=walk_limit,
+                project=project,
+                provider=provider,
+                backend=backend,
+                embedding_profile=embedding_profile,
+                representation=representation,
+                dead_letter_lookup=dead_letter_lookup,
+                ready_content_lookup=ready_content_lookup,
+                shard_index=shard_index,
+                shard_count=shard_count,
+                excluded_session_ids=frozenset(exhausted),
+                allow_repair=persist,
+            )
+            sessions = _dedupe_sessions(processed_pending + fresh)
+            capped = fresh_limit is not None and fresh_limit > 0 and len(fresh) >= fresh_limit
+            next_full_walk_pending = capped
+            next_seq = "" if capped else sequence_before
+            print(
+                f"[selection] mode=full selected={len(fresh)} "
+                f"pending_recovered={len(processed_pending)} capped={str(capped).lower()}",
+                file=sys.stderr,
+            )
+        else:
+            # Remote corpus: walk one id-prefix slice at a time and checkpoint
+            # the cursor, so a budget stop is a resume point, not a failed job.
+            walk_start_seq = (
+                str(checkpoint.get("full_walk_start_seq") or "") or sequence_before
+            )
+            slice_prefix = (
+                str(checkpoint.get("full_walk_resume") or "")
+                or _FULL_WALK_SLICE_START
+            )
+            collected: list[dict] = []
+            walk_completed = False
+            while True:
+                remaining = (
+                    0 if fresh_limit is None else max(0, walk_limit - len(collected))
+                )
+                if fresh_limit is not None and remaining == 0:
+                    break
+                try:
+                    fresh = _select_sessions_needing_projection(
+                        store,
+                        limit=remaining,
+                        project=project,
+                        provider=provider,
+                        backend=backend,
+                        embedding_profile=embedding_profile,
+                        representation=representation,
+                        dead_letter_lookup=dead_letter_lookup,
+                        ready_content_lookup=ready_content_lookup,
+                        shard_index=shard_index,
+                        shard_count=shard_count,
+                        excluded_session_ids=frozenset(exhausted),
+                        allow_repair=persist,
+                        id_prefix=slice_prefix,
+                    )
+                except SelectionBudgetExceeded:
+                    budget = _selection_budget
+                    emit_progress(
+                        "selection",
+                        budget.done if budget else 0,
+                        budget.total if budget else 0,
+                        reason_code=SelectionBudgetExceeded.reason_code,
+                    )
+                    budget_paused = True
+                    break
+                collected.extend(fresh)
+                if fresh_limit is not None and len(collected) >= fresh_limit:
+                    # The cap may have cut this slice: redo it next cycle
+                    # instead of claiming its tail was examined.
+                    break
+                next_prefix = _next_walk_slice(slice_prefix)
+                if not next_prefix:
+                    walk_completed = True
+                    break
+                slice_prefix = next_prefix
+            if not walk_completed:
+                resume_prefix = slice_prefix
+                resume_start_seq = walk_start_seq
+            sessions = _dedupe_sessions(processed_pending + collected)
+            next_full_walk_pending = not walk_completed
+            next_seq = (
+                ""
+                if not walk_completed
+                else (walk_start_seq or sequence_before)
+            )
+            print(
+                f"[selection] mode=full selected={len(collected)} "
+                f"pending_recovered={len(processed_pending)} "
+                f"resume={resume_prefix or 'done'} "
+                f"completed={str(walk_completed).lower()}",
+                file=sys.stderr,
+            )
 
     # Progress events are throttled, so the last emit can lag the last session:
     # re-check before acknowledging anything. An exhausted budget must not
-    # persist a partial checkpoint or start projection.
-    _check_selection_budget()
+    # persist a partial checkpoint or start projection. A budget stop already
+    # checkpointed its walk cursor, so it continues instead of failing.
+    if not budget_paused:
+        _check_selection_budget()
 
     sessions = [
         session for session in sessions
@@ -2184,6 +2335,8 @@ def _select_sessions_for_cycle(
                 next_seq,
                 pending_session_ids=durable_pending,
                 full_walk_in_progress=next_full_walk_pending,
+                full_walk_resume=resume_prefix,
+                full_walk_start_seq=resume_start_seq,
                 embedding_profile=embedding_profile,
                 representation=representation,
                 pending_attempts={
@@ -2211,12 +2364,21 @@ def _scope_selector(*, project: str, provider: str) -> dict[str, str]:
     return selector
 
 
-def _iter_by_type(store, doc_type: str, *, fields: list[str], selector: dict, page_size: int = 10000):
+def _iter_by_type(
+    store, doc_type: str, *, fields: list[str], selector: dict,
+    page_size: int = 10000, sort: list | None = None,
+):
     iterator = getattr(store, "iter_by_type", None)
     if callable(iterator):
-        return iterator(doc_type, fields=fields, selector=selector, page_size=page_size)
+        return iterator(
+            doc_type, fields=fields, selector=selector, page_size=page_size, sort=sort
+        )
     try:
-        return iter(store.find_by_type(doc_type, fields=fields, selector=selector, page_size=page_size))
+        return iter(
+            store.find_by_type(
+                doc_type, fields=fields, selector=selector, page_size=page_size, sort=sort
+            )
+        )
     except TypeError as exc:
         if "unexpected keyword argument" not in str(exc):
             raise
@@ -2275,6 +2437,8 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
             str(checkpoint.get("last_seq") or ""),
             pending_session_ids=pending,
             full_walk_in_progress=bool(checkpoint.get("full_walk_in_progress")),
+            full_walk_resume=str(checkpoint.get("full_walk_resume") or ""),
+            full_walk_start_seq=str(checkpoint.get("full_walk_start_seq") or ""),
             embedding_profile=str(checkpoint.get("embedding_profile") or ""),
             representation=str(checkpoint.get("representation") or "session_v1"),
             pending_attempts=attempts,

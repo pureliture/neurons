@@ -2282,6 +2282,15 @@ def _consume_currentness_compact_bytes(budget: dict[str, int], compact: object) 
 
 def _consume_currentness_row(budget: dict[str, int], *, compact: object | None = None) -> None:
     budget["rows"] += 1
+    # Callers that only need a cheap identity probe (exhausted-session release
+    # checks) set a much smaller per-budget cap; exceeding it is a limit error
+    # the caller handles, not a contract failure.
+    max_rows = budget.get("max_rows")
+    if max_rows is not None and budget["rows"] > max_rows:
+        raise SourceRevisionCurrentnessLimitError(
+            "source revision currentness read budget exceeded; session remains pending",
+            reason_code="source_revision_row_limit_exceeded",
+        )
     if budget["rows"] > SOURCE_CURRENTNESS_MAX_ROWS:
         raise SourceRevisionCurrentnessLimitError(
             "source revision currentness row limit exceeded; session remains pending",
@@ -2831,6 +2840,22 @@ def _doc_type_index(store: CouchDBSourceStore) -> list[str] | str:
     return ""
 
 
+_ID_SORT = [{"_id": "asc"}]
+
+
+def _id_prefix_selector(doc_type: str, prefix: str) -> dict:
+    """Mango selector for the documents of session ids sharing ``prefix``.
+
+    Every per-session document id starts with ``<doc_type>:<session hex>``, so a
+    hex prefix is a contiguous ``_id`` range. Combined with ``_ID_SORT`` this
+    makes Mango use the ``_all_docs`` index instead of post-filtering a whole
+    doc-type index scan, which is what bounds a sliced full walk.
+    """
+    if not prefix:
+        return {}
+    return {"_id": {"$gte": f"{doc_type}:{prefix}", "$lt": f"{doc_type}:{prefix}\uffff"}}
+
+
 def _session_first_index(store: CouchDBSourceStore) -> list[str] | str:
     """Resolve a session_id_hash-leading Mango index descriptor on HTTP stores."""
     if not getattr(store, "base_url", ""):
@@ -2873,6 +2898,7 @@ def iter_legacy_source_hashes(
     page_size: int = LEGACY_SOURCE_SCAN_PAGE_SIZE,
     selector: dict | None = None,
     session_id_hashes: set[str] | None = None,
+    session_id_prefix: str = "",
     max_sessions: int = 0,
     progress_callback=None,
 ) -> dict[str, str]:
@@ -2892,6 +2918,7 @@ def iter_legacy_source_hashes(
             page_size=page_size,
             selector=selector,
             session_id_hashes=session_id_hashes,
+            session_id_prefix=session_id_prefix,
             max_sessions=max_sessions,
             progress_callback=progress_callback,
         )
@@ -2906,6 +2933,7 @@ def _iter_legacy_source_hashes_once(
     page_size: int = LEGACY_SOURCE_SCAN_PAGE_SIZE,
     selector: dict | None = None,
     session_id_hashes: set[str] | None = None,
+    session_id_prefix: str = "",
     max_sessions: int = 0,
     progress_callback=None,
 ) -> dict[str, str]:
@@ -2985,12 +3013,23 @@ def _iter_legacy_source_hashes_once(
         components_by_session.setdefault(session_id_hash, []).append(component)
 
     # Phase 1: one bounded, indexed pass discovers the session universe.
+    # A session-id prefix (full-walk slice) bounds this pass to one id range:
+    # the range forces the _all_docs index, so the by_type hint must give way.
+    session_selector = dict(base_selector)
+    session_scan_kwargs = dict(scan_kwargs)
+    if session_id_prefix:
+        session_selector.update(
+            _id_prefix_selector(dm.SourceDocType.TRANSCRIPT_SESSION, session_id_prefix)
+        )
+        session_scan_kwargs.pop("use_index", None)
+        session_scan_kwargs.pop("allow_fallback", None)
+        session_scan_kwargs["sort"] = _ID_SORT
     for document in store.iter_by_type(
         dm.SourceDocType.TRANSCRIPT_SESSION,
         fields=_CURRENTNESS_LEGACY_FIELDS.get(dm.SourceDocType.TRANSCRIPT_SESSION),
-        selector=base_selector,
+        selector=session_selector,
         limit=max(0, int(max_sessions)),
-        **scan_kwargs,
+        **session_scan_kwargs,
     ):
         _collect(document, dm.SourceDocType.TRANSCRIPT_SESSION)
 
@@ -3142,7 +3181,8 @@ def _iter_legacy_source_hashes_once(
     return hashes
 
 def iter_active_source_hashes(
-    store: CouchDBSourceStore, *, page_size: int = 256, progress_callback=None
+    store: CouchDBSourceStore, *, page_size: int = 256, progress_callback=None,
+    id_prefix: str = "",
 ) -> tuple[dict[str, str], set[str]]:
     """Collect verified current source hashes with two paged control scans.
 
@@ -3178,6 +3218,10 @@ def iter_active_source_hashes(
                 "manifest_hash",
                 "source_hash",
             ],
+            selector=_id_prefix_selector(
+                dm.SourceDocType.ACTIVE_SOURCE_REVISION, id_prefix
+            ),
+            sort=_ID_SORT if id_prefix else None,
             page_size=page_size,
         ):
             scanned += 1
@@ -3214,6 +3258,10 @@ def iter_active_source_hashes(
                 "members",
                 "provenance",
             ],
+            selector=_id_prefix_selector(
+                dm.SourceDocType.SOURCE_REVISION_MANIFEST, id_prefix
+            ),
+            sort=_ID_SORT if id_prefix else None,
             page_size=page_size,
         ):
             scanned += 1
@@ -3294,10 +3342,19 @@ def source_hash_from_active_pointer(
     except SourceRevisionResolutionError:
         return None
 
+
+def _currentness_budget(max_rows: int | None = None) -> dict[str, int]:
+    budget = {"rows": 0, "compact_bytes": 0}
+    if max_rows is not None:
+        budget["max_rows"] = int(max_rows)
+    return budget
+
+
 def resolve_source_hash_for_currentness(
     *,
     session_id_hash: str,
     store: CouchDBSourceStore,
+    max_rows: int | None = None,
 ) -> str:
     """Resolve one source hash using bounded pages and a drift-fenced snapshot.
 
@@ -3317,7 +3374,7 @@ def resolve_source_hash_for_currentness(
     dm.assert_hash_like("session_id_hash", session_id_hash)
     activation_in_flight = False
     for attempt in range(SOURCE_CURRENTNESS_MAX_RETRIES + 1):
-        budget = {"rows": 0, "compact_bytes": 0}
+        budget = _currentness_budget(max_rows)
         try:
             pointer, parsed_pointer = _read_currentness_pointer(
                 store=store,
@@ -3334,14 +3391,14 @@ def resolve_source_hash_for_currentness(
                 _legacy_currentness_components(
                     store=store,
                     session_id_hash=session_id_hash,
-                    budget={"rows": 0, "compact_bytes": 0},
+                    budget=_currentness_budget(max_rows),
                 )
             )
             second_hash = _source_hash_from_currentness_components(
                 _legacy_currentness_components(
                     store=store,
                     session_id_hash=session_id_hash,
-                    budget={"rows": 0, "compact_bytes": 0},
+                    budget=_currentness_budget(max_rows),
                 )
             )
             if first_hash == second_hash:
