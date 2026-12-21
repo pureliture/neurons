@@ -113,7 +113,6 @@ are ``repr=False`` on the canonical wire types.
 from __future__ import annotations
 
 import base64
-import hashlib
 import heapq
 import inspect
 import json
@@ -1839,27 +1838,6 @@ def _grok_turn(
         part_count=1,
         observed_at=observed_at or None,
     )
-
-
-def _flush_grok_jsonl_turn(
-    document: Mapping[str, Any],
-    turns: list[ParsedTurn],
-    *,
-    start_ordinal: int,
-    buffered_role: str,
-    buffered_parts: list[str],
-    observed_at: str,
-) -> None:
-    turn = _grok_turn(
-        document,
-        start_ordinal=start_ordinal,
-        turns_count=len(turns),
-        buffered_role=buffered_role,
-        buffered_parts=buffered_parts,
-        observed_at=observed_at,
-    )
-    if turn is not None:
-        turns.append(turn)
 
 
 def _append_jsonl_turn(
@@ -4484,38 +4462,6 @@ def _fetch_alldocs_member_documents(
     )
 
 
-def _collect_session_docs_alldocs(
-    store: Any,
-    *,
-    session_id_hash: str,
-    doc_type: str,
-    page_size: int = PI_ALLDOCS_PAGE_SIZE,
-) -> list[dict[str, Any]]:
-    """Enumerate all non-copy session member docs via ``_all_docs`` ``_id``-range keyset.
-
-    Unlike :func:`_resolve_session_chunks_paged`, this performs zero Mango
-    ``_find`` queries, zero bookmark checks, zero per-page ordinal checks, and
-    no silent fallback.
-    """
-
-    startkey, endkey = _session_member_alldocs_range(doc_type, session_id_hash)
-    doc_ids = list(
-        iter_alldocs_range_ids(
-            store,
-            doc_type=doc_type,
-            startkey=startkey,
-            endkey=endkey,
-            page_size=page_size,
-        )
-    )
-    return _fetch_alldocs_member_documents(
-        store,
-        doc_ids,
-        expected_doc_type=doc_type,
-        expected_session_hash=session_id_hash,
-    )
-
-
 def _resolve_and_parse_session(
     store: Any,
     *,
@@ -4614,9 +4560,6 @@ def _resolve_and_parse_session(
                     expected_count=1,
                     actual_count=0,
                 )
-            active_session_meta = (
-                resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
-            )
             effective_project = _resolved_candidate_project(
                 resolved, session_project=session_project
             )
@@ -4646,9 +4589,6 @@ def _resolve_and_parse_session(
     for attempt in range(max_ordinal_retries + 1):
         resolved = resolve_active_source_revision(
             session_id_hash=session_hash, store=store
-        )
-        active_session_meta = (
-            resolved.sessions[0] if getattr(resolved, "sessions", ()) else {}
         )
         effective_project = _resolved_candidate_project(
             resolved, session_project=session_project
@@ -5702,7 +5642,6 @@ def iter_eligible_session_candidates(
 
         if not isinstance(document, Mapping) or _is_revision_copy(document):
             return ("skip", ("", ""), "", "")
-        session_hash = str(document.get("session_id_hash") or "")
         session_project = str(document.get("project") or "")
         session_provider = str(document.get("provider") or "")
         if scope_project and session_project != scope_project:
