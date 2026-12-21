@@ -1004,11 +1004,16 @@ class TestSelectSessionsNeedingProjection:
         page_sizes: list[int] = []
         real_iter = build_cli._iter_by_type
 
-        def spy(store, doc_type, *, fields, selector, page_size=10000):
+        def spy(store, doc_type, *, fields, selector, page_size=10000, sort=None):
             if doc_type == dm.SourceDocType.TRANSCRIPT_SESSION:
                 page_sizes.append(page_size)
             return real_iter(
-                store, doc_type, fields=fields, selector=selector, page_size=page_size
+                store,
+                doc_type,
+                fields=fields,
+                selector=selector,
+                page_size=page_size,
+                sort=sort,
             )
 
         monkeypatch.setattr(build_cli, "_iter_by_type", spy)
