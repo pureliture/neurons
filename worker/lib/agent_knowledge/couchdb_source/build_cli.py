@@ -117,6 +117,11 @@ _ID_SORT = [{"_id": "asc"}]
 # probe is best effort: on a limit it falls back to the recorded state hash.
 _EXHAUSTED_RELEASE_BUDGET_SECONDS = 30.0
 _EXHAUSTED_RELEASE_MAX_ROWS = 5000
+# Re-verifying a postponed exhausted session can itself be a legacy hash walk.
+# Bound it per cycle and carry the rest over instead of spending the whole
+# selection budget before the checkpoint is written.
+_DEFERRED_RELEASE_BUDGET_SECONDS = 10.0
+_DEFERRED_RELEASE_MAX_ROWS = 1000
 
 
 class SelectionBudgetExceeded(RuntimeError):
@@ -685,12 +690,14 @@ def _select_sessions_needing_projection(
     # is eligible only after that resolver proves it is the active revision;
     # generic/orphan copies are never used as legacy source discovery, and a
     # corrupt control document still propagates from the strict resolver.
-    if id_prefix:
+    if id_prefix and (limit <= 0 or len(selected) < limit):
         # Active-pointer discovery: a session can have only current/snapshot
         # documents under an id shape the prefix scans do not know. The
         # sliced pointer scan is authoritative and cheap, so resolve its
         # sessions that never produced a canonical document through
-        # find_by_session. Canonical sessions keep priority.
+        # find_by_session. Canonical sessions keep priority. This is best
+        # effort: one oversized or unreadable session must not discard the
+        # selections already made.
         for session_id_hash in sorted(active_pointer_sessions):
             if (
                 session_id_hash in canonical_session_ids
@@ -704,7 +711,10 @@ def _select_sessions_needing_projection(
                 provider and scope.get("provider", "") != provider
             ):
                 continue
-            documents = store.find_by_session(session_id_hash=session_id_hash)
+            try:
+                documents = store.find_by_session(session_id_hash=session_id_hash)
+            except Exception:  # noqa: BLE001 - discovery is best effort
+                continue
             if any(
                 str(document.get("doc_type") or "") == SourceDocType.TRANSCRIPT_SESSION
                 and str(document.get("_id") or "") != session_doc_id(session_id_hash)
@@ -2273,7 +2283,13 @@ def _select_sessions_for_cycle(
         if _session_in_shard(sid, shard_index, shard_count)
     ]
     rescheduled: list[str] = []
-    for identity in deferred_release:
+    verification_started = time.monotonic()
+    for position, identity in enumerate(deferred_release):
+        if time.monotonic() - verification_started >= _DEFERRED_RELEASE_BUDGET_SECONDS:
+            # Out of time: keep the rest for the next cycle so this cycle still
+            # reaches the checkpoint write.
+            next_deferred_release.extend(deferred_release[position:])
+            break
         recorded = exhausted.get(identity)
         if recorded is None:
             # Already released by the rotation: it only needs re-selection.
@@ -2281,11 +2297,16 @@ def _select_sessions_for_cycle(
             continue
         readable, current_hash = _pointer_identity(store, identity)
         if not readable:
+            next_deferred_release.append(identity)
             continue
         if not current_hash:
-            current_hash = _recorded_source_hash(
-                store, identity, max_rows=_EXHAUSTED_RELEASE_MAX_ROWS
-            )
+            try:
+                current_hash = _recorded_source_hash(
+                    store, identity, max_rows=_DEFERRED_RELEASE_MAX_ROWS
+                )
+            except SelectionBudgetExceeded:
+                next_deferred_release.extend(deferred_release[position:])
+                break
         if current_hash and current_hash != recorded:
             exhausted.pop(identity, None)
             pending_attempts.pop(identity, None)

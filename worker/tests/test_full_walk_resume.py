@@ -754,3 +754,62 @@ def test_deferred_release_without_source_change_keeps_attempts(
     assert state["exhausted_session_ids"][identity] == recorded
     assert state["pending_session_attempts"][identity] == 6
     assert identity not in build_cli._pending_session_ids(state)
+
+
+def test_deferred_verification_is_carried_over_when_out_of_time(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    identity = "sha256:" + "4" * 64
+    recorded = "sha256:" + "5" * 64
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        exhausted_session_ids={identity: recorded},
+        pending_attempts={identity: 6},
+        deferred_release_session_ids=[identity],
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(build_cli, "_DEFERRED_RELEASE_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(build_cli, "_EXHAUSTED_RELEASE_BUDGET_SECONDS", 0.0)
+    probed: list[str] = []
+    monkeypatch.setattr(
+        build_cli,
+        "_pointer_identity",
+        lambda _store, sid: (probed.append(sid), (True, ""))[1],
+    )
+
+    _cycle(store, checkpoint)
+
+    assert probed == []
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state.get("deferred_release_session_ids") == [identity]
+
+
+def test_pointer_discovery_isolates_lookup_errors(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    sid = _seed(store, "lookup-error")
+    store._docs.pop(dm.session_doc_id(sid))
+    monkeypatch.setattr(
+        build_cli,
+        "_active_snapshot_selector",
+        lambda *_args, **_kwargs: {"_id": {"$eq": "transcript_session:__absent__"}},
+    )
+
+    def boom(**_kwargs):
+        raise RuntimeError("lookup failed")
+
+    monkeypatch.setattr(store, "find_by_session", boom)
+
+    assert (
+        build_cli._select_sessions_needing_projection(
+            store,
+            limit=0,
+            backend="postgres_pgvector",
+            id_prefix=_hex(sid)[:2],
+        )
+        == []
+    )
