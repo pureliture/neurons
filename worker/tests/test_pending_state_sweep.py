@@ -236,3 +236,114 @@ def test_session_failure_keeps_exit_code_one(tmp_path: Path, monkeypatch) -> Non
 
     assert code == 1
     assert report["failed"] == 1
+
+
+SESSION_INDEX_HINT = ["session", "mango_session_id_hash_doc_type"]
+_SWEEP_INDEXES = [
+    {"name": "by_type", "ddoc": "design/legacy", "def": {"fields": [{"doc_type": "asc"}]}},
+    {
+        "name": "mango_session_id_hash_doc_type",
+        "ddoc": "design/session",
+        "def": {"fields": [{"session_id_hash": "asc"}, {"doc_type": "asc"}]},
+    },
+]
+
+
+class _RecordingStore:
+    """Records Mango query shape while delegating reads to the in-memory store."""
+
+    def __init__(self, inner: InMemoryCouchDBSourceStore, *, indexes: list[dict]) -> None:
+        self.inner = inner
+        self.base_url = "http://couchdb.test"
+        self.db = "transcript_source"
+        self.indexes = indexes
+        self.queries: list[tuple[str, dict]] = []
+
+    def _request(self, _method: str, _path: str) -> tuple[int, dict]:
+        return 200, {"indexes": self.indexes}
+
+    def find_by_type(self, doc_type: str, **kwargs):
+        self.queries.append((doc_type, dict(kwargs)))
+        return self.inner.find_by_type(doc_type, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def test_pending_state_probe_forces_session_first_index() -> None:
+    inner = InMemoryCouchDBSourceStore()
+    sid = _seed(inner, "indexed-probe")
+    store = _RecordingStore(inner, indexes=_SWEEP_INDEXES)
+
+    counted = build_cli._pending_state_session_ids(
+        store,
+        limit=1,
+        project=PROJECT,
+        provider=PROVIDER,
+        ready_content_lookup=lambda **_kwargs: False,
+        exhausted={},
+    )
+
+    assert counted == [sid]
+    probes = [query for query in store.queries if query[0] == dm.SourceDocType.CONVERSATION_CHUNK]
+    assert len(probes) == 1
+    _, kwargs = probes[0]
+    assert kwargs["use_index"] == SESSION_INDEX_HINT
+    assert kwargs["allow_fallback"] is False
+    assert kwargs["selector"] == {"session_id_hash": sid}
+
+
+def test_pending_state_probe_without_session_index_skips_corpus_scan() -> None:
+    inner = InMemoryCouchDBSourceStore()
+    sid = _seed(inner, "unindexed-probe")
+    store = _RecordingStore(inner, indexes=[_SWEEP_INDEXES[0]])
+
+    counted = build_cli._pending_state_session_ids(
+        store,
+        limit=1,
+        project=PROJECT,
+        provider=PROVIDER,
+        ready_content_lookup=lambda **_kwargs: False,
+        exhausted={},
+    )
+
+    # The state is still swept; only the unindexed corpus walk is skipped and
+    # the per-session resolver re-verifies it.
+    assert counted == [sid]
+    assert not [query for query in store.queries if query[0] == dm.SourceDocType.CONVERSATION_CHUNK]
+
+
+def test_selection_budget_aborts_before_deadline_with_reason_code(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = InMemoryCouchDBSourceStore()
+    _seed(store, "budgeted")
+    pg = _PgStore(ready_ids=set())
+    path = tmp_path / "selection-checkpoint.json"
+    _write_checkpoint(path)
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(path))
+    # The exhausted budget is process-global; restore it after this test.
+    monkeypatch.setattr(build_cli, "_selection_budget", None)
+    ticks = iter([0.0] + [10_000.0] * 64)
+    monkeypatch.setattr(
+        build_cli,
+        "_begin_selection_budget",
+        lambda: build_cli._SelectionBudget(5, monotonic=lambda: next(ticks, 10_000.0)),
+    )
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        code, report = _run_cli(store, pg, path)
+
+    assert code == 3
+    assert report["error"] == "selection_budget_exhausted"
+    assert report["selected"] == 0
+
+
+def test_selection_budget_seconds_parsing() -> None:
+    assert build_cli._selection_budget_seconds({}) == build_cli.DEFAULT_SELECTION_BUDGET_SECONDS
+    assert build_cli._selection_budget_seconds({build_cli.SELECTION_BUDGET_ENV: "0"}) is None
+    assert build_cli._selection_budget_seconds({build_cli.SELECTION_BUDGET_ENV: "90"}) == 90.0
+    assert (
+        build_cli._selection_budget_seconds({build_cli.SELECTION_BUDGET_ENV: "bogus"})
+        == build_cli.DEFAULT_SELECTION_BUDGET_SECONDS
+    )
