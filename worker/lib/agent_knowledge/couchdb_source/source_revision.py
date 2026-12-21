@@ -2664,7 +2664,7 @@ def _active_currentness_components(
 
     member_fields_by_source: dict[str, dict[str, str]] = {}
     seen_member_ids: set[str] = set()
-    member_budget = {"rows": 0, "compact_bytes": budget["compact_bytes"]}
+    member_budget = _child_currentness_budget(budget)
     for member_document in _iter_bounded_currentness_documents(
         store=store,
         session_id_hash=session_id_hash,
@@ -2697,7 +2697,7 @@ def _active_currentness_components(
 
     components: list[dict[str, str]] = []
     seen_source_ids: set[str] = set()
-    source_budget = {"rows": 0, "compact_bytes": member_budget["compact_bytes"]}
+    source_budget = _child_currentness_budget(member_budget)
     for doc_type in _SOURCE_MEMBER_TYPES:
         for source_document in _iter_bounded_currentness_documents(
             store=store,
@@ -3083,11 +3083,24 @@ def _iter_legacy_source_hashes_once(
                 query_selector["session_id_hash"] = {"$eq": session_id_hash}
             if selector_extra:
                 query_selector.update(selector_extra)
+            scan = child_scan_kwargs
+            if session_id_hash is None and session_id_prefix:
+                # Above the per-session cap the child pass has no session
+                # filter; bound it to this walk slice instead of the whole
+                # corpus. The id range needs the _all_docs index, so the
+                # by_type hint cannot stay.
+                query_selector.update(_id_prefix_selector(doc_type, session_id_prefix))
+                scan = {
+                    key: value
+                    for key, value in child_scan_kwargs.items()
+                    if key not in {"use_index", "allow_fallback"}
+                }
+                scan["sort"] = _ID_SORT
             yield from store.iter_by_type(
                 doc_type,
                 fields=fields,
                 selector=query_selector,
-                **child_scan_kwargs,
+                **scan,
             )
 
     child_sessions: list[str | None] = sorted(candidates) if bounded_children else [None]
@@ -3348,6 +3361,15 @@ def _currentness_budget(max_rows: int | None = None) -> dict[str, int]:
     if max_rows is not None:
         budget["max_rows"] = int(max_rows)
     return budget
+
+
+def _child_currentness_budget(parent: dict[str, int]) -> dict[str, int]:
+    """A per-collection budget that keeps the parent's row cap and bytes."""
+    child = {"rows": 0, "compact_bytes": int(parent.get("compact_bytes", 0))}
+    max_rows = parent.get("max_rows")
+    if max_rows is not None:
+        child["max_rows"] = int(max_rows)
+    return child
 
 
 def resolve_source_hash_for_currentness(

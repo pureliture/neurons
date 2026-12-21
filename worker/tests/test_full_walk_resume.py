@@ -20,6 +20,7 @@ from agent_knowledge.couchdb_source.source_revision import (
     iter_legacy_source_hashes,
 )
 from agent_knowledge.couchdb_source.source_store import InMemoryCouchDBSourceStore
+from agent_knowledge.session_memory.transcript_model import TranscriptChunk
 from test_pending_state_sweep import _seed
 
 PROJECT = "neurons"
@@ -396,6 +397,167 @@ def test_exhausted_release_rotates_across_cycles(monkeypatch) -> None:
         "sha256:cc",
         "sha256:aa",
     ]
+
+
+def test_budget_check_between_slices_checkpoints_completed_slices(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    calls: list[str] = []
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        calls.append(id_prefix)
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+    checks = {"n": 0}
+
+    def fake_check() -> None:
+        checks["n"] += 1
+        if checks["n"] > 2:
+            raise build_cli.SelectionBudgetExceeded("budget")
+
+    monkeypatch.setattr(build_cli, "_check_selection_budget", fake_check)
+
+    _cycle(store, checkpoint)
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state.get("full_walk_resume") == "02"
+    assert state.get("full_walk_in_progress") is True
+    assert calls == ["00", "01"]
+
+
+def test_budget_expiry_on_the_last_slice_keeps_it_pausable(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    slices: list[str] = []
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        slices.append(id_prefix)
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+    checks = {"n": 0}
+
+    def fake_check() -> None:
+        checks["n"] += 1
+        # 256 slice-start checks, then the deadline passes exactly when the
+        # last slice completed.
+        if checks["n"] > 256:
+            raise build_cli.SelectionBudgetExceeded("budget")
+
+    monkeypatch.setattr(build_cli, "_check_selection_budget", fake_check)
+
+    _cycle(store, checkpoint)
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert slices[-1] == "ff"
+    assert state.get("full_walk_resume") == "ff"
+    assert state.get("full_walk_in_progress") is True
+    assert state.get("last_seq") == ""
+
+
+def test_skipped_release_probe_does_not_overwrite_the_recorded_hash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    identity = "sha256:" + "a" * 64
+    recorded = "sha256:" + "b" * 64
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        pending_attempts={identity: 6},
+        exhausted_session_ids={identity: recorded},
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    monkeypatch.setattr(build_cli, "_EXHAUSTED_RELEASE_BUDGET_SECONDS", 0.0)
+    monkeypatch.setattr(build_cli, "_pointer_identity", lambda *_a, **_k: (True, ""))
+    monkeypatch.setattr(
+        build_cli, "_recorded_source_hash", lambda *_a, **_k: "sha256:" + "c" * 64
+    )
+
+    _cycle(store, checkpoint)
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state["exhausted_session_ids"][identity] == recorded
+    assert state["pending_session_attempts"][identity] == 6
+
+
+def test_postponed_exhausted_change_is_rescheduled(tmp_path: Path, monkeypatch) -> None:
+    store = _remote_store()
+    sid = _seed(store, "changed-while-exhausted")
+    since = store.read_change_sequence()
+    # A later, mappable change for the same session.
+    store.put(
+        dm.build_conversation_chunk_document(
+            chunk=TranscriptChunk.from_text(
+                chunk_id="chunk_01",
+                session_id_hash=sid,
+                provider=PROVIDER,
+                project=PROJECT,
+                turn_start_index=1,
+                turn_end_index=1,
+                text="later change",
+            )
+        )
+    )
+    checkpoint = tmp_path / "selection.json"
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        since,
+        exhausted_session_ids={sid: "sha256:" + "d" * 64},
+        pending_attempts={sid: 6},
+    )
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    # Simulate a rotation that did not reach this identity this cycle.
+    monkeypatch.setattr(build_cli, "_EXHAUSTED_RELEASE_BUDGET_SECONDS", 0.0)
+
+    _cycle(store, checkpoint)
+
+    postponed = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert postponed.get("deferred_release_session_ids") == [sid]
+    assert sid in postponed.get("exhausted_session_ids", {})
+
+    _cycle(store, checkpoint)
+
+    resumed = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert "deferred_release_session_ids" not in resumed
+    assert sid not in resumed.get("exhausted_session_ids", {})
+    assert sid in build_cli._pending_session_ids(resumed)
+
+
+def test_snapshot_only_session_is_discovered_in_a_slice() -> None:
+    store = InMemoryCouchDBSourceStore()
+    store.base_url = "http://couchdb.test"  # exercise the bulk-hash path
+    sid = _seed(store, "snapshot-only")
+    canonical = dm.session_doc_id(sid)
+    document = store.get(canonical)
+    assert document is not None
+    # Keep only a current/snapshot copy: its id sorts outside the hex range.
+    store._docs.pop(canonical)
+    snapshot = dict(document)
+    snapshot["_id"] = f"transcript_session:snapshot:{_hex(sid)[-24:]}"
+    snapshot.pop("_rev", None)
+    store.put(snapshot)
+
+    selected = build_cli._select_sessions_needing_projection(
+        store,
+        limit=0,
+        backend="postgres_pgvector",
+        id_prefix=_hex(sid)[:2],
+    )
+
+    assert [row["session_id_hash"] for row in selected] == [sid]
 
 
 def test_active_snapshot_selector_stays_bounded_to_the_slice() -> None:

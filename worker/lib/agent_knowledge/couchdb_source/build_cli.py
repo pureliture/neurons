@@ -169,6 +169,17 @@ def _check_selection_budget() -> None:
         budget.check()
 
 
+def _emit_selection_budget_pause() -> None:
+    """Report the last real work counters when a budget stop pauses a walk."""
+    budget = _selection_budget
+    emit_progress(
+        "selection",
+        budget.done if budget else 0,
+        budget.total if budget else 0,
+        reason_code=SelectionBudgetExceeded.reason_code,
+    )
+
+
 def _emit_selection_progress(done: int, total: int = 0) -> None:
     """Throttled ``selection`` progress event carrying real work counters."""
 
@@ -681,10 +692,23 @@ def _select_sessions_needing_projection(
         if session_id_hash in canonical_session_ids:
             continue
         source_snapshot = store.find_by_session(session_id_hash=session_id_hash)
-        resolved = resolve_active_source_revision_from_snapshot(
-            session_id_hash=session_id_hash,
-            documents=source_snapshot,
-        )
+        try:
+            resolved = resolve_active_source_revision_from_snapshot(
+                session_id_hash=session_id_hash,
+                documents=source_snapshot,
+            )
+        except SourceRevisionResolutionError as exc:
+            if not (project or provider):
+                # An unscoped build keeps the strict fail-closed contract.
+                raise
+            # A scoped build must not abort on one corrupt snapshot outside
+            # its scope: skip it with a visible reason counter and let the
+            # per-session path retry it later.
+            unresolved_skipped += 1
+            last_unresolved_reason = _safe_reason_code(
+                getattr(exc, "reason_code", "") or type(exc).__name__
+            )
+            continue
         if resolved.is_legacy_unpinned or len(resolved.sessions) != 1:
             continue
         session = resolved.sessions[0]
@@ -867,6 +891,7 @@ def _write_selection_checkpoint(
     pending_attempts: dict[str, int] | None = None,
     exhausted_session_ids: dict[str, str] | None = None,
     exhausted_release_cursor: str = "",
+    deferred_release_session_ids: list[str] | tuple[str, ...] = (),
 ) -> None:
     import datetime
 
@@ -898,6 +923,13 @@ def _write_selection_checkpoint(
         }
     if exhausted_release_cursor:
         payload["exhausted_release_cursor"] = str(exhausted_release_cursor)
+    deferred = [
+        value
+        for value in dict.fromkeys(str(v) for v in deferred_release_session_ids)
+        if value
+    ]
+    if deferred:
+        payload["deferred_release_session_ids"] = deferred
     # A full walk that stopped at its cap has not examined the remaining tail.
     # Record that instead of claiming the database-wide sequence as seen, so the
     # next cycle repeats the full walk rather than switching to an incremental
@@ -1884,6 +1916,18 @@ def _pending_session_ids(checkpoint: dict) -> list[str]:
     ]
 
 
+def _deferred_release_session_ids(checkpoint: dict) -> list[str]:
+    """Changed exhausted sessions the release rotation postponed."""
+    values = checkpoint.get("deferred_release_session_ids")
+    if not isinstance(values, list):
+        return []
+    return [
+        value
+        for value in dict.fromkeys(str(item) for item in values if isinstance(item, str))
+        if value.startswith("sha256:")
+    ]
+
+
 def _session_identity(session: dict) -> str:
     return str(session.get("session_id_hash") or "")
 
@@ -2184,6 +2228,14 @@ def _select_sessions_for_cycle(
             shard_count=shard_count,
         )
         pending_ids = list(dict.fromkeys([*pending_ids, *swept]))
+    # A changed exhausted session the release rotation did not reach is
+    # re-scheduled here instead of being lost when the change feed advances.
+    deferred_release = [
+        sid
+        for sid in _deferred_release_session_ids(checkpoint)
+        if _session_in_shard(sid, shard_index, shard_count)
+    ]
+    pending_ids = list(dict.fromkeys([*pending_ids, *deferred_release]))
     pending_sessions = _resolve_pending_sessions(
         store,
         pending_ids,
@@ -2197,6 +2249,9 @@ def _select_sessions_for_cycle(
     )
     pending_attempts = dict(checkpoint.get("pending_session_attempts") or {})
     exhausted = dict(checkpoint.get("exhausted_session_ids") or {})
+    for identity in deferred_release:
+        exhausted.pop(identity, None)
+        pending_attempts.pop(identity, None)
     release_cursor = (
         _release_changed_exhausted(
             store,
@@ -2207,7 +2262,10 @@ def _select_sessions_for_cycle(
         if exhausted
         else ""
     )
-    attempts_before = set(pending_attempts)
+    attempts_before = dict(pending_attempts)
+    capped_candidates = {
+        _session_identity(session) for session in pending_sessions
+    } - {""}
     pending_sessions, pending_attempts, dropped_pending = _apply_pending_attempt_cap(
         pending_sessions, pending_attempts
     )
@@ -2216,11 +2274,21 @@ def _select_sessions_for_cycle(
             f"[selection] pending_attempts_exhausted dropped={dropped_pending}",
             file=sys.stderr,
         )
-    exhausted_identities = attempts_before - set(pending_attempts)
+    # Only a session that actually hit the cap is re-recorded. Re-recording an
+    # already exhausted identity the rotation did not reach would overwrite the
+    # failure-time hash with the current one, so the next release check would
+    # compare equal and suppress it forever.
+    exhausted_identities = capped_candidates - {
+        _session_identity(session) for session in pending_sessions
+    }
     for identity in exhausted_identities:
         _, pointer_hash = _pointer_identity(store, identity)
         exhausted[identity] = pointer_hash or _recorded_source_hash(store, identity)
         pending_attempts[identity] = MAX_PENDING_ATTEMPTS
+    for identity in exhausted:
+        pending_attempts.setdefault(
+            identity, int(attempts_before.get(identity) or MAX_PENDING_ATTEMPTS)
+        )
     if limit <= 0:
         processed_pending = pending_sessions
         fresh_limit: int | None = None  # unlimited
@@ -2233,6 +2301,7 @@ def _select_sessions_for_cycle(
     next_seq = last_seq
     next_full_walk_pending = full_walk_pending
     budget_paused = False
+    next_deferred_release: list[str] = []
     # A cycle that does not scan the walk must not erase its cursor: the
     # pending-preserved path reruns later with the same checkpoint fields.
     resume_prefix = str(checkpoint.get("full_walk_resume") or "")
@@ -2267,11 +2336,19 @@ def _select_sessions_for_cycle(
                 file=sys.stderr,
             )
         else:
+            postponed = sorted(
+                {
+                    _session_identity(session)
+                    for session in fresh
+                    if _session_identity(session) in exhausted
+                }
+            )
             fresh = [
                 session
                 for session in fresh
                 if _session_identity(session) not in exhausted
             ]
+            next_deferred_release = postponed
             sessions = _dedupe_sessions(processed_pending + fresh)
             next_seq = str(new_checkpoint.get("last_seq") or last_seq)
             next_full_walk_pending = False
@@ -2344,6 +2421,14 @@ def _select_sessions_for_cycle(
             collected: list[dict] = []
             walk_completed = False
             while True:
+                # An empty slice emits no progress, so check the deadline here:
+                # slices already collected are then still checkpointed.
+                try:
+                    _check_selection_budget()
+                except SelectionBudgetExceeded:
+                    _emit_selection_budget_pause()
+                    budget_paused = True
+                    break
                 remaining = (
                     0 if fresh_limit is None else max(0, walk_limit - len(collected))
                 )
@@ -2367,13 +2452,7 @@ def _select_sessions_for_cycle(
                         id_prefix=slice_prefix,
                     )
                 except SelectionBudgetExceeded:
-                    budget = _selection_budget
-                    emit_progress(
-                        "selection",
-                        budget.done if budget else 0,
-                        budget.total if budget else 0,
-                        reason_code=SelectionBudgetExceeded.reason_code,
-                    )
+                    _emit_selection_budget_pause()
                     budget_paused = True
                     break
                 collected.extend(fresh)
@@ -2386,6 +2465,16 @@ def _select_sessions_for_cycle(
                     walk_completed = True
                     break
                 slice_prefix = next_prefix
+            if walk_completed:
+                # The deadline may pass exactly on the final slice; keep the
+                # walk pausable so its cursor is checkpointed before the
+                # final budget re-check would raise.
+                try:
+                    _check_selection_budget()
+                except SelectionBudgetExceeded:
+                    walk_completed = False
+                    _emit_selection_budget_pause()
+                    budget_paused = True
             if not walk_completed:
                 resume_prefix = slice_prefix
                 resume_start_seq = walk_start_seq
@@ -2439,6 +2528,7 @@ def _select_sessions_for_cycle(
                 },
                 exhausted_session_ids=exhausted,
                 exhausted_release_cursor=release_cursor,
+                deferred_release_session_ids=next_deferred_release,
             )
         except OSError:
             pass
@@ -2542,6 +2632,11 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
                 if exhausted
                 else ""
             ),
+            deferred_release_session_ids=[
+                sid
+                for sid in _deferred_release_session_ids(checkpoint)
+                if sid not in settled
+            ],
         )
     except OSError:
         pass
