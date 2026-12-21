@@ -676,8 +676,10 @@ async def run_smoke(*, nats_url: str, stream: str, subject: str, durable: str,
 def main() -> int:
     """Env-driven shadow-consume entrypoint (Ubuntu shadow container).
 
-    Required env: RAG_INGRESS_NATS_URL, SHADOW_STREAM(!=RAG_INGRESS_QUEUE),
-    SHADOW_SUBJECT, SHADOW_DURABLE, INGEST_STATE_DB_PATH. Delivery is OFF by
+    Required env: RAG_INGRESS_NATS_URL, SHADOW_SUBJECT, SHADOW_DURABLE,
+    INGEST_STATE_DB_PATH. SHADOW_STREAM defaults to RAG_INGRESS_SHADOW; live
+    consumption requires ALLOW_LIVE_QUEUE=1 and binds an existing durable consumer.
+    Delivery is OFF by
     default (SHADOW_DELIVER=0). ``INGRESS_DELIVERY_BACKEND=couchdb`` is the only
     supported sink: it constructs a CouchDBDeliveryBackend with
     COUCHDB_URL/COUCHDB_USER/COUCHDB_PASSWORD/COUCHDB_DB and uses the private
