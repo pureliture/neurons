@@ -118,17 +118,38 @@ def _ready_lookup(pg: _PgStore):
     return lookup
 
 
-def _write_checkpoint(path: Path, *, last_seq: str = "100") -> None:
+def _write_checkpoint(
+    path: Path, *, last_seq: str = "100", embedding_profile: str = ""
+) -> None:
     build_cli._write_selection_checkpoint(
         str(path),
         last_seq,
         full_walk_in_progress=False,
-        embedding_profile="",
+        embedding_profile=embedding_profile,
         representation="session_v1",
     )
 
 
-def _run_cli(store, pg: _PgStore, path: Path, *, fail: bool = False):
+def _resolved_embedding_profile() -> str:
+    from types import SimpleNamespace
+
+    from agent_knowledge.rag_ingress.embedding_provider import resolve_embedding_config
+    from agent_knowledge.rag_ingress.pg_backfill import validated_pg_embedding_profile
+
+    cfg = resolve_embedding_config({})
+    return validated_pg_embedding_profile(
+        SimpleNamespace(model=cfg["model"], size=cfg["dim"])
+    )
+
+
+def _run_cli(
+    store,
+    pg: _PgStore,
+    path: Path,
+    *,
+    fail: bool = False,
+    env_overrides: dict | None = None,
+):
     argv = ["--limit", "1", "--approval", str(path.parent / "approval.json")]
     (path.parent / "approval.json").write_text(json.dumps({
         "schema_version": "agent_knowledge_live_approval.v1",
@@ -148,6 +169,7 @@ def _run_cli(store, pg: _PgStore, path: Path, *, fail: bool = False):
         "SESSION_MEMORY_SELECTION_MODE": "incremental",
         "SESSION_MEMORY_SELECTION_CHECKPOINT": str(path),
     }
+    env.update(env_overrides or {})
     stdout = io.StringIO()
     with contextlib.ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, env, clear=True))
@@ -347,3 +369,77 @@ def test_selection_budget_seconds_parsing() -> None:
         build_cli._selection_budget_seconds({build_cli.SELECTION_BUDGET_ENV: "bogus"})
         == build_cli.DEFAULT_SELECTION_BUDGET_SECONDS
     )
+
+
+def test_selection_budget_seconds_rejects_non_finite() -> None:
+    # nan > 0 is false, which would silently disable the budget.
+    for raw in ("nan", "inf", "-inf"):
+        assert (
+            build_cli._selection_budget_seconds({build_cli.SELECTION_BUDGET_ENV: raw})
+            == build_cli.DEFAULT_SELECTION_BUDGET_SECONDS
+        )
+
+
+def test_incremental_budget_exhaustion_is_not_swallowed_by_full_walk_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = InMemoryCouchDBSourceStore()
+    # A pending state would fill the cycle cap in the sweep, skipping the
+    # incremental branch this test exercises.
+    sid = _seed(store, "fallback-guard")
+    state = store.get(dm.projection_state_doc_id(sid))
+    state["projection_status"] = dm.ProjectionStatus.PROJECTED
+    store.put(state)
+    pg = _PgStore(ready_ids=set())
+    path = tmp_path / "selection-checkpoint.json"
+    # An embedding-profile mismatch would force the full walk before the
+    # incremental branch is reached.
+    _write_checkpoint(path, embedding_profile=_resolved_embedding_profile())
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(path))
+
+    def _exhausted(*_args, **_kwargs):
+        raise build_cli.SelectionBudgetExceeded("selection budget exhausted")
+
+    monkeypatch.setattr(build_cli, "_select_sessions_incremental", _exhausted)
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        code, report = _run_cli(store, pg, path)
+
+    # A swallowed exception would fall back to the full walk and project.
+    assert code == 3
+    assert report["error"] == "selection_budget_exhausted"
+
+
+def test_full_walk_scan_loop_aborts_on_budget(tmp_path: Path, monkeypatch) -> None:
+    store = InMemoryCouchDBSourceStore()
+    # Only a projection state: the state scan is the sole progress source, so
+    # this fails unless the loop itself checks the budget.
+    sid = dm.build_session_id_hash(PROVIDER, "walk-budget")
+    store.put(
+        dm.build_projection_state_document(
+            session_id_hash=sid,
+            provider=PROVIDER,
+            project=PROJECT,
+            projection_status=dm.ProjectionStatus.PENDING,
+            active_content_hash=ACTIVE_HASH,
+        )
+    )
+    pg = _PgStore(ready_ids=set())
+    path = tmp_path / "selection-checkpoint.json"
+    _write_checkpoint(path)
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(path))
+    monkeypatch.setattr(build_cli, "_selection_budget", None)
+    ticks = iter([0.0, 5.0] + [10_000.0] * 64)
+    monkeypatch.setattr(
+        build_cli,
+        "_begin_selection_budget",
+        lambda: build_cli._SelectionBudget(5, monotonic=lambda: next(ticks, 10_000.0)),
+    )
+
+    with contextlib.redirect_stderr(io.StringIO()):
+        code, report = _run_cli(
+            store, pg, path, env_overrides={"SESSION_MEMORY_SELECTION_MODE": "full"}
+        )
+
+    assert code == 3
+    assert report["error"] == "selection_budget_exhausted"

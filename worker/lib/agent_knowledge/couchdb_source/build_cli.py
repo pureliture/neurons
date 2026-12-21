@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import re
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -136,6 +137,8 @@ def _selection_budget_seconds(environ=None) -> float | None:
     try:
         seconds = float(raw)
     except ValueError:
+        return DEFAULT_SELECTION_BUDGET_SECONDS
+    if not math.isfinite(seconds):
         return DEFAULT_SELECTION_BUDGET_SECONDS
     return seconds if seconds > 0 else None
 
@@ -371,22 +374,27 @@ def _select_sessions_needing_projection(
 
     scope_selector = _scope_selector(project=project, provider=provider)
     hash_field = "backend_receipts" if backend == "postgres_pgvector" else "projected_source_hash"
-    raw_states = store.find_by_type(
-        SourceDocType.PROJECTION_STATE,
-        fields=[
-            "_id",
-            "session_id_hash",
-            "project",
-            "provider",
-            "projection_status",
-            "source_hash",
-            "active_content_hash",
-            "failure_reason",
-            "failure_source_hash",
-            "projection_attempt",
-            hash_field,
-        ],
-        selector=scope_selector if backend == "postgres_pgvector" else {"projection_status": ProjectionStatus.PROJECTED, **scope_selector},
+    raw_states = list(
+        _with_selection_progress(
+            _iter_by_type(
+                store,
+                SourceDocType.PROJECTION_STATE,
+                fields=[
+                    "_id",
+                    "session_id_hash",
+                    "project",
+                    "provider",
+                    "projection_status",
+                    "source_hash",
+                    "active_content_hash",
+                    "failure_reason",
+                    "failure_source_hash",
+                    "projection_attempt",
+                    hash_field,
+                ],
+                selector=scope_selector if backend == "postgres_pgvector" else {"projection_status": ProjectionStatus.PROJECTED, **scope_selector},
+            )
+        )
     )
     blocked_source_hashes: dict[str, str] = {}
     if backend == "postgres_pgvector":
@@ -947,12 +955,14 @@ def _legacy_ready_projection_sessions(
         and not str(state.get("projected_source_hash") or "")
     }
     result: set[tuple[str, str]] = set()
-    for document in _iter_by_type(
-        store,
-        SourceDocType.COVERAGE_MANIFEST,
-        fields=["session_id_hash", "source_hash", "conversation_chunk_count"],
-        selector={},
-        page_size=10000,
+    for document in _with_selection_progress(
+        _iter_by_type(
+            store,
+            SourceDocType.COVERAGE_MANIFEST,
+            fields=["session_id_hash", "source_hash", "conversation_chunk_count"],
+            selector={},
+            page_size=10000,
+        )
     ):
         session_id_hash = str(document.get("session_id_hash") or "")
         source_hash = str(document.get("source_hash") or "")
@@ -2082,6 +2092,10 @@ def _select_sessions_for_cycle(
                 shard_count=shard_count,
                 allow_repair=persist,
             )
+        except SelectionBudgetExceeded:
+            # The budget is a hard stop: never fall back to the full walk,
+            # which would restart the O(corpus) scans the budget just cut.
+            raise
         except ProjectionDeadLetterLookupError:
             raise
         except Exception as exc:  # noqa: BLE001 - fail-safe fallback to the full walk

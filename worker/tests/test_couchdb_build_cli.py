@@ -1157,7 +1157,7 @@ class TestSelectSessionsNeedingProjection:
 
         assert [s.get("session_id_hash") for s in selected] == [pending]
         state_call = next(
-            call for call in store.find_calls if call["doc_type"] == dm.SourceDocType.PROJECTION_STATE
+            call for call in store.iter_calls if call["doc_type"] == dm.SourceDocType.PROJECTION_STATE
         )
         assert state_call["selector"] == {
             "project": "neurons",
