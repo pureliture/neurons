@@ -109,6 +109,11 @@ DEFAULT_SELECTION_BUDGET_SECONDS = 1200.0
 # slices (one hex byte of the session id) whose cursor is checkpointed: a budget
 # stop becomes a resume point instead of a failed cycle.
 _FULL_WALK_SLICE_START = "00"
+# A slice that cannot finish within one budget is split instead of rescanned
+# from its head forever: after this many consecutive no-progress pauses the
+# cursor descends one more hex byte (up to _FULL_WALK_MAX_SLICE_DEPTH).
+_FULL_WALK_STALL_DESCEND_AFTER = 2
+_FULL_WALK_MAX_SLICE_DEPTH = 8
 _ID_SORT = [{"_id": "asc"}]
 
 # Releasing an exhausted identity resolves its current source hash. For a
@@ -874,9 +879,24 @@ def _walk_slice_selector(doc_type: str, prefix: str) -> dict:
 
 
 def _next_walk_slice(prefix: str) -> str:
-    """Next hex-prefix slice, or "" after the last one."""
-    value = int(prefix or _FULL_WALK_SLICE_START, 16) + 1
-    return f"{value:02x}" if value <= 0xFF else ""
+    """Next hex-prefix slice, or "" after the last one.
+
+    Prefixes can be deeper than one byte when a stalled slice was split, so
+    the successor is normalised back to the shortest prefix (trailing zero
+    bytes dropped) and the walk rejoins its parent range after the last
+    sub-slice.
+    """
+    text = prefix or _FULL_WALK_SLICE_START
+    while text:
+        value = int(text, 16) + 1
+        if value < 16 ** len(text):
+            candidate = f"{value:0{len(text)}x}"
+            while len(candidate) > 2 and candidate.endswith("00"):
+                candidate = candidate[:-2]
+            return candidate
+        # This range's level is exhausted: carry into the parent prefix.
+        text = text[:-2] if len(text) > 2 else ""
+    return ""
 
 
 def _active_snapshot_selector(doc_type: str, prefix: str) -> dict:
@@ -940,6 +960,7 @@ def _write_selection_checkpoint(
     full_walk_in_progress: bool = False,
     full_walk_resume: str = "",
     full_walk_start_seq: str = "",
+    full_walk_stall: int = 0,
     pending_attempts: dict[str, int] | None = None,
     exhausted_session_ids: dict[str, str] | None = None,
     exhausted_release_cursor: str = "",
@@ -996,9 +1017,18 @@ def _write_selection_checkpoint(
         # corpus, and completion acknowledges only changes before the start
         # (everything after is replayed from the change feed).
         if full_walk_resume:
-            payload["full_walk_resume"] = str(full_walk_resume)
+            resume = str(full_walk_resume)
+            # An older build computes the successor with a one-byte increment
+            # and reads anything above 0xff as "walk finished": a split prefix
+            # stored here would make it skip the unscanned tail. Keep the top
+            # slice in this field and the exact split cursor beside it.
+            payload["full_walk_resume"] = resume[:2]
+            if len(resume) > 2:
+                payload["full_walk_sub_resume"] = resume
         if full_walk_start_seq:
             payload["full_walk_start_seq"] = str(full_walk_start_seq)
+        if full_walk_stall:
+            payload["full_walk_stall"] = int(full_walk_stall)
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, sort_keys=True)
 
@@ -1054,6 +1084,8 @@ def _legacy_content_linked(
                 chunk_id=chunk_id,
             )
         )
+    except SelectionBudgetExceeded:
+        raise
     except Exception:
         return False
 
@@ -1190,6 +1222,45 @@ def _legacy_ready_projection_sessions(
 
 
 
+_SPLIT_FAMILY_MAX_PARTS = 10_000
+_SPLIT_FAMILY_READ_BATCH = 500
+
+
+def _iter_split_family_parts(store, chunk_id: str):
+    """Part rows of a split chunk family in order, stopping at the first gap.
+
+    A pathological family is thousands of parts and every ``get_chunk`` opens
+    its own PG connection, so the one-round-trip-per-part loop can spend the
+    whole selection budget without a single cooperative budget check. Batch
+    reads when the store supports them and stop the probe when the selection
+    budget expires.
+    """
+    bulk = getattr(store, "get_chunks_by_ids", None)
+    if callable(bulk):
+        for offset in range(0, _SPLIT_FAMILY_MAX_PARTS, _SPLIT_FAMILY_READ_BATCH):
+            _check_selection_budget()
+            ids = [
+                derived_chunk_id(chunk_id, part_index)
+                for part_index in range(
+                    offset,
+                    min(offset + _SPLIT_FAMILY_READ_BATCH, _SPLIT_FAMILY_MAX_PARTS),
+                )
+            ]
+            rows = bulk(ids) or {}
+            for part_id in ids:
+                row = rows.get(part_id)
+                if row is None:
+                    return
+                yield row
+        return
+    for part_index in range(_SPLIT_FAMILY_MAX_PARTS):
+        _check_selection_budget()
+        row = store.get_chunk(derived_chunk_id(chunk_id, part_index))
+        if row is None:
+            return
+        yield row
+
+
 def _ready_chunk_or_split_family_matches(
     store,
     *,
@@ -1209,12 +1280,7 @@ def _ready_chunk_or_split_family_matches(
     ):
         return True
 
-    parts = []
-    for part_index in range(10_000):
-        row = store.get_chunk(derived_chunk_id(chunk_id, part_index))
-        if row is None:
-            break
-        parts.append(row)
+    parts = list(_iter_split_family_parts(store, chunk_id))
     if not parts:
         return False
     digest = hashlib.sha256()
@@ -1300,6 +1366,9 @@ def _build_ready_content_lookup(lookup_store, embedding_profile: str):
     ) -> bool:
         if not content_hash:
             return False
+        # Probes can be the innermost loop of selection (per segment, per part):
+        # stop between PG round trips instead of outrunning the budget.
+        _check_selection_budget()
         try:
             if lookup_profile == LOCAL_EMBEDDING_PROFILE_ID:
                 if not chunk_id:
@@ -1341,6 +1410,8 @@ def _build_ready_content_lookup(lookup_store, embedding_profile: str):
                 )
                 is not None
             )
+        except SelectionBudgetExceeded:
+            raise
         except Exception:
             return False
 
@@ -1438,6 +1509,8 @@ def _ready_content_matches(
                         chunk_id=chunk_id,
                     )
                 )
+        except SelectionBudgetExceeded:
+            raise
         except Exception:
             match = False
     print(
@@ -1769,6 +1842,8 @@ def _pg_ready_row_missing(
         )
         if pg_missing and receipt_chunk_id:
             pg_missing = not bool(ready_content_lookup(**probe_scope, chunk_id=""))
+    except SelectionBudgetExceeded:
+        raise
     except Exception:
         return True
     return pg_missing
@@ -2223,6 +2298,8 @@ def _pending_state_session_ids(
                     chunk_id=chunk_id,
                 )
             )
+        except SelectionBudgetExceeded:
+            raise
         except Exception:
             continue
         if exists:
@@ -2466,8 +2543,16 @@ def _select_sessions_for_cycle(
     walk_budget_checked = False
     # A cycle that does not scan the walk must not erase its cursor: the
     # pending-preserved path reruns later with the same checkpoint fields.
-    resume_prefix = str(checkpoint.get("full_walk_resume") or "")
+    resume_prefix = str(
+        checkpoint.get("full_walk_sub_resume")
+        or checkpoint.get("full_walk_resume")
+        or ""
+    )
     resume_start_seq = str(checkpoint.get("full_walk_start_seq") or "")
+    try:
+        walk_stall = int(checkpoint.get("full_walk_stall") or 0)
+    except (TypeError, ValueError):
+        walk_stall = 0
     if walk_config_mismatch:
         # The cursor was produced under another profile/representation. If a
         # pending-filled cap skips the walk this cycle, the checkpoint would
@@ -2475,6 +2560,7 @@ def _select_sessions_for_cycle(
         # and the next walk would skip the slices before it.
         resume_prefix = ""
         resume_start_seq = ""
+        walk_stall = 0
 
     if normalized != "full" and last_seq and not full_walk_pending and fresh_limit != 0:
         try:
@@ -2578,7 +2664,11 @@ def _select_sessions_for_cycle(
         else:
             # Remote corpus: walk one id-prefix slice at a time and checkpoint
             # the cursor, so a budget stop is a resume point, not a failed job.
-            stored_resume = str(checkpoint.get("full_walk_resume") or "")
+            stored_resume = str(
+                checkpoint.get("full_walk_sub_resume")
+                or checkpoint.get("full_walk_resume")
+                or ""
+            )
             stored_start = str(checkpoint.get("full_walk_start_seq") or "")
             if walk_config_mismatch:
                 stored_resume = ""
@@ -2636,6 +2726,9 @@ def _select_sessions_for_cycle(
                     walk_completed = True
                     break
                 slice_prefix = next_prefix
+                # The stalled slice was completed: a later budget stop is a
+                # different slice and must not inherit its stall count.
+                walk_stall = 0
             if walk_completed:
                 # The deadline may pass exactly on the final slice; keep the
                 # walk pausable so its cursor is checkpointed before the
@@ -2652,11 +2745,26 @@ def _select_sessions_for_cycle(
             # without a checkpoint.
             walk_budget_checked = True
             if not walk_completed:
-                resume_prefix = slice_prefix
+                if budget_paused and not collected:
+                    walk_stall += 1
+                    if (
+                        walk_stall >= _FULL_WALK_STALL_DESCEND_AFTER
+                        and len(slice_prefix) + 2 <= _FULL_WALK_MAX_SLICE_DEPTH
+                    ):
+                        # The slice did not fit in a whole budget twice in a
+                        # row: split it instead of rescanning its head forever.
+                        resume_prefix = slice_prefix + "00"
+                        walk_stall = 0
+                    else:
+                        resume_prefix = slice_prefix
+                else:
+                    resume_prefix = slice_prefix
+                    walk_stall = 0
                 resume_start_seq = walk_start_seq
             else:
                 resume_prefix = ""
                 resume_start_seq = ""
+                walk_stall = 0
             sessions = _dedupe_sessions(processed_pending + collected)
             next_full_walk_pending = not walk_completed
             next_seq = (
@@ -2695,6 +2803,7 @@ def _select_sessions_for_cycle(
                 full_walk_in_progress=next_full_walk_pending,
                 full_walk_resume=resume_prefix,
                 full_walk_start_seq=resume_start_seq,
+                full_walk_stall=walk_stall,
                 embedding_profile=embedding_profile,
                 representation=representation,
                 pending_attempts={
@@ -2798,8 +2907,13 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
             str(checkpoint.get("last_seq") or ""),
             pending_session_ids=pending,
             full_walk_in_progress=bool(checkpoint.get("full_walk_in_progress")),
-            full_walk_resume=str(checkpoint.get("full_walk_resume") or ""),
+            full_walk_resume=str(
+                checkpoint.get("full_walk_sub_resume")
+                or checkpoint.get("full_walk_resume")
+                or ""
+            ),
             full_walk_start_seq=str(checkpoint.get("full_walk_start_seq") or ""),
+            full_walk_stall=int(checkpoint.get("full_walk_stall") or 0),
             embedding_profile=str(checkpoint.get("embedding_profile") or ""),
             representation=str(checkpoint.get("representation") or "session_v1"),
             pending_attempts=attempts,
@@ -2825,6 +2939,7 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _selection_budget
     parser = argparse.ArgumentParser(
         prog="neuron-knowledge couchdb-session-memory-build",
         description="Build CouchDB->session-memory live pipeline.",
@@ -3145,6 +3260,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     finally:
         _close_if_supported(dead_letter_lookup)
+        # A walk pause leaves the budget exhausted on purpose; projection work
+        # is bounded by the PG embedding cycle cap, not by selection time, so
+        # the budget must not leak into the probes that follow.
+        _selection_budget = None
 
     enforce_explicit_preflight = bool(explicit_session_ids) and (
         bool(args.dry_run) or bool(args.expected_target_digest)

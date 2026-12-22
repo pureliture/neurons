@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agent_knowledge.couchdb_source import build_cli
 from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.couchdb_source.source_revision import (
@@ -980,3 +982,245 @@ def test_explicit_row_cap_is_the_effective_limit() -> None:
         pass
     else:  # pragma: no cover - the default guard must still apply
         raise AssertionError("default guard did not apply")
+
+
+def test_split_family_probe_batches_part_reads() -> None:
+    import hashlib
+
+    from agent_knowledge.session_chunk_storage import derived_chunk_id
+
+    chunk_id = "session_chunk:root"
+    session_id_hash = "sha256:" + "a" * 64
+    bodies = ["part-one", "part-two", "part-three"]
+    rows = {
+        derived_chunk_id(chunk_id, index): SimpleNamespace(
+            session_id_hash=session_id_hash,
+            project=PROJECT,
+            provider=PROVIDER,
+            embedding_state="ready",
+            content_markdown=body,
+            content_hash="sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        )
+        for index, body in enumerate(bodies)
+    }
+    combined = "sha256:" + hashlib.sha256("".join(bodies).encode("utf-8")).hexdigest()
+
+    class BulkStore:
+        def __init__(self) -> None:
+            self.bulk_calls = 0
+            self.single_calls = 0
+
+        def get_chunk(self, chunk_id: str):
+            self.single_calls += 1
+            return None
+
+        def get_chunks_by_ids(self, chunk_ids):
+            self.bulk_calls += 1
+            return {cid: rows[cid] for cid in chunk_ids if cid in rows}
+
+    store = BulkStore()
+    assert build_cli._ready_chunk_or_split_family_matches(
+        store,
+        chunk_id=chunk_id,
+        content_hash=combined,
+        session_id_hash=session_id_hash,
+        project=PROJECT,
+        provider=PROVIDER,
+    )
+    # One batched read instead of one PG round trip per part.
+    assert store.bulk_calls == 1
+    assert store.single_calls == 1  # the root probe only
+
+
+def test_split_family_probe_honours_budget_between_batches(monkeypatch) -> None:
+    ticks = iter([0.0, 1.0, 2.0])
+    monkeypatch.setattr(
+        build_cli,
+        "_selection_budget",
+        build_cli._SelectionBudget(1.5, monotonic=lambda: next(ticks, 10_000.0)),
+    )
+    calls = {"n": 0}
+
+    class Store:
+        def get_chunk(self, chunk_id: str):
+            return None
+
+        def get_chunks_by_ids(self, chunk_ids):
+            calls["n"] += 1
+            return {cid: SimpleNamespace() for cid in chunk_ids}
+
+    with pytest.raises(build_cli.SelectionBudgetExceeded):
+        build_cli._ready_chunk_or_split_family_matches(
+            Store(),
+            chunk_id="session_chunk:root",
+            content_hash="sha256:" + "b" * 64,
+            session_id_hash="sha256:" + "a" * 64,
+            project=PROJECT,
+            provider=PROVIDER,
+        )
+    assert calls["n"] == 1
+
+
+def test_ready_row_probe_does_not_swallow_a_budget_stop() -> None:
+    def lookup(**_kwargs) -> bool:
+        raise build_cli.SelectionBudgetExceeded("budget")
+
+    with pytest.raises(build_cli.SelectionBudgetExceeded):
+        build_cli._pg_ready_row_missing(
+            {"active_content_hash": "sha256:" + "b" * 64},
+            session_id_hash="sha256:" + "a" * 64,
+            project=PROJECT,
+            provider=PROVIDER,
+            ready_content_lookup=lookup,
+        )
+
+
+def _walk_resume(state: dict) -> str:
+    return str(state.get("full_walk_sub_resume") or state.get("full_walk_resume") or "")
+
+
+def test_deep_resume_prefix_stays_readable_by_older_builds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        full_walk_in_progress=True,
+        full_walk_resume="0400",
+        full_walk_start_seq="seq",
+    )
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    # Older builds only know full_walk_resume and must not see a prefix that
+    # their one-byte successor reads as "walk finished".
+    assert state.get("full_walk_resume") == "04"
+    assert state.get("full_walk_sub_resume") == "0400"
+    assert _walk_resume(state) == "0400"
+
+
+def test_walk_resumes_at_the_split_prefix(tmp_path: Path, monkeypatch) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "seq",
+        full_walk_in_progress=True,
+        full_walk_resume="0400",
+        full_walk_start_seq="seq-0",
+    )
+    calls: list[str] = []
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        calls.append(id_prefix)
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint)
+
+    assert calls[0] == "0400"
+
+
+def test_completed_slice_resets_the_stall_before_the_next_pause(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+
+    stops = {"00": 1}
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        if id_prefix == "01" or stops.get(id_prefix):
+            if stops.get(id_prefix):
+                stops[id_prefix] -= 1
+            raise build_cli.SelectionBudgetExceeded("selection budget exhausted")
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint)
+    assert _walk_resume(build_cli._read_selection_checkpoint(str(checkpoint))) == "00"
+
+    # Slice 00 completes and the cursor advances; the stop in 01 is the first
+    # one for that slice, so it must not inherit 00's stall count and split 01.
+    _cycle(store, checkpoint)
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert _walk_resume(state) == "01"
+    assert state.get("full_walk_stall") == 1
+
+    # A second stop on the same unfinished slice does split it.
+    _cycle(store, checkpoint)
+    assert _walk_resume(build_cli._read_selection_checkpoint(str(checkpoint))) == "0100"
+
+
+def test_next_walk_slice_rejoins_parent_after_split() -> None:
+    assert build_cli._next_walk_slice("00") == "01"
+    assert build_cli._next_walk_slice("0c00") == "0c01"
+    assert build_cli._next_walk_slice("0cff") == "0d"
+    assert build_cli._next_walk_slice("ff") == ""
+    assert build_cli._next_walk_slice("ffff") == ""
+
+
+def test_repeated_budget_pause_splits_the_stalled_slice(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        if id_prefix == "00":
+            raise build_cli.SelectionBudgetExceeded("selection budget exhausted")
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint)
+    first = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert _walk_resume(first) == "00"
+    assert first.get("full_walk_stall") == 1
+
+    _cycle(store, checkpoint)
+    split = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert _walk_resume(split) == "0000"
+    # The top-level field stays readable by older builds.
+    assert split.get("full_walk_resume") == "00"
+    assert "full_walk_stall" not in split
+
+    # The split range is scanned like any other slice and the walk completes.
+    _cycle(store, checkpoint)
+    done = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert done.get("full_walk_in_progress") is not True
+    assert done.get("last_seq")
+
+
+def test_post_projection_persist_keeps_the_walk_stall(
+    tmp_path: Path, monkeypatch
+) -> None:
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        full_walk_in_progress=True,
+        full_walk_resume="0c00",
+        full_walk_start_seq="seq",
+        full_walk_stall=1,
+    )
+
+    build_cli._persist_post_projection_pending([])
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert _walk_resume(state) == "0c00"
+    assert state.get("full_walk_resume") == "0c"
+    assert state.get("full_walk_stall") == 1
