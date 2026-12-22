@@ -23,6 +23,7 @@ from agent_knowledge.couchdb_source.couchdb_http_store import CouchDBHttpSourceS
 from agent_knowledge.couchdb_source.session_memory_materializer import (
     materialize_and_project,
     materialize_session_memory,
+    update_coverage_with_tool_evidence,
 )
 from agent_knowledge.couchdb_source.source_revision import (
     activate_source_revision,
@@ -289,6 +290,42 @@ def test_materialize_and_project_forwards_progress_callback() -> None:
     assert result["fully_materialized"] is True
     assert any(stage == "materialization" for stage, _, _ in events)
     assert any(stage == "materialization_body" for stage, _, _ in events)
+
+
+def test_materialize_and_project_reports_coverage_progress_before_body() -> None:
+    """The coverage step must show periodic forward movement on long batches."""
+
+    store = InMemoryCouchDBSourceStore()
+    _put_session(store)
+    for index in range(130):
+        _put_chunk(store, index=index, text=f"chunk {index} " * 4)
+    activate_source_revision(store=store, session_id_hash=_sid())
+    events: list[tuple[str, int, int]] = []
+    result = materialize_and_project(
+        session_id_hash=_sid(),
+        store=store,
+        projector=None,
+        progress_callback=lambda stage, done, total: events.append((stage, done, total)),
+    )
+    assert result["fully_materialized"] is True
+    # Coverage rebuild runs before materialization and emits periodic counters.
+    assert events[:4] == [
+        ("materialization", 1, 131),
+        ("materialization", 65, 131),
+        ("materialization", 129, 131),
+        ("materialization", 131, 131),
+    ]
+    first_body = next(
+        index for index, (stage, _, _) in enumerate(events) if stage == "materialization_body"
+    )
+    assert first_body > 4
+
+    def crash(stage, done, total):
+        raise RuntimeError("sink down")
+
+    assert update_coverage_with_tool_evidence(
+        session_id_hash=_sid(), store=store, progress_callback=crash
+    ) is not None
 
 
 def test_materialization_progress_callback_failure_never_breaks_resolution() -> None:

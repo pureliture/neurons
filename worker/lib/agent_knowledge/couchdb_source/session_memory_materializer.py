@@ -462,6 +462,7 @@ def update_coverage_with_tool_evidence(
     store: CouchDBSourceStore,
     memo: SourceResolutionMemo | None = None,
     appended_documents: Iterable[Mapping[str, object]] | None = None,
+    progress_callback=None,
 ) -> dict | None:
     """Rebuild the per-session coverage manifest with current tool evidence counts.
 
@@ -475,8 +476,14 @@ def update_coverage_with_tool_evidence(
     Any doubt falls back to the authoritative rebuild.
     """
 
+    coverage_progress = _coverage_progress_emitter(progress_callback)
     if appended_documents is None:
-        return _rebuild_coverage(session_id_hash=session_id_hash, store=store, memo=memo)
+        return _rebuild_coverage(
+            session_id_hash=session_id_hash,
+            store=store,
+            memo=memo,
+            progress_callback=coverage_progress,
+        )
     delta = _safe_coverage_delta(
         session_id_hash=session_id_hash,
         store=store,
@@ -497,7 +504,10 @@ def update_coverage_with_tool_evidence(
         if delta is not None:
             return delta
         return _rebuild_coverage(
-            session_id_hash=session_id_hash, store=store, memo=memo
+            session_id_hash=session_id_hash,
+            store=store,
+            memo=memo,
+            progress_callback=coverage_progress,
         )
 
 
@@ -523,6 +533,7 @@ def _rebuild_coverage(
     session_id_hash: str,
     store: CouchDBSourceStore,
     memo: SourceResolutionMemo | None,
+    progress_callback=None,
 ) -> dict | None:
     for attempt in range(3):
         if attempt and memo is not None:
@@ -530,7 +541,10 @@ def _rebuild_coverage(
             # source update; observe fresh tokens rather than reusing it.
             memo.observe_write(session_id_hash, store)
         snapshot = _coverage_snapshot_parts(
-            session_id_hash=session_id_hash, store=store, memo=memo
+            session_id_hash=session_id_hash,
+            store=store,
+            memo=memo,
+            progress_callback=progress_callback,
         )
         if snapshot is None:
             return None
@@ -595,6 +609,7 @@ def _rebuild_coverage(
                 store=store,
                 memo=memo,
                 refresh=True,
+                progress_callback=progress_callback,
             )
             if current is None:
                 continue
@@ -654,12 +669,14 @@ def _coverage_snapshot(
     store: CouchDBSourceStore,
     memo: SourceResolutionMemo | None = None,
     refresh: bool = False,
+    progress_callback=None,
 ) -> tuple[dict, list[dict], str, str, bool] | None:
     snapshot = _coverage_snapshot_parts(
         session_id_hash=session_id_hash,
         store=store,
         memo=memo,
         refresh=refresh,
+        progress_callback=progress_callback,
     )
     if snapshot is None:
         return None
@@ -678,12 +695,14 @@ def _coverage_snapshot_parts(
     store: CouchDBSourceStore,
     memo: SourceResolutionMemo | None = None,
     refresh: bool = False,
+    progress_callback=None,
 ) -> _CoverageSnapshot | None:
     legacy = resolve_legacy_source_metadata(
         session_id_hash=session_id_hash,
         store=store,
         memo=memo,
         refresh=refresh,
+        progress_callback=progress_callback,
     )
     resolved = (
         legacy
@@ -693,6 +712,7 @@ def _coverage_snapshot_parts(
             store=store,
             memo=memo,
             refresh=refresh,
+            progress_callback=progress_callback,
         )
     )
     sessions = list(resolved.sessions)
@@ -882,6 +902,35 @@ def _emit_progress(progress_callback, stage: str, done: int, total: int) -> None
         progress_callback(stage, int(done), int(total))
     except Exception:
         return
+
+
+_COVERAGE_PROGRESS_STEP = 64
+
+
+def _coverage_progress_emitter(progress_callback):
+    """Adapt two-arg source resolution counters to the three-arg progress API.
+
+    Emits the first counter, then every ``_COVERAGE_PROGRESS_STEP`` documents
+    (and the final counter when total is known) so long coverage rebuilds show
+    real forward movement in container logs without flooding them.
+    """
+
+    if progress_callback is None:
+        return None
+    last = 0
+
+    def emit(done: int, total: int) -> None:
+        nonlocal last
+        done, total = int(done), int(total)
+        if done <= 0:
+            return
+        if done < last:
+            last = 0
+        if last == 0 or done - last >= _COVERAGE_PROGRESS_STEP or (total and done >= total):
+            last = done
+            _emit_progress(progress_callback, "materialization", done, total)
+
+    return emit
 
 
 def materialize_session_memory(
@@ -1740,7 +1789,11 @@ def materialize_and_project(
 ) -> dict:
     """End-to-end M3 step for one session: refresh coverage, materialize, project."""
 
-    update_coverage_with_tool_evidence(session_id_hash=session_id_hash, store=store)
+    update_coverage_with_tool_evidence(
+        session_id_hash=session_id_hash,
+        store=store,
+        progress_callback=progress_callback,
+    )
     materialized = materialize_session_memory(
         session_id_hash=session_id_hash,
         store=store,
