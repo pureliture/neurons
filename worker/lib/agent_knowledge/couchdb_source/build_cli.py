@@ -109,6 +109,11 @@ DEFAULT_SELECTION_BUDGET_SECONDS = 1200.0
 # slices (one hex byte of the session id) whose cursor is checkpointed: a budget
 # stop becomes a resume point instead of a failed cycle.
 _FULL_WALK_SLICE_START = "00"
+# A slice that cannot finish within one budget is split instead of rescanned
+# from its head forever: after this many consecutive no-progress pauses the
+# cursor descends one more hex byte (up to _FULL_WALK_MAX_SLICE_DEPTH).
+_FULL_WALK_STALL_DESCEND_AFTER = 2
+_FULL_WALK_MAX_SLICE_DEPTH = 8
 _ID_SORT = [{"_id": "asc"}]
 
 # Releasing an exhausted identity resolves its current source hash. For a
@@ -874,9 +879,24 @@ def _walk_slice_selector(doc_type: str, prefix: str) -> dict:
 
 
 def _next_walk_slice(prefix: str) -> str:
-    """Next hex-prefix slice, or "" after the last one."""
-    value = int(prefix or _FULL_WALK_SLICE_START, 16) + 1
-    return f"{value:02x}" if value <= 0xFF else ""
+    """Next hex-prefix slice, or "" after the last one.
+
+    Prefixes can be deeper than one byte when a stalled slice was split, so
+    the successor is normalised back to the shortest prefix (trailing zero
+    bytes dropped) and the walk rejoins its parent range after the last
+    sub-slice.
+    """
+    text = prefix or _FULL_WALK_SLICE_START
+    while text:
+        value = int(text, 16) + 1
+        if value < 16 ** len(text):
+            candidate = f"{value:0{len(text)}x}"
+            while len(candidate) > 2 and candidate.endswith("00"):
+                candidate = candidate[:-2]
+            return candidate
+        # This range's level is exhausted: carry into the parent prefix.
+        text = text[:-2] if len(text) > 2 else ""
+    return ""
 
 
 def _active_snapshot_selector(doc_type: str, prefix: str) -> dict:
@@ -940,6 +960,7 @@ def _write_selection_checkpoint(
     full_walk_in_progress: bool = False,
     full_walk_resume: str = "",
     full_walk_start_seq: str = "",
+    full_walk_stall: int = 0,
     pending_attempts: dict[str, int] | None = None,
     exhausted_session_ids: dict[str, str] | None = None,
     exhausted_release_cursor: str = "",
@@ -999,6 +1020,8 @@ def _write_selection_checkpoint(
             payload["full_walk_resume"] = str(full_walk_resume)
         if full_walk_start_seq:
             payload["full_walk_start_seq"] = str(full_walk_start_seq)
+        if full_walk_stall:
+            payload["full_walk_stall"] = int(full_walk_stall)
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, sort_keys=True)
 
@@ -2515,6 +2538,10 @@ def _select_sessions_for_cycle(
     # pending-preserved path reruns later with the same checkpoint fields.
     resume_prefix = str(checkpoint.get("full_walk_resume") or "")
     resume_start_seq = str(checkpoint.get("full_walk_start_seq") or "")
+    try:
+        walk_stall = int(checkpoint.get("full_walk_stall") or 0)
+    except (TypeError, ValueError):
+        walk_stall = 0
     if walk_config_mismatch:
         # The cursor was produced under another profile/representation. If a
         # pending-filled cap skips the walk this cycle, the checkpoint would
@@ -2522,6 +2549,7 @@ def _select_sessions_for_cycle(
         # and the next walk would skip the slices before it.
         resume_prefix = ""
         resume_start_seq = ""
+        walk_stall = 0
 
     if normalized != "full" and last_seq and not full_walk_pending and fresh_limit != 0:
         try:
@@ -2699,11 +2727,26 @@ def _select_sessions_for_cycle(
             # without a checkpoint.
             walk_budget_checked = True
             if not walk_completed:
-                resume_prefix = slice_prefix
+                if budget_paused and not collected:
+                    walk_stall += 1
+                    if (
+                        walk_stall >= _FULL_WALK_STALL_DESCEND_AFTER
+                        and len(slice_prefix) + 2 <= _FULL_WALK_MAX_SLICE_DEPTH
+                    ):
+                        # The slice did not fit in a whole budget twice in a
+                        # row: split it instead of rescanning its head forever.
+                        resume_prefix = slice_prefix + "00"
+                        walk_stall = 0
+                    else:
+                        resume_prefix = slice_prefix
+                else:
+                    resume_prefix = slice_prefix
+                    walk_stall = 0
                 resume_start_seq = walk_start_seq
             else:
                 resume_prefix = ""
                 resume_start_seq = ""
+                walk_stall = 0
             sessions = _dedupe_sessions(processed_pending + collected)
             next_full_walk_pending = not walk_completed
             next_seq = (
@@ -2742,6 +2785,7 @@ def _select_sessions_for_cycle(
                 full_walk_in_progress=next_full_walk_pending,
                 full_walk_resume=resume_prefix,
                 full_walk_start_seq=resume_start_seq,
+                full_walk_stall=walk_stall,
                 embedding_profile=embedding_profile,
                 representation=representation,
                 pending_attempts={
@@ -2847,6 +2891,7 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
             full_walk_in_progress=bool(checkpoint.get("full_walk_in_progress")),
             full_walk_resume=str(checkpoint.get("full_walk_resume") or ""),
             full_walk_start_seq=str(checkpoint.get("full_walk_start_seq") or ""),
+            full_walk_stall=int(checkpoint.get("full_walk_stall") or 0),
             embedding_profile=str(checkpoint.get("embedding_profile") or ""),
             representation=str(checkpoint.get("representation") or "session_v1"),
             pending_attempts=attempts,

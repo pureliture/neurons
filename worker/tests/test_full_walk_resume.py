@@ -1073,3 +1073,65 @@ def test_ready_row_probe_does_not_swallow_a_budget_stop() -> None:
             provider=PROVIDER,
             ready_content_lookup=lookup,
         )
+
+
+def test_next_walk_slice_rejoins_parent_after_split() -> None:
+    assert build_cli._next_walk_slice("00") == "01"
+    assert build_cli._next_walk_slice("0c00") == "0c01"
+    assert build_cli._next_walk_slice("0cff") == "0d"
+    assert build_cli._next_walk_slice("ff") == ""
+    assert build_cli._next_walk_slice("ffff") == ""
+
+
+def test_repeated_budget_pause_splits_the_stalled_slice(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        if id_prefix == "00":
+            raise build_cli.SelectionBudgetExceeded("selection budget exhausted")
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint)
+    first = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert first.get("full_walk_resume") == "00"
+    assert first.get("full_walk_stall") == 1
+
+    _cycle(store, checkpoint)
+    split = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert split.get("full_walk_resume") == "0000"
+    assert "full_walk_stall" not in split
+
+    # The split range is scanned like any other slice and the walk completes.
+    _cycle(store, checkpoint)
+    done = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert done.get("full_walk_in_progress") is not True
+    assert done.get("last_seq")
+
+
+def test_post_projection_persist_keeps_the_walk_stall(
+    tmp_path: Path, monkeypatch
+) -> None:
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        full_walk_in_progress=True,
+        full_walk_resume="0c00",
+        full_walk_start_seq="seq",
+        full_walk_stall=1,
+    )
+
+    build_cli._persist_post_projection_pending([])
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert state.get("full_walk_resume") == "0c00"
+    assert state.get("full_walk_stall") == 1
