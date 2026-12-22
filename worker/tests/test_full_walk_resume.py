@@ -1075,6 +1075,92 @@ def test_ready_row_probe_does_not_swallow_a_budget_stop() -> None:
         )
 
 
+def _walk_resume(state: dict) -> str:
+    return str(state.get("full_walk_sub_resume") or state.get("full_walk_resume") or "")
+
+
+def test_deep_resume_prefix_stays_readable_by_older_builds(
+    tmp_path: Path, monkeypatch
+) -> None:
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "",
+        full_walk_in_progress=True,
+        full_walk_resume="0400",
+        full_walk_start_seq="seq",
+    )
+
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    # Older builds only know full_walk_resume and must not see a prefix that
+    # their one-byte successor reads as "walk finished".
+    assert state.get("full_walk_resume") == "04"
+    assert state.get("full_walk_sub_resume") == "0400"
+    assert _walk_resume(state) == "0400"
+
+
+def test_walk_resumes_at_the_split_prefix(tmp_path: Path, monkeypatch) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+    build_cli._write_selection_checkpoint(
+        str(checkpoint),
+        "seq",
+        full_walk_in_progress=True,
+        full_walk_resume="0400",
+        full_walk_start_seq="seq-0",
+    )
+    calls: list[str] = []
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        calls.append(id_prefix)
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint)
+
+    assert calls[0] == "0400"
+
+
+def test_completed_slice_resets_the_stall_before_the_next_pause(
+    tmp_path: Path, monkeypatch
+) -> None:
+    store = _remote_store()
+    checkpoint = tmp_path / "selection.json"
+    monkeypatch.setenv("SESSION_MEMORY_SELECTION_CHECKPOINT", str(checkpoint))
+
+    stops = {"00": 1}
+
+    def fake_select(_store, *, limit, id_prefix="", **_kwargs):
+        if id_prefix == "01" or stops.get(id_prefix):
+            if stops.get(id_prefix):
+                stops[id_prefix] -= 1
+            raise build_cli.SelectionBudgetExceeded("selection budget exhausted")
+        return []
+
+    monkeypatch.setattr(
+        build_cli, "_select_sessions_needing_projection", fake_select
+    )
+
+    _cycle(store, checkpoint)
+    assert _walk_resume(build_cli._read_selection_checkpoint(str(checkpoint))) == "00"
+
+    # Slice 00 completes and the cursor advances; the stop in 01 is the first
+    # one for that slice, so it must not inherit 00's stall count and split 01.
+    _cycle(store, checkpoint)
+    state = build_cli._read_selection_checkpoint(str(checkpoint))
+    assert _walk_resume(state) == "01"
+    assert state.get("full_walk_stall") == 1
+
+    # A second stop on the same unfinished slice does split it.
+    _cycle(store, checkpoint)
+    assert _walk_resume(build_cli._read_selection_checkpoint(str(checkpoint))) == "0100"
+
+
 def test_next_walk_slice_rejoins_parent_after_split() -> None:
     assert build_cli._next_walk_slice("00") == "01"
     assert build_cli._next_walk_slice("0c00") == "0c01"
@@ -1101,12 +1187,14 @@ def test_repeated_budget_pause_splits_the_stalled_slice(
 
     _cycle(store, checkpoint)
     first = build_cli._read_selection_checkpoint(str(checkpoint))
-    assert first.get("full_walk_resume") == "00"
+    assert _walk_resume(first) == "00"
     assert first.get("full_walk_stall") == 1
 
     _cycle(store, checkpoint)
     split = build_cli._read_selection_checkpoint(str(checkpoint))
-    assert split.get("full_walk_resume") == "0000"
+    assert _walk_resume(split) == "0000"
+    # The top-level field stays readable by older builds.
+    assert split.get("full_walk_resume") == "00"
     assert "full_walk_stall" not in split
 
     # The split range is scanned like any other slice and the walk completes.
@@ -1133,5 +1221,6 @@ def test_post_projection_persist_keeps_the_walk_stall(
     build_cli._persist_post_projection_pending([])
 
     state = build_cli._read_selection_checkpoint(str(checkpoint))
-    assert state.get("full_walk_resume") == "0c00"
+    assert _walk_resume(state) == "0c00"
+    assert state.get("full_walk_resume") == "0c"
     assert state.get("full_walk_stall") == 1

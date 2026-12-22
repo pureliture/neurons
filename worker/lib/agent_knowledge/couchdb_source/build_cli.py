@@ -1017,7 +1017,14 @@ def _write_selection_checkpoint(
         # corpus, and completion acknowledges only changes before the start
         # (everything after is replayed from the change feed).
         if full_walk_resume:
-            payload["full_walk_resume"] = str(full_walk_resume)
+            resume = str(full_walk_resume)
+            # An older build computes the successor with a one-byte increment
+            # and reads anything above 0xff as "walk finished": a split prefix
+            # stored here would make it skip the unscanned tail. Keep the top
+            # slice in this field and the exact split cursor beside it.
+            payload["full_walk_resume"] = resume[:2]
+            if len(resume) > 2:
+                payload["full_walk_sub_resume"] = resume
         if full_walk_start_seq:
             payload["full_walk_start_seq"] = str(full_walk_start_seq)
         if full_walk_stall:
@@ -2536,7 +2543,11 @@ def _select_sessions_for_cycle(
     walk_budget_checked = False
     # A cycle that does not scan the walk must not erase its cursor: the
     # pending-preserved path reruns later with the same checkpoint fields.
-    resume_prefix = str(checkpoint.get("full_walk_resume") or "")
+    resume_prefix = str(
+        checkpoint.get("full_walk_sub_resume")
+        or checkpoint.get("full_walk_resume")
+        or ""
+    )
     resume_start_seq = str(checkpoint.get("full_walk_start_seq") or "")
     try:
         walk_stall = int(checkpoint.get("full_walk_stall") or 0)
@@ -2653,7 +2664,11 @@ def _select_sessions_for_cycle(
         else:
             # Remote corpus: walk one id-prefix slice at a time and checkpoint
             # the cursor, so a budget stop is a resume point, not a failed job.
-            stored_resume = str(checkpoint.get("full_walk_resume") or "")
+            stored_resume = str(
+                checkpoint.get("full_walk_sub_resume")
+                or checkpoint.get("full_walk_resume")
+                or ""
+            )
             stored_start = str(checkpoint.get("full_walk_start_seq") or "")
             if walk_config_mismatch:
                 stored_resume = ""
@@ -2711,6 +2726,9 @@ def _select_sessions_for_cycle(
                     walk_completed = True
                     break
                 slice_prefix = next_prefix
+                # The stalled slice was completed: a later budget stop is a
+                # different slice and must not inherit its stall count.
+                walk_stall = 0
             if walk_completed:
                 # The deadline may pass exactly on the final slice; keep the
                 # walk pausable so its cursor is checkpointed before the
@@ -2889,7 +2907,11 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
             str(checkpoint.get("last_seq") or ""),
             pending_session_ids=pending,
             full_walk_in_progress=bool(checkpoint.get("full_walk_in_progress")),
-            full_walk_resume=str(checkpoint.get("full_walk_resume") or ""),
+            full_walk_resume=str(
+                checkpoint.get("full_walk_sub_resume")
+                or checkpoint.get("full_walk_resume")
+                or ""
+            ),
             full_walk_start_seq=str(checkpoint.get("full_walk_start_seq") or ""),
             full_walk_stall=int(checkpoint.get("full_walk_stall") or 0),
             embedding_profile=str(checkpoint.get("embedding_profile") or ""),
