@@ -132,6 +132,10 @@ RAG document delivery에 필요한 만큼만. Kafka 식 replay/topic/partition�
   - 같은 key + 같은 `contentHash` 재요청 → **충돌 아님**(안전한 replay).
   - 같은 key + 다른 `contentHash` → `409 idempotency_conflict`.
   - key 없음/blank → idempotency 미적용(충돌 없음).
+- key→contentHash 기억은 NATS JetStream duplicate window와 같은 10분 TTL 동안만 유지하고,
+  최대 10,000개 항목으로 제한한다(초과 시 가장 오래된 항목부터 제거).
+- TTL 경과 또는 크기 제한에 따른 제거 후 같은 key + 다른 `contentHash`는 409가 아니다.
+- `idempotencyKey`는 최대 256자이며, 초과 시 400 rejected.
 - backend(content_hash) dedup: `RetiredIndexBridgeTargetAdapter`는 동일 content_hash 조각이 이미 dataset에 있으면
   upload를 건너뛰고 delivered로 처리한다(코퍼스 중복 방지).
 - `source.host`/`metadata.source_host`는 dedup identity가 아니다. 같은 `contentHash`와

@@ -104,6 +104,31 @@ class IngestJobValidatorTest {
     }
 
     @Test
+    void validatesIdempotencyKeyLength() {
+        IngestJob valid = validJob();
+        IngestJob maximumLength = new IngestJob(
+            valid.source(),
+            valid.payload(),
+            valid.contentHash(),
+            valid.targetProfile(),
+            valid.kind(),
+            "k".repeat(256)
+        );
+        IngestJob tooLong = new IngestJob(
+            valid.source(),
+            valid.payload(),
+            valid.contentHash(),
+            valid.targetProfile(),
+            valid.kind(),
+            "k".repeat(257)
+        );
+
+        assertThat(validator.validate(maximumLength)).isEmpty();
+        assertThat(validator.validate(tooLong))
+            .contains("idempotencyKey must be at most 256 characters");
+    }
+
+    @Test
     void nullSourceValuesAreRejectedInsteadOfCrashingValidation() {
         for (String field : new String[] {"provider", "project"}) {
             Map<String, String> source = new HashMap<>(validJob().source());
