@@ -123,6 +123,60 @@ STATE_HEALTHY_TEXT = {
 }
 
 
+def _raw_health_unavailable() -> dict:
+    return {
+        "schema_version": "neurons_raw_health.v1",
+        "status": "unknown",
+        "stage": None,
+        "reason": "raw_health_unavailable",
+        "localization": None,
+        "observed_at": None,
+        "tracking_status": "unknown",
+        "tracking_reason": None,
+        "candidate_verified": False,
+        "stages": {},
+        "interventions": {},
+        "events": [],
+        "incident_open": None,
+        "action": {
+            "owner": "pipeline_observer",
+            "kind": "inspect_observation",
+            "approval_required": False,
+            "stage": None,
+        },
+        "recheck_stages": [],
+        "post_action_verified": [],
+    }
+
+
+def _raw_health(now_epoch: int) -> dict | None:
+    snapshot = os.environ.get("PIPELINE_RAW_HEALTH_SNAPSHOT")
+    state_dir = os.environ.get("PIPELINE_RAW_HEALTH_STATE_DIR")
+    if snapshot is None and state_dir is None:
+        return None
+    if not snapshot or not state_dir:
+        return _raw_health_unavailable()
+    try:
+        from raw_health import run
+    except Exception:
+        return _raw_health_unavailable()
+    try:
+        return run(snapshot, state_dir, now_epoch)
+    except Exception:
+        return _raw_health_unavailable()
+
+
+def _include_raw(payload, code, raw):
+    if raw is not None:
+        payload.update(derived_freshness_status=payload["status"], raw_health=raw)
+        if raw["status"] == "stalled":
+            payload["status"], code = "stalled", 1
+        elif raw["status"] in ("unknown", "recovery_pending", "waiting") and payload["status"] == "healthy":
+            payload["status"] = "unknown"  # preserve legacy non-stall exit; distinct raw state in JSON
+    print(json.dumps(payload, sort_keys=True))
+    return code
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -710,7 +764,13 @@ def _db_snapshot():
 
 def main() -> int:
     now = _now()
-    lanes = collect_k8s(now)
+    raw = None if PROBE_MODE == "probe" else _raw_health(int(now.timestamp()))
+    try:
+        lanes = collect_k8s(now)
+    except Exception:
+        if raw is None:
+            raise
+        return _include_raw({"status": "unknown", "reason": "derived_observation_unavailable"}, 3, raw)
 
     if PROBE_MODE == "probe":
         unobservable = []
@@ -730,10 +790,14 @@ def main() -> int:
         }, sort_keys=True))
         return 1 if unobservable else 0
 
-    snapshot = _db_snapshot()
+    try:
+        snapshot = _db_snapshot()
+    except Exception:
+        if raw is None:
+            raise
+        return _include_raw({"status": "unknown", "reason": "derived_observation_unavailable"}, 3, raw)
     if snapshot is None:
-        print(json.dumps({"status": "misconfigured", "reason": "no postgres dsn"}))
-        return 2
+        return _include_raw({"status": "misconfigured", "reason": "no postgres dsn"}, 2, raw)
     local_pending, local_processing, local_dead, local_since, graph_pending, graph_processing, graph_dead, graph_since, chunk_age = snapshot
 
     problems, unknowns = evaluate(
@@ -749,7 +813,7 @@ def main() -> int:
         chunk_age=chunk_age,
     )
     status = "stalled" if problems else ("unknown" if unknowns else "healthy")
-    print(json.dumps({
+    payload = {
         "schema_version": "neurons_pipeline_freshness.v1",
         "status": status,
         "chunk_age_minutes": chunk_age,
@@ -764,8 +828,8 @@ def main() -> int:
         "lanes": lanes,
         "problems": problems,
         "unknowns": unknowns,
-    }, sort_keys=True))
-    return 1 if problems else 0
+    }
+    return _include_raw(payload, 1 if problems else 0, raw)
 
 
 if __name__ == "__main__":
