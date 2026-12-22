@@ -157,9 +157,11 @@ raw ack cutoff는 `raw_ack.observed_at - 70분`이고, 입력 maturity도 같은
 - `unknown`: envelope/schema/metric이 stale, invalid, missing, permission denied,
   unavailable이거나 state를 사용할 수 없다. 빈 spool에서 마지막 관측 입력보다
   뒤의 raw ack watermark가 확인됐지만 aggregate만으로 개별 입력 완료를 증명할
-  수 없는 경우에는 stalled로 단정하지 않고 `input_completion_unproven`으로
-  분류한다. `waiting`도 healthy가 아니며 통합 JSON에서는 구분 가능한 raw
-  상태로 남는다.
+  수 없는 경우, 또는 mature oldest와 grace 안의 newest가 섞인 cohort에서 완료된
+  입력과 미처리 입력을 구분할 수 없는 경우에는 stalled로 단정하지 않고
+  `input_completion_unproven`으로 분류한다. mature pending spool처럼 실제
+  정체를 직접 지지하는 evidence가 있으면 stalled를 유지한다. `waiting`도
+  healthy가 아니며 통합 JSON에서는 구분 가능한 raw 상태로 남는다.
 - `recovery_pending`: fault 이후 idle/waiting/progressing 신호가 있지만 같은
   fault stage와 ack의 post-detection/post-action 진행이 아직 증명되지 않았다.
 
@@ -187,8 +189,11 @@ snapshot/state read는 regular file, 최대 32KiB, bounded JSON nesting으로 �
 state와 lock fixed path는 symlink를 거부하고, state는 명시적 기존 directory의
 `raw-health.json`에 lock(`raw-health.lock`, nonblocking flock) 아래 atomic
 replace로만 쓴다. 임시 파일 내용을 fsync한 뒤 replace하고, replace 직후에는
-상태 directory도 fsync해야 성공으로 보고한다. corrupt state는 절대 다시 쓰지
-않는다. 내용이 바뀌지 않으면 파일도 replace하지 않는다.
+상태 directory도 fsync해야 성공으로 보고한다. directory fsync을 포함한 쓰기가
+실패하면 가능한 범위에서 이전 state로 되돌려 다음 호출이 transition을 다시
+보고할 수 있게 한다. rollback도 실패하면 이번 보고는 tracking unavailable로
+남긴다. corrupt state는 절대 다시 쓰지 않는다. 내용이 바뀌지 않으면 파일도
+replace하지 않는다.
 
 이전 envelope은 episode를 바꾸지 못한다. valid envelope의 `observed_at`이 state의
 `last_observed_at`보다 오래됐으면 checker는 `out_of_order_observation` unknown을

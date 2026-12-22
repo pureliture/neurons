@@ -288,6 +288,40 @@ def test_completed_input_then_idle_does_not_open_or_hold_incident(tmp_path):
     assert read_state(state_dir)["faults"] == {}
 
 
+def test_mixed_input_cohort_is_unknown_without_mature_pending_spool():
+    oldest_input_at = NOW - 80 * 60
+    newest_input_at = NOW - 10 * 60
+    ack_at = oldest_input_at + 5 * 60
+    mixed = observation(
+        NOW,
+        source_input=aggregate(
+            NOW,
+            count=2,
+            oldest_at=oldest_input_at,
+            last_at=newest_input_at,
+        ),
+        raw_ack=aggregate(NOW, count=1, oldest_at=ack_at, last_at=ack_at),
+    )
+    report = raw_health.assess(mixed, NOW)
+    assert report["status"] == "unknown"
+    assert report["reason"] == "input_completion_unproven"
+
+    mature_spool = observation(
+        NOW,
+        source_input=aggregate(
+            NOW,
+            count=2,
+            oldest_at=oldest_input_at,
+            last_at=newest_input_at,
+        ),
+        spool=spool(NOW, count=1, oldest_at=oldest_input_at),
+        raw_ack=aggregate(NOW, count=1, oldest_at=ack_at, last_at=ack_at),
+    )
+    stalled = raw_health.assess(mature_spool, NOW)
+    assert stalled["status"] == "stalled"
+    assert stalled["reason"] == "input_without_raw_ack"
+
+
 def _chain_observation(now: int, zero_stage: str, *, upstream_denied=None, nonempty_spool=False):
     values = {
         "source_input": mature_stage(now),
@@ -959,6 +993,89 @@ def test_state_sync_failure_does_not_report_durable_success(tmp_path, monkeypatc
     assert report["events"] == []
     assert report["incident_open"] is None
     assert report["action"] is None
+
+
+def patch_one_directory_fsync_failure(monkeypatch):
+    real_fsync = raw_health.os.fsync
+    failed = False
+
+    def flaky_fsync(fd):
+        nonlocal failed
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode) and not failed:
+            failed = True
+            raise OSError("simulated directory sync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(raw_health.os, "fsync", flaky_fsync)
+
+
+def test_directory_sync_failure_rolls_back_incident_and_candidate_for_retry(tmp_path, monkeypatch):
+    patch_one_directory_fsync_failure(monkeypatch)
+    payload = stalled_mac_observation(NOW, candidate=fresh_candidate(NOW))
+    first, state_dir = run_payload(tmp_path, payload)
+
+    assert first["status"] == "stalled"
+    assert first["tracking_status"] == "unavailable"
+    assert first["events"] == []
+    assert not (state_dir / "raw-health.json").exists()
+
+    retry = raw_health.run(tmp_path / "snapshot.json", state_dir, NOW)
+    assert retry["events"] == ["incident_opened", "candidate_plan_ready"]
+    assert retry["incident_open"] is True
+    assert read_state(state_dir)["candidate_planned"] is True
+
+
+def test_directory_sync_failure_rolls_back_stage_added_for_retry(tmp_path, monkeypatch):
+    first, state_dir = run_payload(tmp_path, stalled_mac_observation(NOW))
+    assert first["events"] == ["incident_opened"]
+
+    later = NOW + 300
+    capture_gap = observation(
+        later,
+        source_input=mature_stage(later),
+        capture=empty_stage(later),
+    )
+    snapshot = write_snapshot(tmp_path / "capture-gap.json", capture_gap)
+    patch_one_directory_fsync_failure(monkeypatch)
+    failed_write = raw_health.run(snapshot, state_dir, later)
+
+    assert failed_write["status"] == "stalled"
+    assert failed_write["tracking_status"] == "unavailable"
+    assert failed_write["events"] == []
+    assert read_state(state_dir)["faults"] == {"mac_runtime": NOW}
+
+    retry = raw_health.run(snapshot, state_dir, later)
+    assert retry["events"] == ["stage_added"]
+    assert read_state(state_dir)["faults"] == {"mac_runtime": NOW, "capture": later}
+
+
+def test_directory_sync_failure_rolls_back_recovery_for_retry(tmp_path, monkeypatch):
+    first, state_dir = run_payload(tmp_path, stalled_mac_observation(NOW))
+    assert first["events"] == ["incident_opened"]
+
+    later = NOW + 600
+    recovered_payload = observation(
+        later,
+        mac_runtime=runtime(later, "ready"),
+        capture=aggregate(later, count=1, oldest_at=NOW + 1, last_at=NOW + 2),
+        raw_ack=aggregate(later, count=1, oldest_at=NOW + 3, last_at=NOW + 4),
+    )
+    snapshot = write_snapshot(tmp_path / "recovered.json", recovered_payload)
+    patch_one_directory_fsync_failure(monkeypatch)
+    failed_write = raw_health.run(snapshot, state_dir, later)
+
+    assert failed_write["status"] == "unknown"
+    assert failed_write["reason"] == "state_unavailable"
+    assert failed_write["tracking_status"] == "unavailable"
+    assert failed_write["events"] == []
+    assert read_state(state_dir)["faults"] == {"mac_runtime": NOW}
+
+    retry = raw_health.run(snapshot, state_dir, later)
+    assert retry["status"] == "progressing"
+    assert retry["events"] == ["progress_resumed"]
+    assert retry["incident_open"] is False
+    assert read_state(state_dir) == expected_state(last_observed_at=later)
 
 
 @pytest.mark.parametrize(

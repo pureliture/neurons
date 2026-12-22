@@ -306,6 +306,14 @@ def assess(observation, now: int) -> dict:
             and ack['last_at'] > source['last_at']
         )
 
+    def latest_mature(obs: dict, as_of: int) -> bool:
+        return (
+            type(obs.get('count')) is int
+            and obs['count'] > 0
+            and obs.get('last_at') is not None
+            and obs['last_at'] <= as_of - RAW_LAG
+        )
+
     def result(status: str, stage, reason: str, localization=None) -> dict:
         report = _report(status, stage, reason, stages, candidate, interventions)
         report['observed_at'] = envelope_at
@@ -324,7 +332,15 @@ def assess(observation, now: int) -> dict:
             return result('unknown', None, mac['reason'])
         return result('progressing', None, 'recent_raw_ack')
     completion_unproven = input_completion_unproven()
-    if (mature(source, ack_at) or mature(spool, ack_at)) and not completion_unproven:
+    source_overdue = latest_mature(source, ack_at)
+    spool_overdue = mature(spool, ack_at)
+    mixed_cohort_unproven = (
+        source['state'] == 'observed'
+        and source['count'] > 0
+        and mature(source, ack_at)
+        and not source_overdue
+    )
+    if (source_overdue or spool_overdue) and not completion_unproven:
         stage = 'raw_ack'  # confirmed symptom, not proven root cause
         localization = 'unlocalized'
         if mac['state'] == 'ready':
@@ -357,7 +373,7 @@ def assess(observation, now: int) -> dict:
         return result('unknown', None, first_blocking_reason)
     if not (source['count'] or spool['count']):
         return result('idle', None, 'no_observed_input_or_spool')
-    if completion_unproven:
+    if completion_unproven or mixed_cohort_unproven:
         return result('unknown', None, 'input_completion_unproven')
     return result('waiting', None, 'input_within_grace')
 
@@ -647,7 +663,15 @@ def _same_path(left: str, right: str) -> bool:
     return (left_stat.st_dev, left_stat.st_ino) == (right_stat.st_dev, right_stat.st_ino)
 
 
-def _write_state_atomic(state_dir: str, state_path: str, state: dict) -> bool:
+def _fsync_directory(state_dir: str) -> None:
+    dir_fd = os.open(state_dir, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _write_state_file_and_sync(state_dir: str, state_path: str, state: dict) -> None:
     temp_name = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -659,18 +683,42 @@ def _write_state_atomic(state_dir: str, state_path: str, state: dict) -> bool:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_name, state_path)
-        dir_fd = os.open(state_dir, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-        return True
-    except OSError:
+        temp_name = None
+        _fsync_directory(state_dir)
+    finally:
         if temp_name is not None:
             try:
                 os.unlink(temp_name)
             except OSError:
                 pass
+
+
+def _rollback_state_write(state_dir: str, state_path: str, previous_state: dict, state_exists: bool) -> None:
+    try:
+        if state_exists:
+            _write_state_file_and_sync(state_dir, state_path, previous_state)
+        else:
+            try:
+                os.unlink(state_path)
+            except FileNotFoundError:
+                pass
+            _fsync_directory(state_dir)
+    except OSError:
+        pass
+
+
+def _write_state_atomic(
+    state_dir: str,
+    state_path: str,
+    state: dict,
+    previous_state: dict,
+    state_exists: bool,
+) -> bool:
+    try:
+        _write_state_file_and_sync(state_dir, state_path, state)
+        return True
+    except OSError:
+        _rollback_state_write(state_dir, state_path, previous_state, state_exists)
         return False
 
 
@@ -724,7 +772,7 @@ def run(snapshot_path, state_dir, now: int) -> dict:
         if advanced.get('incident_open') is None:
             return advanced
         if next_state != state or not state_exists:
-            if not _write_state_atomic(state_dir, state_path, next_state):
+            if not _write_state_atomic(state_dir, state_path, next_state, state, state_exists):
                 return _mark_state_unavailable(report)
         return advanced
     finally:
