@@ -8,9 +8,78 @@ json.dumps가 실제 newline을 ``\\n``으로 escape하는 바람에 ``word:`` �
 
 from __future__ import annotations
 
+import random
+import re
+
 import pytest
 
-from agent_knowledge.public_safe_util import ensure_public_safe
+from agent_knowledge.public_safe_util import (
+    _mask_path_tokens,
+    ensure_public_safe,
+    public_safe_mask_body,
+)
+
+
+_LEGACY_PATH_TOKEN_RE = re.compile(
+    r"\S*(?:/Users/|~/|/private/|/Volumes/|[A-Za-z]:\\|\\\\[A-Za-z0-9_.-]+|raw[_ -]?transcript)\S*",
+    re.IGNORECASE,
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "plain text",
+        "see /Users/alice/notes.md now",
+        "x~/y z",
+        r"C:\tmp\a b",
+        r"\\host\share x",
+        "raw_transcript",
+        "raw-transcript",
+        "RAW TRANSCRIPT tail",
+        "foo raw transcript bar",
+        "xraw transcripty z",
+        "raw  transcript",
+        "a raw\ttranscript",
+        "/private/x\n/Volumes/y",
+        "  /Users/a  \n",
+        "",
+        "abc raw",
+    ],
+)
+def test_mask_path_tokens_matches_legacy_regex(text: str):
+    assert _mask_path_tokens(text) == _LEGACY_PATH_TOKEN_RE.sub("[mirror-redacted]", text)
+
+
+def test_mask_path_tokens_matches_legacy_regex_for_small_deterministic_sweep():
+    rng = random.Random(0)
+    alphabet = [
+        "a",
+        "r",
+        "w",
+        "raw",
+        "transcript",
+        " ",
+        "\t",
+        "\n",
+        "/",
+        "Users/",
+        "~",
+        "\\",
+        ":",
+        "C",
+        "_",
+        "-",
+        ".",
+    ]
+    for _ in range(2000):
+        text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 24)))
+        assert _mask_path_tokens(text) == _LEGACY_PATH_TOKEN_RE.sub("[mirror-redacted]", text)
+
+
+def test_public_safe_mask_body_handles_long_non_matching_token():
+    text = "a" * 200_000
+    assert public_safe_mask_body(text) == text
 
 
 def test_newline_after_colon_is_not_a_false_positive():
@@ -104,4 +173,3 @@ def test_public_safe_text_bounds_large_input_before_redaction_and_redacts_bounda
     redacted_quoted = public_safe_util.public_safe_text(quoted_secret, max_chars=100)
     assert "synthetic_sensitive_value" not in redacted_quoted
     assert "<redacted:secret>" in redacted_quoted
-

@@ -160,15 +160,36 @@ def public_dict(value: dict[str, Any], *, field: str = "value") -> dict[str, Any
 
 
 _MASKED_PRIVATE_TOKEN = "[mirror-redacted]"
-_MASK_PATH_TOKEN_RE = re.compile(
-    r"\S*(?:/Users/|~/|/private/|/Volumes/|[A-Za-z]:\\|\\\\[A-Za-z0-9_.-]+|raw[_ -]?transcript)\S*",
+_MASK_PATH_MARKER_RE = re.compile(
+    r"/Users/|~/|/private/|/Volumes/|[A-Za-z]:\\|\\\\[A-Za-z0-9_.-]+|raw[_ -]?transcript",
     re.IGNORECASE,
 )
+_MASK_RAW_TRANSCRIPT_SPAN_RE = re.compile(r"raw transcript\S*", re.IGNORECASE)
+_NON_WHITESPACE_RUN_RE = re.compile(r"\S+")
 _MASK_BEARER_TOKEN_RE = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
 _MASK_SECRET_ASSIGNMENT_RE = re.compile(
     r"\b[A-Z0-9_]*(?:TOKEN|SECRET|API_KEY|PASSWORD|PASSWD)\b\s*[:=]\s*\S*",
     re.IGNORECASE,
 )
+
+
+def _mask_path_tokens(text: str) -> str:
+    parts: list[str] = []
+    pos = 0
+    for run in _NON_WHITESPACE_RUN_RE.finditer(text):
+        start, end = run.span()
+        if start < pos:
+            continue
+        span = _MASK_RAW_TRANSCRIPT_SPAN_RE.match(text, end - 3) if end - start >= 3 else None
+        if span is not None:
+            end = span.end()
+        elif _MASK_PATH_MARKER_RE.search(text, start, end) is None:
+            continue
+        parts.append(text[pos:start])
+        parts.append(_MASKED_PRIVATE_TOKEN)
+        pos = end
+    parts.append(text[pos:])
+    return "".join(parts)
 
 
 def public_safe_mask_body(body: str) -> str:
@@ -180,7 +201,7 @@ def public_safe_mask_body(body: str) -> str:
         text = regex.sub(_MASKED_PRIVATE_TOKEN, text)
     text = _MASK_SECRET_ASSIGNMENT_RE.sub(_MASKED_PRIVATE_TOKEN, text)
     text = _MASK_BEARER_TOKEN_RE.sub(_MASKED_PRIVATE_TOKEN, text)
-    return _MASK_PATH_TOKEN_RE.sub(_MASKED_PRIVATE_TOKEN, text)
+    return _mask_path_tokens(text)
 
 
 _MAX_CAUSE_CHAIN_DEPTH = 4
