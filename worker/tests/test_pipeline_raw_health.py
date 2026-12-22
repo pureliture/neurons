@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -252,6 +253,39 @@ def test_mature_input_distinguishes_readable_old_completion_from_unobservable_ac
     missing = raw_health.assess(missing_payload, NOW)
     assert missing["status"] == "unknown"
     assert missing["reason"] == "not_observed"
+
+
+def test_completed_input_then_idle_does_not_open_or_hold_incident(tmp_path):
+    input_at = NOW - 80 * 60
+    ack_at = input_at + 5 * 60
+    completed = observation(
+        NOW,
+        source_input=aggregate(NOW, count=1, oldest_at=input_at, last_at=input_at),
+        raw_ack=aggregate(NOW, count=1, oldest_at=ack_at, last_at=ack_at),
+    )
+    first, state_dir = run_payload(tmp_path, completed)
+    assert first["status"] == "unknown"
+    assert first["reason"] == "input_completion_unproven"
+    assert first["events"] == []
+    assert first["incident_open"] is False
+    assert read_state(state_dir)["faults"] == {}
+
+    later = input_at + raw_health.WINDOW_SECONDS + 600
+    idle_after_window = observation(
+        later,
+        source_input=empty_stage(later, last_at=input_at),
+        raw_ack=empty_stage(later, last_at=ack_at),
+    )
+    second = raw_health.run(
+        write_snapshot(tmp_path / "idle-after-window.json", idle_after_window),
+        state_dir,
+        later,
+    )
+    assert second["status"] == "idle"
+    assert second["reason"] == "no_observed_input_or_spool"
+    assert second["events"] == []
+    assert second["incident_open"] is False
+    assert read_state(state_dir)["faults"] == {}
 
 
 def _chain_observation(now: int, zero_stage: str, *, upstream_denied=None, nonempty_spool=False):
@@ -687,6 +721,75 @@ def test_latest_fault_observation_advances_recovery_proof_floor(tmp_path):
     assert repeated_recovery["events"] == []
 
 
+def test_reused_mac_fault_measurement_does_not_move_recovery_floor(tmp_path):
+    first, state_dir = run_payload(tmp_path, stalled_mac_observation(NOW, "exit_127"))
+    assert first["events"] == ["incident_opened"]
+
+    reused_measurement_at = NOW + 60
+    repeated_envelope_at = NOW + 600
+    repeated_payload = stalled_mac_observation(repeated_envelope_at, "exit_127")
+    repeated_payload["mac_runtime"]["observed_at"] = reused_measurement_at
+    repeated = raw_health.run(
+        write_snapshot(tmp_path / "reused-measurement.json", repeated_payload),
+        state_dir,
+        repeated_envelope_at,
+    )
+    assert repeated["status"] == "stalled"
+    assert repeated["events"] == []
+    assert read_state(state_dir)["last_fault_at"] == {"mac_runtime": reused_measurement_at}
+
+    recovery_envelope_at = NOW + 900
+    recovery_payload = observation(
+        recovery_envelope_at,
+        mac_runtime=runtime(recovery_envelope_at, "ready"),
+        capture=aggregate(
+            recovery_envelope_at,
+            count=1,
+            oldest_at=NOW + 240,
+            last_at=NOW + 300,
+        ),
+        raw_ack=aggregate(
+            recovery_envelope_at,
+            count=1,
+            oldest_at=NOW + 360,
+            last_at=NOW + 420,
+        ),
+    )
+    recovered = raw_health.run(
+        write_snapshot(tmp_path / "recovered.json", recovery_payload),
+        state_dir,
+        recovery_envelope_at,
+    )
+    assert recovered["status"] == "progressing"
+    assert recovered["events"] == ["progress_resumed"]
+    assert recovered["incident_open"] is False
+
+
+def test_fault_measurement_does_not_weaken_first_detection_floor(tmp_path):
+    initial_payload = stalled_mac_observation(NOW, "exit_127")
+    initial_payload["mac_runtime"]["observed_at"] = NOW - 120
+    first, state_dir = run_payload(tmp_path, initial_payload)
+    assert first["events"] == ["incident_opened"]
+    assert read_state(state_dir)["last_fault_at"] == {"mac_runtime": NOW}
+
+    later = NOW + 300
+    pre_detection_progress = observation(
+        later,
+        mac_runtime=runtime(later, "ready"),
+        capture=aggregate(later, count=1, oldest_at=NOW - 60, last_at=NOW - 30),
+        raw_ack=aggregate(later, count=1, oldest_at=NOW - 25, last_at=NOW - 20),
+    )
+    pending = raw_health.run(
+        write_snapshot(tmp_path / "pre-detection-progress.json", pre_detection_progress),
+        state_dir,
+        later,
+    )
+    assert pending["status"] == "recovery_pending"
+    assert pending["events"] == []
+    assert pending["incident_open"] is True
+    assert read_state(state_dir)["faults"] == {"mac_runtime": NOW}
+
+
 def _ledger_gap_observation(now: int):
     return observation(
         now,
@@ -809,6 +912,53 @@ def test_state_symlink_is_rejected_without_overwriting_target(tmp_path):
     assert report["reason"] == "state_unavailable"
     assert report["tracking_status"] == "unavailable"
     assert json.loads(target.read_text(encoding="utf-8")) == expected_state()
+
+
+def test_state_write_fsyncs_file_before_directory(tmp_path, monkeypatch):
+    sync_kinds = []
+    real_fsync = raw_health.os.fsync
+
+    def recording_fsync(fd):
+        mode = os.fstat(fd).st_mode
+        if stat.S_ISDIR(mode):
+            sync_kinds.append("directory")
+        elif stat.S_ISREG(mode):
+            sync_kinds.append("file")
+        else:
+            sync_kinds.append("other")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(raw_health.os, "fsync", recording_fsync)
+    report, _ = run_payload(tmp_path, stalled_mac_observation(NOW))
+
+    assert report["events"] == ["incident_opened"]
+    assert "file" in sync_kinds
+    assert "directory" in sync_kinds
+    assert sync_kinds.index("file") < sync_kinds.index("directory")
+
+
+@pytest.mark.parametrize("failure_kind", ["file", "directory"])
+def test_state_sync_failure_does_not_report_durable_success(tmp_path, monkeypatch, failure_kind):
+    real_fsync = raw_health.os.fsync
+
+    def failing_fsync(fd):
+        mode = os.fstat(fd).st_mode
+        current_kind = (
+            "directory" if stat.S_ISDIR(mode) else "file" if stat.S_ISREG(mode) else "other"
+        )
+        if current_kind == failure_kind:
+            raise OSError("simulated sync failure")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(raw_health.os, "fsync", failing_fsync)
+    report, _ = run_payload(tmp_path, stalled_mac_observation(NOW))
+
+    assert report["status"] == "stalled"
+    assert report["tracking_status"] == "unavailable"
+    assert report["tracking_reason"] == "state_unavailable"
+    assert report["events"] == []
+    assert report["incident_open"] is None
+    assert report["action"] is None
 
 
 @pytest.mark.parametrize(

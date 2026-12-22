@@ -155,8 +155,11 @@ raw ack cutoff는 `raw_ack.observed_at - 70분`이고, 입력 maturity도 같은
   owner는 neurons이고 dendrite와 coordinate해야 하며, recovery proof를 위한
   `recheck_stages`에는 계속 `raw_ack`가 남는다.
 - `unknown`: envelope/schema/metric이 stale, invalid, missing, permission denied,
-  unavailable이거나 state를 사용할 수 없다. `waiting`도 healthy가 아니며 통합
-  JSON에서는 구분 가능한 raw 상태로 남는다.
+  unavailable이거나 state를 사용할 수 없다. 빈 spool에서 마지막 관측 입력보다
+  뒤의 raw ack watermark가 확인됐지만 aggregate만으로 개별 입력 완료를 증명할
+  수 없는 경우에는 stalled로 단정하지 않고 `input_completion_unproven`으로
+  분류한다. `waiting`도 healthy가 아니며 통합 JSON에서는 구분 가능한 raw
+  상태로 남는다.
 - `recovery_pending`: fault 이후 idle/waiting/progressing 신호가 있지만 같은
   fault stage와 ack의 post-detection/post-action 진행이 아직 증명되지 않았다.
 
@@ -183,8 +186,9 @@ system과 snapshot 자체는 이 checker가 변경하지 않는다.
 snapshot/state read는 regular file, 최대 32KiB, bounded JSON nesting으로 제한한다.
 state와 lock fixed path는 symlink를 거부하고, state는 명시적 기존 directory의
 `raw-health.json`에 lock(`raw-health.lock`, nonblocking flock) 아래 atomic
-replace로만 쓴다. corrupt state는 절대 다시 쓰지 않는다. 내용이 바뀌지 않으면
-파일도 replace하지 않는다.
+replace로만 쓴다. 임시 파일 내용을 fsync한 뒤 replace하고, replace 직후에는
+상태 directory도 fsync해야 성공으로 보고한다. corrupt state는 절대 다시 쓰지
+않는다. 내용이 바뀌지 않으면 파일도 replace하지 않는다.
 
 이전 envelope은 episode를 바꾸지 못한다. valid envelope의 `observed_at`이 state의
 `last_observed_at`보다 오래됐으면 checker는 `out_of_order_observation` unknown을
@@ -193,12 +197,14 @@ replace로만 쓴다. corrupt state는 절대 다시 쓰지 않는다. 내용이
 idempotent하게 허용한다. invalid/missing envelope은 timestamp를 움직이지 않는다.
 healthy-looking 신호도 자동 종료가 아니며, 열린 fault와 raw ack가 detection 또는
 attested action 이후에 실제로 움직였다는 같은-stage proof가 있어야 닫힌다.
-`faults`는 첫 detection 시각을 유지해 manual attestation 수락 기준으로 사용하고,
-`last_fault_at`은 같은 stage의 가장 최근 confirmed stalled observation 시각을 기록한다.
-같은 timestamp replay는 floor를 움직이지 않지만, 더 신선한 stalled observation은
-floor를 전진시킨다. recovery proof는 attested action 이후인 동시에 그 최신 fault
-observation 이후여야 한다. 최신 fault가 attestation보다 늦어도 저장된 completed
-attestation은 지우지 않고 두 시각 중 늦은 쪽을 proof floor로 사용한다.
+`faults`는 첫 detection 시각을 유지해 manual attestation 수락 기준으로 사용한다.
+`last_fault_at`은 그 첫 detection 시각을 하한으로 유지하면서, 같은 stage의
+fault를 실제로 확인한 metric `observed_at`이 더 신선할 때만 그 시각까지 전진한다.
+snapshot envelope 시각은 사용하지 않으므로, 이전 fault measurement를 재사용한
+새 envelope은 floor를 전진시키지 않는다. 같은 timestamp replay도 floor를 움직이지
+않는다. recovery proof는 첫 detection, attested action, 최신 fault observation
+모두보다 뒤여야 한다. 최신 fault가 attestation보다 늦어도 저장된 completed
+attestation은 지우지 않고 세 시각 중 가장 늦은 쪽을 proof floor로 사용한다.
 
 `tracking_status`는 durable episode tracking의 상태다.
 

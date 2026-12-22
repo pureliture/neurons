@@ -295,6 +295,17 @@ def assess(observation, now: int) -> dict:
     def mature(obs: dict, as_of: int) -> bool:
         return obs.get('oldest_at') is not None and obs['oldest_at'] <= as_of - RAW_LAG
 
+    def input_completion_unproven() -> bool:
+        return (
+            source['state'] == 'observed'
+            and source['count'] > 0
+            and source['last_at'] is not None
+            and spool['state'] == 'observed'
+            and spool['count'] == 0
+            and ack['last_at'] is not None
+            and ack['last_at'] > source['last_at']
+        )
+
     def result(status: str, stage, reason: str, localization=None) -> dict:
         report = _report(status, stage, reason, stages, candidate, interventions)
         report['observed_at'] = envelope_at
@@ -312,7 +323,8 @@ def assess(observation, now: int) -> dict:
         if mac['state'] != 'ready':
             return result('unknown', None, mac['reason'])
         return result('progressing', None, 'recent_raw_ack')
-    if mature(source, ack_at) or mature(spool, ack_at):
+    completion_unproven = input_completion_unproven()
+    if (mature(source, ack_at) or mature(spool, ack_at)) and not completion_unproven:
         stage = 'raw_ack'  # confirmed symptom, not proven root cause
         localization = 'unlocalized'
         if mac['state'] == 'ready':
@@ -345,6 +357,8 @@ def assess(observation, now: int) -> dict:
         return result('unknown', None, first_blocking_reason)
     if not (source['count'] or spool['count']):
         return result('idle', None, 'no_observed_input_or_spool')
+    if completion_unproven:
+        return result('unknown', None, 'input_completion_unproven')
     return result('waiting', None, 'input_within_grace')
 
 
@@ -510,7 +524,11 @@ def advance(report: dict, state: dict, now: int) -> tuple[dict, dict]:
         if stage not in faults:
             events.append('stage_added' if faults else 'incident_opened')
             faults[stage] = now
-        last_fault_at[stage] = max(last_fault_at.get(stage, faults[stage]), advanced['observed_at'])
+        fault_observed_at = advanced['observed_at']
+        fault_metric = (advanced.get('stages') or {}).get(stage)
+        if isinstance(fault_metric, dict) and _strict_epoch(fault_metric.get('observed_at')):
+            fault_observed_at = fault_metric['observed_at']
+        last_fault_at[stage] = max(last_fault_at.get(stage, faults[stage]), fault_observed_at)
     for stage, attestation in (advanced.get('interventions') or {}).items():
         completed_at = attestation.get('completed_at') if isinstance(attestation, dict) else None
         if (
@@ -536,7 +554,7 @@ def advance(report: dict, state: dict, now: int) -> tuple[dict, dict]:
         return metric['state'] == 'observed' and metric['last_at'] is not None and metric['last_at'] > since
 
     floor = {
-        stage: max(last_fault_at[stage], interventions.get(stage, since))
+        stage: max(since, last_fault_at[stage], interventions.get(stage, since))
         for stage, since in faults.items()
     }
     advanced['post_action_verified'] = []
@@ -641,6 +659,11 @@ def _write_state_atomic(state_dir: str, state_path: str, state: dict) -> bool:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_name, state_path)
+        dir_fd = os.open(state_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
         return True
     except OSError:
         if temp_name is not None:
