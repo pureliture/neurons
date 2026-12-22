@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agent_knowledge.couchdb_source import build_cli
 from agent_knowledge.couchdb_source import document_model as dm
 from agent_knowledge.couchdb_source.source_revision import (
@@ -980,3 +982,94 @@ def test_explicit_row_cap_is_the_effective_limit() -> None:
         pass
     else:  # pragma: no cover - the default guard must still apply
         raise AssertionError("default guard did not apply")
+
+
+def test_split_family_probe_batches_part_reads() -> None:
+    import hashlib
+
+    from agent_knowledge.session_chunk_storage import derived_chunk_id
+
+    chunk_id = "session_chunk:root"
+    session_id_hash = "sha256:" + "a" * 64
+    bodies = ["part-one", "part-two", "part-three"]
+    rows = {
+        derived_chunk_id(chunk_id, index): SimpleNamespace(
+            session_id_hash=session_id_hash,
+            project=PROJECT,
+            provider=PROVIDER,
+            embedding_state="ready",
+            content_markdown=body,
+            content_hash="sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        )
+        for index, body in enumerate(bodies)
+    }
+    combined = "sha256:" + hashlib.sha256("".join(bodies).encode("utf-8")).hexdigest()
+
+    class BulkStore:
+        def __init__(self) -> None:
+            self.bulk_calls = 0
+            self.single_calls = 0
+
+        def get_chunk(self, chunk_id: str):
+            self.single_calls += 1
+            return None
+
+        def get_chunks_by_ids(self, chunk_ids):
+            self.bulk_calls += 1
+            return {cid: rows[cid] for cid in chunk_ids if cid in rows}
+
+    store = BulkStore()
+    assert build_cli._ready_chunk_or_split_family_matches(
+        store,
+        chunk_id=chunk_id,
+        content_hash=combined,
+        session_id_hash=session_id_hash,
+        project=PROJECT,
+        provider=PROVIDER,
+    )
+    # One batched read instead of one PG round trip per part.
+    assert store.bulk_calls == 1
+    assert store.single_calls == 1  # the root probe only
+
+
+def test_split_family_probe_honours_budget_between_batches(monkeypatch) -> None:
+    ticks = iter([0.0, 1.0, 2.0])
+    monkeypatch.setattr(
+        build_cli,
+        "_selection_budget",
+        build_cli._SelectionBudget(1.5, monotonic=lambda: next(ticks, 10_000.0)),
+    )
+    calls = {"n": 0}
+
+    class Store:
+        def get_chunk(self, chunk_id: str):
+            return None
+
+        def get_chunks_by_ids(self, chunk_ids):
+            calls["n"] += 1
+            return {cid: SimpleNamespace() for cid in chunk_ids}
+
+    with pytest.raises(build_cli.SelectionBudgetExceeded):
+        build_cli._ready_chunk_or_split_family_matches(
+            Store(),
+            chunk_id="session_chunk:root",
+            content_hash="sha256:" + "b" * 64,
+            session_id_hash="sha256:" + "a" * 64,
+            project=PROJECT,
+            provider=PROVIDER,
+        )
+    assert calls["n"] == 1
+
+
+def test_ready_row_probe_does_not_swallow_a_budget_stop() -> None:
+    def lookup(**_kwargs) -> bool:
+        raise build_cli.SelectionBudgetExceeded("budget")
+
+    with pytest.raises(build_cli.SelectionBudgetExceeded):
+        build_cli._pg_ready_row_missing(
+            {"active_content_hash": "sha256:" + "b" * 64},
+            session_id_hash="sha256:" + "a" * 64,
+            project=PROJECT,
+            provider=PROVIDER,
+            ready_content_lookup=lookup,
+        )

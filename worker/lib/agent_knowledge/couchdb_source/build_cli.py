@@ -1054,6 +1054,8 @@ def _legacy_content_linked(
                 chunk_id=chunk_id,
             )
         )
+    except SelectionBudgetExceeded:
+        raise
     except Exception:
         return False
 
@@ -1190,6 +1192,45 @@ def _legacy_ready_projection_sessions(
 
 
 
+_SPLIT_FAMILY_MAX_PARTS = 10_000
+_SPLIT_FAMILY_READ_BATCH = 500
+
+
+def _iter_split_family_parts(store, chunk_id: str):
+    """Part rows of a split chunk family in order, stopping at the first gap.
+
+    A pathological family is thousands of parts and every ``get_chunk`` opens
+    its own PG connection, so the one-round-trip-per-part loop can spend the
+    whole selection budget without a single cooperative budget check. Batch
+    reads when the store supports them and stop the probe when the selection
+    budget expires.
+    """
+    bulk = getattr(store, "get_chunks_by_ids", None)
+    if callable(bulk):
+        for offset in range(0, _SPLIT_FAMILY_MAX_PARTS, _SPLIT_FAMILY_READ_BATCH):
+            _check_selection_budget()
+            ids = [
+                derived_chunk_id(chunk_id, part_index)
+                for part_index in range(
+                    offset,
+                    min(offset + _SPLIT_FAMILY_READ_BATCH, _SPLIT_FAMILY_MAX_PARTS),
+                )
+            ]
+            rows = bulk(ids) or {}
+            for part_id in ids:
+                row = rows.get(part_id)
+                if row is None:
+                    return
+                yield row
+        return
+    for part_index in range(_SPLIT_FAMILY_MAX_PARTS):
+        _check_selection_budget()
+        row = store.get_chunk(derived_chunk_id(chunk_id, part_index))
+        if row is None:
+            return
+        yield row
+
+
 def _ready_chunk_or_split_family_matches(
     store,
     *,
@@ -1209,12 +1250,7 @@ def _ready_chunk_or_split_family_matches(
     ):
         return True
 
-    parts = []
-    for part_index in range(10_000):
-        row = store.get_chunk(derived_chunk_id(chunk_id, part_index))
-        if row is None:
-            break
-        parts.append(row)
+    parts = list(_iter_split_family_parts(store, chunk_id))
     if not parts:
         return False
     digest = hashlib.sha256()
@@ -1300,6 +1336,9 @@ def _build_ready_content_lookup(lookup_store, embedding_profile: str):
     ) -> bool:
         if not content_hash:
             return False
+        # Probes can be the innermost loop of selection (per segment, per part):
+        # stop between PG round trips instead of outrunning the budget.
+        _check_selection_budget()
         try:
             if lookup_profile == LOCAL_EMBEDDING_PROFILE_ID:
                 if not chunk_id:
@@ -1341,6 +1380,8 @@ def _build_ready_content_lookup(lookup_store, embedding_profile: str):
                 )
                 is not None
             )
+        except SelectionBudgetExceeded:
+            raise
         except Exception:
             return False
 
@@ -1438,6 +1479,8 @@ def _ready_content_matches(
                         chunk_id=chunk_id,
                     )
                 )
+        except SelectionBudgetExceeded:
+            raise
         except Exception:
             match = False
     print(
@@ -1769,6 +1812,8 @@ def _pg_ready_row_missing(
         )
         if pg_missing and receipt_chunk_id:
             pg_missing = not bool(ready_content_lookup(**probe_scope, chunk_id=""))
+    except SelectionBudgetExceeded:
+        raise
     except Exception:
         return True
     return pg_missing
@@ -2223,6 +2268,8 @@ def _pending_state_session_ids(
                     chunk_id=chunk_id,
                 )
             )
+        except SelectionBudgetExceeded:
+            raise
         except Exception:
             continue
         if exists:
@@ -2825,6 +2872,7 @@ def _persist_post_projection_pending(session_reports: list[dict], shard_index: i
 
 
 def main(argv: list[str] | None = None) -> int:
+    global _selection_budget
     parser = argparse.ArgumentParser(
         prog="neuron-knowledge couchdb-session-memory-build",
         description="Build CouchDB->session-memory live pipeline.",
@@ -3145,6 +3193,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     finally:
         _close_if_supported(dead_letter_lookup)
+        # A walk pause leaves the budget exhausted on purpose; projection work
+        # is bounded by the PG embedding cycle cap, not by selection time, so
+        # the budget must not leak into the probes that follow.
+        _selection_budget = None
 
     enforce_explicit_preflight = bool(explicit_session_ids) and (
         bool(args.dry_run) or bool(args.expected_target_digest)
