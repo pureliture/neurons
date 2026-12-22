@@ -303,7 +303,7 @@ def assess(observation, now: int) -> dict:
             and spool['state'] == 'observed'
             and spool['count'] == 0
             and ack['last_at'] is not None
-            and ack['last_at'] > source['last_at']
+            and ack['last_at'] >= source['last_at']
         )
 
     def latest_mature(obs: dict, as_of: int) -> bool:
@@ -312,6 +312,15 @@ def assess(observation, now: int) -> dict:
             and obs['count'] > 0
             and obs.get('last_at') is not None
             and obs['last_at'] <= as_of - RAW_LAG
+        )
+
+    def oldest_input_unacknowledged() -> bool:
+        return (
+            source['state'] == 'observed'
+            and source['count'] > 0
+            and source['oldest_at'] is not None
+            and mature(source, ack_at)
+            and (ack['last_at'] is None or ack['last_at'] < source['oldest_at'])
         )
 
     def result(status: str, stage, reason: str, localization=None) -> dict:
@@ -334,13 +343,15 @@ def assess(observation, now: int) -> dict:
     completion_unproven = input_completion_unproven()
     source_overdue = latest_mature(source, ack_at)
     spool_overdue = mature(spool, ack_at)
+    oldest_unacknowledged = oldest_input_unacknowledged()
     mixed_cohort_unproven = (
         source['state'] == 'observed'
         and source['count'] > 0
         and mature(source, ack_at)
         and not source_overdue
+        and not oldest_unacknowledged
     )
-    if (source_overdue or spool_overdue) and not completion_unproven:
+    if ((source_overdue or spool_overdue) and not completion_unproven) or oldest_unacknowledged:
         stage = 'raw_ack'  # confirmed symptom, not proven root cause
         localization = 'unlocalized'
         if mac['state'] == 'ready':

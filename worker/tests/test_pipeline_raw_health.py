@@ -288,6 +288,21 @@ def test_completed_input_then_idle_does_not_open_or_hold_incident(tmp_path):
     assert read_state(state_dir)["faults"] == {}
 
 
+def test_ack_at_latest_input_timestamp_does_not_prove_completion():
+    input_at = NOW - 80 * 60
+    report = raw_health.assess(
+        observation(
+            NOW,
+            source_input=aggregate(NOW, count=1, oldest_at=input_at, last_at=input_at),
+            raw_ack=aggregate(NOW, count=1, oldest_at=input_at, last_at=input_at),
+        ),
+        NOW,
+    )
+
+    assert report["status"] == "unknown"
+    assert report["reason"] == "input_completion_unproven"
+
+
 def test_mixed_input_cohort_is_unknown_without_mature_pending_spool():
     oldest_input_at = NOW - 80 * 60
     newest_input_at = NOW - 10 * 60
@@ -320,6 +335,45 @@ def test_mixed_input_cohort_is_unknown_without_mature_pending_spool():
     stalled = raw_health.assess(mature_spool, NOW)
     assert stalled["status"] == "stalled"
     assert stalled["reason"] == "input_without_raw_ack"
+
+
+def test_mixed_input_cohort_stalls_when_oldest_input_is_unacknowledged():
+    oldest_input_at = NOW - 80 * 60
+    newest_input_at = NOW - 10 * 60
+    mixed_source = aggregate(
+        NOW,
+        count=2,
+        oldest_at=oldest_input_at,
+        last_at=newest_input_at,
+    )
+    for raw_ack_metric in (
+        aggregate(NOW, count=0, oldest_at=None, last_at=None),
+        aggregate(
+            NOW,
+            count=1,
+            oldest_at=oldest_input_at - 60,
+            last_at=oldest_input_at - 60,
+        ),
+    ):
+        report = raw_health.assess(
+            observation(NOW, source_input=mixed_source, raw_ack=raw_ack_metric),
+            NOW,
+        )
+        assert report["status"] == "stalled"
+        assert report["reason"] == "input_without_raw_ack"
+
+    boundary_ack = aggregate(
+        NOW,
+        count=1,
+        oldest_at=oldest_input_at,
+        last_at=oldest_input_at,
+    )
+    boundary = raw_health.assess(
+        observation(NOW, source_input=mixed_source, raw_ack=boundary_ack),
+        NOW,
+    )
+    assert boundary["status"] == "unknown"
+    assert boundary["reason"] == "input_completion_unproven"
 
 
 def _chain_observation(now: int, zero_stage: str, *, upstream_denied=None, nonempty_spool=False):

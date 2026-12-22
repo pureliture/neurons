@@ -142,11 +142,13 @@ raw ack cutoff는 `raw_ack.observed_at - 70분`이고, 입력 maturity도 같은
 - `progressing`: 승인된 신규 raw ack watermark가 raw lag 안에 있다.
 - `waiting`: 입력은 있으나 70분 grace 안이다. healthy/progress도 failure도 아니다.
 - `idle`: 입력과 spool이 모두 관측상 없다.
-- `stalled`: mature input이 있는데 신규 raw ack가 없다. 국소화된 stage는 mature
-  upstream 이후 처음 관측된 zero gap일 뿐 인과 진단이 아니다. capture가 missing인
-  채 spool만 mature하면 unknown metric을 건너뛰지 않고 보수적으로 `raw_ack`
-  symptom에 머문다. capture zero와 mature spool이 함께 관측되면 queue occupancy가
-  과거 capture를 증명하므로 capture를 비난하지 않는다.
+- `stalled`: mature input이 있는데 신규 raw ack가 없다. 공통 cohort window에서
+  raw ack가 없거나 마지막 raw ack가 mature oldest input보다 엄격히 이전이면
+  최신 입력이 grace 안에 있어도 그 oldest input은 미완료로 확정한다. 국소화된
+  stage는 mature upstream 이후 처음 관측된 zero gap일 뿐 인과 진단이 아니다.
+  capture가 missing인 채 spool만 mature하면 unknown metric을 건너뛰지 않고
+  보수적으로 `raw_ack` symptom에 머문다. capture zero와 mature spool이 함께
+  관측되면 queue occupancy가 과거 capture를 증명하므로 capture를 비난하지 않는다.
   `localization`은 `direct_runtime`(명시적 Mac runtime fault),
   `first_observed_gap`(mature upstream 뒤의 검증된 zero gap 또는 상류 4단계가
   모두 mature/verified일 때의 raw ack gap), `unlocalized`(raw ack 침묵은 측정됐지만
@@ -155,10 +157,11 @@ raw ack cutoff는 `raw_ack.observed_at - 70분`이고, 입력 maturity도 같은
   owner는 neurons이고 dendrite와 coordinate해야 하며, recovery proof를 위한
   `recheck_stages`에는 계속 `raw_ack`가 남는다.
 - `unknown`: envelope/schema/metric이 stale, invalid, missing, permission denied,
-  unavailable이거나 state를 사용할 수 없다. 빈 spool에서 마지막 관측 입력보다
-  뒤의 raw ack watermark가 확인됐지만 aggregate만으로 개별 입력 완료를 증명할
-  수 없는 경우, 또는 mature oldest와 grace 안의 newest가 섞인 cohort에서 완료된
-  입력과 미처리 입력을 구분할 수 없는 경우에는 stalled로 단정하지 않고
+  unavailable이거나 state를 사용할 수 없다. 빈 spool에서 마지막 관측 입력과
+  같거나 그 뒤의 raw ack watermark가 확인됐지만 aggregate만으로 개별 입력
+  완료를 증명할 수 없는 경우, 또는 mature oldest와 grace 안의 newest가 섞인
+  cohort에서 raw ack가 oldest input과 같거나 그 뒤에 있어 완료된 입력과 미처리
+  입력을 구분할 수 없는 경우에는 stalled로 단정하지 않고
   `input_completion_unproven`으로 분류한다. mature pending spool처럼 실제
   정체를 직접 지지하는 evidence가 있으면 stalled를 유지한다. `waiting`도
   healthy가 아니며 통합 JSON에서는 구분 가능한 raw 상태로 남는다.
