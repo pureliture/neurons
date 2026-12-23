@@ -104,6 +104,9 @@ PROGRESS_SCHEMA = "pipeline_progress.v1"
 PROGRESS_STAGES = frozenset(
     {"selection", "materialization", "materialization_body", "projection", "embedding_batch"}
 )
+PROGRESS_REQUIRED_KEYS = frozenset({"schema_version", "stage", "done", "total"})
+PROGRESS_ALLOWED_KEYS = PROGRESS_REQUIRED_KEYS | {"reason_code"}
+PROGRESS_REASON_CODE = re.compile(r"^[a-z0-9_]{1,48}$")
 PROGRESS_LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2}) ")
 
 LANES = (
@@ -417,11 +420,19 @@ def _progress_events(log_text: str) -> tuple[int, datetime | None]:
             event = json.loads(line[marker.end():])
         except json.JSONDecodeError:
             continue
-        if not isinstance(event, dict) or set(event) != {"schema_version", "stage", "done", "total"}:
+        if not isinstance(event, dict):
+            continue
+        keys = set(event)
+        if not PROGRESS_REQUIRED_KEYS.issubset(keys) or keys - PROGRESS_ALLOWED_KEYS:
             continue
         if event.get("schema_version") != PROGRESS_SCHEMA:
             continue
         if event.get("stage") not in PROGRESS_STAGES:
+            continue
+        reason_code = event.get("reason_code")
+        if reason_code is not None and (
+            not isinstance(reason_code, str) or PROGRESS_REASON_CODE.fullmatch(reason_code) is None
+        ):
             continue
         counters = [event.get("done"), event.get("total")]
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in counters):

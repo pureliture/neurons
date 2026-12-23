@@ -10,6 +10,8 @@ separate from a CLI's final JSON report on stdout):
 
     {"done":12,"schema_version":"pipeline_progress.v1","stage":"embedding_batch","total":40}
 
+An optional ``reason_code`` may carry one closed lowercase identifier when a
+completed attempt needs failure context; it never carries free-form text.
 ``build-once.sh`` relays these lines to the container log but never treats them
 as the build report.
 """
