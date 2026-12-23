@@ -113,6 +113,11 @@ jobs:
       - name: PG schema apply 계약 및 멱등 적용 검증
         working-directory: worker
         run: uv run --group dev --extra mcp-http pytest -q -rs tests/test_pg_schema_apply_cli.py
+      - name: Raw archive PG schema/migration/completion 계약 검증
+        working-directory: worker
+        env:
+          ATLAS_TEST_PG_DSN: postgresql://neurons_test:neurons_test@127.0.0.1:5432/neurons_test
+        run: uv run --group dev --extra mcp-http pytest -q -rs tests/test_raw_archive.py tests/test_raw_health_snapshot.py -k 'pg_'
 
   worker-lbrain-pg-neo4j:
     name: worker LBrain PG + Neo4j live (uv)

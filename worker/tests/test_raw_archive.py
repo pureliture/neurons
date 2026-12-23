@@ -24,8 +24,11 @@ from agent_knowledge.raw_archive import (
     DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MEDIA_TYPE,
     KNOWN_PROVIDERS,
+    AGGREGATE_EVENT_INDEX_MIGRATION_SQL,
     PROVIDER_CONSTRAINT_MIGRATION_SQL,
+    RAW_COMPLETION_MIGRATION_SQL,
     SCHEMA_SQL,
+    SNAPSHOT_RECORDED_AT_MIGRATION_SQL,
     ArchiveStore,
     CollectOutcome,
     CollectorError,
@@ -39,6 +42,7 @@ from agent_knowledge.raw_archive import (
     SourceSnapshot,
     STREAM_CHUNK_BYTES,
     collect,
+    ingest_raw_archive_file,
     object_key,
     sha256_hex,
 )
@@ -117,6 +121,29 @@ def test_schema_and_provider_migration_include_new_providers() -> None:
     )
 
 
+def test_snapshot_recorded_at_schema_and_migration_are_idempotent() -> None:
+    assert "recorded_at    timestamptz" in SCHEMA_SQL
+    assert "source_snapshot_by_recorded_at" in SCHEMA_SQL
+    assert "raw_object_by_first_stored_at" in SCHEMA_SQL
+    assert "raw_archive_intent_by_created_at" in SCHEMA_SQL
+    assert "CREATE TABLE IF NOT EXISTS raw_archive_completion" in SCHEMA_SQL
+    assert "raw_archive_completion_by_recorded_at" in SCHEMA_SQL
+    assert "ADD COLUMN IF NOT EXISTS recorded_at" in SNAPSHOT_RECORDED_AT_MIGRATION_SQL
+    assert "CREATE INDEX IF NOT EXISTS source_snapshot_by_recorded_at" in (
+        SNAPSHOT_RECORDED_AT_MIGRATION_SQL
+    )
+    assert "CREATE INDEX IF NOT EXISTS raw_object_by_first_stored_at" in (
+        AGGREGATE_EVENT_INDEX_MIGRATION_SQL
+    )
+    assert "CREATE INDEX IF NOT EXISTS raw_archive_intent_by_created_at" in (
+        AGGREGATE_EVENT_INDEX_MIGRATION_SQL
+    )
+    assert "CREATE TABLE IF NOT EXISTS raw_archive_completion" in RAW_COMPLETION_MIGRATION_SQL
+    assert "CREATE INDEX IF NOT EXISTS raw_archive_completion_by_recorded_at" in (
+        RAW_COMPLETION_MIGRATION_SQL
+    )
+
+
 def test_fingerprint_is_stable_and_path_sensitive() -> None:
     assert _identity(path="a.jsonl").fingerprint == _identity(path="a.jsonl").fingerprint
     assert _identity(path="a.jsonl").fingerprint != _identity(path="b.jsonl").fingerprint
@@ -176,6 +203,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     queued: dict[str, list[int]] = {}
     get_bodies: list[bytes] = []
     put_bodies: list[bytes] = []
+    head_headers: dict[str, str] = {}
     drop_put: bool = False
     def _handle(self, method: str) -> None:
         length = int(self.headers.get("Content-Length") or 0)
@@ -204,7 +232,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         if method == "PUT" and type(self).put_bodies:
             response_body = type(self).put_bodies.pop(0)
         self.send_response(status)
-        self.send_header("Content-Length", str(len(response_body)))
+        response_headers = dict(type(self).head_headers) if method == "HEAD" else {}
+        if not any(name.lower() == "content-length" for name in response_headers):
+            response_headers["Content-Length"] = str(len(response_body))
+        for name, value in response_headers.items():
+            self.send_header(name, value)
         self.end_headers()
         if response_body:
             self.wfile.write(response_body)
@@ -230,6 +262,7 @@ def fake_s3():
     _Handler.drop_put = False
     _Handler.get_bodies = []
     _Handler.put_bodies = []
+    _Handler.head_headers = {}
     server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -568,6 +601,45 @@ def test_s3_head_404_absent_and_403_indeterminate(fake_s3) -> None:
         client.exists("k")
     handler.canned = {"HEAD": 200}
     assert client.exists("k") is True
+
+
+def test_s3_stat_object_reads_size_and_last_modified(fake_s3) -> None:
+    import email.utils
+
+    server, handler = fake_s3
+    handler.canned = {"HEAD": 200}
+    handler.head_headers = {
+        "Content-Length": "17",
+        "Last-Modified": email.utils.format_datetime(FIXED_NOW, usegmt=True),
+    }
+    stored = _client(server).stat_object("raw/sha256/ab/abcd")
+    assert stored is not None
+    assert stored.key == "raw/sha256/ab/abcd"
+    assert stored.size_bytes == 17
+    assert stored.last_modified == FIXED_NOW
+
+
+def test_s3_stat_object_404_is_none_and_bad_metadata_fails_closed(fake_s3) -> None:
+    server, handler = fake_s3
+    client = _client(server)
+    handler.canned = {"HEAD": 404}
+    assert client.stat_object("k") is None
+
+    handler.canned = {"HEAD": 200}
+    handler.head_headers = {"Content-Length": "not-a-number"}
+    with pytest.raises(RawArchiveError, match="content-length"):
+        client.stat_object("k")
+
+    handler.head_headers = {"Content-Length": "-1"}
+    with pytest.raises(RawArchiveError, match="content-length"):
+        client.stat_object("k")
+
+    handler.head_headers = {"Content-Length": "3", "Last-Modified": "not-a-date"}
+    with pytest.raises(RawArchiveError, match="last-modified"):
+        client.stat_object("k")
+
+    with pytest.raises(RawArchiveError, match="timeout"):
+        client.stat_object("k", timeout_seconds=0)
 
 
 def _truncated_response_server(*, put: bool):
@@ -1017,6 +1089,121 @@ def test_pg_unchanged_content_does_not_add_revision(pg_store: ArchiveStore) -> N
     second = _snap(pg_store, b"same\n")
     assert second.snapshot_created is False
     assert second.revision == first.revision
+
+
+@requires_pg
+def test_pg_snapshot_recorded_at_is_server_write_time(pg_store: ArchiveStore) -> None:
+    import psycopg
+
+    before = datetime.now(timezone.utc)
+    result = _snap(pg_store, b"recorded-at\n")
+    after = datetime.now(timezone.utc)
+    assert result.snapshot_created is True
+
+    fingerprint = SourceIdentity("claude", "m1", "p/s.jsonl", "s").fingerprint
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute(
+                "SELECT observed_at, recorded_at FROM source_snapshot "
+                "WHERE fingerprint = %s AND revision = %s",
+                (fingerprint, result.revision),
+            )
+            observed_at, recorded_at = cur.fetchone()
+    assert observed_at == FIXED_NOW
+    assert recorded_at is not None
+    assert before <= recorded_at <= after
+
+
+@requires_pg
+def test_pg_ensure_schema_adds_recorded_at_to_existing_snapshot_table(pg_store: ArchiveStore) -> None:
+    import psycopg
+
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute("ALTER TABLE source_snapshot DROP COLUMN recorded_at")
+            cur.execute("DROP TABLE IF EXISTS raw_archive_completion")
+        conn.commit()
+
+    pg_store.ensure_schema()
+
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute(
+                "SELECT data_type, is_nullable FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = 'source_snapshot' "
+                "AND column_name = 'recorded_at'",
+                (pg_store.schema,),
+            )
+            row = cur.fetchone()
+            cur.execute("SELECT to_regclass('raw_archive_completion') IS NOT NULL")
+            completion_exists = cur.fetchone()[0]
+    assert row is not None
+    assert row[0] == "timestamp with time zone"
+    assert row[1] == "YES"
+    assert completion_exists is True
+
+
+@requires_pg
+def test_pg_intent_commit_records_immutable_completion_ledger(
+    pg_store: ArchiveStore, tmp_path: Path
+) -> None:
+    """direct observe_source는 ledger만 남기고 intent completion은 남기지 않는다."""
+    import psycopg
+
+    _snap(pg_store, b"manual-only\n", path="manual.jsonl")
+
+    data_a = b'{"rev":"a"}\n'
+    data_b = b'{"rev":"b"}\n'
+    key_a = IntentKey(
+        machine_id="m1",
+        provider="claude",
+        source_id="completion-source",
+        content_sha256=sha256_hex(data_a),
+    )
+    key_b = IntentKey(
+        machine_id="m1",
+        provider="claude",
+        source_id="completion-source",
+        content_sha256=sha256_hex(data_b),
+    )
+    objects = _RecordingObjects()
+
+    def ingest(key: IntentKey, data: bytes, name: str):
+        path = tmp_path / name
+        path.write_bytes(data)
+        return ingest_raw_archive_file(
+            key=key,
+            path=path,
+            size_bytes=len(data),
+            objects=objects,
+            store=pg_store,
+            now=FIXED_NOW,
+        )
+
+    first = ingest(key_a, data_a, "a.bin")
+    second = ingest(key_b, data_b, "b.bin")
+    back = ingest(key_a, data_a, "a-again.bin")
+    again = ingest(key_a, data_a, "a-final.bin")
+    assert (first.snapshot_created, second.snapshot_created, back.snapshot_created) == (True, True, True)
+    assert again.snapshot_created is False
+
+    fingerprint = SourceIdentity("claude", "m1", "completion-source").fingerprint
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute(
+                "SELECT revision, recorded_at IS NOT NULL FROM raw_archive_completion "
+                "WHERE fingerprint = %s ORDER BY revision",
+                (fingerprint,),
+            )
+            rows = cur.fetchall()
+            cur.execute("SELECT count(*) FROM raw_archive_completion")
+            total = cur.fetchone()[0]
+    assert rows == [(1, True), (2, True), (3, True)]
+    assert total == 3
 
 
 @requires_pg
