@@ -18,6 +18,9 @@ public class RawArchiveProperties {
     private String workerInternalToken = "";
     private int connectTimeoutMs = 5_000;
     private int readTimeoutMs = 120_000;
+    private String freshnessWorkerUrl = "";
+    private int freshnessConnectTimeoutMs = 5_000;
+    private int freshnessReadTimeoutMs = 10_000;
     private List<Credential> credentials = new ArrayList<>();
 
     /** One machine credential of the configurable token store. */
@@ -89,6 +92,30 @@ public class RawArchiveProperties {
 
     public void setReadTimeoutMs(int readTimeoutMs) {
         this.readTimeoutMs = readTimeoutMs;
+    }
+
+    public String getFreshnessWorkerUrl() {
+        return freshnessWorkerUrl;
+    }
+
+    public void setFreshnessWorkerUrl(String freshnessWorkerUrl) {
+        this.freshnessWorkerUrl = freshnessWorkerUrl;
+    }
+
+    public int getFreshnessConnectTimeoutMs() {
+        return freshnessConnectTimeoutMs;
+    }
+
+    public void setFreshnessConnectTimeoutMs(int freshnessConnectTimeoutMs) {
+        this.freshnessConnectTimeoutMs = freshnessConnectTimeoutMs;
+    }
+
+    public int getFreshnessReadTimeoutMs() {
+        return freshnessReadTimeoutMs;
+    }
+
+    public void setFreshnessReadTimeoutMs(int freshnessReadTimeoutMs) {
+        this.freshnessReadTimeoutMs = freshnessReadTimeoutMs;
     }
 
     public List<Credential> getCredentials() {

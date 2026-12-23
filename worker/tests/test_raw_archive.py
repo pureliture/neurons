@@ -1116,6 +1116,208 @@ def test_pg_snapshot_recorded_at_is_server_write_time(pg_store: ArchiveStore) ->
 
 
 @requires_pg
+def test_pg_client_freshness_insert_then_update_preserves_first_received(
+    pg_store: ArchiveStore,
+) -> None:
+    """latest-only upsert 계약: 첫 insert는 inserted, 재전송은 updated를 반환하고
+    first_received_at은 보존하며 received_at만 server clock으로 갱신한다."""
+    import psycopg
+
+    checked = datetime(2026, 12, 20, 1, 0, tzinfo=timezone.utc)
+    digest = "ab" * 32
+    report_json = '{"schema_version":"dendrite_raw_archive_freshness.v1","status":"healthy"}'
+    outcome = pg_store.upsert_client_freshness(
+        machine_id="pg-test-machine",
+        schema_version="dendrite_raw_archive_freshness.v1",
+        status="healthy",
+        input_state="capture_observed",
+        checked_at=checked,
+        report_sha256=digest,
+        report_json=report_json,
+    )
+    assert outcome == "inserted"
+
+    digest2 = "cd" * 32
+    outcome2 = pg_store.upsert_client_freshness(
+        machine_id="pg-test-machine",
+        schema_version="dendrite_raw_archive_freshness.v1",
+        status="degraded",
+        input_state="live_debt_present",
+        checked_at=checked,
+        report_sha256=digest2,
+        report_json=report_json,
+    )
+    assert outcome2 == "updated"
+
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute(
+                "SELECT status, input_state, checked_at, first_received_at, received_at, "
+                "report_sha256, report FROM raw_archive_client_freshness_latest "
+                "WHERE machine_id = %s",
+                ("pg-test-machine",),
+            )
+            row = cur.fetchone()
+            cur.execute(
+                "SELECT count(*) FROM raw_archive_client_freshness_latest "
+                "WHERE machine_id = %s",
+                ("pg-test-machine",),
+            )
+            count = cur.fetchone()[0]
+    assert count == 1
+    status, input_state, checked_at, first_received_at, received_at, sha, report = row
+    assert status == "degraded"
+    assert input_state == "live_debt_present"
+    assert checked_at == checked
+    assert sha == digest2
+    assert first_received_at is not None and received_at is not None
+    assert received_at >= first_received_at
+    assert report["schema_version"] == "dendrite_raw_archive_freshness.v1"
+
+
+@requires_pg
+def test_pg_client_freshness_received_at_is_server_write_time(
+    pg_store: ArchiveStore,
+) -> None:
+    """received_at은 client가 보낸 checked_at이 아니라 server clock이어야 한다."""
+    import psycopg
+
+    before = datetime.now(timezone.utc)
+    pg_store.upsert_client_freshness(
+        machine_id="pg-test-clock",
+        schema_version="dendrite_raw_archive_freshness.v1",
+        status="stalled",
+        input_state="input_observability_unknown",
+        checked_at=datetime(2020, 1, 1, tzinfo=timezone.utc),
+        report_sha256="ef" * 32,
+        report_json='{"status":"stalled"}',
+    )
+    after = datetime.now(timezone.utc)
+
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute(
+                "SELECT checked_at, first_received_at, received_at "
+                "FROM raw_archive_client_freshness_latest WHERE machine_id = %s",
+                ("pg-test-clock",),
+            )
+            checked_at, first_received_at, received_at = cur.fetchone()
+    assert checked_at == datetime(2020, 1, 1, tzinfo=timezone.utc)
+    assert before <= received_at <= after
+    assert first_received_at == received_at
+
+
+@requires_pg
+def test_pg_client_freshness_rejects_naive_checked_at(pg_store: ArchiveStore) -> None:
+    with pytest.raises(RawArchiveError, match="checked_at"):
+        pg_store.upsert_client_freshness(
+            machine_id="pg-test-naive",
+            schema_version="v",
+            status="healthy",
+            input_state="capture_observed",
+            checked_at=datetime(2026, 1, 1),
+            report_sha256="ab" * 32,
+            report_json="{}",
+        )
+
+
+@requires_pg
+def test_pg_client_freshness_concurrent_first_upserts_do_not_fail(
+    pg_store: ArchiveStore,
+) -> None:
+    """같은 machine의 첫 report 두 건이 동시에 도착해도 어느 쪽도 실패하지 않아야 한다.
+
+    SELECT-then-INSERT 구현은 한 트랜잭션을 primary key 충돌로 죽였다. 원자적
+    INSERT .. ON CONFLICT로 한쪽은 inserted, 다른 쪽은 updated를 반환한다.
+    """
+    import threading
+
+    checked = datetime(2026, 12, 20, 1, 0, tzinfo=timezone.utc)
+
+    def _upsert(results: dict, tag: str) -> None:
+        try:
+            outcome = pg_store.upsert_client_freshness(
+                machine_id="pg-test-race",
+                schema_version="v",
+                status="healthy",
+                input_state="capture_observed",
+                checked_at=checked,
+                report_sha256="ab" * 32,
+                report_json="{}",
+            )
+            results[tag] = outcome
+        except Exception as exc:  # noqa: BLE001 - 실패 유형을 결과로 기록한다
+            results[tag] = f"error:{type(exc).__name__}"
+
+    for attempt in range(5):
+        import psycopg
+
+        with psycopg.connect(PG_DSN) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SET search_path TO {pg_store.schema}")
+                cur.execute(
+                    "DELETE FROM raw_archive_client_freshness_latest "
+                    "WHERE machine_id = %s",
+                    ("pg-test-race",),
+                )
+            conn.commit()
+
+        barrier = threading.Barrier(3)
+        results: dict = {}
+
+        def run(tag: str) -> None:
+            barrier.wait()
+            _upsert(results, tag)
+
+        threads = [threading.Thread(target=run, args=(f"t{i}",)) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join(timeout=30)
+
+        assert len(results) == 2
+        outcomes = sorted(results.values())
+        assert outcomes == ["inserted", "updated"], f"attempt {attempt}: {outcomes}"
+
+
+@requires_pg
+def test_pg_client_freshness_machines_are_independent_rows(pg_store: ArchiveStore) -> None:
+    import psycopg
+
+    for machine in ("pg-test-a", "pg-test-b"):
+        outcome = pg_store.upsert_client_freshness(
+            machine_id=machine,
+            schema_version="v",
+            status="healthy",
+            input_state="capture_observed",
+            checked_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            report_sha256="ab" * 32,
+            report_json="{}",
+        )
+        assert outcome == "inserted"
+    with psycopg.connect(PG_DSN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(f"SET search_path TO {pg_store.schema}")
+            cur.execute("SELECT count(*) FROM raw_archive_client_freshness_latest")
+            count = cur.fetchone()[0]
+    assert count == 2
+
+
+def test_client_freshness_schema_is_additive_latest_only() -> None:
+    assert "CREATE TABLE IF NOT EXISTS raw_archive_client_freshness_latest" in SCHEMA_SQL
+    assert "machine_id        text PRIMARY KEY" in SCHEMA_SQL
+    assert "first_received_at timestamptz NOT NULL" in SCHEMA_SQL
+    assert "received_at       timestamptz NOT NULL" in SCHEMA_SQL
+    assert "report_sha256" in SCHEMA_SQL
+    assert "report            jsonb NOT NULL" in SCHEMA_SQL
+    # history 테이블은 초기 범위가 아니다.
+    assert "raw_archive_client_freshness_history" not in SCHEMA_SQL
+
+
+@requires_pg
 def test_pg_ensure_schema_adds_recorded_at_to_existing_snapshot_table(pg_store: ArchiveStore) -> None:
     import psycopg
 

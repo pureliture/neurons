@@ -52,4 +52,9 @@ rag-ingress:
     worker-internal-token: ${RAW_ARCHIVE_WORKER_INTERNAL_TOKEN:}
     connect-timeout-ms: ${RAW_ARCHIVE_CONNECT_TIMEOUT_MS:5000}
     read-timeout-ms: ${RAW_ARCHIVE_READ_TIMEOUT_MS:120000}
+    # Full worker freshness report URL, e.g. http://<worker-host>:8791/internal/raw-archive/freshness-report (Phase 2).
+    # 비워 두면 worker-url의 /internal/raw-archive/receive 접미사에서 같은 boundary로 유도한다.
+    freshness-worker-url: ${RAW_ARCHIVE_FRESHNESS_WORKER_URL:}
+    freshness-connect-timeout-ms: ${RAW_ARCHIVE_FRESHNESS_CONNECT_TIMEOUT_MS:5000}
+    freshness-read-timeout-ms: ${RAW_ARCHIVE_FRESHNESS_READ_TIMEOUT_MS:10000}
     # Machine credentials (token store). Example entry fields: token, machine-id, expires-at (ISO-8601, optional).

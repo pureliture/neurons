@@ -635,14 +635,21 @@ def test_headerless_connection_times_out(tmp_path: Path) -> None:
 
 
 def test_excess_idle_connection_gets_503_before_thread(tmp_path: Path) -> None:
+    # 연결 상한은 upload + freshness 독립 headroom의 합계다 (Phase 2 §8.3:
+    # upload slot 포화가 freshness 연결을 밀어내지 않게 별도 여유분을 둔다).
+    # 상한 전체를 idle 연결로 채우면 다음 연결은 스레드를 만들기 전에 거절돼야 한다.
     server = _Server(tmp_path, max_concurrent=1)
-    idle = socket.create_connection(("127.0.0.1", server.port), timeout=10)
+    conn_cap = server.server.max_concurrent + server.server.max_concurrent_freshness
+    idles = [
+        socket.create_connection(("127.0.0.1", server.port), timeout=10)
+        for _ in range(conn_cap)
+    ]
     try:
-        with socket.create_connection(("127.0.0.1", server.port), timeout=10) as second:
-            second.sendall(f"POST {ENDPOINT_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+        with socket.create_connection(("127.0.0.1", server.port), timeout=10) as extra:
+            extra.sendall(f"POST {ENDPOINT_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
             data = b""
             while True:
-                chunk = second.recv(4096)
+                chunk = extra.recv(4096)
                 if not chunk:
                     break
                 data += chunk
@@ -650,7 +657,8 @@ def test_excess_idle_connection_gets_503_before_thread(tmp_path: Path) -> None:
         assert b'"busy"' in data
         assert server.objects.put == []
     finally:
-        idle.close()
+        for idle in idles:
+            idle.close()
         server.close()
 
 
