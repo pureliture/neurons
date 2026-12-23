@@ -1248,35 +1248,25 @@ class ArchiveStore:
                 with conn.cursor() as cur:
                     # int-cast한 리터럴만 넣는다 — SET은 bind parameter를 받지 못한다.
                     cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
-                    cur.execute(
-                        "SELECT 1 FROM raw_archive_client_freshness_latest "
-                        "WHERE machine_id = %s",
-                        (machine_id,),
-                    )
-                    exists = cur.fetchone() is not None
-                    if exists:
-                        cur.execute(
-                            "UPDATE raw_archive_client_freshness_latest SET "
-                            "schema_version = %s, status = %s, input_state = %s, "
-                            "checked_at = %s, received_at = now(), "
-                            "report_sha256 = %s, report = %s::jsonb "
-                            "WHERE machine_id = %s",
-                            (
-                                schema_version,
-                                status,
-                                input_state,
-                                checked_at,
-                                report_sha256,
-                                report_json,
-                                machine_id,
-                            ),
-                        )
-                        return "updated"
+                    # 단일 원자적 upsert다 — SELECT-then-INSERT는 같은 machine의 첫
+                    # report 두 건이 동시에 도착하면 한쪽을 primary key 충돌로 죽인다.
+                    # ON CONFLICT 절에 first_received_at을 넣지 않으므로 기존 값이
+                    # 보존되고, received_at만 server clock으로 갱신된다. xmax = 0은
+                    # PostgreSQL이 새로 INSERT된 row에서만 성립하는 관용적 판별이다.
                     cur.execute(
                         "INSERT INTO raw_archive_client_freshness_latest "
                         "(machine_id, schema_version, status, input_state, checked_at, "
                         "first_received_at, received_at, report_sha256, report) "
-                        "VALUES (%s, %s, %s, %s, %s, now(), now(), %s, %s::jsonb)",
+                        "VALUES (%s, %s, %s, %s, %s, now(), now(), %s, %s::jsonb) "
+                        "ON CONFLICT (machine_id) DO UPDATE SET "
+                        "schema_version = EXCLUDED.schema_version, "
+                        "status = EXCLUDED.status, "
+                        "input_state = EXCLUDED.input_state, "
+                        "checked_at = EXCLUDED.checked_at, "
+                        "received_at = now(), "
+                        "report_sha256 = EXCLUDED.report_sha256, "
+                        "report = EXCLUDED.report "
+                        "RETURNING (xmax = 0) AS inserted",
                         (
                             machine_id,
                             schema_version,
@@ -1287,7 +1277,8 @@ class ArchiveStore:
                             report_json,
                         ),
                     )
-                    return "inserted"
+                    row = cur.fetchone()
+                    return "inserted" if row and row[0] else "updated"
         finally:
             conn.close()
 

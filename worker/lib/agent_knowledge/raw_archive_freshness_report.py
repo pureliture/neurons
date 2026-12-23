@@ -38,7 +38,6 @@ _MAX_COUNTS_KEYS = 32
 _MAX_PROVIDER_KEYS = 64
 _MAX_PROBLEM_KEYS = 8
 _MAX_TOKEN_LEN = 128
-_MAX_STRING_LEN = 256
 _MAX_COUNT_VALUE = 2**31 - 1
 
 _TOKEN_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
@@ -89,13 +88,21 @@ def _valid_count(value: object) -> bool:
 def _parse_iso_z(value: object) -> datetime.datetime | None:
     if not isinstance(value, str) or not value or len(value) > 64:
         return None
+    # NUL·surrogate 같은 비출력 문자는 jsonb 저장 단계에서 PostgreSQL이 거부해
+    # 검증 오류(400)가 저장 오류(503)로 오인되는 것을 막기 위해 여기서 거절한다.
+    if not value.isprintable():
+        return None
     try:
         parsed = datetime.datetime.fromisoformat(value)
     except ValueError:
         return None
     if parsed.tzinfo is None:
         return None
-    return parsed.astimezone(datetime.timezone.utc)
+    try:
+        return parsed.astimezone(datetime.timezone.utc)
+    except (OverflowError, ValueError):
+        # year-1 양수 offset 같은 극단값은 UTC 변환에서 overflow한다.
+        return None
 
 
 def _strict_json_loads(raw: bytes) -> dict | None:
@@ -108,7 +115,8 @@ def _strict_json_loads(raw: bytes) -> dict | None:
         return None
     try:
         data = json.loads(text, parse_constant=_reject_constant)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
+        # byte 상한은 깊은 nesting을 막지 못한다 — decoder recursion도 invalid_json이다.
         return None
     return data if isinstance(data, dict) else None
 
@@ -123,13 +131,19 @@ def _validate_counts(value: object) -> bool:
 
 
 def _validate_scalar_leaf(item: object) -> bool:
-    """providers 하위 leaf 값: bounded int, 짧은 문자열, bool, None만 허용."""
+    """providers/problems/signals 하위 leaf 값: bounded int, fixed token 문자열, bool, None.
+
+    문자열은 printable 검사만으로는 부족하다 — ``/private/path`` 나 credential 같은
+    임의 문자열이 중첩 필드를 통해 jsonb에 저장되는 우회를 막기 위해, 이 schema의
+    문자열 값은 fixed token 형태(``[a-z][a-z0-9_]{0,63}``)여야 한다. client가 실제로
+    보내는 값(coverage, severity, code, classification)은 전부 이 형태다.
+    """
     if item is None or isinstance(item, bool):
         return True
     if isinstance(item, int):
         return 0 <= item <= _MAX_COUNT_VALUE
     if isinstance(item, str):
-        return len(item) <= _MAX_STRING_LEN and item.isprintable()
+        return _TOKEN_RE.fullmatch(item) is not None
     return False
 
 
@@ -142,7 +156,7 @@ def _validate_providers(value: object) -> bool:
         if not isinstance(item, dict) or len(item) > _MAX_PROVIDER_KEYS:
             return False
         for key, leaf in item.items():
-            if not isinstance(key, str) or len(key) > _MAX_TOKEN_LEN or not key.isprintable():
+            if not _is_token(key):
                 return False
             if not _validate_scalar_leaf(leaf):
                 return False
@@ -168,9 +182,7 @@ def _validate_unknowns(value: object) -> bool:
     if not isinstance(value, list) or len(value) > _MAX_ENTRIES:
         return False
     for item in value:
-        if not isinstance(item, str) or not item or len(item) > _MAX_TOKEN_LEN:
-            return False
-        if not item.isprintable():
+        if not _is_token(item):
             return False
     return True
 
@@ -179,11 +191,7 @@ def _validate_coverage(value: object) -> bool:
     if not isinstance(value, dict) or not value or len(value) > 8:
         return False
     for key, item in value.items():
-        if not _is_token(key):
-            return False
-        if not isinstance(item, str) or not item or len(item) > _MAX_TOKEN_LEN:
-            return False
-        if not item.isprintable():
+        if not _is_token(key) or not _is_token(item):
             return False
     return True
 
@@ -211,9 +219,11 @@ def validate_freshness_report(
 
     if data.get("schema_version") != FRESHNESS_SCHEMA_VERSION:
         return None, "invalid_schema_version"
-    if data.get("status") not in VALID_STATUSES:
+    status = data.get("status")
+    if not isinstance(status, str) or status not in VALID_STATUSES:
         return None, "invalid_status"
-    if data.get("input_state") not in VALID_INPUT_STATES:
+    input_state = data.get("input_state")
+    if not isinstance(input_state, str) or input_state not in VALID_INPUT_STATES:
         return None, "invalid_input_state"
 
     checked_at = _parse_iso_z(data.get("checked_at"))

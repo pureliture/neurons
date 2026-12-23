@@ -73,10 +73,10 @@ worker endpoint는 내부 전용이다.
 | `X-Machine-Id` | ✅ | ingress가 credential verification에서 유도해 내부 header로만 전달하는 machine id. body에 machine id를 받지 않는다 |
 
 - body는 `dendrite_raw_archive_freshness.v1` compact JSON이며 최대 **64 KiB**. bounded memory read로 읽는다(임시 파일 계층 없음).
-- exact key allowlist로 재검증한다: unknown/extra key는 **400 `unknown_key`**, 필수 key 누락은 **400 `missing_key`**. count/age는 bounded non-negative integer, providers/problems/unknowns/signals cardinality에는 상한이 있다. `checked_at`이 미래로 크게 치우치면(skew 상한 초과) **400 `checked_at_in_future`** — 과거 값은 받되 freshness 판단은 observability checker에 맡긴다.
+- exact key allowlist로 재검증한다: unknown/extra key는 **400 `unknown_key`**, 필수 key 누락은 **400 `missing_key`**. count/age는 bounded non-negative integer, providers/problems/unknowns/signals cardinality에는 상한이 있다. 중첩 필드를 포함한 모든 문자열 값은 fixed token 형태(`[a-z][a-z0-9_]{0,63}`)여야 한다 — 중첩을 통해 경로·credential 성격의 임의 문자열이 jsonb에 저장되는 우회를 막기 위해서다(timestamp 필드는 별도 ISO 검증). `checked_at`이 미래로 크게 치우치면(skew 상한 초과) **400 `checked_at_in_future`** — 과거 값은 받되 freshness 판단은 observability checker에 맡긴다.
 - `signals`는 설계서 v1 목록에는 없으나 client(PR #73)가 보내는 additive key로, fixed token/severity만 담으므로 optional로 허용한다(편차 note: `lib/agent_knowledge/raw_archive_freshness_report.py` 참고).
 - 동시 처리 상한은 **upload slot과 독립적인 별도 세마포어**다(기본 4). 대용량 upload 4건이 slot을 전부 점유해도 freshness report는 처리된다.
-- 저장은 `raw_archive_client_freshness_latest` additive table에 latest-only upsert — machine당 최신 1건만, history는 초기 범위 밖. `received_at`/`first_received_at`은 server clock이고 client가 보낸 `checked_at`은 진단 필드일 뿐이다. storage write에는 짧은 statement timeout(기본 5초)을 건다.
+- 저장은 `raw_archive_client_freshness_latest` additive table에 latest-only upsert — machine당 최신 1건만, history는 초기 범위 밖. upsert는 단일 원자적 `INSERT .. ON CONFLICT` 문이라 같은 machine의 첫 report 동시 도착도 한쪽을 실패시키지 않는다. `received_at`/`first_received_at`은 server clock이고 client가 보낸 `checked_at`은 진단 필드일 뿐이다. storage write에는 짧은 statement timeout(기본 5초)을 건다.
 
 ### 응답
 

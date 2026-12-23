@@ -268,3 +268,103 @@ def test_exactly_max_size_passes_size_gate() -> None:
     assert len(raw2) <= MAX_REPORT_BYTES
     _, error = validate_freshness_report(raw2, now=NOW)
     assert error != "too_large"
+
+
+# ---------------------------------------------------------------- 리뷰 회귀 (PR #733)
+
+def test_nested_provider_string_must_be_fixed_token() -> None:
+    providers = {"omp": {"path": "/synthetic/private/path", "pending": 0}}
+    _, error = validate_freshness_report(_valid(providers=providers), now=NOW)
+    assert error == "invalid_providers"
+
+
+def test_nested_provider_credential_like_string_rejected() -> None:
+    providers = {"omp": {"token": "syntheticSecret123", "pending": 0}}
+    _, error = validate_freshness_report(_valid(providers=providers), now=NOW)
+    assert error == "invalid_providers"
+
+
+def test_nested_provider_token_values_accepted() -> None:
+    providers = {"omp": {"state": "no_debt", "pending": 3, "oldest_debt_age_seconds": 30}}
+    report, error = validate_freshness_report(_valid(providers=providers), now=NOW)
+    assert error == ""
+    assert report is not None
+
+
+def test_problems_string_values_must_be_tokens() -> None:
+    problems = [{"code": "x", "detail": "/private/example.jsonl"}]
+    _, error = validate_freshness_report(_valid(problems=problems), now=NOW)
+    assert error == "invalid_problems"
+
+
+def test_signals_string_values_must_be_tokens() -> None:
+    signals = [{"code": "/private/example.jsonl", "severity": "info"}]
+    _, error = validate_freshness_report(_valid(signals=signals), now=NOW)
+    assert error == "invalid_signals"
+
+
+def test_nested_key_with_path_character_rejected() -> None:
+    providers = {"omp": {"../../escape": 0}}
+    _, error = validate_freshness_report(_valid(providers=providers), now=NOW)
+    assert error == "invalid_providers"
+
+
+def test_unknowns_entries_must_be_tokens() -> None:
+    _, error = validate_freshness_report(_valid(unknowns=["has spaces"]), now=NOW)
+    assert error == "invalid_unknowns"
+    report, error2 = validate_freshness_report(_valid(unknowns=["scan_truncated"]), now=NOW)
+    assert error2 == ""
+    assert report is not None
+
+
+def test_coverage_values_must_be_tokens() -> None:
+    coverage = {"scan": "full scan complete"}
+    _, error = validate_freshness_report(_valid(coverage=coverage), now=NOW)
+    assert error == "invalid_coverage"
+
+
+@pytest.mark.parametrize("bad", [["healthy"], {"x": 1}, 1, None])
+def test_non_string_status_returns_invalid_not_exception(bad: object) -> None:
+    _, error = validate_freshness_report(_valid(status=bad), now=NOW)
+    assert error == "invalid_status"
+
+
+@pytest.mark.parametrize("bad", [["capture_observed"], {"x": 1}, 2, None])
+def test_non_string_input_state_returns_invalid_not_exception(bad: object) -> None:
+    _, error = validate_freshness_report(_valid(input_state=bad), now=NOW)
+    assert error == "invalid_input_state"
+
+
+def test_nul_in_checked_at_rejected_as_validation_error() -> None:
+    _, error = validate_freshness_report(
+        _valid(checked_at="2026-12-23\x0005:29:30+00:00"), now=NOW
+    )
+    assert error == "invalid_checked_at"
+
+
+def test_surrogate_in_checked_at_rejected() -> None:
+    _, error = validate_freshness_report(
+        _valid(checked_at="2026-12-23\ud80005:29:30+00:00"), now=NOW
+    )
+    assert error == "invalid_checked_at"
+
+
+def test_overflow_year_one_timestamp_returns_invalid_not_exception() -> None:
+    _, error = validate_freshness_report(
+        _valid(checked_at="0001-01-01T00:00:00+01:00"), now=NOW
+    )
+    assert error == "invalid_checked_at"
+
+
+def test_overflow_baseline_returns_invalid_not_exception() -> None:
+    _, error = validate_freshness_report(
+        _valid(quarantine_baseline_at="0001-01-01T00:00:00+01:00"), now=NOW
+    )
+    assert error == "invalid_baseline_at"
+
+
+def test_deeply_nested_json_returns_invalid_not_exception() -> None:
+    depth = 2000
+    raw = ("[" * depth + "1" + "]" * depth).encode()
+    _, error = validate_freshness_report(raw, now=NOW)
+    assert error == "invalid_json"
