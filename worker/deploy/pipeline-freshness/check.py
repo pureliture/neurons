@@ -429,11 +429,10 @@ def _progress_events(log_text: str) -> tuple[int, datetime | None]:
             continue
         if event.get("stage") not in PROGRESS_STAGES:
             continue
-        reason_code = event.get("reason_code")
-        if reason_code is not None and (
-            not isinstance(reason_code, str) or PROGRESS_REASON_CODE.fullmatch(reason_code) is None
-        ):
-            continue
+        if "reason_code" in event:
+            reason_code = event["reason_code"]
+            if not isinstance(reason_code, str) or PROGRESS_REASON_CODE.fullmatch(reason_code) is None:
+                continue
         counters = [event.get("done"), event.get("total")]
         if any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in counters):
             continue

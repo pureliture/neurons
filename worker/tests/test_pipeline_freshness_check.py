@@ -376,6 +376,40 @@ def test_unknown_extra_key_progress_event_is_ignored():
     assert lane["reason"] == "no_progress_signal"
 
 
+def test_invalid_reason_code_progress_event_is_ignored():
+    event = {
+        "schema_version": "pipeline_progress.v1",
+        "stage": "projection",
+        "done": 2,
+        "total": 3,
+        "reason_code": "not a closed identifier",
+    }
+    line = f"{_ts(2)} {json.dumps(event, sort_keys=True, separators=(',', ':'))}"
+    client = _running_client(log_text=line)
+
+    lane = check.probe_lane(client, _lane("embedding-outbox"), NOW)
+
+    assert lane["state"] == "unknown"
+    assert lane["reason"] == "no_progress_signal"
+
+
+def test_null_reason_code_progress_event_is_ignored():
+    event = {
+        "schema_version": "pipeline_progress.v1",
+        "stage": "projection",
+        "done": 2,
+        "total": 3,
+        "reason_code": None,
+    }
+    line = f"{_ts(2)} {json.dumps(event, sort_keys=True, separators=(',', ':'))}"
+    client = _running_client(log_text=line)
+
+    lane = check.probe_lane(client, _lane("embedding-outbox"), NOW)
+
+    assert lane["state"] == "unknown"
+    assert lane["reason"] == "no_progress_signal"
+
+
 def test_no_progress_signal_still_unknown_without_success():
     client = _running_client(log_text="")
     lane = check.probe_lane(client, _lane("embedding-outbox"), NOW)
