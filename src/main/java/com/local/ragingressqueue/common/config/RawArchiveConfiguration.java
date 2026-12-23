@@ -1,9 +1,11 @@
 package com.local.ragingressqueue.common.config;
 
 import com.local.ragingressqueue.adapter.infra.rawarchive.HttpRawArchiveWorkerClient;
+import com.local.ragingressqueue.adapter.infra.rawarchive.HttpRawArchiveFreshnessReportClient;
 import com.local.ragingressqueue.adapter.infra.rawarchive.InMemoryRawArchiveCredentialStore;
 import com.local.ragingressqueue.rawarchive.config.RawArchiveProperties;
 import com.local.ragingressqueue.rawarchive.port.RawArchiveCredentialStore;
+import com.local.ragingressqueue.rawarchive.port.RawArchiveFreshnessReportPort;
 import com.local.ragingressqueue.rawarchive.port.RawArchiveWorkerPort;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -27,5 +29,14 @@ public class RawArchiveConfiguration {
             properties.getWorkerInternalToken(),
             properties.getConnectTimeoutMs(),
             properties.getReadTimeoutMs());
+    }
+
+    @Bean
+    RawArchiveFreshnessReportPort rawArchiveFreshnessReportPort(RawArchiveProperties properties) {
+        return new HttpRawArchiveFreshnessReportClient(
+            properties.getFreshnessWorkerUrl(),
+            properties.getWorkerInternalToken(),
+            properties.getFreshnessConnectTimeoutMs(),
+            properties.getFreshnessReadTimeoutMs());
     }
 }

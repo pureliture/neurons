@@ -836,6 +836,22 @@ CREATE INDEX IF NOT EXISTS raw_archive_intent_by_created_at
     ON raw_archive_intent (created_at);
 CREATE INDEX IF NOT EXISTS raw_archive_intent_by_content
     ON raw_archive_intent (content_sha256, status);
+
+-- machine당 최신 client freshness report 1건만 유지하는 latest-only additive
+-- table이다. received_at/first_received_at은 server clock이고 checked_at은
+-- 진단용 client clock이다. machine id는 server 내부 식별자로만 저장하며
+-- alert/log 출력에 쓰지 않는다. history는 초기 범위가 아니다.
+CREATE TABLE IF NOT EXISTS raw_archive_client_freshness_latest (
+    machine_id        text PRIMARY KEY,
+    schema_version    text NOT NULL,
+    status            text NOT NULL,
+    input_state       text NOT NULL,
+    checked_at        timestamptz NOT NULL,
+    first_received_at timestamptz NOT NULL,
+    received_at       timestamptz NOT NULL,
+    report_sha256     text NOT NULL CHECK (report_sha256 ~ '^[0-9a-f]{{64}}$'),
+    report            jsonb NOT NULL
+);
 """
 
 PROVIDER_CONSTRAINT_MIGRATION_SQL = f"""
@@ -1197,6 +1213,81 @@ class ArchiveStore:
                             f"intent commit lost race: sha256={key.content_sha256}"
                         )
                     return result
+        finally:
+            conn.close()
+
+    def upsert_client_freshness(
+        self,
+        *,
+        machine_id: str,
+        schema_version: str,
+        status: str,
+        input_state: str,
+        checked_at: datetime.datetime,
+        report_sha256: str,
+        report_json: str,
+        statement_timeout_ms: int = 5000,
+    ) -> str:
+        """machine당 최신 client freshness report 1건을 upsert한다 (additive latest-only).
+
+        first insert는 ``first_received_at``/``received_at``을 같은 server clock으로,
+        subsequent update는 ``first_received_at``을 보존하고 ``received_at``만 갱신한다.
+        client가 보낸 시각은 ``checked_at`` 진단 필드에만 들어가고 수신 시각에는 쓰지
+        않는다. 반환값은 ``inserted`` 또는 ``updated``. ``report_json``은 server-side
+        schema 검증을 통과한 JSON 문자열이며 원문 bytes의 sha256과 함께 저장한다.
+        """
+        _require_timezone_aware(checked_at, "checked_at")
+        if not machine_id:
+            raise RawArchiveError("machine_id must be non-empty")
+        timeout_ms = int(statement_timeout_ms)
+        if timeout_ms <= 0:
+            raise RawArchiveError("statement_timeout_ms must be > 0")
+        conn = self._connect()
+        try:
+            with conn.transaction():
+                with conn.cursor() as cur:
+                    # int-cast한 리터럴만 넣는다 — SET은 bind parameter를 받지 못한다.
+                    cur.execute(f"SET LOCAL statement_timeout = {timeout_ms}")
+                    cur.execute(
+                        "SELECT 1 FROM raw_archive_client_freshness_latest "
+                        "WHERE machine_id = %s",
+                        (machine_id,),
+                    )
+                    exists = cur.fetchone() is not None
+                    if exists:
+                        cur.execute(
+                            "UPDATE raw_archive_client_freshness_latest SET "
+                            "schema_version = %s, status = %s, input_state = %s, "
+                            "checked_at = %s, received_at = now(), "
+                            "report_sha256 = %s, report = %s::jsonb "
+                            "WHERE machine_id = %s",
+                            (
+                                schema_version,
+                                status,
+                                input_state,
+                                checked_at,
+                                report_sha256,
+                                report_json,
+                                machine_id,
+                            ),
+                        )
+                        return "updated"
+                    cur.execute(
+                        "INSERT INTO raw_archive_client_freshness_latest "
+                        "(machine_id, schema_version, status, input_state, checked_at, "
+                        "first_received_at, received_at, report_sha256, report) "
+                        "VALUES (%s, %s, %s, %s, %s, now(), now(), %s, %s::jsonb)",
+                        (
+                            machine_id,
+                            schema_version,
+                            status,
+                            input_state,
+                            checked_at,
+                            report_sha256,
+                            report_json,
+                        ),
+                    )
+                    return "inserted"
         finally:
             conn.close()
 

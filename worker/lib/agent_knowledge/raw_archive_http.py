@@ -46,11 +46,26 @@ from .raw_archive import (
     ingest_raw_archive_file,
     sha256_hex,
 )
+from .raw_archive_freshness_report import (
+    MAX_REPORT_BYTES,
+    canonical_report_json,
+    validate_freshness_report,
+)
 
 logger = logging.getLogger(__name__)
 
 #: ingress → worker 내부 endpoint 경로.
 ENDPOINT_PATH = "/internal/raw-archive/receive"
+
+#: freshness report 전용 내부 endpoint 경로 (Phase 2 §8.3).
+FRESHNESS_ENDPOINT_PATH = "/internal/raw-archive/freshness-report"
+
+#: freshness report 동시 처리 상한 — raw upload slot과 독립적인 별도 세마포어다.
+#: 대용량 upload가 slot을 전부 점유해도 작은 freshness report는 처리돼야 한다.
+DEFAULT_MAX_CONCURRENT_FRESHNESS = 4
+
+#: freshness 저장 write timeout 상한(ms) — 작은 upsert가 늦은 storage에 오래 묶이지 않게.
+DEFAULT_FRESHNESS_STATEMENT_TIMEOUT_MS = 5000
 
 #: 기본 최대 크기 256 MiB.
 DEFAULT_MAX_BYTES = 256 * 1024 * 1024
@@ -111,6 +126,8 @@ class RawArchiveIngressServer(ThreadingHTTPServer):
         max_bytes: int = DEFAULT_MAX_BYTES,
         read_timeout: float = DEFAULT_READ_TIMEOUT,
         max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+        max_concurrent_freshness: int = DEFAULT_MAX_CONCURRENT_FRESHNESS,
+        freshness_statement_timeout_ms: int = DEFAULT_FRESHNESS_STATEMENT_TIMEOUT_MS,
     ) -> None:
         if not token:
             raise ValueError("internal token is required")
@@ -128,9 +145,18 @@ class RawArchiveIngressServer(ThreadingHTTPServer):
         self.max_bytes = max_bytes
         self.read_timeout = read_timeout
         self.max_concurrent = max(1, max_concurrent)
+        self.max_concurrent_freshness = max(1, max_concurrent_freshness)
+        self.freshness_statement_timeout_ms = max(1, int(freshness_statement_timeout_ms))
         self._slots = threading.BoundedSemaphore(self.max_concurrent)
-        # 동시 연결 상한도 같은 값으로 건다: 스레드를 만들기 전에 거절한다.
-        self._conn_slots = threading.BoundedSemaphore(self.max_concurrent)
+        # freshness는 raw upload slot과 독립적인 별도 세마포어다 (Phase 2 §8.3:
+        # 4개 대용량 upload가 slot을 점유해도 freshness report는 처리된다).
+        self._freshness_slots = threading.BoundedSemaphore(self.max_concurrent_freshness)
+        # 동시 연결 상한은 upload + freshness 합계로 건다: 연결 단계에서 freshness가
+        # upload에 밀려 거절되지 않게 headroom을 둔다. freshness 요청은 ≤64KiB의
+        # bounded memory read라 스레드 비용이 작다.
+        self._conn_slots = threading.BoundedSemaphore(
+            self.max_concurrent + self.max_concurrent_freshness
+        )
         super().__init__(server_address, _RawArchiveHandler)
         # bind 성공 후에만 sweep — 포트 충돌로 죽는 두 번째 프로세스가
         # 실행 중인 첫 프로세스의 임시 파일을 지우지 않게 한다.
@@ -215,6 +241,8 @@ def build_raw_archive_server(
     max_bytes: int = DEFAULT_MAX_BYTES,
     read_timeout: float = DEFAULT_READ_TIMEOUT,
     max_concurrent: int = DEFAULT_MAX_CONCURRENT,
+    max_concurrent_freshness: int = DEFAULT_MAX_CONCURRENT_FRESHNESS,
+    freshness_statement_timeout_ms: int = DEFAULT_FRESHNESS_STATEMENT_TIMEOUT_MS,
 ) -> RawArchiveIngressServer:
     return RawArchiveIngressServer(
         (host, port),
@@ -225,6 +253,8 @@ def build_raw_archive_server(
         max_bytes=max_bytes,
         read_timeout=read_timeout,
         max_concurrent=max_concurrent,
+        max_concurrent_freshness=max_concurrent_freshness,
+        freshness_statement_timeout_ms=freshness_statement_timeout_ms,
     )
 
 
@@ -254,6 +284,9 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract
         self.close_connection = True
+        if self.path == FRESHNESS_ENDPOINT_PATH:
+            self._dispatch_freshness()
+            return
         if self.path != ENDPOINT_PATH:
             self._fail(404, "not_found")
             return
@@ -284,6 +317,98 @@ class _RawArchiveHandler(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization") or ""
         expected = b"Bearer " + self.server.token
         return hmac.compare_digest(header.encode("utf-8", "surrogatepass"), expected)
+
+    # -- freshness report 수신 (Phase 2 §8.3) ----------------------------------
+
+    def _dispatch_freshness(self) -> None:
+        if not self._authorized():
+            self._fail(401, "unauthorized")
+            return
+        if not self.server._freshness_slots.acquire(blocking=False):
+            self._fail(503, "busy", retry_after=5)
+            return
+        try:
+            self._receive_freshness()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            logger.info("freshness report receive aborted")
+        except Exception:  # noqa: BLE001 - 응답·로그 노출 없이 중단으로 접는다
+            logger.info("freshness report receive aborted")
+        finally:
+            self.server._freshness_slots.release()
+
+    def _receive_freshness(self) -> None:
+        """bounded memory read로 v1 report를 재검증하고 latest-only로 upsert한다.
+
+        machine id는 body가 아니라 ingress가 credential verification에서 유도해
+        내부 header로만 전달한 값이다. 로그·응답에 machine id/body를 남기지 않는다.
+        """
+        server = self.server
+        te_values = self.headers.get_all("Transfer-Encoding", [])
+        if any(value.strip().lower() != "identity" for value in te_values):
+            self._fail(400, "unsupported_transfer_encoding")
+            return
+
+        media_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if media_type != "application/json":
+            self._fail(400, "invalid_content_type")
+            return
+
+        machine_id = self.headers.get("X-Machine-Id") or ""
+        if _HEADER_VALUE_RE.fullmatch(machine_id) is None:
+            self._fail(400, "invalid_headers")
+            return
+
+        declared = self._declared_length()
+        if declared is None:
+            self._fail(411, "length_required")
+            return
+        if declared <= 0:
+            self._fail(400, "invalid_length")
+            return
+        if declared > MAX_REPORT_BYTES:
+            self._fail(413, "payload_too_large")
+            return
+
+        # ≤64KiB의 bounded memory read — streaming 임시 파일 계층 없이 읽는다.
+        self.connection.settimeout(server.read_timeout)
+        chunks: list[bytes] = []
+        remaining = declared
+        truncated = False
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                truncated = True
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if truncated:
+            self._fail(400, "truncated_body")
+            return
+        raw = b"".join(chunks)
+
+        report, error = validate_freshness_report(raw)
+        if report is None:
+            self._fail(400, error)
+            return
+
+        try:
+            outcome = server.store.upsert_client_freshness(
+                machine_id=machine_id,
+                schema_version=report["schema_version"],
+                status=report["status"],
+                input_state=report["input_state"],
+                checked_at=report["_checked_at_utc"],
+                report_sha256=sha256_hex(raw),
+                report_json=canonical_report_json(report),
+                statement_timeout_ms=server.freshness_statement_timeout_ms,
+            )
+        except Exception:  # noqa: BLE001 - 예외 메시지(DSN/내부 경로)를 로그에 남기지 않는다
+            logger.info("freshness report store failed")
+            self._fail(503, "storage_unavailable")
+            return
+
+        logger.info("freshness report stored outcome=%s", outcome)
+        self._write_json(200, {"status": "accepted", "result": outcome})
 
     # -- 수신·검증·저장 --------------------------------------------------------
 
