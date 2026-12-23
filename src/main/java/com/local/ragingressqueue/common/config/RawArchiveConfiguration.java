@@ -33,8 +33,13 @@ public class RawArchiveConfiguration {
 
     @Bean
     RawArchiveFreshnessReportPort rawArchiveFreshnessReportPort(RawArchiveProperties properties) {
+        String freshnessWorkerUrl = properties.getFreshnessWorkerUrl();
+        if (freshnessWorkerUrl == null || freshnessWorkerUrl.isBlank()) {
+            freshnessWorkerUrl =
+                HttpRawArchiveFreshnessReportClient.deriveWorkerUrl(properties.getWorkerUrl());
+        }
         return new HttpRawArchiveFreshnessReportClient(
-            properties.getFreshnessWorkerUrl(),
+            freshnessWorkerUrl,
             properties.getWorkerInternalToken(),
             properties.getFreshnessConnectTimeoutMs(),
             properties.getFreshnessReadTimeoutMs());

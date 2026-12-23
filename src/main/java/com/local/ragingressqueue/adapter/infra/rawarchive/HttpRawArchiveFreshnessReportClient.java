@@ -39,6 +39,23 @@ public class HttpRawArchiveFreshnessReportClient implements RawArchiveFreshnessR
         this.readTimeoutMs = readTimeoutMs;
     }
 
+    /**
+     * Derives the freshness endpoint URL from the raw receive URL when no explicit
+     * freshness URL is configured: the design (Phase 2 §8.4) places both endpoints on the
+     * same worker ClusterIP/token boundary, and the rollout reflects only image digests in
+     * the ops overlay. Only the exact {@code /internal/raw-archive/receive} suffix is
+     * rewritten; anything else yields a blank result so misconfiguration fails closed (503)
+     * rather than posting reports to an unintended path.
+     */
+    public static String deriveWorkerUrl(String receiveUrl) {
+        String suffix = "/internal/raw-archive/receive";
+        if (receiveUrl == null || !receiveUrl.endsWith(suffix)) {
+            return "";
+        }
+        return receiveUrl.substring(0, receiveUrl.length() - suffix.length())
+            + "/internal/raw-archive/freshness-report";
+    }
+
     @Override
     public Result forward(String machineId, byte[] body) throws IOException {
         if (workerUrl.isBlank()) {

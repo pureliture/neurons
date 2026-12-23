@@ -143,6 +143,23 @@ class RawArchiveFreshnessAdapterTest {
     }
 
     @Test
+    void derivesFreshnessUrlFromExactReceiveUrlSuffix() {
+        assertThat(HttpRawArchiveFreshnessReportClient.deriveWorkerUrl(
+            "http://hermes-raw-archive-worker:8791/internal/raw-archive/receive"))
+            .isEqualTo("http://hermes-raw-archive-worker:8791/internal/raw-archive/freshness-report");
+    }
+
+    @Test
+    void derivationFailsClosedForNonReceiveOrBlankUrls() {
+        assertThat(HttpRawArchiveFreshnessReportClient.deriveWorkerUrl("")).isEmpty();
+        assertThat(HttpRawArchiveFreshnessReportClient.deriveWorkerUrl(null)).isEmpty();
+        assertThat(HttpRawArchiveFreshnessReportClient.deriveWorkerUrl(
+            "http://worker:8791/some/other/path")).isEmpty();
+        assertThat(HttpRawArchiveFreshnessReportClient.deriveWorkerUrl(
+            "http://worker:8791/internal/raw-archive/receive/extra")).isEmpty();
+    }
+
+    @Test
     void freshnessPropertiesDefaultsAreShortAndEmpty() {
         RawArchiveProperties properties = new RawArchiveProperties();
         assertThat(properties.getFreshnessWorkerUrl()).isEmpty();
