@@ -114,6 +114,7 @@ from ..couchdb_source.source_revision import (
     ResolvedSourceRevision,
     SourceResolutionMemo,
     SourceRevisionResolutionError,
+    _active_revision_origins_unchanged,
     _source_document_logical_identity,
     active_source_origin_document_ids,
     activate_source_revision,
@@ -472,6 +473,70 @@ def _active_revision_provenance(
     if not isinstance(provenance, dict):
         raise SourceStoreConflict("active source revision provenance is invalid")
     return {str(key): str(value) for key, value in provenance.items()}
+
+
+def _active_revision_pointer_unchanged(
+    *,
+    store: CouchDBSourceStore,
+    session_id_hash: str,
+    active_revision: ResolvedSourceRevision,
+) -> bool:
+    """Return true when the live pointer still names this verified revision."""
+
+    if not active_revision.manifest_id:
+        return False
+    pointer = store.get(active_source_revision_pointer_doc_id(session_id_hash))
+    return (
+        pointer is not None
+        and str(pointer.get("manifest_id") or "") == active_revision.manifest_id
+        and str(pointer.get("source_hash") or "") == active_revision.source_hash
+    )
+
+
+def _activate_or_reuse_active_revision(
+    *,
+    store: CouchDBSourceStore,
+    session_id_hash: str,
+    active_revision: ResolvedSourceRevision,
+    active_duplicate: bool,
+    chunk_document_id: str,
+) -> ResolvedSourceRevision:
+    """Reuse an unchanged exact revision, otherwise activate its successor."""
+
+    if (
+        active_duplicate
+        and _active_revision_pointer_unchanged(
+            store=store,
+            session_id_hash=session_id_hash,
+            active_revision=active_revision,
+        )
+        and _active_revision_origins_unchanged(
+            active_revision=active_revision,
+            store=store,
+        )
+    ):
+        return active_revision
+    return activate_source_revision(
+        store=store,
+        session_id_hash=session_id_hash,
+        source_document_ids=tuple(
+            sorted(
+                {
+                    *_active_revision_source_document_ids(active_revision),
+                    *(() if active_duplicate else (chunk_document_id,)),
+                }
+            )
+        ),
+        provenance=(
+            _active_revision_provenance(
+                store=store,
+                active_revision=active_revision,
+            )
+            if active_duplicate
+            else None
+        ),
+        expected_predecessor=active_revision,
+    )
 
 
 class CouchDBDeliveryBackend:
@@ -869,28 +934,12 @@ class CouchDBDeliveryBackend:
                             job,
                             run="active_chunk_logical_identity_mismatch",
                         )
-                    activated = activate_source_revision(
+                    activated = _activate_or_reuse_active_revision(
                         store=self._store,
                         session_id_hash=session_id_hash,
-                        source_document_ids=tuple(
-                            sorted(
-                                {
-                                    *_active_revision_source_document_ids(
-                                        activated_after_legacy_write
-                                    ),
-                                    *(() if active_duplicate else (chunk_document_id,)),
-                                }
-                            )
-                        ),
-                        provenance=(
-                            _active_revision_provenance(
-                                store=self._store,
-                                active_revision=activated_after_legacy_write,
-                            )
-                            if active_duplicate
-                            else None
-                        ),
-                        expected_predecessor=activated_after_legacy_write,
+                        active_revision=activated_after_legacy_write,
+                        active_duplicate=active_duplicate,
+                        chunk_document_id=chunk_document_id,
                     )
                     if activated.source_hash != activated_after_legacy_write.source_hash:
                         # The activation moved the pointer; drop stale pins.
@@ -1017,35 +1066,21 @@ class CouchDBDeliveryBackend:
                             )
                         raise
 
-                activated = activate_source_revision(
+                activated = _activate_or_reuse_active_revision(
                     store=self._store,
                     session_id_hash=session_id_hash,
-                    source_document_ids=tuple(
-                        sorted(
-                            {
-                                *_active_revision_source_document_ids(active_revision),
-                                *(() if active_duplicate else (chunk_document_id,)),
-                            }
-                        )
-                    ),
-                    provenance=(
-                        _active_revision_provenance(
-                            store=self._store,
-                            active_revision=active_revision,
-                        )
-                        if active_duplicate
-                        else None
-                    ),
-                    expected_predecessor=active_revision,
+                    active_revision=active_revision,
+                    active_duplicate=active_duplicate,
+                    chunk_document_id=chunk_document_id,
                 )
                 if activated.source_hash != active_revision.source_hash:
                     # The activation moved the pointer; drop stale pins.
                     memo.observe_write(session_id_hash, self._store)
                 # A retry may find its chunk in the active revision after the
-                # pointer CAS. Re-run activation with its complete mutable
-                # origin set before reconciling secondary records: unchanged
-                # input is an idempotent pointer duplicate, while an origin
-                # drifted during that CAS becomes a new immutable successor.
+                # pointer CAS. The activation/reuse decision above validates the
+                # complete mutable origin set before secondary reconciliation:
+                # unchanged input is an idempotent pointer duplicate, while an
+                # origin drifted during that CAS becomes a new immutable successor.
                 coverage_doc = None
                 if existing is not None and active_duplicate:
                     # Verified duplicate delivery whose active revision already

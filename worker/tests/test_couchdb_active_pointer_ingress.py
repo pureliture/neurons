@@ -383,6 +383,24 @@ class _ConcurrentChunkPayloadCollisionStore(InMemoryCouchDBSourceStore):
         return super().put_if_absent(document)
 
 
+class _RevisionStagingAttemptStore(InMemoryCouchDBSourceStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.snapshot_copy_attempts = 0
+        self.revision_member_attempts = 0
+
+    def reset_staging_attempts(self) -> None:
+        self.snapshot_copy_attempts = 0
+        self.revision_member_attempts = 0
+
+    def put_if_absent(self, document: dict):
+        if document.get("source_snapshot_schema_version"):
+            self.snapshot_copy_attempts += 1
+        if str(document.get("doc_type") or "") == dm.SourceDocType.SOURCE_REVISION_MEMBER:
+            self.revision_member_attempts += 1
+        return super().put_if_absent(document)
+
+
 def _assert_active_currentness_recovered(store: InMemoryCouchDBSourceStore) -> None:
     resolved = resolve_active_source_revision(store=store, session_id_hash=SESSION_ID_HASH)
     coverage = store.get(dm.coverage_manifest_doc_id(SESSION_ID_HASH))
@@ -481,6 +499,37 @@ def test_delivery_backend_rotates_active_pointer_for_distinct_chunk_not_duplicat
     assert [row["session_id_hash"] for row in _select_sessions_needing_projection(store, limit=0, backend="postgres_pgvector")] == [
         SESSION_ID_HASH
     ]
+
+
+def test_delivery_backend_exact_active_duplicate_does_not_restage_source_revision(tmp_path) -> None:
+    first = _payload(
+        idempotency_key="delivery-duplicate-first",
+        chunk_id="first-chunk",
+        body="First active source chunk.",
+    )
+    second = _payload(
+        idempotency_key="delivery-duplicate-second",
+        chunk_id="second-chunk",
+        body="Second active source chunk.",
+    )
+    state_db = _state_db(tmp_path)
+    apply_backfill_to_state_db(state_db=state_db, payloads=[first, second], dry_run=False)
+    store = _RevisionStagingAttemptStore()
+    backend = CouchDBDeliveryBackend(state_db=state_db, store=store)
+
+    backend.submit(_job(state_db, "delivery-duplicate-first"))
+    activate_source_revision(store=store, session_id_hash=SESSION_ID_HASH)
+    backend.submit(_job(state_db, "delivery-duplicate-second"))
+    pointer_before_duplicate = _active_pointer(store)
+    store.reset_staging_attempts()
+
+    evidence = backend.submit(_job(state_db, "delivery-duplicate-second"))
+
+    assert evidence.status == "succeeded"
+    assert evidence.run == "couchdb_existing"
+    assert _active_pointer(store) == pointer_before_duplicate
+    assert store.snapshot_copy_attempts == 0
+    assert store.revision_member_attempts == 0
 
 
 def test_initial_activation_staging_does_not_make_legacy_ingress_uncertain(tmp_path) -> None:

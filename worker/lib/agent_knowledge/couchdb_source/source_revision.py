@@ -758,6 +758,71 @@ def active_source_origin_document_ids(
     return tuple(origin_ids)
 
 
+
+def _active_revision_origins_unchanged(
+    *,
+    active_revision: ResolvedSourceRevision,
+    store: CouchDBSourceStore,
+) -> bool:
+    """Return true when mutable origins still match a verified active revision.
+
+    Generic snapshots copy mutable origin documents. A redelivery may skip
+    restaging only after proving that none of those origins drifted; otherwise
+    the ordinary activation path must resnapshot the drifted origin set. The
+    comparison uses the same member descriptor identity as activation, while
+    avoiding immutable copy/member writes for the unchanged case.
+    """
+
+    if not isinstance(active_revision, ResolvedSourceRevision):
+        raise SourceRevisionResolutionError("active source revision is invalid")
+    active_documents = [
+        dict(document)
+        for document in (
+            *active_revision.sessions,
+            *active_revision.conversation_chunks,
+            *active_revision.tool_evidence_bundles,
+        )
+    ]
+    if not active_documents:
+        raise SourceRevisionResolutionError("active source revision origins are invalid")
+    if all(_is_current_source_copy(document) for document in active_documents):
+        return True
+    if not all(_is_revision_snapshot_copy(document) for document in active_documents):
+        return False
+
+    origin_ids = active_source_origin_document_ids(active_revision)
+    current_documents = _load_allowlisted_documents(
+        store=store,
+        session_id_hash=active_revision.session_id_hash,
+        source_document_ids=origin_ids,
+    )
+    expected_documents: list[dict] = []
+    for document in active_documents:
+        restored = copy.deepcopy(document)
+        origin_id = str(document.get(_SOURCE_SNAPSHOT_ORIGIN_ID) or "")
+        if not origin_id:
+            raise SourceRevisionResolutionError("active source revision origins are invalid")
+        restored["_id"] = origin_id
+        restored.pop("source_snapshot_schema_version", None)
+        restored.pop(_SOURCE_SNAPSHOT_SCOPE, None)
+        restored.pop(_SOURCE_SNAPSHOT_ORIGIN_ID, None)
+        expected_documents.append(restored)
+
+    def descriptors(documents: Iterable[Mapping[str, object]]) -> list[dict]:
+        return sorted(
+            (
+                _source_member_descriptor(
+                    document,
+                    session_id_hash=active_revision.session_id_hash,
+                )
+                for document in documents
+            ),
+            key=lambda descriptor: str(descriptor["source_document_id"]),
+        )
+
+    return descriptors(current_documents) == descriptors(expected_documents)
+
+
 def _validated_immediate_snapshot_origin_id(
     *,
     document: Mapping[str, object],
