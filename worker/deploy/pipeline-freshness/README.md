@@ -155,7 +155,8 @@ consumer상 unknown이다. 이 파일만으로 full aggregate producer나 transp
   `observe_source`는 raw ledger에는 남지만 client publishing ack로 세지 않는다.
   replayed 200은 새 completion row를 만들지 않고, A→B→A처럼 새 revision이 생기는
   재전송만 새 row를 만든다. migration 이전 completion은 추정하지 않는다.
-- PG는 read-only transaction과 bounded statement timeout만 사용한다. pending object
+- PG는 aggregate와 pending candidate가 같은 database snapshot을 보게 하는 read-only
+  `REPEATABLE READ` transaction과 bounded statement timeout만 사용한다. pending object
   후보 조회는 기본 100건 상한이며 초과하면 부분값을 채우지 않고 `object_store`를
   unavailable로 둔다. direct S3 측정은 20초 wall-clock budget을 넘기면 같은
   fail-closed 규칙을 적용한다. S3는 object metadata HEAD만 읽고 object/bucket을

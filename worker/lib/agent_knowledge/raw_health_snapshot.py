@@ -17,7 +17,9 @@ import argparse
 import json
 import math
 import os
+import queue
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -75,6 +77,7 @@ class PgInputs:
     raw_ledger: WindowAggregate
     raw_ack: WindowAggregate
     pending_object_candidates: tuple[PendingObjectCandidate, ...]
+    pending_object_candidates_failed: bool = False
 
 
 def _strict_epoch(value: object) -> bool:
@@ -256,41 +259,52 @@ def query_pg_inputs(
     max_pending_object_candidates: int = DEFAULT_MAX_PENDING_OBJECT_CANDIDATES,
 ) -> PgInputs:
     """server-owned stage 집계에 필요한 PG 입력을 한번에 읽는다."""
-    return PgInputs(
-        ingress=query_window_aggregate(
-            cur,
-            table="raw_archive_intent",
-            column="created_at",
-            envelope_at=envelope_at,
-            window_seconds=window_seconds,
-        ),
-        object_store=query_window_aggregate(
-            cur,
-            table="raw_object",
-            column="first_stored_at",
-            envelope_at=envelope_at,
-            window_seconds=window_seconds,
-        ),
-        raw_ledger=query_window_aggregate(
-            cur,
-            table="source_snapshot",
-            column="recorded_at",
-            envelope_at=envelope_at,
-            window_seconds=window_seconds,
-        ),
-        raw_ack=query_window_aggregate(
-            cur,
-            table="raw_archive_completion",
-            column="recorded_at",
-            envelope_at=envelope_at,
-            window_seconds=window_seconds,
-        ),
-        pending_object_candidates=query_pending_object_candidates(
+    ingress = query_window_aggregate(
+        cur,
+        table="raw_archive_intent",
+        column="created_at",
+        envelope_at=envelope_at,
+        window_seconds=window_seconds,
+    )
+    object_store = query_window_aggregate(
+        cur,
+        table="raw_object",
+        column="first_stored_at",
+        envelope_at=envelope_at,
+        window_seconds=window_seconds,
+    )
+    raw_ledger = query_window_aggregate(
+        cur,
+        table="source_snapshot",
+        column="recorded_at",
+        envelope_at=envelope_at,
+        window_seconds=window_seconds,
+    )
+    raw_ack = query_window_aggregate(
+        cur,
+        table="raw_archive_completion",
+        column="recorded_at",
+        envelope_at=envelope_at,
+        window_seconds=window_seconds,
+    )
+    candidates_failed = False
+    try:
+        candidates = query_pending_object_candidates(
             cur,
             envelope_at=envelope_at,
             window_seconds=window_seconds,
             max_candidates=max_pending_object_candidates,
-        ),
+        )
+    except SnapshotCollectionError:
+        candidates = ()
+        candidates_failed = True
+    return PgInputs(
+        ingress=ingress,
+        object_store=object_store,
+        raw_ledger=raw_ledger,
+        raw_ack=raw_ack,
+        pending_object_candidates=candidates,
+        pending_object_candidates_failed=candidates_failed,
     )
 
 
@@ -329,6 +343,95 @@ def _failure_status(exc: BaseException) -> str:
     return "unavailable"
 
 
+def _measure_direct_object_events(
+    objects,
+    direct_candidates: list[PendingObjectCandidate],
+    *,
+    envelope_at: int,
+    window_start: int,
+    deadline: float,
+) -> list[int]:
+    extra_events: list[int] = []
+    configured_timeout = getattr(objects, "timeout_seconds", None)
+    for candidate in direct_candidates:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.001:
+            raise SnapshotCollectionError("object_measurement_budget_exceeded")
+        request_timeout = remaining
+        if (
+            type(configured_timeout) in (int, float)
+            and math.isfinite(configured_timeout)
+            and configured_timeout > 0
+        ):
+            request_timeout = min(request_timeout, float(configured_timeout))
+        stored = objects.stat_object(
+            object_key(candidate.content_sha256),
+            timeout_seconds=request_timeout,
+        )
+        if time.monotonic() >= deadline:
+            raise SnapshotCollectionError("object_measurement_budget_exceeded")
+        if stored is None:
+            continue
+        if stored.last_modified is None:
+            raise SnapshotCollectionError("object_last_modified_missing")
+        event_epoch = int(stored.last_modified.timestamp())
+        if window_start < event_epoch <= envelope_at:
+            extra_events.append(event_epoch)
+    return extra_events
+
+
+def _measure_direct_object_events_bounded(
+    objects,
+    direct_candidates: list[PendingObjectCandidate],
+    *,
+    envelope_at: int,
+    window_start: int,
+) -> list[int]:
+    """wall-clock budget 안에 완료된 direct object 측정만 결과로 인정한다."""
+    budget = OBJECT_MEASUREMENT_BUDGET_SECONDS
+    if type(budget) not in (int, float) or not math.isfinite(budget) or budget <= 0:
+        raise SnapshotCollectionError("object_measurement_budget_invalid")
+    deadline = time.monotonic() + float(budget)
+    outcomes: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=1)
+
+    def measure() -> None:
+        try:
+            events = _measure_direct_object_events(
+                objects,
+                direct_candidates,
+                envelope_at=envelope_at,
+                window_start=window_start,
+                deadline=deadline,
+            )
+        except Exception as exc:
+            outcomes.put(("error", exc))
+        else:
+            outcomes.put(("ok", events))
+
+    worker = threading.Thread(
+        target=measure,
+        name="raw-health-object-measurement",
+        daemon=True,
+    )
+    worker.start()
+    worker.join(float(budget))
+    if worker.is_alive():
+        raise SnapshotCollectionError("object_measurement_budget_exceeded")
+    try:
+        outcome, value = outcomes.get_nowait()
+    except queue.Empty as exc:
+        raise SnapshotCollectionError("object_measurement_result_missing") from exc
+    if outcome == "error":
+        if isinstance(value, Exception):
+            raise value
+        raise SnapshotCollectionError("object_measurement_result_invalid")
+    if time.monotonic() >= deadline:
+        raise SnapshotCollectionError("object_measurement_budget_exceeded")
+    if not isinstance(value, list):
+        raise SnapshotCollectionError("object_measurement_result_invalid")
+    return value
+
+
 def build_server_metrics(
     inputs: PgInputs,
     *,
@@ -345,6 +448,8 @@ def build_server_metrics(
     metrics["raw_ack"] = aggregate_metric(inputs.raw_ack, observed_at=envelope_at)
 
     try:
+        if inputs.pending_object_candidates_failed:
+            raise SnapshotCollectionError("pending_object_candidate_bound_exceeded")
         direct_candidates = [
             candidate
             for candidate in inputs.pending_object_candidates
@@ -353,31 +458,16 @@ def build_server_metrics(
         if direct_candidates and (objects is None or not hasattr(objects, "stat_object")):
             raise SnapshotCollectionError("object_measurement_unconfigured")
 
-        extra_events: list[int] = []
-        measurement_deadline = time.monotonic() + OBJECT_MEASUREMENT_BUDGET_SECONDS
-        configured_timeout = getattr(objects, "timeout_seconds", None)
-        for candidate in direct_candidates:
-            remaining = measurement_deadline - time.monotonic()
-            if remaining <= 0.001:
-                raise SnapshotCollectionError("object_measurement_budget_exceeded")
-            request_timeout = remaining
-            if (
-                type(configured_timeout) in (int, float)
-                and math.isfinite(configured_timeout)
-                and configured_timeout > 0
-            ):
-                request_timeout = min(request_timeout, float(configured_timeout))
-            stored = objects.stat_object(
-                object_key(candidate.content_sha256),
-                timeout_seconds=request_timeout,
+        extra_events = (
+            _measure_direct_object_events_bounded(
+                objects,
+                direct_candidates,
+                envelope_at=envelope_at,
+                window_start=window_start,
             )
-            if stored is None:
-                continue
-            if stored.last_modified is None:
-                raise SnapshotCollectionError("object_last_modified_missing")
-            event_epoch = int(stored.last_modified.timestamp())
-            if window_start < event_epoch <= envelope_at:
-                extra_events.append(event_epoch)
+            if direct_candidates
+            else []
+        )
         object_aggregate = combine_window_aggregate(inputs.object_store, extra_events)
         metrics["object_store"] = aggregate_metric(object_aggregate, observed_at=envelope_at)
     except Exception as exc:
@@ -431,8 +521,9 @@ def collect_server_observation(
         with conn.transaction():
             with conn.cursor() as cur:
                 # PostgreSQL은 BEGIN 직후 첫 statement에서만 transaction mode를
-                # 바꿀 수 있다. SET LOCAL보다 이 순서를 앞에 고정한다.
-                cur.execute("SET TRANSACTION READ ONLY")
+                # 바꿀 수 있다. aggregate와 candidate가 같은 snapshot을 보게
+                # REPEATABLE READ를 SET LOCAL보다 앞에 고정한다.
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 cur.execute(f"SET LOCAL statement_timeout = {statement_timeout_ms}")
                 if schema:
                     import psycopg

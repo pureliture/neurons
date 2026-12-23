@@ -141,6 +141,7 @@ def _inputs(
     raw_ledger: WindowAggregate | None = None,
     raw_ack: WindowAggregate | None = None,
     pending: tuple[PendingObjectCandidate, ...] = (),
+    pending_failed: bool = False,
 ) -> PgInputs:
     return PgInputs(
         ingress=ingress or WindowAggregate(0),
@@ -148,6 +149,7 @@ def _inputs(
         raw_ledger=raw_ledger or WindowAggregate(0),
         raw_ack=raw_ack or WindowAggregate(0),
         pending_object_candidates=pending,
+        pending_object_candidates_failed=pending_failed,
     )
 
 
@@ -337,6 +339,43 @@ def test_build_server_metrics_object_measurement_budget_fails_closed(monkeypatch
     assert objects.calls == []
 
 
+def test_build_server_metrics_pending_candidate_failure_is_localized() -> None:
+    inputs = _inputs(
+        raw_ack=WindowAggregate(1, oldest_at=NOW - 30, last_at=NOW - 20),
+        pending_failed=True,
+    )
+
+    metrics = build_server_metrics(inputs, objects=None, envelope_at=NOW)
+
+    assert metrics["ingress"]["status"] == "ok"
+    assert metrics["raw_ledger"]["status"] == "ok"
+    assert metrics["raw_ack"]["status"] == "ok"
+    assert metrics["object_store"] == {"status": "unavailable", "observed_at": NOW}
+
+
+def test_build_server_metrics_wall_clock_budget_does_not_wait_for_slow_head(monkeypatch) -> None:
+    class SlowObjects:
+        timeout_seconds = 10.0
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def stat_object(self, key: str, *, timeout_seconds: float | None = None):
+            self.calls.append(key)
+            time.sleep(1.0)
+            return None
+
+    monkeypatch.setattr(raw_health_snapshot, "OBJECT_MEASUREMENT_BUDGET_SECONDS", 0.05)
+    inputs = _inputs(pending=(PendingObjectCandidate("e" * 64, False),))
+    objects = SlowObjects()
+    started = time.monotonic()
+    metrics = build_server_metrics(inputs, objects=objects, envelope_at=NOW)
+    elapsed = time.monotonic() - started
+
+    assert metrics["object_store"] == {"status": "unavailable", "observed_at": NOW}
+    assert elapsed < 0.8
+
+
 def test_sparse_observation_is_valid_but_unknown_without_mac_coverage() -> None:
     raw_health = _load_raw_health()
     inputs = _inputs(
@@ -400,6 +439,26 @@ def test_collect_server_observation_invalid_metric_shape_fails_closed() -> None:
     assert all(payload[name]["status"] == "unavailable" for name in SERVER_METRIC_NAMES)
 
 
+def test_collect_server_observation_candidate_overflow_preserves_other_pg_metrics() -> None:
+    conn = ScriptedPgConnection(
+        [
+            (1, NOW - 100, NOW - 100),
+            (1, NOW - 90, NOW - 90),
+            (1, NOW - 80, NOW - 80),
+            (1, NOW - 80, NOW - 80),
+            (101,),
+        ]
+    )
+
+    payload = collect_server_observation(conn, objects=FakeObjects(), envelope_at=NOW)
+
+    assert payload["ingress"]["status"] == "ok"
+    assert payload["ingress"]["count"] == 1
+    assert payload["raw_ledger"]["status"] == "ok"
+    assert payload["raw_ack"]["status"] == "ok"
+    assert payload["object_store"] == {"status": "unavailable", "observed_at": NOW}
+
+
 def test_collect_server_observation_readonly_flow_builds_sparse_payload() -> None:
     conn = ScriptedPgConnection(
         [
@@ -426,7 +485,9 @@ def test_collect_server_observation_readonly_flow_builds_sparse_payload() -> Non
     assert payload["object_store"]["last_at"] == NOW - 70
     assert payload["raw_ledger"]["count"] == 1
     assert payload["raw_ack"]["count"] == 1
-    assert conn.cursor_instance.queries[0] == "SET TRANSACTION READ ONLY"
+    assert conn.cursor_instance.queries[0] == (
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    )
     assert "statement_timeout" in conn.cursor_instance.queries[1]
     assert "search_path" in conn.cursor_instance.queries[2]
     assert objects.calls == [object_key(digest)]
@@ -580,7 +641,9 @@ def test_cli_success_writes_atomic_sparse_snapshot(tmp_path: Path, monkeypatch) 
     assert payload["raw_ack"]["count"] == 1
     assert "source_input" not in payload
     assert stat.S_IMODE(output.stat().st_mode) == 0o600
-    assert conn.cursor_instance.queries[0] == "SET TRANSACTION READ ONLY"
+    assert conn.cursor_instance.queries[0] == (
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+    )
 
 
 def test_cli_malformed_s3_timeout_is_generic_config_error(tmp_path: Path, monkeypatch, capsys) -> None:
