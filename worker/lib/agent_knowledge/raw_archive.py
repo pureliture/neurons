@@ -772,8 +772,6 @@ CREATE TABLE IF NOT EXISTS source_snapshot (
 
 CREATE INDEX IF NOT EXISTS source_snapshot_by_content
     ON source_snapshot (content_sha256);
-CREATE INDEX IF NOT EXISTS source_snapshot_by_recorded_at
-    ON source_snapshot (recorded_at) WHERE recorded_at IS NOT NULL;
 
 -- intent protocol을 통한 새 revision의 durable completion만 따로 남긴다.
 -- manual collect/observe_source는 raw ledger에는 들어가지만 client publishing ack가 아니다.

@@ -123,7 +123,7 @@ def test_schema_and_provider_migration_include_new_providers() -> None:
 
 def test_snapshot_recorded_at_schema_and_migration_are_idempotent() -> None:
     assert "recorded_at    timestamptz" in SCHEMA_SQL
-    assert "source_snapshot_by_recorded_at" in SCHEMA_SQL
+    assert "source_snapshot_by_recorded_at" not in SCHEMA_SQL
     assert "raw_object_by_first_stored_at" in SCHEMA_SQL
     assert "raw_archive_intent_by_created_at" in SCHEMA_SQL
     assert "CREATE TABLE IF NOT EXISTS raw_archive_completion" in SCHEMA_SQL
