@@ -2,9 +2,10 @@
 
 이 디렉터리는 `neurons-pipeline-freshness` 점검의 검토용 소스다. 기존 derived
 lane 계약은 유지하고, 선택적 raw pipeline health lane은 **이미 승인되고 비식별
-집계 snapshot을 읽는 read-only 판정**으로만 분리한다. 이 저장소 변경은 배포
-manifest, 운영 권한, snapshot producer, transport, 재처리, 후보 activation을
-만들거나 승인하지 않는다.
+집계 snapshot을 읽는 read-only 판정**으로만 분리한다. 현재 저장소에는 server-owned
+stage만 수집하는 opt-in sparse producer helper가 있지만, full aggregate producer,
+transport, 배포 manifest, 운영 권한, 재처리, 후보 activation은 만들거나 승인하지
+않는다.
 
 ## 경계와 신호 분리
 
@@ -13,9 +14,10 @@ dendrite/Mac capture 경계
   capture spool gauge + mac_runtime attestation
       │
       ▼
-승인된 aggregate producer(아직 미구현/미승인)
+승인된 full aggregate producer/merger/transport(아직 미구현/미승인)
   source_input, capture, ingress, object_store, raw_ledger, raw_ack,
   candidate, interventions 요약만 생성
+  ※ server-owned 4개 stage만 수집하는 sparse helper는 repo에 존재
       │  trusted redacted JSON snapshot
       ▼
 neurons freshness checker
@@ -33,8 +35,8 @@ neurons freshness checker
   GC/replay/reprocess를 하지 않는다. 입력 snapshot은 read-only로 읽고, 명시적
   state directory에는 checker가 소유한 bounded episode metadata만 lock 아래 갱신한다.
   recapture/send는 dendrite 또는 별도 승인된 운영 조치의 책임이며 이 checker가
-  시작하지 않는다. Mac용 도구, snapshot producer/transport, 파일 permission도
-  이 변경에서 작성하지 않는다.
+  시작하지 않는다. Mac용 도구, cross-owner full merger, snapshot transport,
+  파일 permission, 운영 배포 wiring은 이 저장소 코드만으로 완성되지 않는다.
 - 기존 CronJob cadence는 10분(`*/10 * * * *`)이라고 문서화돼 있었다. 이 변경은
   cadence나 운영 wiring을 바꾸지 않는다. 현재 alert grouping 구성은 이 문서에서 단정하지 않는다.
 - snapshot의 수치는 trusted aggregate다. raw transcript, payload, 파일명, host,
@@ -123,6 +125,54 @@ unknown으로 남는다.
   승인하지 않으며, event는 외부 완료 attestation 이후의 진행을 검증했다는 뜻일
   뿐이다. invalid/missing attestation은 metric을 unknown으로 만들지 않고 검증된
   조치로도 취급하지 않는다.
+
+### server-side sparse producer helper
+
+`raw-health-server-snapshot`은 server-owned evidence만 수집하는 one-shot
+helper다. 출력은 valid sparse `neurons_raw_health_observation.v1`이지만
+`ingress`, `object_store`, `raw_ledger`, `raw_ack`만 포함한다. Mac/dendrite가
+증명해야 하는 `source_input`, `spool`, `mac_runtime`, `capture`, `candidate`,
+`interventions`는 의도적으로 비워 두며, 비워진 coverage는 healthy가 아니라
+consumer상 unknown이다. 이 파일만으로 full aggregate producer나 transport가
+완성된 것은 아니다.
+
+- `ingress`는 `raw_archive_intent.created_at`의 첫 durable intent 수용 event만
+  집계한다. 재시도 lease 갱신은 새 입력으로 세지 않는다.
+- `object_store`는 새 object의 수용 evidence만 집계한다. 기본 evidence는
+  `raw_object.first_stored_at`이며, 이 값은 S3 acceptance 직후 PG commit transaction에서
+  기록되므로 실제 acceptance보다 늦는 보수적 시각이다. PG commit 전 crash로 남은
+  bounded pending intent에 대해서만 read-only HEAD의 `Last-Modified`를 보조 evidence로
+  합친다. 이미 존재하는 object를 재확인한 duplicate input은 새 object acceptance가
+  아니므로 count하지 않는다. 따라서 duplicate-only cohort에서는 object_store zero가
+  발생할 수 있고, 이 한계는 rollout review에서 localization 해석 기준으로 승인해야 한다.
+- `raw_ledger`는 `source_snapshot.recorded_at`을 사용한다. 이 값은 client가 보낸
+  원본 관측 시각(`observed_at`)이 아니라 server가 revision row를 기록한 시각이다.
+  migration 이전 row는 추정 backfill을 하지 않아 NULL이며, health aggregate는 이를
+  최신 ledger commit 증거로 쓰지 않는다.
+- `raw_ack`는 별도 immutable `raw_archive_completion.recorded_at`만 사용한다.
+  이 row는 intent protocol로 새 revision이 durable completion에 이르렀을 때만
+  source ledger commit과 같은 PG transaction에서 추가된다. manual collect나 직접
+  `observe_source`는 raw ledger에는 남지만 client publishing ack로 세지 않는다.
+  replayed 200은 새 completion row를 만들지 않고, A→B→A처럼 새 revision이 생기는
+  재전송만 새 row를 만든다. migration 이전 completion은 추정하지 않는다.
+- PG는 aggregate와 pending candidate가 같은 database snapshot을 보게 하는 read-only
+  `REPEATABLE READ` transaction과 bounded statement timeout만 사용한다. pending object
+  후보 조회는 기본 100건 상한이며 초과하면 부분값을 채우지 않고 `object_store`를
+  unavailable로 둔다. direct S3 측정은 20초 wall-clock budget을 넘기면 같은
+  fail-closed 규칙을 적용한다. S3는 object metadata HEAD만 읽고 object/bucket을
+  만들거나 수정하지 않는다.
+- 출력 파일은 같은 directory의 임시 파일(0600)에 fsync 후 atomic replace하고
+  directory fsync까지 성공해야 한다. 최대 32KiB다. PG/S3 연결 또는 권한 실패는
+  예외 문구를 echo하지 않고 `permission_denied`/`unavailable` metric으로만 남긴다.
+- 실행에는 `RAW_ARCHIVE_PG_DSN`, `RAW_ARCHIVE_S3_ENDPOINT`, `RAW_ARCHIVE_S3_BUCKET`,
+  `RAW_ARCHIVE_S3_ACCESS_KEY`, `RAW_ARCHIVE_S3_SECRET_KEY`와 출력 경로가 필요하다.
+  최소 PG read scope는 `raw_archive_intent`, `raw_object`, `source_snapshot`,
+  `raw_archive_completion`의 SELECT다. 최소 S3 scope는 object metadata HEAD에 필요한
+  읽기 권한이며 이 helper는 PUT/DELETE/List API를 호출하지 않는다. 다만 backend가
+  absent object의 404를 List-like permission 없이 403으로 숨기면 해당 read model을
+  배포 review에서 별도 승인해야 한다. 이 helper는 local output 파일만 쓰며
+  checker pod로의 이동, 공유 volume, artifact transport, 주기 실행, ConfigMap/state
+  mount는 별도 승인 대상이다.
 
 ### 상태 판정
 
@@ -291,7 +341,7 @@ approval이 필요하다. 실제 send/reprocess/state mutation은 별도 승인 
 repo root가 아니라 `worker`에서 uv로 실행한다.
 
 ```sh
-cd worker && uv run pytest -q tests/test_pipeline_freshness_check.py tests/test_pipeline_raw_health.py
+cd worker && uv run pytest -q tests/test_pipeline_freshness_check.py tests/test_pipeline_raw_health.py tests/test_raw_health_snapshot.py
 ```
 
 raw lane 테스트는 synthetic JSON과 temp state만 사용한다. live incident count,
@@ -305,9 +355,10 @@ raw lane 테스트는 synthetic JSON과 temp state만 사용한다. live inciden
 1. live cadence와 stale 20분/raw lag 70분/window 2시간/candidate 24시간 threshold가
    실제 publisher cadence와 맞는지 별도 review한다. 이 코드는 합성 fixture와 같은
    고정값만 사용하며 새 threshold/scoring config을 만들지 않는다.
-2. aggregate producer, snapshot transport, 파일 permission, PG raw/SeaweedFS 등
-   read scope를 별도 승인한다. 현재 팀이 승인된 aggregate read path를 아직 갖고
-   있지 않으므로 PG raw와 SeaweedFS 실제 상태는 unknown으로 둔다.
+2. full aggregate producer/merger, snapshot transport, 파일 permission, PG raw/SeaweedFS
+   read scope를 별도 승인한다. server-side sparse producer helper는 repo에 있지만
+   Mac/dendrite coverage와 cross-owner transport가 없으므로 승인된 full aggregate
+   read path는 아직 없다. PG raw와 SeaweedFS 실제 상태는 unknown으로 둔다.
 3. two-file ConfigMap packaging(`check.py`, `raw_health.py`), explicit env pair,
    private durable single-writer state mount를 별도 리뷰/승인한다.
 4. 기존 10분 schedule과 known-stall wiring을 재사용할지, dedup/event 의미가 기존
@@ -318,6 +369,10 @@ raw lane 테스트는 synthetic JSON과 temp state만 사용한다. live inciden
    승인 없이 수행하지 않는다. actual send/reprocess와 state mutation도 별도 승인한다.
 7. recovery 판정은 다음 관측에서 같은 stage와 raw ack의 post-detection 또는
    post-action proof가 있어야 한다. 외부 조치 완료 주장만으로 닫지 않는다.
+8. `source_snapshot.recorded_at` column, `raw_archive_completion` table, aggregate용
+   event timestamp index migration은 새 raw archive worker image가 `ensure_schema`를
+   실행할 때 적용된다. image bump, migration 적용 시점, 기존 NULL/missing row를
+   health evidence에서 제외하는 transition 기간, rollback/backup evidence는 별도 승인한다.
 
 ## legacy 배포 메모(실행 금지)
 

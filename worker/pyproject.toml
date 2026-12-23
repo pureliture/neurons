@@ -72,6 +72,7 @@ session-memory-repair-zombie-snapshots = "agent_knowledge.session_memory.zombie_
 hermes-project-remediation-plan = "agent_knowledge.couchdb_source.hermes_project_remediation:main"
 hermes-project-remediation-apply = "agent_knowledge.couchdb_source.hermes_project_remediation_apply:main"
 raw-archive-worker-ingress = "agent_knowledge.raw_archive_http:main"
+raw-health-server-snapshot = "agent_knowledge.raw_health_snapshot:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

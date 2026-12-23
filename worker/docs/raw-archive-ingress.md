@@ -30,6 +30,7 @@ Java ingress(`POST /v1/raw-archive/enqueue`, 별도 이슈)는 이 계약의 클
 - 읽기 timeout 기본 30초(`DEFAULT_READ_TIMEOUT`). 헤더 수신 단계부터 적용되며 중단·timeout 시 임시 파일을 지운다.
 - 같은 source가 이미 수신 중이면 **409**. durable intent의 살아 있는 lease도 **409 `intent_in_progress`** + `Retry-After`.
 - 저장은 durable intent 프로토콜을 따른다: PG intent(pending) → S3 stream PUT(put-if-absent) → PG committed. S3 성공 후 PG 실패면 pending이 남아 재시도(lease 만료 후 객체 PUT 생략, PG만 기록)·reconcile로 복구한다. 이미 committed 된 재전송은 최신 snapshot과 대조한다 — 최신과 같으면 200, A→B→A처럼 다르면 새 revision으로 201.
+- 새 `source_snapshot` row에는 client 관측 시각 `observed_at`과 별개로 server가 해당 revision을 PG에 기록한 `recorded_at`을 남긴다. intent protocol로 완료된 새 revision은 같은 transaction에서 immutable `raw_archive_completion` row도 남긴다. 이 completion만 client publishing ack evidence이며, migration 이전 row는 임의 추정 없이 비워 둔다.
 
 ## 응답
 | 상태 | 의미 |

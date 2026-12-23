@@ -24,6 +24,7 @@ CouchDB `transcript_source` 는 redacted 파생본 저장소다. 이 모듈은 �
 from __future__ import annotations
 
 import datetime
+import email.utils
 import errno
 import hashlib
 import math
@@ -386,13 +387,28 @@ class S3ObjectStore:
         extra: dict[str, str] | None = None,
         query: dict[str, str] | Iterable[tuple[str, str]] | None = None,
     ) -> tuple[int, bytes]:
+        status, body, _headers = self._send_with_headers(
+            method, path, body, extra=extra, query=query
+        )
+        return status, body
+
+    def _send_with_headers(
+        self,
+        method: str,
+        path: str,
+        body: bytes,
+        extra: dict[str, str] | None = None,
+        query: dict[str, str] | Iterable[tuple[str, str]] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> tuple[int, bytes, dict[str, str]]:
         host, port, use_tls = self._parts()
         # 전송 query 와 서명 canonical query 는 같은 헬퍼 산출물 하나만 쓴다.
         canonical_query = self._canonical_query(query)
         headers = self._signed(method, path, sha256_hex(body), extra or {}, query=query)
         headers["Content-Length"] = str(len(body))
         conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
-        conn = conn_cls(host, port, timeout=self.timeout_seconds)
+        effective_timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        conn = conn_cls(host, port, timeout=effective_timeout)
         try:
             conn.request(
                 method,
@@ -401,7 +417,8 @@ class S3ObjectStore:
                 headers=headers,
             )
             resp = conn.getresponse()
-            return resp.status, resp.read()
+            response_headers = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, resp.read(), response_headers
         except (OSError, http.client.HTTPException) as exc:
             # IncompleteRead 등 HTTP 프로토콜 오류는 OSError가 아니다.
             raise RawArchiveError(f"{method} {path} failed: {exc}") from exc
@@ -573,6 +590,40 @@ class S3ObjectStore:
         # 403은 부재를 확정하지 않는다(자격 부족 등). 존재 단정도 부재 단정도 금지.
         raise RawArchiveError(f"HEAD {key} failed: status={status}")
 
+    def stat_object(self, key: str, *, timeout_seconds: float | None = None) -> StoredObject | None:
+        """HEAD metadata를 돌려준다. 없으면 None, indeterminate면 fail-closed 예외."""
+        if timeout_seconds is not None and (
+            not math.isfinite(timeout_seconds) or timeout_seconds <= 0
+        ):
+            raise RawArchiveError("HEAD timeout must be positive")
+        status, _body, headers = self._send_with_headers(
+            "HEAD",
+            self._object_path(key),
+            b"",
+            timeout_seconds=timeout_seconds,
+        )
+        if status == 404:
+            return None
+        if status != 200:
+            raise RawArchiveError(f"HEAD {key} failed: status={status}")
+        try:
+            size_bytes = int(headers.get("content-length", ""))
+        except ValueError as exc:
+            raise RawArchiveError(f"HEAD {key} missing valid content-length") from exc
+        if size_bytes < 0:
+            raise RawArchiveError(f"HEAD {key} missing valid content-length")
+        last_modified = None
+        last_modified_raw = headers.get("last-modified", "")
+        if last_modified_raw:
+            try:
+                parsed = email.utils.parsedate_to_datetime(last_modified_raw)
+            except (TypeError, ValueError) as exc:
+                raise RawArchiveError(f"HEAD {key} invalid last-modified") from exc
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+            last_modified = parsed
+        return StoredObject(key=key, size_bytes=size_bytes, last_modified=last_modified)
+
     def delete(self, key: str) -> bool:
         status, body = self._send("DELETE", self._object_path(key), b"")
         if status in (200, 204):
@@ -691,6 +742,9 @@ CREATE TABLE IF NOT EXISTS raw_object (
     first_stored_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE INDEX IF NOT EXISTS raw_object_by_first_stored_at
+    ON raw_object (first_stored_at);
+
 CREATE TABLE IF NOT EXISTS source_file (
     fingerprint    text PRIMARY KEY CHECK (fingerprint ~ '^[0-9a-f]{{64}}$'),
     provider       text NOT NULL CHECK (provider IN ({_PROVIDER_LIST})),
@@ -710,11 +764,28 @@ CREATE TABLE IF NOT EXISTS source_snapshot (
     content_sha256 text NOT NULL REFERENCES raw_object(content_sha256) ON DELETE RESTRICT,
     observed_at    timestamptz NOT NULL,
     modified_at    timestamptz,
+    -- 원본 관측 시각이 아니라 서버가 이 revision을 durable ledger에 기록한 시각.
+    -- 2026-12 이전 row는 NULL일 수 있으며 health aggregate는 NULL을 최신 완료 증거로 쓰지 않는다.
+    recorded_at    timestamptz,
     PRIMARY KEY (fingerprint, revision)
 );
 
 CREATE INDEX IF NOT EXISTS source_snapshot_by_content
     ON source_snapshot (content_sha256);
+
+-- intent protocol을 통한 새 revision의 durable completion만 따로 남긴다.
+-- manual collect/observe_source는 raw ledger에는 들어가지만 client publishing ack가 아니다.
+CREATE TABLE IF NOT EXISTS raw_archive_completion (
+    fingerprint  text NOT NULL,
+    revision     integer NOT NULL CHECK (revision >= 1),
+    recorded_at  timestamptz NOT NULL,
+    PRIMARY KEY (fingerprint, revision),
+    FOREIGN KEY (fingerprint, revision)
+        REFERENCES source_snapshot (fingerprint, revision) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS raw_archive_completion_by_recorded_at
+    ON raw_archive_completion (recorded_at);
 
 CREATE TABLE IF NOT EXISTS parse_run (
     run_id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -761,6 +832,8 @@ CREATE TABLE IF NOT EXISTS raw_archive_intent (
 
 CREATE INDEX IF NOT EXISTS raw_archive_intent_pending
     ON raw_archive_intent (status, created_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS raw_archive_intent_by_created_at
+    ON raw_archive_intent (created_at);
 CREATE INDEX IF NOT EXISTS raw_archive_intent_by_content
     ON raw_archive_intent (content_sha256, status);
 """
@@ -773,6 +846,41 @@ ALTER TABLE source_file ADD CONSTRAINT source_file_provider_check
 ALTER TABLE raw_archive_intent DROP CONSTRAINT IF EXISTS raw_archive_intent_provider_check;
 ALTER TABLE raw_archive_intent ADD CONSTRAINT raw_archive_intent_provider_check
     CHECK (provider IN ({_PROVIDER_LIST}));
+"""
+
+# 기존 설치에는 CREATE TABLE IF NOT EXISTS가 새 column을 추가하지 않으므로
+# 서버 기록 시각 column과 집계 index를 별도 idempotent migration으로 둔다.
+# 기존 row는 임의 추정값으로 backfill하지 않고 NULL로 둔다.
+SNAPSHOT_RECORDED_AT_MIGRATION_SQL = """
+ALTER TABLE source_snapshot ADD COLUMN IF NOT EXISTS recorded_at timestamptz;
+CREATE INDEX IF NOT EXISTS source_snapshot_by_recorded_at
+    ON source_snapshot (recorded_at) WHERE recorded_at IS NOT NULL;
+"""
+
+# health aggregate producer는 시간 범위 count/min/max를 주기적으로 읽는다.
+# 기존 설치에도 primary key 탐색만으로 이 쿼리가 전체 table scan이 되지 않게
+# event timestamp index를 idempotent하게 보강한다.
+AGGREGATE_EVENT_INDEX_MIGRATION_SQL = """
+CREATE INDEX IF NOT EXISTS raw_object_by_first_stored_at
+    ON raw_object (first_stored_at);
+CREATE INDEX IF NOT EXISTS raw_archive_intent_by_created_at
+    ON raw_archive_intent (created_at);
+"""
+
+# 기존 설치에는 intent publishing completion의 immutable ledger가 없다.
+# 과거 row를 추정 backfill하지 않고, migration 이후의 새 completion만 기록한다.
+RAW_COMPLETION_MIGRATION_SQL = """
+CREATE TABLE IF NOT EXISTS raw_archive_completion (
+    fingerprint  text NOT NULL,
+    revision     integer NOT NULL CHECK (revision >= 1),
+    recorded_at  timestamptz NOT NULL,
+    PRIMARY KEY (fingerprint, revision),
+    FOREIGN KEY (fingerprint, revision)
+        REFERENCES source_snapshot (fingerprint, revision) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS raw_archive_completion_by_recorded_at
+    ON raw_archive_completion (recorded_at);
 """
 
 
@@ -825,6 +933,9 @@ class ArchiveStore:
                     )
                 cur.execute(SCHEMA_SQL)
                 cur.execute(PROVIDER_CONSTRAINT_MIGRATION_SQL)
+                cur.execute(SNAPSHOT_RECORDED_AT_MIGRATION_SQL)
+                cur.execute(AGGREGATE_EVENT_INDEX_MIGRATION_SQL)
+                cur.execute(RAW_COMPLETION_MIGRATION_SQL)
             conn.commit()
         finally:
             conn.close()
@@ -897,8 +1008,8 @@ class ArchiveStore:
         revision = (row[0] if row else 0) + 1
         cur.execute(
             "INSERT INTO source_snapshot "
-            "(fingerprint, revision, content_sha256, observed_at, modified_at) "
-            "VALUES (%s, %s, %s, %s, %s)",
+            "(fingerprint, revision, content_sha256, observed_at, modified_at, recorded_at) "
+            "VALUES (%s, %s, %s, %s, %s, clock_timestamp())",
             (
                 ident.fingerprint,
                 revision,
@@ -908,6 +1019,17 @@ class ArchiveStore:
             ),
         )
         return RecordResult(object_created, True, revision)
+
+    @staticmethod
+    def _record_completion_cur(cur, snapshot: SourceSnapshot, result: RecordResult) -> None:
+        """intent protocol로 완료된 새 revision만 immutable completion ledger에 남긴다."""
+        if not result.snapshot_created or result.revision is None:
+            return
+        cur.execute(
+            "INSERT INTO raw_archive_completion (fingerprint, revision, recorded_at) "
+            "VALUES (%s, %s, clock_timestamp())",
+            (snapshot.identity.fingerprint, result.revision),
+        )
 
     _INTENT_COLUMNS = (
         "machine_id, provider, source_id, content_sha256, size_bytes, status, "
@@ -1063,6 +1185,7 @@ class ArchiveStore:
                             f"intent not pending: status={row[0]} sha256={key.content_sha256}"
                         )
                     result = self._observe_source_cur(cur, snapshot)
+                    self._record_completion_cur(cur, snapshot, result)
                     cur.execute(
                         "UPDATE raw_archive_intent SET status = 'committed', "
                         "snapshot_created = %s, revision = %s, lease_expires_at = NULL, "
@@ -1113,6 +1236,7 @@ class ArchiveStore:
                             f"intent not committed: status={row[0]} sha256={key.content_sha256}"
                         )
                     result = self._observe_source_cur(cur, snapshot)
+                    self._record_completion_cur(cur, snapshot, result)
                     cur.execute(
                         "UPDATE raw_archive_intent SET "
                         "snapshot_created = %s, revision = %s, lease_expires_at = NULL, "
