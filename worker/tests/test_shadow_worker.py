@@ -428,6 +428,37 @@ def test_record_poison_links_original_canonical_job_and_retains_payload(tmp_path
             (payload["idempotencyKey"],)).fetchone() == ("quarantined_max_deliver",)
 
 
+def test_record_poison_normalizes_live_flat_wire_before_identity_check(tmp_path):
+    from agent_knowledge.rag_ingress.shadow_worker import _record_poison
+    store = IngestStateStore(tmp_path / "ingress.sqlite", canonical_state=True)
+    payload = _couchdb_payload(tag="poison-flat-wire")
+    accepted = StateDBIngressSink(state_db=store.state_db).accept_payload(payload)
+    document = payload["payload"]["document"]
+    flat_wire_payload = {
+        "source": payload["source"],
+        "payload": {
+            "kind": payload["payload"]["kind"],
+            "redactionVersion": payload["payload"]["redactionVersion"],
+            "filename": document["filename"],
+            "contentType": document["contentType"],
+            "body": document["body"],
+            "metadata": document["metadata"],
+        },
+        "contentHash": payload["contentHash"],
+        "targetProfile": payload["targetProfile"],
+        "kind": payload["kind"],
+        "idempotencyKey": payload["idempotencyKey"],
+    }
+    msg = SimpleNamespace(data=__import__("json").dumps(flat_wire_payload).encode(),
+        metadata=SimpleNamespace(sequence=SimpleNamespace(stream=8)))
+
+    _record_poison(store, msg, 5)
+
+    job = store.state_db.get_delivery_job(accepted["job_id"])
+    assert job["status"] == "quarantined"
+    assert store.state_db.get_delivery_payload(payload["idempotencyKey"]) == payload
+
+
 @pytest.mark.parametrize("live_lease", [False, True])
 def test_transport_quarantine_preserves_uncertainty_and_rejects_live_owner(tmp_path, live_lease):
     from agent_knowledge.rag_ingress.shadow_worker import _record_poison

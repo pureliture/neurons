@@ -194,6 +194,18 @@ def _new_lease_owner() -> str:
 
 
 
+def _normalize_consumed_ingest_payload(payload: dict) -> dict:
+    """Normalize the flat Java live-wire shape before canonical state comparison."""
+
+    has_wire = "piSourceStream" in payload
+    incoming_wire = payload.get("piSourceStream")
+    normalized = normalize_ingest_job_payload(payload)
+    if has_wire and "piSourceStream" not in normalized:
+        normalized = dict(normalized)
+        normalized["piSourceStream"] = incoming_wire
+    return normalized
+
+
 def process_payload(payload: dict, *, store: IngestStateStore,
                     backend: IndexAdapter | CouchDBDeliveryBackend | None,
                     deliver: bool, lease_owner: str | None = None) -> ShadowResult:
@@ -205,12 +217,7 @@ def process_payload(payload: dict, *, store: IngestStateStore,
     backend enforce full public-ingress redaction. Any other ``IndexAdapter``
     implementation keeps its own direct redaction -> dedup -> submit -> observer
     behavior."""
-    has_wire = "piSourceStream" in payload
-    incoming_wire = payload.get("piSourceStream")
-    payload = normalize_ingest_job_payload(payload)
-    if has_wire and "piSourceStream" not in payload:
-        payload = dict(payload)
-        payload["piSourceStream"] = incoming_wire
+    payload = _normalize_consumed_ingest_payload(payload)
     document = document_from_ingress_payload(payload)
     ik = document.idempotency_key
     if isinstance(backend, CouchDBDeliveryBackend):
@@ -580,6 +587,7 @@ def _record_poison(store: IngestStateStore, msg, attempts: int) -> None:
         except (UnicodeError, ValueError, AttributeError):
             payload = None
         if isinstance(payload, dict) and payload.get("idempotencyKey"):
+            payload = _normalize_consumed_ingest_payload(payload)
             key = str(payload["idempotencyKey"])
             job = store.state_db.get_row("delivery_jobs", "idempotency_key", key)
             if job is not None:
