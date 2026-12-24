@@ -12,6 +12,7 @@ from agent_knowledge.couchdb_source.build_cli import _select_sessions_needing_pr
 from agent_knowledge.couchdb_source.source_revision import (
     SourceRevisionResolutionError,
     activate_source_revision,
+    active_source_origin_document_ids,
     build_revision_scoped_source_documents,
     resolve_active_source_revision,
 )
@@ -231,6 +232,33 @@ def _activate_corrective_current_source(
     return activated, current_chunk
 
 
+def _activate_successor_with_additional_chunk(store: InMemoryCouchDBSourceStore):
+    """Publish one valid successor containing the active origins plus a chunk."""
+
+    predecessor = resolve_active_source_revision(
+        store=store,
+        session_id_hash=SESSION_ID_HASH,
+    )
+    concurrent_chunk = _orphan_chunk_document(
+        chunk_id="concurrent-successor-chunk",
+        body="Chunk published by a concurrent successor activation.",
+    )
+    store.put_if_absent(concurrent_chunk)
+    return activate_source_revision(
+        store=store,
+        session_id_hash=SESSION_ID_HASH,
+        source_document_ids=tuple(
+            sorted(
+                {
+                    *active_source_origin_document_ids(predecessor),
+                    str(concurrent_chunk["_id"]),
+                }
+            )
+        ),
+        expected_predecessor=predecessor,
+    )
+
+
 def _force_delete_for_corrupt_active_revision_test(
     store: InMemoryCouchDBSourceStore,
     document_id: str,
@@ -401,6 +429,63 @@ class _RevisionStagingAttemptStore(InMemoryCouchDBSourceStore):
         return super().put_if_absent(document)
 
 
+class _CoverageReadInterleavingStore(InMemoryCouchDBSourceStore):
+    """Run one concurrent writer at the first post-reuse coverage read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._before_next_coverage_read = None
+
+    def set_before_next_coverage_read(self, callback) -> None:
+        self._before_next_coverage_read = callback
+
+    def get(self, doc_id: str):
+        callback = self._before_next_coverage_read
+        if callback is not None and doc_id == dm.coverage_manifest_doc_id(SESSION_ID_HASH):
+            self._before_next_coverage_read = None
+            callback()
+        return super().get(doc_id)
+
+
+class _PostLegacySuccessorInterleavingStore(InMemoryCouchDBSourceStore):
+    """Interleave initial activation and a successor around post-legacy reconciliation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._before_next_chunk_write = None
+        self._before_next_projection_read = None
+
+    def set_before_next_chunk_write(self, callback) -> None:
+        self._before_next_chunk_write = callback
+
+    def set_before_next_projection_read(self, callback) -> None:
+        self._before_next_projection_read = callback
+
+    def _publish_before_chunk_write(self, document: dict) -> None:
+        callback = self._before_next_chunk_write
+        if (
+            callback is not None
+            and str(document.get("doc_type") or "") == dm.SourceDocType.CONVERSATION_CHUNK
+        ):
+            self._before_next_chunk_write = None
+            callback()
+
+    def put(self, document: dict):
+        self._publish_before_chunk_write(document)
+        return super().put(document)
+
+    def put_if_absent(self, document: dict):
+        self._publish_before_chunk_write(document)
+        return super().put_if_absent(document)
+
+    def get(self, doc_id: str):
+        callback = self._before_next_projection_read
+        if callback is not None and doc_id == dm.projection_state_doc_id(SESSION_ID_HASH):
+            self._before_next_projection_read = None
+            callback()
+        return super().get(doc_id)
+
+
 def _assert_active_currentness_recovered(store: InMemoryCouchDBSourceStore) -> None:
     resolved = resolve_active_source_revision(store=store, session_id_hash=SESSION_ID_HASH)
     coverage = store.get(dm.coverage_manifest_doc_id(SESSION_ID_HASH))
@@ -530,6 +615,90 @@ def test_delivery_backend_exact_active_duplicate_does_not_restage_source_revisio
     assert _active_pointer(store) == pointer_before_duplicate
     assert store.snapshot_copy_attempts == 0
     assert store.revision_member_attempts == 0
+
+
+def test_delivery_backend_reused_revision_success_rejects_pointer_move_after_reuse_decision(
+    tmp_path,
+) -> None:
+    first = _payload(
+        idempotency_key="delivery-reuse-race-first",
+        chunk_id="first-chunk",
+        body="First active source chunk.",
+    )
+    second = _payload(
+        idempotency_key="delivery-reuse-race-second",
+        chunk_id="second-chunk",
+        body="Second active source chunk.",
+    )
+    state_db = _state_db(tmp_path)
+    apply_backfill_to_state_db(state_db=state_db, payloads=[first, second], dry_run=False)
+    store = _CoverageReadInterleavingStore()
+    backend = CouchDBDeliveryBackend(state_db=state_db, store=store)
+
+    backend.submit(_job(state_db, "delivery-reuse-race-first"))
+    activate_source_revision(store=store, session_id_hash=SESSION_ID_HASH)
+    backend.submit(_job(state_db, "delivery-reuse-race-second"))
+    predecessor_pointer = _active_pointer(store)
+
+    store.set_before_next_coverage_read(
+        lambda: _activate_successor_with_additional_chunk(store)
+    )
+
+    with pytest.raises(DeliveryOutcomeUncertain) as exc_info:
+        backend.submit(_job(state_db, "delivery-reuse-race-second"))
+
+    assert exc_info.value.exception_type == "SourceStoreConflict"
+    assert _active_pointer(store)["active_revision"] != predecessor_pointer["active_revision"]
+
+    evidence = backend.submit(_job(state_db, "delivery-reuse-race-second"))
+
+    assert evidence.status == "succeeded"
+    _assert_active_currentness_recovered(store)
+
+
+def test_delivery_backend_post_legacy_reused_revision_success_rejects_pointer_move(
+    tmp_path,
+) -> None:
+    first = _payload(
+        idempotency_key="delivery-post-legacy-race-first",
+        chunk_id="first-chunk",
+        body="First active source chunk.",
+    )
+    second = _payload(
+        idempotency_key="delivery-post-legacy-race-second",
+        chunk_id="second-chunk",
+        body="Second active source chunk.",
+    )
+    state_db = _state_db(tmp_path)
+    apply_backfill_to_state_db(state_db=state_db, payloads=[first, second], dry_run=False)
+    store = _PostLegacySuccessorInterleavingStore()
+    backend = CouchDBDeliveryBackend(state_db=state_db, store=store)
+
+    backend.submit(_job(state_db, "delivery-post-legacy-race-first"))
+    backend.submit(_job(state_db, "delivery-post-legacy-race-second"))
+    assert store.get(dm.active_source_revision_pointer_doc_id(SESSION_ID_HASH)) is None
+    initial_active_revisions = []
+
+    def publish_initial_pointer_before_duplicate_write() -> None:
+        activate_source_revision(store=store, session_id_hash=SESSION_ID_HASH)
+        initial_active_revisions.append(_active_pointer(store)["active_revision"])
+
+    store.set_before_next_chunk_write(publish_initial_pointer_before_duplicate_write)
+    store.set_before_next_projection_read(
+        lambda: _activate_successor_with_additional_chunk(store)
+    )
+
+    with pytest.raises(DeliveryOutcomeUncertain) as exc_info:
+        backend.submit(_job(state_db, "delivery-post-legacy-race-second"))
+
+    assert exc_info.value.exception_type == "SourceStoreConflict"
+    assert len(initial_active_revisions) == 1
+    assert _active_pointer(store)["active_revision"] != initial_active_revisions[0]
+
+    evidence = backend.submit(_job(state_db, "delivery-post-legacy-race-second"))
+
+    assert evidence.status == "succeeded"
+    _assert_active_currentness_recovered(store)
 
 
 def test_initial_activation_staging_does_not_make_legacy_ingress_uncertain(tmp_path) -> None:

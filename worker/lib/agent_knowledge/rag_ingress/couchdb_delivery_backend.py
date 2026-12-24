@@ -115,6 +115,7 @@ from ..couchdb_source.source_revision import (
     SourceResolutionMemo,
     SourceRevisionResolutionError,
     _active_revision_origins_unchanged,
+    _parse_pointer,
     _source_document_logical_identity,
     active_source_origin_document_ids,
     activate_source_revision,
@@ -486,11 +487,38 @@ def _active_revision_pointer_unchanged(
     if not active_revision.manifest_id:
         return False
     pointer = store.get(active_source_revision_pointer_doc_id(session_id_hash))
+    if pointer is None:
+        return False
+    parsed_pointer = _parse_pointer(pointer, session_id_hash=session_id_hash)
     return (
-        pointer is not None
-        and str(pointer.get("manifest_id") or "") == active_revision.manifest_id
-        and str(pointer.get("source_hash") or "") == active_revision.source_hash
+        parsed_pointer["manifest_id"] == active_revision.manifest_id
+        and parsed_pointer["source_hash"] == active_revision.source_hash
     )
+
+
+def _assert_active_revision_still_current(
+    *,
+    store: CouchDBSourceStore,
+    session_id_hash: str,
+    activated: ResolvedSourceRevision,
+) -> None:
+    """Fence an active-revision delivery after secondary reconciliation.
+
+    Coverage and projection writes are already durable when this pointer read
+    runs. If the pointer still names ``activated``, that read is the delivery's
+    linearization point even if a successor is published immediately afterwards.
+    A mismatch therefore belongs on the uncertain/replay lane, not terminal
+    success.
+    """
+
+    if not _active_revision_pointer_unchanged(
+        store=store,
+        session_id_hash=session_id_hash,
+        active_revision=activated,
+    ):
+        raise SourceStoreConflict(
+            "active source revision changed before delivery success"
+        )
 
 
 def _activate_or_reuse_active_revision(
@@ -970,6 +998,11 @@ class CouchDBDeliveryBackend:
                         memo=memo,
                         source_hash_is_current=True,
                     )
+                    _assert_active_revision_still_current(
+                        store=self._store,
+                        session_id_hash=session_id_hash,
+                        activated=activated,
+                    )
                     active_duplicate = active_duplicate or chunk_revision.outcome == "duplicate"
                 else:
                     coverage_doc = None
@@ -1090,7 +1123,7 @@ class CouchDBDeliveryBackend:
                     coverage_doc = coverage_manifest_is_current(
                         session_id_hash=session_id_hash,
                         store=self._store,
-                        resolved=active_revision,
+                        resolved=activated,
                     )
                 if coverage_doc is None:
                     coverage_doc = update_coverage_with_tool_evidence(
@@ -1115,6 +1148,11 @@ class CouchDBDeliveryBackend:
                     source_changed=True,
                     memo=memo,
                     source_hash_is_current=True,
+                )
+                _assert_active_revision_still_current(
+                    store=self._store,
+                    session_id_hash=session_id_hash,
+                    activated=activated,
                 )
 
         except SourceContractViolation as exc:

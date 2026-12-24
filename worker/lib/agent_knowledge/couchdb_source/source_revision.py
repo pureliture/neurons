@@ -771,6 +771,17 @@ def _active_revision_origins_unchanged(
     the ordinary activation path must resnapshot the drifted origin set. The
     comparison uses the same member descriptor identity as activation, while
     avoiding immutable copy/member writes for the unchanged case.
+
+    The scan is a composite of independent GETs, not an atomic CouchDB
+    snapshot. It relies on the store write-guard invariant: a supported write
+    whose guard check runs while this revision is active cannot mutate its
+    immutable member copies or their mutable origins, and additive writes
+    outside the allowlist cannot enter this comparison. The guard is not a
+    distributed transaction, so direct CouchDB mutation and writes already
+    past the preflight when activation publishes remain outside that
+    invariant. The scan alone still does not fence concurrent supersession,
+    so callers must recheck the live pointer after secondary reconciliation
+    before reporting success.
     """
 
     if not isinstance(active_revision, ResolvedSourceRevision):
