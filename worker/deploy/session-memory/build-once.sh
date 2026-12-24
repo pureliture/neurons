@@ -9,7 +9,7 @@ chmod 700 state state/runtime 2>/dev/null || true
 export SESSION_MEMORY_PROJECTION_BACKEND="${SESSION_MEMORY_PROJECTION_BACKEND:-postgres_pgvector}"
 
 cap_enabled="${PG_EMBEDDING_CYCLE_CAP_ENABLED:-}"
-cap_enabled="${cap_enabled,,}"
+cap_enabled="$(printf '%s' "$cap_enabled" | tr '[:upper:]' '[:lower:]')"
 if [[ "$cap_enabled" =~ ^(1|true|yes|on)$ ]]; then
   configured_limit="${SESSION_MEMORY_BUILD_LIMIT:-0}"
   cycle_chunks="${PG_EMBEDDING_CHUNKS_PER_CYCLE:-512}"
