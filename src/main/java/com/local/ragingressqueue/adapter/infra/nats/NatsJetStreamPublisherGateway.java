@@ -30,12 +30,11 @@ public class NatsJetStreamPublisherGateway implements JetStreamPublisherGateway 
         try {
             PublishAck ack = jetStream.publish(subject, headers, payload);
             return new JetStreamPublishAck(ack.getStream(), ack.getSeqno(), ack.isDuplicate());
-        } catch (IOException | JetStreamApiException error) {
+        } catch (IOException | JetStreamApiException | IllegalStateException error) {
             // No payload or messageId here: only the failure class and subject,
             // so the outage is diagnosable from logs instead of silent 503s (PK-1236).
-            LOG.warn("nats_publish_failed subject={} errorClass={} detail={}",
-                subject, error.getClass().getSimpleName(), error.getMessage());
-            throw new IllegalStateException("nats publish failed: " + error.getMessage(), error);
+            LOG.warn("nats_publish_failed subject={} errorClass={}", subject, error.getClass().getSimpleName());
+            throw new IllegalStateException("nats publish failed", error);
         }
     }
 }

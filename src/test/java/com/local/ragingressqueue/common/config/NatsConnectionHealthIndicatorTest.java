@@ -6,7 +6,6 @@ import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.health.contributor.Status;
 
 import java.lang.reflect.InvocationHandler;
-import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -19,7 +18,8 @@ class NatsConnectionHealthIndicatorTest {
         NatsConnectionHealthIndicator indicator = new NatsConnectionHealthIndicator(connectionWithStatus(status));
 
         assertThat(indicator.health().getStatus()).isEqualTo(Status.UP);
-        assertThat(indicator.health().getDetails()).containsEntry("natsStatus", "CONNECTED");
+        assertThat(indicator.health().getDetails()).containsEntry("natsStatus", "CONNECTED")
+            .containsOnlyKeys("natsStatus");
     }
 
     @Test
@@ -31,7 +31,8 @@ class NatsConnectionHealthIndicatorTest {
         status.set(Connection.Status.DISCONNECTED);
         Health duringOutage = indicator.health();
         assertThat(duringOutage.getStatus()).isEqualTo(Status.DOWN);
-        assertThat(duringOutage.getDetails()).containsEntry("natsStatus", "DISCONNECTED");
+        assertThat(duringOutage.getDetails()).containsEntry("natsStatus", "DISCONNECTED")
+            .containsOnlyKeys("natsStatus");
 
         status.set(Connection.Status.RECONNECTING);
         assertThat(indicator.health().getStatus()).isEqualTo(Status.DOWN);
@@ -48,7 +49,8 @@ class NatsConnectionHealthIndicatorTest {
         NatsConnectionHealthIndicator indicator = new NatsConnectionHealthIndicator(connectionWithStatus(status));
 
         assertThat(indicator.health().getStatus()).isEqualTo(Status.DOWN);
-        assertThat(indicator.health().getDetails()).containsEntry("natsStatus", "CLOSED");
+        assertThat(indicator.health().getDetails()).containsEntry("natsStatus", "CLOSED")
+            .containsOnlyKeys("natsStatus");
     }
 
     private static Connection connectionWithStatus(AtomicReference<Connection.Status> status) {
@@ -65,7 +67,7 @@ class NatsConnectionHealthIndicatorTest {
                 return status.get();
             }
             if (method.getName().equals("getConnectedUrl")) {
-                return "nats://test:4222";
+                throw new AssertionError("getConnectedUrl must not be called by health indicator");
             }
             throw new AssertionError("unexpected connection call in health indicator test: " + method);
         };

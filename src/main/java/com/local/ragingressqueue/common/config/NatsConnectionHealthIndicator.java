@@ -25,18 +25,6 @@ public class NatsConnectionHealthIndicator implements HealthIndicator {
     public Health health() {
         Connection.Status status = connection.getStatus();
         Health.Builder builder = status == Connection.Status.CONNECTED ? Health.up() : Health.down();
-        return builder
-            .withDetail("natsStatus", status.name())
-            .withDetail("connectedUrl", safeUrl())
-            .build();
-    }
-
-    private String safeUrl() {
-        try {
-            String url = connection.getConnectedUrl();
-            return url == null ? "none" : url;
-        } catch (RuntimeException error) {
-            return "unavailable";
-        }
+        return builder.withDetail("natsStatus", status.name()).build();
     }
 }

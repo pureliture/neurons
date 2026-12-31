@@ -15,6 +15,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.context.annotation.Profile;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -36,36 +38,37 @@ public class NatsJetStreamConfiguration {
     Connection natsConnection(
         @Value("${rag-ingress.nats.url}") String natsUrl,
         @Value("${rag-ingress.nats.max-reconnects:-1}") int maxReconnects,
-        @Value("${rag-ingress.nats.reconnect-wait-ms:2000}") long reconnectWaitMs
+        @Value("${rag-ingress.nats.reconnect-wait-ms:2000}") long reconnectWaitMs,
+        Environment environment
     ) throws IOException, InterruptedException {
-        Options options = buildOptions(natsUrl, maxReconnects, Duration.ofMillis(reconnectWaitMs));
+        Options options = buildOptions(natsUrl, maxReconnects, Duration.ofMillis(reconnectWaitMs),
+            environment.acceptsProfiles(Profiles.of("api")));
         return Nats.connect(options);
     }
 
-    static Options buildOptions(String natsUrl, int maxReconnects, Duration reconnectWait) {
-        return new Options.Builder()
+    static Options buildOptions(String natsUrl, int maxReconnects, Duration reconnectWait, boolean apiProfile) {
+        Options.Builder builder = new Options.Builder()
             .server(natsUrl)
             .maxReconnects(maxReconnects)
             .reconnectWait(reconnectWait)
             .connectionListener(connectionEventLogger())
-            .errorListener(errorEventLogger())
-            .build();
+            .errorListener(errorEventLogger());
+        if (apiProfile) {
+            // Reject new ingress publishes while disconnected instead of sending them on reconnect.
+            builder.reconnectBufferSize(0);
+        }
+        return builder.build();
     }
 
     static ConnectionListener connectionEventLogger() {
         return (connection, type) -> {
-            String server = connection == null ? "unknown" : connection.getConnectedUrl();
             switch (type) {
                 case CLOSED ->
-                    LOG.error("nats_connection_event type=CLOSED server={} — connection terminally closed; publishes will fail until restart or recreation", server);
-                case DISCONNECTED ->
-                    LOG.warn("nats_connection_event type=DISCONNECTED server={}", server);
-                case RECONNECTED ->
-                    LOG.info("nats_connection_event type=RECONNECTED server={}", server);
-                case CONNECTED ->
-                    LOG.info("nats_connection_event type=CONNECTED server={}", server);
-                default ->
-                    LOG.debug("nats_connection_event type={} server={}", type, server);
+                    LOG.error("nats_connection_event type=CLOSED; connection terminally closed; publishes will fail until restart or recreation");
+                case DISCONNECTED -> LOG.warn("nats_connection_event type=DISCONNECTED");
+                case RECONNECTED -> LOG.info("nats_connection_event type=RECONNECTED");
+                case CONNECTED -> LOG.info("nats_connection_event type=CONNECTED");
+                default -> LOG.debug("nats_connection_event type={}", type);
             }
         };
     }
@@ -74,14 +77,13 @@ public class NatsJetStreamConfiguration {
         return new ErrorListener() {
             @Override
             public void errorOccurred(Connection conn, String error) {
-                LOG.warn("nats_error event=errorOccurred detail={}", error);
+                LOG.warn("nats_error event=errorOccurred");
             }
 
             @Override
             public void exceptionOccurred(Connection conn, Exception exp) {
-                LOG.warn("nats_error event=exceptionOccurred class={} detail={}",
-                    exp == null ? "unknown" : exp.getClass().getSimpleName(),
-                    exp == null ? "" : exp.getMessage());
+                LOG.warn("nats_error event=exceptionOccurred class={}",
+                    exp == null ? "unknown" : exp.getClass().getSimpleName());
             }
         };
     }
