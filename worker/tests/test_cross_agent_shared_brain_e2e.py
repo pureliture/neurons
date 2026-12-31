@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -229,12 +229,14 @@ def agent_b_resolves(service, *, query: str, **extra) -> dict:
 
 def _approved_card(pg, *, memory_id: str, summary: str) -> OntologyEpisode:
     content_hash = "sha256:" + hashlib.sha256(summary.encode()).hexdigest()
+    # Keep this fixture inside the default query freshness window on every run.
+    card_timestamp = datetime.now(timezone.utc) - timedelta(days=1)
     pg.cards.append({
         "memory_id": memory_id, "project": PROJECT, "card_type": "decision", "title": "승인 card",
         "summary": summary, "typed_payload": {"decision": summary}, "currentness": "current",
         "content_hash": content_hash, "lifecycle_state": "human_accepted", "authorization_status": "active",
-        "approval_state": "approved", "created_at": datetime(2026, 10, 1, tzinfo=timezone.utc),
-        "observed_at": datetime(2026, 10, 1, tzinfo=timezone.utc),
+        "approval_state": "approved", "created_at": card_timestamp,
+        "observed_at": card_timestamp,
     })
     pg.projected.add((memory_id, content_hash))
     return OntologyEpisode.from_payload(
