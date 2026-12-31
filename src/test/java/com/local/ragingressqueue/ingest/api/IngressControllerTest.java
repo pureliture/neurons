@@ -49,6 +49,21 @@ class IngressControllerTest {
     }
 
     @Test
+    void enqueueReturnsServiceUnavailableWhenPublishAckIsNotReceived() throws Exception {
+        // PK-1236 regression contract: publish failure must surface as 503 with
+        // publish_failed, so clients can distinguish it from acceptance (202).
+        publisher.nextResult = com.local.ragingressqueue.queue.port.PublishResult.failed("publish ack not received");
+
+        mockMvc.perform(post("/v1/ingest/enqueue")
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(validRequest(null)))
+            .andExpect(status().isServiceUnavailable())
+            .andExpect(header().string("Cache-Control", "no-store"))
+            .andExpect(jsonPath("$.status").value("publish_failed"));
+        assertThat(publisher.publishCount).isEqualTo(1);
+    }
+
+    @Test
     void healthzHasStableJsonForNonJsonAcceptWithoutPublishing() throws Exception {
         mockMvc.perform(get("/healthz").accept(MediaType.TEXT_PLAIN))
             .andExpect(status().isOk())
