@@ -10,6 +10,8 @@ import java.util.Objects;
 import java.util.Set;
 
 public class IngestJobValidator {
+    static final int MAX_IDEMPOTENCY_KEY_LENGTH = 256;
+
     private static final String INLINE_PAYLOAD_KIND = "redacted_rag_ready_document";
     private static final String REDACTION_VERSION = "redaction.v2";
     private static final Set<String> DOCUMENT_KINDS = Set.of(
@@ -45,6 +47,9 @@ public class IngestJobValidator {
         validateSource(job, violations);
         validatePayload(job.payload(), violations);
         validateContentHash(job, violations);
+        if (job.idempotencyKey() != null && job.idempotencyKey().length() > MAX_IDEMPOTENCY_KEY_LENGTH) {
+            violations.add("idempotencyKey must be at most 256 characters");
+        }
         if (!targetProfileRegistry.isKnown(job.targetProfile())) {
             violations.add("targetProfile is unknown");
         }
