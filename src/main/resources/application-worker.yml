@@ -1,0 +1,8 @@
+management:
+  endpoint:
+    health:
+      group:
+        readiness:
+          include: readinessState,natsConnection
+        liveness:
+          include: livenessState
